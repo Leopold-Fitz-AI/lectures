@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 9 · 对齐：PPO / DPO / GRPO · CS336 L1 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L1</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 为什么</div>
+    <a href="module_01.html">1 · 课程理念与动机</a>
+    <div class="nav-group">第二部分 · 语言模型七十年</div>
+    <a href="module_02.html">2 · 史前史与神经化零件</a>
+    <a href="module_03.html">3 · 基础模型与规模化</a>
+    <a href="module_04a.html">4a · GPT-3 复刻三杰</a>
+    <a href="module_04b.html">4b · 开放权重家族</a>
+    <a href="module_04c.html">4c · 完全开源与 LM 定义</a>
+    <div class="nav-group">第三部分 · 这门课怎么上</div>
+    <a href="module_05.html">5 · 可执行讲座与课程组织</a>
+    <a href="module_06a.html">6a · 分词概念与架构改良</a>
+    <a href="module_06b.html">6b · 训练要素与作业一</a>
+    <a href="module_07.html">7 · 系统：榨干硬件</a>
+    <a href="module_08.html">8 · 缩放定律与数据</a>
+    <a href="module_09.html" class="active">9 · 对齐：PPO / DPO / GRPO</a>
+    <div class="nav-group">第四部分 · 分词单元</div>
+    <a href="module_10.html">10 · 什么是分词</a>
+    <a href="module_11.html">11 · 字符 / 字节 / 词</a>
+    <a href="module_12.html">12 · BPE 完全剖析</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 1</div>
+</aside>
+<main><div class="content">
+
+<div class="kicker">MODULE 9 · 课程组织 · Unit 5 对齐</div>
+<h1>对齐：PPO / DPO / GRPO</h1>
+<p class="lede">前面四个单元解决的是"如何高效地训出一个 base model"——架构、优化、系统、数据。从本单元开始，问题变成"如何把这个已经很强的模型变得有用、听话"，即 post-training / alignment 阶段。讲座源码 <code>alignment()</code> 只用了二十几行幻灯片，却压缩了过去八年整个领域的主线：从 PPO 这个通用 RL 算法，到 InstructGPT 确立的 RLHF 三段流水线，再到 DPO 把 RL 整个折叠成一个分类损失、GRPO 把 critic 也一并删掉。本页按"概念框架 → 四篇论文深读 → 谱系对比 → 系统挑战 → 作业"的顺序展开，把每一条幻灯片背后的论文细节、公式推导和工程现实补全。</p>
+
+<div class="page-toc">
+<div class="toc-title">本页内容</div>
+<ol>
+  <li><a href="#framework">概念框架：从 full supervision 到 weak supervision</a></li>
+  <li><a href="#critique">为什么弱监督有效：critique 比 generate 容易</a></li>
+  <li><a href="#template">三段式模板：generate → score → update</a></li>
+  <li><a href="#ppo">深读一：PPO（Schulman+ 2017）</a></li>
+  <li><a href="#instructgpt">深读二：InstructGPT（Ouyang+ 2022）</a></li>
+  <li><a href="#dpo">深读三：DPO（Rafailov+ 2023）</a></li>
+  <li><a href="#grpo">深读四：GRPO / DeepSeekMath（Shao+ 2024）</a></li>
+  <li><a href="#genealogy">三算法谱系对比</a></li>
+  <li><a href="#challenges">挑战三件套：稳定性、基础设施、on-policyness</a></li>
+  <li><a href="#assignment5">Assignment 5：两种范式各写一遍</a></li>
+  <li><a href="#quiz">自测题</a></li>
+</ol>
+</div>
+
+<h2 id="framework">1 · 概念框架：从 full supervision 到 weak supervision</h2>
+
+<p>到目前为止，本课程中所有训练信号都来自 <strong>full supervision</strong>（全监督）：pretraining 用 next-token prediction，每个 token 位置都有唯一确定的 ground truth——就是序列中真实出现的下一个 token，监督信号稠密、精确、逐位置可检查。SFT（supervised fine-tuning）阶段同理：给每个 prompt 配一条人工撰写的示范答案，模型逐 token 复制它。这两个阶段的问题是，标注者必须"知道正确答案"，而且要为每一个位置负责。</p>
+
+<p>对齐阶段的关键转变，是改用 <strong>weak supervision</strong>（弱监督）：不再告诉模型"每个 token 应该是什么"，而只给一个粗糙得多的信号——比如"这两个回答里，A 比 B 好"。注意这个信号的两个特征：第一，它对单个 token 没有任何直接监督，只对整个回答排了个序；第二，它甚至没有给出绝对分数，只有相对比较。信息量远低于逐 token 的 ground truth，因此称"弱"。</p>
+
+<p>为什么直到现在才换？幻灯片里的措辞值得逐字玩味："Now that the model <strong>should be reasonable</strong>"——弱监督只在模型已经具备基本能力（能生成大致像样的回答）之后才有效。原因有两层：</p>
+
+<p><strong>覆盖性问题（coverage）。</strong>弱监督本质是"筛选 / 放大"机制：给现有输出排序，把好的概率推高、差的压低。只有当生成器偶尔能产出好回答时，"优中选优"才有选择压。如果 base model 的回答全是一派胡言，排序信号就退化成噪声——在一堆错误答案里排出"相对较好的错误"，无法提供学习方向。这解释了为什么对齐必须排在 pretrain 和 SFT 之后，而不是替代它们。</p>
+
+<p><strong>标注经济学。</strong>弱监督的意义不是让模型学得更准，而是让<strong>人的标注成本</strong>从"为每个 prompt 写完美答案"降到"为每条回答挑个好坏"。前者要求标注员具备领域专家能力，产出慢且质量参差；后者几乎任何人都能做，且不同标注员之间一致性高得多。这是一种 signal-per-dollar 的权衡：单条信号变弱了，但同样的预算能买到的信号总量大几个数量级。</p>
+
+<div class="insight"><span class="tag">导师点评</span>weak supervision 与 full supervision 不是相互替代，而是<strong>串行叠加</strong>的：pretraining（full，海量无标注文本上的自监督）→ SFT（full，少量高质量示范）→ alignment（weak，偏好排序）。这个三段式配方是后续课程和 Assignment 5 的统一骨架，也是理解 2022 年之后所有"ChatGPT 式"产品训练流程的最小模型。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=328">step 328</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=329">step 329</a></div>
+
+<h2 id="critique">2 · 为什么弱监督有效：critique 比 generate 容易</h2>
+
+<p>整个 alignment 范式的出发点是一句话：<strong>对很多任务而言，判断一个回答的好坏，远比从头生成一个好回答容易</strong>（"easier to critique than to generate"）。这个不对称性在人和机器两侧都成立，而且两侧的受益者不同。</p>
+
+<p><strong>人的一侧。</strong>一个高中生很难写出菲尔兹奖级别的数学证明，但可以跟着标准答案逐步验证一个证明是否成立；外行写不出好诗，却能分辨哪一首更打动自己；非律师读不出合同漏洞，但拿到两份修改意见能判断哪份更稳妥。因此让标注员"写答案"昂贵且质量参差，让标注员"比较两个答案"廉价且一致性好。InstructGPT 的整个数据收集设计都建立在这个不对称之上。</p>
+
+<p><strong>机器的一侧（verifier）。</strong>有些任务的正确性是<strong>可程序化验证</strong>的：数学题的答案可以做数值匹配或符号等价检查，代码可以跑单元测试，形式化定理可以过证明检查器。这类可验证任务（verifiable tasks）提供了免费的、无噪声的、可以无限扩展的监督信号——reward 不需要人给，编译器或判题器直接给。这解释了为什么 RL 路线首先在数学和代码上爆发：DeepSeekMath 的 rule-based reward（见下文 GRPO 卡片），以及后来 DeepSeek-R1、OpenAI o1 这一代 reasoning model，全部吃的是 verifier 这碗饭。</p>
+
+<div class="note"><span class="tag">易混淆点</span>critique 容易 ≠ generate 可以随便生成。弱监督有效的前提仍然是生成器至少偶尔产出好回答（coverage），否则"优中选优"无从选起。实际系统把两者结合：用 weak supervision 筛选 / 放大模型<strong>已有</strong>的能力，用 full supervision（SFT、蒸馏）注入模型<strong>还没有</strong>的能力。R1 式的纯 RL 路线能成立，恰恰因为 base model 在预训练里已经"见过"足够多的推理痕迹。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=330">step 330</a></div>
+
+<h2 id="template">3 · 三段式模板：generate → score → update</h2>
+
+<p>幻灯片给出了对齐算法的统一骨架，所有具体方法都是它的实例化：</p>
+
+<p>第一步 <strong>Generate</strong>：从当前模型（policy，即语言模型本身）采样一批回答；第二步 <strong>Score</strong>：用打分器给每个回答打分，候选是 <code>{human, verifier, LM judge}</code> 三选一或组合；第三步 <strong>Update</strong>：更新模型参数，使其更偏向高分回答。翻译成 RL 语言，这就是一个标准的 policy gradient 循环：LM 是 policy π，scorer 是 reward 函数，update 是梯度上升。三种 scorer 的区别在于 reward 从哪来：</p>
+
+<table class="kv">
+<thead><tr><th>Scorer</th><th>Reward 来源</th><th>代表工作</th><th>特点</th></tr></thead>
+<tbody>
+<tr><td><strong>Human</strong></td><td>标注员对回答做 pairwise 排序</td><td>InstructGPT（RLHF）</td><td>最贴合真实人类偏好，但最贵、最难规模化，且标注噪声不可消除</td></tr>
+<tr><td><strong>Verifier</strong></td><td>程序化规则判对错（答案匹配、单测通过）</td><td>DeepSeekMath / DeepSeek-R1（rule-based reward）</td><td>免费、无噪声、可无限扩展，但只适用于可验证任务（数学、代码）</td></tr>
+<tr><td><strong>LM judge</strong></td><td>用另一个（通常更强的）LM 打分 / 排序</td><td>RLAIF、Constitutional AI</td><td>成本远低于人工，用 LM 的 critique 能力替代人工标注，但会继承 judge 模型的偏见</td></tr>
+</tbody>
+</table>
+
+<div class="note"><span class="tag">易混淆点</span>三个 scorer 并不是与算法一一绑定的，而是可以自由组合进模板：InstructGPT 用 human scorer + PPO；DeepSeekMath 用 verifier scorer + GRPO；DPO 论文用的是现成的人类偏好数据集——本质上 scorer 已经在数据收集阶段被"烘焙"进数据里了，这正是 DPO 免 RL 的玄机（见深读三）。</div>
+
+<p>模板里还有一个隐含的自由度：generate 和 update 之间隔多久。数据是刚用当前 policy 采的（on-policy），还是可以囤旧数据复用（off-policy）？这个自由度直接决定了整套训练系统的设计，也引出后面的挑战三件套（第 6 节）。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=331">step 331</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=332">step 332</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=333">step 333</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=334">step 334</a></div>
+
+<h2>4 · 四篇论文深读</h2>
+
+<div class="paper-card" id="ppo">
+<h3>Proximal Policy Optimization Algorithms</h3>
+<div class="paper-meta"><span class="org">OpenAI</span> · Schulman, Wolski, Dhariwal, Radford, Klimov · 2017 · <a href="https://arxiv.org/abs/1707.06347">arXiv:1707.06347</a></div>
+<div class="tldr">一句话定位：把 TRPO 的信任域约束变成一行 clip 操作，成为此后五年 RL 的默认算法——五年后又借 InstructGPT 进入 NLP，成为 RLHF 的优化器。</div>
+
+<h4>背景与动机</h4>
+<p>PPO 本身与 NLP 完全无关。2017 年的 OpenAI 在做机器人 locomotion 和 Atari 游戏，核心痛点是当时的 policy gradient 方法两极分化：普通 policy gradient（REINFORCE 一族）一步数据只能做一次梯度更新，样本效率差；TRPO（Trust Region Policy Optimization）用 KL 约束限制每次更新幅度，样本效率好，但需要解带约束的二阶优化问题，实现复杂、难以和深度网络的花式结构（如参数共享、dropout）兼容。PPO 的动机就是拿到 TRPO 的"信任域"好处，同时只用一阶梯度、几行代码就能实现。论文摘要的原话是：新方法"have some of the benefits of trust region policy optimization (TRPO), but they are much simpler to implement, more general, and have better sample complexity (empirically)"。</p>
+
+<h4>核心方法：clipped surrogate objective</h4>
+<p>PPO 的关键对象是新旧 policy 的概率比（ratio）：</p>
+<div class="formula">r_t(θ) = π_θ(a_t|s_t) / π_θ_old(a_t|s_t)<small>θ_old 是采样这批数据时的 policy 参数，θ 是当前待更新参数。r_t = 1 表示新旧 policy 在这个动作上意见一致。</small></div>
+<p>普通 policy gradient 的目标函数是 r_t·Â_t（Â_t 是 advantage，表示这个动作比平均水平好多少）。问题在于：如果某个动作的 Â_t 很大，一次梯度更新可能把 r_t 推到离 1 很远——policy 突然剧变，训练崩溃。TRPO 用硬约束解决，PPO 用了一个近乎粗暴的启发式：直接把 r_t 裁剪到 [1−ε, 1+ε] 区间（ε 通常取 0.1–0.2），再取裁剪前后的较小值：</p>
+<div class="formula">L^CLIP(θ) = Ê_t [ min( r_t(θ)·Â_t , clip(r_t(θ), 1−ε, 1+ε)·Â_t ) ]<small>当 Â_t > 0（好动作）：目标被 clip(1+ε) 封顶，防止过度放大；当 Â_t < 0（坏动作）：目标被 clip(1−ε) 托底，防止过度打压。min 保证我们永远取"悲观"的那一个。</small></div>
+<p>直觉上，clip 给 policy 的每一步变化画了一条"速度上限"：在这个邻域内正常算梯度，出了邻域梯度直接归零，policy 自然走不远。这条目标函数允许对同一批数据做多个 epoch 的 minibatch 更新（论文摘要强调这正是相对"one gradient update per data sample"的改进），在不牺牲稳定性的前提下大幅提升了样本效率。实验上，PPO 在连续控制（模拟机器人行走）和 Atari 上全面超过当时的其他 online policy gradient 方法，论文自称在 sample complexity、simplicity、wall-time 三者间取得了最佳平衡。</p>
+
+<h4>关键数字与结果</h4>
+<p>论文的 benchmark 是 OpenAI Gym / MuJoCo 连续控制任务与 Atari 游戏集，PPO 在多数任务上击败 A2C、TRPO 等基线。实现上它只需要对普通 policy gradient 代码做"改一行目标函数"级别的改动——这正是它被工业界迅速采纳的原因：好调、稳定、几乎免费。讲师批注（references.py）用一句话概括它的历史地位："Introduced PPO (for RL)"。</p>
+
+<h4>影响与传承</h4>
+<p>PPO 在 2017 年之后成为 RL 领域的默认算法；但它在课程里出现，是因为五年之后 InstructGPT 把它搬进了 NLP——同一行 clip 公式，只是 action 从"机器人关节扭矩"变成了"下一个 token"。值得注意的是，PPO 在原始 RL 社区里其实以"好调"著称，但进入 LM 场景后却获得了"unstable and hard to tune"的名声（见挑战部分）：不是算法变了，而是 reward 从干净的物理模拟器换成了会漂移、可被 hacking 的 reward model，问题出在环境而非优化器本身。</p>
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=335">step 335</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=336">step 336</a></div>
+</div>
+
+<div class="paper-card" id="instructgpt">
+<h3>Training Language Models to Follow Instructions with Human Feedback（InstructGPT）</h3>
+<div class="paper-meta"><span class="org">OpenAI</span> · Ouyang, Wu, Jiang, Almeida, Wainwright 等 · 2022 · <a href="https://arxiv.org/abs/2203.02155">arXiv:2203.02155</a></div>
+<div class="tldr">一句话定位：确立 SFT → RM → PPO 三段式 RLHF 流水线，用 1.3B 参数在对齐度上击败 175B GPT-3——ChatGPT 的直接技术前身。</div>
+
+<h4>背景与动机</h4>
+<p>论文开篇的诊断一针见血："Making language models bigger does not inherently make them better at following a user's intent."175B 的 GPT-3 可以续写任何文本，但它的训练目标只是"模仿互联网上的文字分布"——于是它会说谎、会喷毒、会无视用户的真实意图。换言之，这些模型与使用者不对齐（misaligned）。单纯扩大规模无法解决这个问题，因为问题不在能力而在目标函数。InstructGPT 的答案是：用人类反馈把"遵循用户意图"显式训进去。</p>
+
+<h4>核心方法：SFT → RM → PPO 三段流水线</h4>
+<p>第一步 <strong>SFT</strong>：从标注员撰写的 prompt 和 OpenAI API 真实用户提交的 prompt 出发，请标注员写出理想回答的示范（demonstration），用这份全监督数据微调 GPT-3。这一步得到的是一个"会好好回答问题"的模型，也是后续一切的锚点 π_ref。</p>
+<p>第二步 <strong>训练 reward model（RM）</strong>：给标注员展示同一 prompt 下模型的 4–9 个不同回答，让他们整体排序；把排序拆成若干 pairwise 比较对，训练一个标量打分器 r_φ(x, y) 拟合人类偏好（Bradley-Terry 模型：两个回答被偏好的概率差取决于它们 reward 之差过 sigmoid）。这个 RM 就是一个 learnable 的 human scorer——把昂贵的、一次性的标注行为压缩成一个可无限查询的神经网络。</p>
+<p>第三步 <strong>PPO fine-tuning</strong>：把 RM 的分数当 reward，用 PPO 微调 SFT 模型。关键细节是 reward 里额外加了一项 <strong>KL penalty</strong>：</p>
+<div class="formula">reward(x, y) = r_φ(x, y) − β·KL( π_θ(·|x) ∥ π_ref(·|x) )<small>π_ref 是冻结的 SFT 模型。KL 项惩罚 policy 偏离 SFT 模型太远，防止它为了刷 RM 的分数而漂移到 RM 从未见过的荒诞文本区域——即对抗 reward hacking 的第一道防线。</small></div>
+<p>这个 KL 约束是 InstructGPT 留给后世最重要的标准件：DPO 的目标函数里有它的隐式化身，GRPO 的 reward 里有它的显式拷贝。没有它，PPO 会在几十步内把 policy 优化到 RM 的漏洞里去——输出乱码但 RM 莫名打高分。</p>
+
+<h4>关键数字与结果</h4>
+<p>论文最有名的一组数字：<strong>1.3B 参数的 InstructGPT，在人类盲评中被偏好于 175B 的 GPT-3</strong>——参数量差 100 倍以上（"despite having 100x fewer parameters"）。此外，InstructGPT 在 truthfulness 上相对 GPT-3 有可测的提升、toxic 输出减少，同时在公开 NLP benchmark 上只有极小的性能回退（论文承认存在 alignment tax，但很小）。论文也坦承模型仍会犯简单错误，但结论是：用人类反馈微调是对齐语言模型与用户意图的可行方向。</p>
+
+<h4>影响与传承</h4>
+<p>这篇论文 2022 年 3 月挂上 arXiv，同年 11 月底 ChatGPT 发布——其训练配方就是这套流水线的对话版。此后多年，"SFT → RM → PPO"成为工业界对齐的默认配方，Llama 2、早期 Claude 等全部沿用。它更深远的遗产是观念上的：post-training 能以 1/100 的参数换来巨大的可用性提升，alignment 从"锦上添花"变成了训练流程中独立的一整个阶段。今天所有 RLHF / RLAIF / RLVR 工作，都可以看作在这张流水线图上替换某个部件。</p>
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=336">step 336</a></div>
+</div>
+
+<div class="paper-card" id="dpo">
+<h3>Direct Preference Optimization: Your Language Model is Secretly a Reward Model</h3>
+<div class="paper-meta"><span class="org">Stanford</span> · Rafailov, Sharma, Mitchell, Ermon, Manning, Finn · 2023 · <a href="https://arxiv.org/abs/2305.18290">arXiv:2305.18290</a></div>
+<div class="tldr">一句话定位：利用 KL 约束 RLHF 问题的 closed-form 最优解，把 reward model 和 PPO 整个折叠掉——偏好学习退化成一个 pairwise 二分类损失。</div>
+
+<h4>背景与动机</h4>
+<p>RLHF 的工程复杂度在 2023 年已是公敌：先训一个 reward model，再跑 PPO，过程中要在 GPU 上同时摆放 policy、ref、RM、critic 四个模型，采样不稳定、超参敏感、实现繁琐（论文摘要原话："RLHF is a complex and often unstable procedure"）。DPO 的出发点是一个问题：能不能绕过"显式训 reward 再用 RL 优化 reward"这条弯路，直接在偏好数据上做监督学习？答案藏在一个数学事实里。</p>
+
+<h4>核心方法：从 closed-form 最优策略到 pairwise 损失</h4>
+<p>推导骨架分四步。第一步，写下 KL 约束的 reward maximization 问题（这正是 InstructGPT 第三步在解的东西）：</p>
+<div class="formula">max_π  E_{y∼π} [ r(x, y) ] − β·KL( π ∥ π_ref )<small>既要 reward 高，又不许偏离 ref 太远。β 是 KL 系数，控制"听话"与"不跑偏"的权衡。</small></div>
+<p>第二步，这个问题有 <strong>closed-form 最优解</strong>——对每个 x 做变分法，最优 policy 必然满足：</p>
+<div class="formula">π*(y|x) = (1/Z(x)) · π_ref(y|x) · exp( r(x, y)/β )<small>Z(x) 是配分函数（partition function），对每个 prompt 归一化。直觉：最优 policy 就是 ref policy 按 reward 指数加权后的重新归一化。</small></div>
+<p>第三步，把这个关系<strong>反解</strong>：reward 可以用 policy 表示出来，r(x, y) = β·log(π*(y|x)/π_ref(y|x)) + β·log Z(x)。也就是说，只要知道了最优 policy 和 ref policy，reward 就被唯一确定（差一个只依赖 x 的常数）。</p>
+<p>第四步，把这个 reward 表达式代入 Bradley-Terry 偏好模型（chosen 优于 rejected 的概率 = σ(r(x,y_w) − r(x,y_l))），神奇的事情发生了：β·log Z(x) 在相减时<strong>恰好消掉</strong>，配分函数根本不用算。整个 RLHF 问题被压缩成一个 pairwise 二分类损失：</p>
+<div class="formula">L_DPO(θ) = − E_{(x, y_w, y_l)} log σ( β·log[π_θ(y_w|x)/π_ref(y_w|x)] − β·log[π_θ(y_l|x)/π_ref(y_l|x)] )<small>y_w 是 chosen，y_l 是 rejected。增大 chosen 相对 ref 的 log 概率、压低 rejected 相对 ref 的 log 概率，两个 log-ratio 之差过 sigmoid 当二元交叉熵用。</small></div>
+
+<h4>关键数字与结果</h4>
+<p>论文在三个任务上验证：情感控制（sentiment）、摘要（summarization）、单轮对话（single-turn dialogue）。结果：DPO 在情感控制上<strong>超过</strong> PPO-based RLHF，在摘要与对话上打平或更好，同时实现大幅简化——无需在微调中从 LM 采样，无需大量超参调优（"stable, performant, and computationally lightweight"）。</p>
+
+<h4>影响与传承</h4>
+<p>DPO 引爆了一条"免 RL 偏好学习"的产品线（IPO、KTO、ORPO、SimPO……），并成为开源社区对齐模型的默认首选：Llama 3 之后的多数开源 instruct 模型都在用 DPO 或其变体做最后一轮偏好训练。对这门课而言，它的地位更直接——Assignment 5 的必做题之一，因为它用一个 PyTorch 训练循环就能写完，是"从零实现"的最佳对象。</p>
+<div class="note"><span class="tag">易混淆点</span>① DPO 并非"没有 ref model"：π_ref（通常就是 SFT 模型）在损失里不可或缺，它提供隐式 KL 锚点，训练时只前向、不反传。② DPO 的 reward 是<strong>隐式</strong>的：模型自己就是 reward model（论文副标题 "Your Language Model is Secretly a Reward Model" 即指此），β·log(π_θ/π_ref) 就是隐式 reward——因此它继承了数据收集阶段 scorer 的全部偏见。③ 静态 DPO 是 <strong>off-policy</strong> 的：偏好数据是旧 policy（或别的模型）采的，不随训练刷新；要迭代刷新数据，就有 online / iterative DPO 等变体。④ β 越大越保守（贴近 ref），越小越激进，是 DPO 几乎唯一关键的超参。</div>
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=337">step 337</a></div>
+</div>
+
+<div class="paper-card" id="grpo">
+<h3>DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models（GRPO）</h3>
+<div class="paper-meta"><span class="org">DeepSeek</span> · Shao, Wang, Zhu, Xu, Song 等 · 2024 · <a href="https://arxiv.org/abs/2402.03300">arXiv:2402.03300</a></div>
+<div class="tldr">一句话定位：随 DeepSeekMath 提出的 PPO 瘦身变体——删掉 value function，用"组内相对 reward"算 advantage；一年后成为 DeepSeek-R1 训练 reasoning model 的核心算法。</div>
+
+<h4>背景与动机</h4>
+<p>PPO 搬到 LM 之后，最贵的部件其实不是 policy，而是 <strong>value function（critic）</strong>：它是一个与 policy 同等大小的第二个模型，为每个 token 估计期望回报，用来计算 advantage。训一个 7B policy 就要再摆一个 7B critic，显存翻倍、训练数据需求翻倍，还引入一层估计误差——critic 估不准，advantage 就带噪声，整个训练跟着晃。GRPO 的问题是：在 LM 场景里，critic 真的必要吗？答案是否定的，因为 LM 的 reward 结构特殊：大多数对齐任务只在整个回答结束后给一个 outcome reward（数学答案对不对、代码过不过测试），逐 token 的 value 估计本来就用不上。</p>
+
+<h4>核心方法：组内归一化 advantage</h4>
+<p>GRPO 的做法是彻底删掉 critic，改用同一 prompt 下的<strong>组内统计量</strong>替代：</p>
+<p>第一步，对每个 prompt x 从当前 policy 采样<strong>一组</strong> G 个回答 {y_1, …, y_G}——同一组共享 prompt，可以高效批处理；第二步，每个回答拿一个 reward r_i（DeepSeekMath 用的是数学答案对错的 rule-based reward，即 verifier scorer，外加对 ref 模型的 KL 惩罚）；第三步，advantage 直接定义为组内相对优势：</p>
+<div class="formula">Â_i = ( r_i − mean({r_j}_{j=1..G}) ) / std({r_j}_{j=1..G})<small>同一 prompt 下，哪个回答比"本组平均水平"好就强化哪个。reward 的绝对标定不重要，组内相对比较就够了。</small></div>
+<p>之后再套回 PPO 的 clipped ratio loss：组内每个样本照常算新旧 policy 的 ratio，clip 到 [1−ε, 1+ε]。整组样本天然构成 critic 的替身——mean 扮演了 value function 的"基线"角色，std 做归一化，而两者都来自真实采样的 reward 而非另一个需要训练的神经网络，估计误差小、显存省一半。幻灯片上那句轻描淡写的 "remove value function"，背后就是这个替换。</p>
+
+<h4>关键数字与结果</h4>
+<p>论文的成绩单（来自摘要）：DeepSeekMath 7B 从 DeepSeek-Coder-Base-v1.5 7B 出发，继续用 <strong>120B math-related tokens</strong>（来自 Common Crawl 的精心筛选数据，外加自然语言与代码数据）做继续预训练；最终在竞赛级 MATH benchmark 上取得 <strong>51.7%</strong>——不依赖外部工具、不依赖投票技巧，已接近当时的 Gemini-Ultra 和 GPT-4 水平；64 路 self-consistency 投票后达 <strong>60.9%</strong>。论文把数学推理能力归因于两件事：精心设计的公网数据筛选管线，以及 GRPO 这个"在优化 PPO 显存占用的同时增强数学推理"的算法变体。</p>
+
+<h4>影响与传承</h4>
+<p>GRPO 在 2024 年 2 月发表时只是"一篇数学模型的论文里的算法小节"，它的历史地位是后来挣来的：2025 年 1 月 DeepSeek-R1 发布，用 GRPO + rule-based reward（数学、代码的 verifier）在 base model 上直接做大规模 RL，训出了与 OpenAI o1 同级的 reasoning model，引爆了全球 RL-for-reasoning 浪潮。今天 GRPO 是开源 RL 训练框架（veRL、TRL、OpenRLHF 等）的标配算法。本讲只给它一句话，但它的历史权重远超这一行字。</p>
+<div class="note"><span class="tag">易混淆点</span>GRPO 不是"去掉 KL 约束"——KL 惩罚仍在，只是从 critic 里挪出来、直接加在 reward 上（每个 r_i 减去与 ref 的 KL）。另一个失效模式值得记住：当组内 reward 方差接近零（所有回答全对或全错，比如 prompt 太易或太难）时，advantage 退化为噪声，学不到任何东西——实践中要对零方差组做跳过或重新采样。</div>
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=338">step 338</a></div>
+</div>
+
+<h2 id="genealogy">5 · 三算法谱系对比</h2>
+
+<p>把 PPO/InstructGPT、DPO、GRPO 放在一张表里，它们都是三段式模板（generate → score → update）的实例，区别只在 <strong>scorer 是什么</strong>、<strong>update 是否显式用 RL</strong>、以及 <strong>advantage 从哪来</strong>：</p>
+
+<table class="kv">
+<thead><tr><th></th><th>PPO / InstructGPT</th><th>DPO</th><th>GRPO</th></tr></thead>
+<tbody>
+<tr><td>年份 / 出处</td><td>2017 / 2022（OpenAI）</td><td>2023（Stanford）</td><td>2024（DeepSeek）</td></tr>
+<tr><td>Scorer</td><td>人工偏好训出的 RM（显式标量 reward）</td><td>数据收集阶段预先烘焙好的偏好排序</td><td>verifier（rule-based reward）</td></tr>
+<tr><td>RL loop</td><td>有（采样 → 打分 → 更新循环）</td><td>无（静态偏好数据上的监督损失）</td><td>有</td></tr>
+<tr><td>Advantage 来源</td><td>critic（value function）估计</td><td>不需要（隐式 reward）</td><td>组内相对 reward（去均值除标准差）</td></tr>
+<tr><td>与 ref 的 KL 约束</td><td>显式 penalty（加在 reward 上）</td><td>隐式（loss 内的 log-ratio）</td><td>显式 penalty（加在 reward 上）</td></tr>
+<tr><td>训练时在 GPU 上的模型</td><td>policy + critic + RM + ref（四个）</td><td>policy + ref（两个）</td><td>policy + ref（两个，另需在线 rollout）</td></tr>
+<tr><td>系统开销</td><td>最高</td><td>最低（纯训练，无采样）</td><td>中（省 critic，但保留在线 rollout）</td></tr>
+<tr><td>典型任务</td><td>开放域指令遵循（ChatGPT 一代）</td><td>离线偏好精调（开源模型标配）</td><td>可验证任务的推理强化（数学 / 代码 / R1）</td></tr>
+</tbody>
+</table>
+
+<div class="insight"><span class="tag">记忆口诀</span><strong>PPO 带 critic，GRPO 去 critic，DPO 连 RL 一起去掉。</strong>三者恰好构成"逐步做减法"的谱系：每删一个部件，都依赖一个场景假设——GRPO 依赖 outcome reward + 可重复采样，DPO 依赖已有静态偏好数据。Assignment 5 选 DPO 与 GRPO 作为实现对象，正是因为它们分别代表"免 RL"与"轻量 RL"两条现代主流路线。</div>
+
+<h2 id="challenges">6 · 挑战三件套：算法之外的另一半战场</h2>
+
+<p>幻灯片列的三条挑战，恰好按"单卡 → 集群 → 系统工程"层层放大。课程那句口头禅 "it's all about efficiency" 在这里延伸为：对齐的难点一半在算法，另一半在系统。</p>
+
+<p><strong>其一，"RL algorithms are unstable and hard to tune"。</strong>PPO / GRPO 的训练曲线出了名地敏感：advantage 估计噪声大；reward 平稳上涨之后可能突然 KL 爆炸，或者 policy 坍缩到退化输出——即 reward hacking：模型发现 scorer 的漏洞去刷分，而不是真的变好（比如输出某种 RM 莫名喜欢的格式）。KL 系数、clip 范围、学习率、reward 归一化，每一个都是雷区。"能跑通"和"跑好"之间隔着大量调参经验，这也是 RLHF 时代只有少数实验室做得出好模型的原因之一。DPO 的流行很大程度上就是对这条挑战的回应——把不稳定因素连锅端掉。</p>
+
+<p><strong>其二，"At scale, this requires a lot of new infrastructure (inference with async rollouts)"。</strong>这是纯系统问题：训练 policy 是 dense GEMM 负载，而 generate 是自回归推理负载，两者的最优集群配置完全不同（训练要大 batch 高算力，推理要低延迟高显存带宽）。大规模 RL 训练需要同时维护训练集群与推理集群：把 prompt 发给推理集群采样（rollout）、把轨迹送回训练集群更新——一条完整的 inference–training pipeline。更麻烦的是，不同回答的生成长度差异巨大，等全组生成完再训练会造成大量 GPU 空转，于是必须用 <strong>async rollout</strong>（不等全部生成完、异步回收已完成轨迹）和变长序列打包来填平负载。这套基础设施是 2023 年后才逐步成熟的全新系统栈（veRL、OpenRLHF 等框架即为此而生）。</p>
+
+<p><strong>其三，"Constantly trading off systems efficiency and on-policyness"。</strong>这条是全讲的题眼，也是 CS336 精神的直接体现。On-policy 数据（用当前 policy 现采现训）梯度最准，但吞吐极低——自回归生成一个 token 的成本比训练一个 token 贵一个数量级以上；off-policy 数据（囤旧 rollout、或直接用别人采的静态数据）便宜，但与当前 policy 的分布错位，训练效果打折扣。工程上的所有技巧——staleness 控制（只允许滞后 k 个版本的数据）、重要性采样修正、ratio clip、部分 rollout 复用——都是在<strong>系统效率</strong>与 <strong>on-policyness</strong> 这条轴上选点。DPO 站在这条轴的极端（完全 off-policy、零采样成本），PPO 站在另一个极端（尽量 on-policy、系统最贵），GRPO 居中。理解这个权衡，比记住任何一个算法的公式都重要。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=339">step 339</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=340">step 340</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=341">step 341</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=342">step 342</a></div>
+
+<h2 id="assignment5">7 · Assignment 5：把两种范式各写一遍</h2>
+
+<p>课程对应的作业是 <a href="https://github.com/stanford-cs336/assignment5-alignment">assignment5-alignment</a>（CS336 Spring 2026；另附 <a href="https://github.com/stanford-cs336/assignment5-alignment/blob/spring2025/cs336_spring2025_assignment5_alignment.pdf">Spring 2025 版 PDF</a> 可供对照）：</p>
+
+<p><strong>实现 DPO</strong>——一个监督式 loss，但魔鬼在细节：正确写出 log-ratio 与 sigmoid 的组合；管理 policy 与 ref 双模型（ref 只前向不反传，必须做梯度隔离）；理解 β 的物理意义后自己扫一组超参。</p>
+
+<p><strong>实现 GRPO</strong>——一次完整的 on-policy RL 小闭环：同一 prompt 采样一组回答、用组内 reward 归一化算 advantage、套 clipped ratio loss、处理 KL penalty。你会亲手碰到第 6 节说的每个坑：零方差组、reward 尺度、rollout 与训练的节奏。</p>
+
+<p>作业沿用 CS336 一贯模式：先跑 <code>uv run pytest tests/test_grpo.py</code>，所有测试以 <code>NotImplementedError</code> 失败，你在 <code>tests/adapters.py</code> 里把自己的实现接上测试，逐个点亮。</p>
+
+<div class="insight"><span class="tag">导师点评</span>作业设计本身就在传递课程观点：PPO 太"重"（完整 critic + 在线 rollout infra），不适合从零手写的教学场景；DPO 与 GRPO 分别代表"免 RL 的离线偏好学习"与"轻量在线 RL"，覆盖了 alignment 的两大范式。做过 Assignment 5 之后再回看挑战三件套，每一条你都会有切身体会。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=343">step 343</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=344">step 344</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=345">step 345</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=346">step 346</a></div>
+
+<h2 id="quiz">8 · 自测题</h2>
+
+<div class="quiz">
+<details>
+<summary>Q1 · next-token prediction 属于 full supervision，DPO 用的偏好排序属于 weak supervision。请解释"弱"具体弱在哪里，以及为什么 weak supervision 必须在模型已经 "reasonable" 之后才有用。</summary>
+<div class="answer"><span class="tag">参考答案</span>弱在监督信号不精确：它不告诉模型每个 token 应该是什么，只给回答级别的相对比较，甚至不给出绝对分数，单条信号的信息量远低于逐 token 的 ground truth。它要求模型已 reasonable，因为弱监督本质是"筛选 / 放大"机制：只有生成器能偶尔产出好回答时，"优中选优"才有选择压；若输出全是垃圾，排序信号就是纯噪声，无法提供学习方向。这也解释了 pretrain → SFT → alignment 的串行结构。</div>
+</details>
+<details>
+<summary>Q2 · 用一两句话向同学解释 "easier to critique than to generate"，并举出 scorer 三选项（human / verifier / LM judge）各自最适合的任务类型。</summary>
+<div class="answer"><span class="tag">参考答案</span>对许多任务，判断一个现成回答的好坏远比从头生成一个好回答容易，因此可以让"评判者"提供训练信号，而不必让"生成者"直接接受 full supervision。Human 适合开放式、价值敏感的任务（写作、对话、安全性）；verifier 适合可程序化判对错的任务（数学题答案、代码单测）；LM judge 适合人工太贵但人又能大致判好坏的场景，用强 LM 的 critique 能力替代人工（RLAIF）。</div>
+</details>
+<details>
+<summary>Q3 · 写出 DPO 损失中括号内的核心量，并说明 π_ref 与 β 各自的作用。DPO 为什么可以不要 reward model？</summary>
+<div class="answer"><span class="tag">参考答案</span>核心量是 β·[ log(π_θ(y_w|x)/π_ref(y_w|x)) − log(π_θ(y_l|x)/π_ref(y_l|x)) ]，过 sigmoid 后取负对数当二分类损失。π_ref 是 SFT 模型，作为锚点提供隐式 KL 约束（只前向、不算梯度）；β 是 KL 系数，控制对 ref 的偏离程度（越大越保守）。免 RM 的原因：KL 约束的 RLHF 问题有 closed-form 最优解 π* ∝ π_ref·exp(r/β)，可把 reward 参数化为 policy 对 ref 的 log-ratio；代入 Bradley-Terry 模型后配分函数相消，整个问题退化为偏好数据上的最大似然——模型自己隐式充当 reward model。</div>
+</details>
+<details>
+<summary>Q4 · GRPO 相对 PPO 删掉了哪个模块？它用什么替代？这个替代在什么条件下会失效？</summary>
+<div class="answer"><span class="tag">参考答案</span>删掉了 value function（critic）。对每个 prompt 采样一组 G 个回答，用组内 reward 的均值 / 标准差做归一化得到相对 advantage Â_i = (r_i − mean)/std，替代 critic 的逐 token 期望回报估计，再套 PPO 的 clipped ratio loss。失效条件：组内 reward 方差太小（所有回答得分几乎相同——比如 prompt 太易全对或太难全错）时 advantage 退化为噪声，无法提供有效学习信号，实践中需对零方差组做跳过或重采样。</div>
+</details>
+<details>
+<summary>Q5 · 幻灯片说对齐 "constantly trading off systems efficiency and on-policyness"。以 GRPO 训练一个 7B 模型为例，说明这两种性质分别对应什么工程现实，以及一个折中手段。</summary>
+<div class="answer"><span class="tag">参考答案</span>On-policyness 指训练数据由当前 policy 现采现用，梯度无分布偏差，但自回归 rollout 昂贵（生成一个 token 比训练一个 token 贵一个数量级以上）且长度不齐，吞吐极低；systems efficiency 指复用旧 rollout、异步流水（async rollout）、变长打包等手段提高 GPU 利用率，代价是数据相对当前 policy 变"陈旧"。折中手段：控制 rollout 的 staleness（如只允许滞后 k 个版本的数据参与训练）、用重要性采样 / ratio clip 限制分布偏差，或混合新鲜轨迹与部分复用的历史轨迹。</div>
+</details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_08.html"><span class="dir">← 上一模块</span>缩放定律与数据</a>
+  <a class="next" href="module_10.html"><span class="dir">下一模块 →</span>什么是分词</a>
+</div>
+
+</div></main>
+</body></html>

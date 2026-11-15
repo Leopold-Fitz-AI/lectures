@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8 · 缩放定律与数据 · CS336 L1 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L1</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 为什么</div>
+    <a href="module_01.html">1 · 课程理念与动机</a>
+    <div class="nav-group">第二部分 · 语言模型七十年</div>
+    <a href="module_02.html">2 · 史前史与神经化零件</a>
+    <a href="module_03.html">3 · 基础模型与规模化</a>
+    <a href="module_04a.html">4a · GPT-3 复刻三杰</a>
+    <a href="module_04b.html">4b · 开放权重家族</a>
+    <a href="module_04c.html">4c · 完全开源与 LM 定义</a>
+    <div class="nav-group">第三部分 · 这门课怎么上</div>
+    <a href="module_05.html">5 · 可执行讲座与课程组织</a>
+    <a href="module_06a.html">6a · 分词概念与架构改良</a>
+    <a href="module_06b.html">6b · 训练要素与作业一</a>
+    <a href="module_07.html">7 · 系统：榨干硬件</a>
+    <a href="module_08.html" class="active">8 · 缩放定律与数据</a>
+    <a href="module_09.html">9 · 对齐：PPO / DPO / GRPO</a>
+    <div class="nav-group">第四部分 · 分词单元</div>
+    <a href="module_10.html">10 · 什么是分词</a>
+    <a href="module_11.html">11 · 字符 / 字节 / 词</a>
+    <a href="module_12.html">12 · BPE 完全剖析</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 1</div>
+</aside>
+<main><div class="content">
+  <div class="kicker">MODULE 08 · 第三部分 · 这门课怎么上（Unit 3 &amp; 4）</div>
+  <h1>缩放定律与数据</h1>
+  <p class="lede">本模块覆盖 Lecture 1 的 Unit 3（Scaling Laws，对应讲稿源码 <code>scaling_laws()</code>）与 Unit 4（Data，对应 <code>data()</code>）。前者回答「有了算力预算，怎么选模型、怎么调参、怎么事前预测 loss」，后者回答「模型该吃什么数据、怎么把原始网页炼成语料」。两章合起来正是现代 LLM 工业界的两大世界观：训练要由预测驱动（train from a prediction, not a hope），模型质量本质上是数据工程质量。这两个主题也分别对应 Assignment 3 与 Assignment 4。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-setup">思想实验：1e25 FLOPs 该怎么花</a></li>
+      <li><a href="#sec-recipe">Scaling recipe：从「一个尺度」到「一条映射」</a></li>
+      <li><a href="#sec-mup">muP / muTransfer：超参的零样本迁移</a></li>
+      <li><a href="#sec-nd">N vs D 的权衡：Kaplan 与 Chinchilla 两条路线</a></li>
+      <li><a href="#sec-overtrain">过度训练缩放定律：推理成本的 caveat</a></li>
+      <li><a href="#sec-marin">预注册 live 例子：Marin</a></li>
+      <li><a href="#sec-a3">Assignment 3：把方法论做成游戏</a></li>
+      <li><a href="#sec-eval">评估：internal 与 external 的两种逻辑</a></li>
+      <li><a href="#sec-curation">数据策划：来源、The Pile、法律与授权</a></li>
+      <li><a href="#sec-pipeline">数据处理五件套</a></li>
+      <li><a href="#sec-types">三类数据：一条生命周期的三阶段供料</a></li>
+      <li><a href="#sec-a4">Assignment 4：一条迷你数据管线</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-setup">思想实验：1e25 FLOPs 该怎么花</h2>
+  <p>讲师用一个思想实验开场：<strong>假设你有 1e25 FLOPs 的计算预算，该用什么超参数训出一个好模型？</strong>——模型参数量 N 多大？训练 token 数 D 多少？学习率、batch size 设多少？</p>
+  <p>先感受一下 1e25 FLOPs 是什么量级。按训练算力的标准近似公式（每个 token 前向传播约 2N FLOPs、反向约 4N FLOPs，讲稿在 systems 一节的 @inspect 也演示过同一公式：70B 参数 × 1T tokens = 4.2e23 FLOPs）：</p>
+  <div class="formula">C ≈ 6 · N · D<small>每 token 前向 ≈ 2N FLOPs，反向 ≈ 4N FLOPs；N 为参数量，D 为训练 token 数（通常按 non-embedding 参数计）</small></div>
+  <p>代入 Chinchilla 的数字：70B 参数 × 1.4T tokens ≈ 5.9e23 FLOPs，也就是说 1e25 FLOPs 大约是 Chinchilla 训练量的 <strong>17 倍</strong>——「下一代 frontier 模型」的量级。这种规模的单次训练是数百万美元、数月 GPU 时间的投入，<strong>绝无可能在全尺度上做网格搜索调参</strong>。讲师一句话点破矛盾：「Too expensive to do hyperparameter tuning at full scale!」</p>
+  <p>反观小尺度：在 1e18–1e22 FLOPs 上跑一次实验只要几分钟到几小时。GPT-3 一次训练的花费，足够你在小尺度上跑几百上千次实验。Scaling laws 这一整个领域，就是为了弥合「<strong>最优超参随尺度变化，但调参只能在有限尺度上做</strong>」这条鸿沟而存在的。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=260">step 260</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=261">step 261</a></div>
+
+  <h2 id="sec-recipe">Scaling recipe：从「一个尺度」到「一条映射」</h2>
+  <h4>核心概念转变</h4>
+  <p>讲师强调的关键概念升级是：不要只盯着<strong>某一个尺度</strong>上的最好模型，而要构造一条 <strong>scaling recipe</strong>——即 <strong>FLOPs → 超参数</strong> 的映射函数。给定任意算力预算 C，recipe 告诉你该配多大的 N、训多少 D、用什么学习率与 batch size。同一条 recipe 在不同尺度上都应「形状相似」地运作：架构比例一致、调参规则一致、停止准则一致，只有尺度在变。</p>
+  <h4>构造 recipe 的标准两步法</h4>
+  <ol>
+    <li><strong>在小尺度上采点</strong>：跑一批小规模实验（例如到 1e24 FLOPs），采集 (超参数, FLOPs, loss) 数据点；</li>
+    <li><strong>拟合幂律外推</strong>（power-law extrapolation）：用函数拟合 loss 随尺度下降的趋势，预测该 recipe 在目标尺度（1e25）上的 loss。</li>
+  </ol>
+  <div class="formula">L(x) = E + A / xᵅ<small>常用拟合形式：x 为尺度变量（FLOPs / N / D），E 是不可约损失（irreducible loss），α 是幂律指数</small></div>
+  <p>成功之后你同时获得两件事：<strong>用小实验优化大尺度的 recipe</strong>（在便宜的小尺度上调好再放大），以及<strong>事前预测大尺度 loss</strong>——在真的烧钱训练之前，就知道这次训练大概能到多少 loss。这个预测可以做 go/no-go 决策、资源谈判，甚至<strong>预注册</strong>（preregister）一个目标 loss 等待验证（见下文 Marin 例子）。</p>
+  <h4>两句必须记住的「元论断」</h4>
+  <div class="warn"><span class="tag">警示</span><strong>「Scaling laws don't happen automatically.」</strong>幂律不是免费掉下来的：你必须精心构造 scaling recipe（一致的架构形状、一致的调参流程、一致的停止准则），幂律拟合才成立、才可外推。随意训几个不同大小、各用各的调参方式的模型再连线，得到的不是 scaling law，是噪声。</div>
+  <div class="insight"><span class="tag">导师点评</span><strong>「Predictability is at least as important as optimality!」</strong>可预测性至少与最优性同等重要。一个在小尺度上最优、但无法外推的训练配置，工程价值远低于一个略次优、但能可靠预测大尺度行为的配置。这也是本 Unit 乃至整门课的方法论主线——scaling law 是对「一条 recipe 跨尺度行为」的拟合，不是对任意模型集合的经验规律。</div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=262">step 262</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=265">step 265</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=269">step 269</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=271">step 271</a></div>
+
+  <h2 id="sec-mup">muP / muTransfer：超参的零样本迁移</h2>
+  <p>理想情况下，你希望在 1e21 FLOPs 上调出的学习率、初始化宽度、优化器参数，到 1e25 FLOPs 时依然（近似）最优——这就是 <strong>hyperparameter transfer</strong>（超参迁移）。实现它靠的不是运气，而是<strong>参数化方式</strong>（parametrization）：网络权重怎么初始化、每层输出怎么随宽度缩放，决定了最优超参是否随模型尺寸漂移。</p>
+
+  <div class="paper-card" id="card-mup">
+    <h3>Tensor Programs V: Tuning Large Neural Networks via Zero-Shot Hyperparameter Transfer（muP / muTransfer）</h3>
+    <div class="paper-meta"><span class="org">Microsoft</span> · Greg Yang, Edward J. Hu 等 · 2022 · <a href="https://arxiv.org/abs/2203.03466">arXiv:2203.03466</a></div>
+    <div class="tldr">一句话定位：在 Maximal Update Parametrization 下，许多最优超参数不随模型宽度变化，因此可以在小模型上调参、零样本迁移到大模型——调参成本从「prohibitive」降到「可忽略」。</div>
+    <h4>背景与动机</h4>
+    <p>深度学习中调参本就昂贵，对数十亿参数的网络更是 prohibitive。实践中发现，同一个学习率在不同宽度的网络上表现差异巨大——小模型上调出的最优学习率直接搬到大模型上常常发散或次优。其根源是标准参数化（standard parametrization, SP）下，随着宽度 n 增大，隐藏层激活与梯度更新的相对尺度会漂移，网络在「宽度 → ∞」的极限下退化成不做特征学习的核方法行为。Yang 的 Tensor Programs 系列（I–V）系统研究了无限宽极限下的网络动力学，第五篇把理论落到了工程上。</p>
+    <h4>核心方法</h4>
+    <p>muP（Maximal Update Parametrization）的思想：精心调整各层的<strong>初始化方差与学习率随宽度的缩放规则</strong>，使得训练一步中每层激活的变化量在宽度增长时保持 Θ(1) 的稳定尺度——即「maximal update」：每层都以不发散前提下最大的幅度学习特征。在此参数化下，<strong>最优学习率、初始化尺度等超参数在宽度变化时近似不变</strong>，于是得到 muTransfer 范式：</p>
+    <ol>
+      <li>把目标模型按 muP 参数化；</li>
+      <li>在一个<strong>小得多的 proxy 模型</strong>上间接调参；</li>
+      <li>将超参<strong>零样本迁移</strong>（zero-shot transfer）到全尺寸模型，完全不直接调大模型。</li>
+    </ol>
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>实验</th><th>proxy 规模</th><th>目标模型</th><th>结果</th><th>调参成本</th></tr></thead>
+      <tbody>
+        <tr><td>BERT 预训练超参迁移</td><td>13M 参数</td><td>BERT-large（350M）</td><td>超过 BERT-large 已发表结果</td><td>约等于预训练 BERT-large 一次</td></tr>
+        <tr><td>GPT-3 预训练超参迁移</td><td>40M 参数</td><td>GPT-3（6.7B）</td><td>超过 6.7B 已发表数字</td><td>仅为总预训练成本的 7%</td></tr>
+      </tbody>
+    </table>
+    <p>论文在 Transformer 与 ResNet 上均验证了 muTransfer；官方 PyTorch 实现可直接 <code>pip install mup</code>。</p>
+    <h4>影响与传承</h4>
+    <p>muP 已经成为 frontier lab 调参流程的事实标准组件：凡是需要跨尺度调学习率的团队都绕不开它（Cerebras、MiniCPM 等公开工作也都基于 muP 做宽度/深度外推）。注意它与本模块幂律拟合的分工：<strong>muP 回答「小尺度实验凭什么能代表大尺度」（迁移的是超参数），scaling law 拟合回答「小尺度 loss 凭什么能外推大尺度 loss」（预测的是 loss）</strong>，两者互为支柱，缺一不可。</p>
+    <div class="note"><span class="tag">易混淆点</span>muP 迁移的是<strong>超参数</strong>（学习率、初始化等），不是 loss 本身，也不是权重。想在训练前知道大模型的最终 loss，仍需上一节的幂律拟合。此外 muP 的经典结果只保证<strong>宽度方向</strong>的迁移；深度方向的迁移是后续工作的主题，实践中仍需谨慎验证。</div>
+    <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=270">step 270</a></div>
+  </div>
+
+  <h2 id="sec-nd">N vs D 的权衡：Kaplan 与 Chinchilla 两条路线</h2>
+  <h4>问题形式化</h4>
+  <p>给定算力预算 C = 6ND，预算固定时 N 和 D 互为消长：模型大一点，能吃的 token 就少一点。<strong>compute-optimal（算力最优）问题</strong>就是：在这条约束下，loss 最低点落在哪个 (N, D) 组合上？这就是讲师在 step 272 抛出的问题：「use a bigger model (N) or train on more tokens (D)?」</p>
+
+  <div class="paper-card" id="card-kaplan">
+    <h3>Scaling Laws for Neural Language Models（Kaplan et al.）</h3>
+    <div class="paper-meta"><span class="org">OpenAI</span> · Jared Kaplan, Sam McCandlish 等 · 2020 · <a href="https://arxiv.org/abs/2001.08361">arXiv:2001.08361</a></div>
+    <div class="tldr">一句话定位：幂律 scaling 的开山之作——cross-entropy loss 对模型大小、数据量、算力均呈幂律下降；但「大模型 + 欠训练」的配比结论后被 Chinchilla 修正。</div>
+    <h4>背景与动机</h4>
+    <p>2020 年初，「把模型做大到底有没有天花板」是全领域悬而未决的问题。讲师在 references 里的批注概括了做法：「Vary model size, dataset size, compute; get power laws」。Kaplan 等系统改变三个变量，发现 loss 对三者均呈干净的幂律关系，架构细节（宽深比、头数等）在很大范围内影响甚微——scaling 是「可预测的」，这给 GPT-3 那一代提供了信心来源（讲师在课程脉络一节的原话是 scaling laws「provide hope / predictability for scaling」，见模块 3）。</p>
+    <h4>核心方法与关键结论</h4>
+    <p>两个当时影响深远的结论：<strong>大模型样本效率显著更高</strong>（larger models are significantly more sample-efficient，即批注所言「Larger models require fewer tokens」）；因此算力最优策略是<strong>训非常大的模型，用相对有限的数据、在远未收敛时提前停止</strong>。这一结论直接塑造了 GPT-3（175B 参数、仅 300B tokens）与 PaLM（540B）那一代「大模型 + 欠训练」的路线——讲稿在模型脉络里给 PaLM 的标注正是「massive scale, undertrained」。</p>
+    <h4>影响与传承</h4>
+    <p>幂律形式本身经受住了时间检验，但具体的 N/D 配比结论被 Chinchilla 推翻——分歧的根源不在「有没有幂律」，而在 <strong>recipe 是否随算力预算调参</strong>：Kaplan 的实验没有为每个算力预算单独调学习率，导致拟合出的最优点系统性地偏向「更大的 N、更小的 D」。这是方法论教科书级的教训：<strong>scaling law 的结论质量取决于 recipe 的调参质量</strong>。</p>
+    <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=273">step 273</a></div>
+  </div>
+
+  <div class="paper-card" id="card-chinchilla">
+    <h3>Training Compute-Optimal Large Language Models（Chinchilla）</h3>
+    <div class="paper-meta"><span class="org">DeepMind</span> · Jordan Hoffmann 等 · 2022 · <a href="https://arxiv.org/abs/2203.15556">arXiv:2203.15556</a></div>
+    <div class="tldr">一句话定位：compute-optimal scaling laws 的定稿之作——模型大小与训练 token 数应当等比例增长，D ≈ 20N；70B/1.4T 的 Chinchilla 用 Gopher 的算力全面超越 4 倍于己的大模型。</div>
+    <h4>背景与动机</h4>
+    <p>讲师在 references 里的批注点出 Chinchilla 的关键改进：「Key improvement over Kaplan: <strong>tune learning rate for the compute budget</strong>」。学习率与训练时长（token 数）强耦合——预算不同，最优学习率不同；不为每个预算单独调学习率，拟合出的 compute-optimal 边界就会系统性偏移。Chinchilla 用三种相互独立的方法交叉验证同一个问题。</p>
+    <h4>核心方法（三种方法，殊途同归）</h4>
+    <table class="kv">
+      <thead><tr><th>方法</th><th>做法</th><th>产物</th></tr></thead>
+      <tbody>
+        <tr><td>Approach 1：固定模型尺寸</td><td>对每个模型尺寸试 4 个学习率、变化训练 token 数</td><td>拟合各条曲线的<strong>下包络</strong>（lower envelope），取每个 FLOPs 截面上的最优点</td></tr>
+        <tr><td>Approach 2：IsoFLOP 曲线</td><td>固定 9 个不同的算力预算，每个预算下扫多个模型尺寸，取训练终点 loss</td><td>每条预算一条「等算力曲线」，谷底即该预算的最优 N</td></tr>
+        <tr><td>Approach 3：参数化拟合</td><td>把 1、2 采到的点一起拟合 L(N, D) = E + A/Nᵅ + B/Dᵝ</td><td>直接对 N、D 求偏导找约束最优解（论文 Table 3 一路外推到 10 万亿参数）</td></tr>
+      </tbody>
+    </table>
+    <div class="formula">L(N, D) = E + A / Nᵅ + B / Dᵝ<small>Approach 3 的参数化损失曲面：E 为不可约损失，A/Nᵅ 与 B/Dᵝ 分别刻画「模型容量不足」与「数据不足」两项代价</small></div>
+    <h4>IsoFLOP 曲线怎么读</h4>
+    <p>讲稿中的 <code>images/chinchilla-isoflop.png</code>（step 276）就是 Approach 2 的结果图：横轴是参数量 N（对数刻度），纵轴是 loss，每条抛物线对应一个固定的算力预算 C。沿同一条线移动 = 在同一预算下权衡 N 与 D：左端小模型吃很多 token，右端大模型吃很少 token，<strong>谷底</strong>就是该预算的 compute-optimal N。随着 C 增大，谷底<strong>向右平移</strong>——把这些谷底连成线再拟合幂律，就得到「最优 N 随 C 的增长率」与「最优 D 随 C 的增长率」。三种方法一致给出：N 与 D 的增长指数几乎相等（各自约 0.5），即<strong>算力每翻一倍，N 与 D 各约乘以 √2，等比例扩张</strong>（批注原文：「model and data should scale up at same rate」）。</p>
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>项目</th><th>数字</th></tr></thead>
+      <tbody>
+        <tr><td>实验规模</td><td>400+ 个模型，70M–16B 参数，5–500B tokens</td></tr>
+        <tr><td>配比结论</td><td>D ≈ 20N（如 70B 模型配约 1.4T tokens）</td></tr>
+        <tr><td>验证模型</td><td>Chinchilla：70B 参数 × 1.4T tokens（MassiveText，数据分布与 Gopher 不同）</td></tr>
+        <tr><td>对照组</td><td>Gopher：280B 参数 × 300B tokens（相同算力）</td></tr>
+        <tr><td>成绩</td><td>下游任务全面且显著超越 Gopher、GPT-3（175B）、Jurassic-1（178B）、Megatron-Turing NLG（530B）；MMLU 平均 67.5%，比 Gopher 高 7 个百分点以上</td></tr>
+      </tbody>
+    </table>
+    <p>用与 Gopher 相同的算力，Chinchilla 小 4 倍却全面更强，而且推理、微调都更便宜——这是「此前所有大模型都严重欠训练」最有说服力的验证。</p>
+    <h4>影响与传承</h4>
+    <p>Chinchilla 直接改写了工业界的训练配方：LLaMA-1（7B 训 1T tokens）起的「小模型 + 海量数据」时代、以及 D ≈ 20N 成为坊间默认配比，都源于此文。但要记住两个限定：<strong>D ≈ 20N 是 Chinchilla 最优点的近似比率，不是普适常数</strong>——数据质量、目标用途、推理预算都会移动它；且 Chinchilla 最优是<strong>训练 loss 最优</strong>，不是全生命周期成本最优（见下一节）。</p>
+    <div class="note"><span class="tag">易混淆点</span>Kaplan 与 Chinchilla 的分歧不在「有没有幂律」，而在 recipe 是否随算力预算调参，以及由此推出的 N/D 配比（Kaplan 偏大的 N、小的 D；Chinchilla 主张等比增长）。两者的幂律形式是一致的，方法学对照详见模块 3 的规模化一节。</div>
+    <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=272">step 272</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=274">step 274</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=276">step 276</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=277">step 277</a></div>
+  </div>
+
+  <h2 id="sec-overtrain">过度训练（overtrained）缩放定律：推理成本的 caveat</h2>
+  <p>讲师在 step 278 给的 caveat 直指 Chinchilla 的要害：「this doesn't take into account inference costs (want a smaller model)」。一个模型训练完要被推理天文数字次，<strong>推理成本 ∝ N</strong>；Chinchilla 的 C = 6ND 优化目标里只有训练 loss，完全没算推理这一侧。于是实践者宁愿「过度训练」更小的模型——LLaMA-1 7B 训 1T tokens（D/N ≈ 143，是 Chinchilla 配比的 7 倍；references 批注也点明其目标是「Optimize for fast inference at 7B」）就是这个逻辑的起点。</p>
+
+  <div class="paper-card" id="card-overtrain">
+    <h3>Scaling Laws and Compute-Optimal Training Beyond Fixed Training Durations（overtrained scaling laws）</h3>
+    <div class="paper-meta"><span class="org">UW / AI2 / Apple / TUM 等</span> · Samir Gadre, Georgios Smyrnis, Vaishaal Shankar 等 · 2024 · <a href="https://arxiv.org/abs/2403.08540">arXiv:2403.08540</a></div>
+    <div class="tldr">一句话定位：把 scaling laws 从「Chinchilla 最优点」扩展到「过度训练区间」与「下游任务」——用 300 倍更少的算力预测 32× overtrained 模型的 loss，用 20 倍更少的算力预测其下游任务错误率。</div>
+    <h4>背景与动机</h4>
+    <p>作者指出现有 scaling 研究与大模型实际训练方式之间有两条裂缝：其一，scaling 通常在 compute-optimal（Chinchilla）区间研究，而实际模型为了省推理成本经常被 over-trained；其二，scaling laws 预测的多是 next-token loss，而人们比较模型用的是下游任务表现。这篇工作同时补上两个缺口。</p>
+    <h4>核心方法</h4>
+    <p>构建一个 <strong>104 个模型</strong>（0.011B–6.9B 参数）、在<strong>三种数据分布</strong>上、以不同 token 数训练的 testbed。然后做两层外推：</p>
+    <ol>
+      <li>拟合同时在「过度训练倍数」与「参数量」两个维度外推的 scaling law；</li>
+      <li>提出一条把 perplexity 映射到下游任务 top-1 错误率的幂律（perplexity → task error 的转换函数），把 loss 预测翻译成任务预测。</li>
+    </ol>
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>预测目标</th><th>含义</th><th>所用实验的算力</th></tr></thead>
+      <tbody>
+        <tr><td>1.4B 参数 / 900B tokens 的验证 loss</td><td>32× over-trained</td><td>比目标 run 少 300×</td></tr>
+        <tr><td>6.9B 参数 / 138B tokens 的验证 loss</td><td>compute-optimal run</td><td>比目标 run 少 300×</td></tr>
+        <tr><td>上述两模型的下游任务平均 top-1 错误率</td><td>经 perplexity→任务幂律转换</td><td>少 20×</td></tr>
+      </tbody>
+    </table>
+    <h4>影响与传承</h4>
+    <p>这篇论文把「overtrain 小模型」从经验做法变成了可预测、可优化的科学问题，也提醒所有读 Chinchilla 的人：<strong>训练 loss 最优 ≠ 任务表现最优 ≠ 全生命周期成本最优</strong>。选 N 还是选 D，本质是把钱花在哪一侧的问题——训练是一次性投入，推理是按调用次数永续计费。</p>
+    <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=278">step 278</a></div>
+  </div>
+
+  <h2 id="sec-marin">预注册 live 例子：Marin</h2>
+  <p>讲师引用了 Marin 项目（主张 open development：权重、论文、代码、数据、乃至训练过程全公开的开源模型计划，见模块 4c 的完全开源一节）作为 scaling recipe 的现场演示。Percy Liang 的帖子（step 279）描述了完整闭环：</p>
+  <ol>
+    <li>先在较小尺度拟合 scaling law；</li>
+    <li><strong>预注册</strong>（preregister）目标尺度（如 8B / 32B）的预测 loss——白纸黑字公之于众；</li>
+    <li>真去训练目标尺度的模型；</li>
+    <li>训练完成后对照预测值：「Should be done training this week, should see how well we match the preregistered loss!」</li>
+  </ol>
+  <p>这是把「事前预测」从论文方法搬进开源模型发布的完整闭环，也是「可预测性至少与最优性同等重要」这句口号最硬核的检验方式：<strong>预测错了，全世界都看得见</strong>。科学史上，预注册是对抗「事后挑数据」的标准手段；把它引入 LLM 训练，等于要求 scaling law 像物理定律一样接受证伪检验。Marin 事后发布了 8B 与 32B 的 retro 报告（references 中的 marin_8b_2025 与 marin_32b_2025，见 marin.readthedocs.io），读者可自行核对预测与实测的偏差。</p>
+  <div class="insight"><span class="tag">课外延伸</span>推荐配合阅读 Google 的 scaling book《How to Scale Your Model》（讲稿在 systems 一节推荐：「Nicely lays out how to approach systems for LLMs conceptually」）：虽然以 TPU 为叙述主线，但其中关于「如何在预算内做权衡」的概念框架与本节完全同构。</div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=279">step 279</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=281">step 281</a></div>
+
+  <h2 id="sec-a3">Assignment 3（scaling laws）：把方法论做成游戏</h2>
+  <ul>
+    <li><strong>训练 API</strong>：课程基于已有训练记录定义好接口 hyperparameters → loss，模拟真实业务中「提交训练任务」的契约——其形式与 scaling recipe 完全一致；</li>
+    <li><strong>提交 "training jobs"</strong>：每个 job 有 FLOPs 上限，用它采集数据点——这一步复刻 Chinchilla 的 Approach 1/2；</li>
+    <li><strong>拟合 scaling laws</strong>：对采到的点做幂律拟合；</li>
+    <li><strong>提交外推</strong>：给出目标尺度下的最优超参数与 loss 预测——复刻「事前预测」；</li>
+    <li><strong>Leaderboard：在固定 FLOPs 预算下最小化 loss</strong>。评分方式本身就内化了 compute-optimal 思想：不是比谁模型大，而是比谁的 recipe 在给定预算下 loss 最低。</li>
+  </ul>
+  <p>完成作业后你应当能手算 C = 6ND、能解释为什么拟合下包络、能说出外推失败的常见原因（recipe 不一致、数据分布漂移、loss 不幂律）。作业入口见讲稿链接的 GitHub 仓库 assignment3-scaling。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=282">step 282</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=288">step 288</a></div>
+
+  <h2 id="sec-eval">评估（Evaluation）：internal 与 external 的两种逻辑</h2>
+  <p>Unit 4 用一个问题开场：<strong>你想让模型具备什么能力？</strong>多语言？善于对话？Agentic coding？——因为数据策划（data curation）不是中立的机械步骤，它直接编码了目标能力分布。而「能力如何度量」正是评估要回答的，评估与数据因此是同一枚硬币的两面。</p>
+  <h4>目的二分</h4>
+  <table class="kv">
+    <thead><tr><th></th><th>Internal（内部评估）</th><th>External（外部评估）</th></tr></thead>
+    <tbody>
+      <tr><td>目的</td><td>指导模型开发</td><td>度量真实用途上的绝对质量</td></tr>
+      <tr><td>关键要求</td><td><strong>smoothness across scales</strong>：信号随尺度平滑变化，才能指示「继续 scaling 有没有用」</td><td><strong>ecological validity（生态效度）</strong>：评测场景要像真实使用场景</td></tr>
+      <tr><td>关心什么</td><td>相对排序（A 比 B 好），不必绝对精确</td><td>绝对水平；警惕 Goodhart 定律（为刷分过拟合 benchmark）</td></tr>
+      <tr><td>典型指标</td><td>Perplexity（便宜、稠密、平滑）</td><td>GPQA、HLE、SWE-Bench、Terminal-Bench 等</td></tr>
+    </tbody>
+  </table>
+  <h4>Perplexity 与污染问题</h4>
+  <p><strong>Perplexity</strong> 是典型的 internal 指标，但使用时有头号工程陷阱：<strong>contamination（污染）</strong>——如果评测文本已经混进训练集，perplexity 量到的是记忆而非泛化。讲师给的对策是「ideally run on private documents not on Internet」：在未上网的私有文档上测。这也是 Assignment 4 leaderboard 设计的背景——你的数据管线处理过的语料，要避免与评测集重叠。</p>
+  <h4>高级用途基准</h4>
+  <ul>
+    <li><strong>GPQA</strong>：研究生级科学问答，出题时做了对抗性设计（Google-proof），防止靠记忆命中；</li>
+    <li><strong>HLE</strong>（Humanity's Last Exam）：超难综合基准，定位「人类知识前沿」；</li>
+    <li><strong>SWE-Bench</strong>：真实 GitHub issue 修复，贴真实软件工程生产力；</li>
+    <li><strong>Terminal-Bench</strong>：终端环境里的 agentic 任务。</li>
+  </ul>
+  <p>这四个代表 ecological validity 光谱上贴近真实生产力的那一端。总结论：<strong>LM 是通用目的系统，单一评估必然失真，必须用多样化评估组合</strong>（「LMs are general purpose, require a diverse set of evaluations!」）。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=294">step 294</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=297">step 297</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=299">step 299</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=301">step 301</a></div>
+
+  <h2 id="sec-curation">数据策划（Data Curation）：数据不会从天而降</h2>
+  <h4>来源</h4>
+  <p>「Data does not just fall from the sky.」预训练语料的来源是：网页爬取（Common Crawl 等）、书籍、arXiv 论文、GitHub 代码等。讲师展示的构成图（step 305）来自 The Pile：</p>
+
+  <div class="paper-card" id="card-pile">
+    <h3>The Pile: An 800GB Dataset of Diverse Text for Language Modeling</h3>
+    <div class="paper-meta"><span class="org">EleutherAI</span> · Leo Gao 等 · 2020 · <a href="https://arxiv.org/abs/2101.00027">arXiv:2101.00027</a></div>
+    <div class="tldr">一句话定位：开源语料的标杆——825 GiB 英文文本、22 个来源子集，其「多样性提升跨域知识」的配方哲学与手工配比，是后来所有开源模型数据工程的起点。</div>
+    <h4>背景与动机</h4>
+    <p>GPT-3 展示了规模的力量，但其训练数据完全闭源。EleutherAI 作为草根研究集体，需要一块任何人都能下载、研究、复现的高质量大规模语料，The Pile 应运而生。其核心假设：training dataset diversity improves general cross-domain knowledge——多样性本身就有泛化价值。</p>
+    <h4>核心构成</h4>
+    <p>825 GiB 英文语料，<strong>22 个来源子集</strong>（references 批注）：CommonCrawl、PubMed Central、arXiv、GitHub、StackExchange、USPTO（专利）、OpenWebText2、Books3 等。各子集被赋予人工设定的上采样倍数——这份配比表本身就是一次早期的、手工的 <strong>data mixing</strong> 决策（与后文 RegMix 的自动化形成鲜明对照）。</p>
+    <h4>影响与传承</h4>
+    <p>The Pile 此后成为 GPT-NeoX、GPT-J、OPT 等一整代开源模型的训练底料，其「22 子集 + 手工配比」的结构定义了早期开源数据工程的基本范式。它的局限（未经现代过滤/去重工艺、含部分后来引发版权争议的子集）也直接催生了 RedPajama、Dolma、DCLM 等第二代语料工程。</p>
+    <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=303">step 303</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=305">step 305</a></div>
+  </div>
+
+  <h4>法律与授权</h4>
+  <div class="paper-card" id="card-fairuse">
+    <h3>Foundation Models and Fair Use</h3>
+    <div class="paper-meta"><span class="org">Stanford 等</span> · Peter Henderson 等 · 2023 · <a href="https://arxiv.org/abs/2303.15715">arXiv:2303.15715</a></div>
+    <div class="tldr">一句话定位：训练数据版权问题的综述性论述——fair use 抗辩不是免死金牌：当模型输出与版权数据实质性相似、且影响其市场时，fair use 可能不再成立。</div>
+    <h4>背景与动机</h4>
+    <p>现有 foundation model 几乎全部训练于含版权的材料之上，部署时存在法律与伦理双重风险。美国法下，用版权内容「构建」模型可能落入 fair use 教义，但有一个关键 caveat：<strong>如果模型产出与版权数据相似的输出——尤其在影响该数据市场的场景——fair use 可能不再适用于模型输出</strong>。注意讲稿原文的措辞是「Appeal to fair use to train on copyright data?」，带着审慎的问号。</p>
+    <h4>核心内容</h4>
+    <ol>
+      <li><strong>风险综述</strong>：梳理开发与部署版权内容模型各环节的风险，回顾美国相关判例，并类比文本、源代码、视觉艺术领域的已有与潜在适用；实验证明主流模型确实能生成与版权材料「相当相似」的内容；</li>
+      <li><strong>技术缓解</strong>：讨论能让模型留在 fair use 界内的技术手段（去重、输出过滤、记忆抑制等），并指出缓解策略与法律现状之间还需要大量对齐研究；</li>
+      <li><strong>协同演化</strong>：主张法律与技术缓解应共同演化——例如当强技术工具被用于缓解侵权损害时，法律可考虑更明确的安全港（safe harbor）机制。作者强调这些策略不是万能药（not a panacea）。</li>
+    </ol>
+    <h4>影响与传承</h4>
+    <p>这篇论文是「数据合规」从技术问题上升为系统议题的标志，也为后文 deduplication（防记忆）与 filtering（去有害内容）两道工序提供了法律维度的动机——数据管线的每一步，某种程度上都在回应这份风险清单。</p>
+    <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=306">step 306</a></div>
+  </div>
+  <p>与「抗辩」路线并行的另一条路是<strong>数据授权（licensing）</strong>：路透社 2024 年 2 月报道 Google 与 Reddit 达成 AI 内容授权协议，规模据传为每年约 6000 万美元。数据正在从「免费原料」变成「计价资产」——这直接抬高了闭源数据壁垒，也让开放数据工程（The Pile → Dolma → DCLM）的价值愈发凸显。</p>
+  <h4>原始格式问题</h4>
+  <p>最后一句平淡但重要的话：原始数据是 <strong>HTML、PDF、目录结构</strong>——不是干净的文本，必须处理。这拉开了下一节五道工序的序幕。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=307">step 307</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=308">step 308</a></div>
+
+  <h2 id="sec-pipeline">数据处理五件套（The Data Processing Pipeline）</h2>
+  <p>讲师列出的五步几乎就是 Assignment 4 的目录，也是现代 LLM 数据团队的核心工艺。顺序有讲究：先转格式才能过滤，去重通常在过滤之后、训练之前，mixing 与 rewriting 作用于最终语料库。</p>
+
+  <h4>1. Transformation（格式转换）</h4>
+  <p>把 HTML/PDF 转成文本，核心是<strong>提取正文</strong>（extract main content），去掉导航栏、广告、页眉页脚。工程上常用 trafilatura、resiliparse 这类工具，或 LLaMA / Dolma 一系的人工规则 + 启发式管线。这一步的质量天花板会传导到后面所有步骤——正文提取里混进 boilerplate，等于让模型付费学习网页导航。</p>
+
+  <h4>2. Filtering（质量与有害过滤）</h4>
+  <p>用<strong>分类器</strong>保留高质量内容、剔除有害内容（CSAM、仇恨言论、个人隐私等）。代表脉络：GPT-3 的启发式过滤 → C4 的规则过滤 → DCLM 证明「<strong>用分类器挑数据本身就能撑起模型质量</strong>」。讲师在课程大纲里点过一句本质：「Data filtering: avoid wasting precious compute updating on bad / irrelevant data」——过滤即省算力。</p>
+
+  <h4>3. Deduplication（去重）</h4>
+  <p>两个动机：<strong>省算力</strong>（save compute，重复数据浪费训练 FLOPs）与<strong>防记忆</strong>（avoid memorization——模型对重复内容极易逐字背诵，引发版权与隐私问题，正好呼应 fair use 卡片里的风险）。规模上去重不可能精确比对，靠两种概率型工具：</p>
+  <ul>
+    <li><strong>Bloom filter</strong>：位数组 + k 个哈希函数。插入时把 k 个哈希位置置 1，查询时若 k 位全为 1 则判「可能见过」。内存极小（每个元素约几个 bit）、查询 O(k)，允许少量<strong>假阳性</strong>（把新文档误杀）、绝不漏报——「见过即跳过」的去重场景正好容忍这个方向的误差；</li>
+    <li><strong>MinHash / LSH</strong>：把文档表示为 n-gram 集合，MinHash 用多个哈希函数取集合最小哈希值构成签名，签名的重合率即 Jaccard 相似度的无偏估计；配合 LSH 分桶，只需比较落在同一桶里的候选对，把 O(n²) 的两两比较降到近线性。业界普遍报告去重显著降 perplexity。Assignment 4 里你要亲手实现 MinHash。</li>
+  </ul>
+
+  <h4>4. Data mixing（数据配比）</h4>
+  <p>各来源该上采样还是下采样（how much to upweight/downweight each source）？这是超参数级的决策——The Pile 靠手工，现代方法靠算法。</p>
+
+  <div class="paper-card" id="card-regmix">
+    <h3>RegMix: Data Mixture as Regression for Language Model Pre-training</h3>
+    <div class="paper-meta"><span class="org">Sea AI Lab / NUS 等</span> · Qian Liu 等 · 2024（v2: 2025） · <a href="https://arxiv.org/abs/2407.01492">arXiv:2407.01492</a></div>
+    <div class="tldr">一句话定位：把数据配比建成回归问题——训几百个 1M 小模型拟合「配比 → 性能」回归函数，外推最优配比后直接放大 1000 倍参数、25 倍训练量。</div>
+    <h4>背景与动机</h4>
+    <p>数据混合比对预训练性能影响巨大，但此前主要靠人工直觉（The Pile 式）或昂贵的分组实验（DoReMi）。RegMix 的洞见与 scaling recipe 一脉相承：<strong>配比空间是连续的，性能对配比的响应在小尺度上可学，于是可以用小实验回归、大尺度外推</strong>。</p>
+    <h4>核心方法</h4>
+    <ol>
+      <li>训练 <strong>512 个 1M 参数的小模型</strong>，每个训 1B tokens，各自使用不同的混合比；</li>
+      <li>以「各域占比 → 验证性能」拟合<strong>回归模型</strong>，预测任意未见配比的性能；</li>
+      <li>取回归预测的最优配比，训练大模型。</li>
+    </ol>
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>项目</th><th>数字</th></tr></thead>
+      <tbody>
+        <tr><td>回归拟合成本</td><td>512 个 1M 模型 × 1B tokens</td></tr>
+        <tr><td>放大验证</td><td>用预测配比训 1B 参数 / 25B tokens（1000× 参数、25× 训练量），在 64 个候选配比的 1B 模型中排第一</td></tr>
+        <tr><td>上限验证</td><td>到 7B 参数 / 100B tokens，稳定超过人工配比</td></tr>
+        <tr><td>对 DoReMi</td><td>仅用其 10% 的计算资源即可匹配或超越</td></tr>
+      </tbody>
+    </table>
+    <h4>反直觉发现</h4>
+    <p>四个值得记住的结论：(1) 数据配比对性能影响显著；(2) <strong>web 语料对下游表现的正相关最强</strong>，而 Wikipedia 这类「公认高质量」数据反而不然——「高质量」是分布匹配问题，不是绝对属性；(3) 域之间的交互复杂且常违背常识，因此需要 RegMix 这类自动化方法；(4) 数据混合效应<strong>超越 scaling laws</strong>（transcend scaling laws）——配比的优劣不能靠简单放大规模掩盖。</p>
+    <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=313">step 313</a></div>
+  </div>
+
+  <div class="paper-card" id="card-olmix">
+    <h3>Olmix: A Framework for Data Mixing Throughout LM Development</h3>
+    <div class="paper-meta"><span class="org">AI2 等</span> · Mayee F. Chen 等 · 2026 · <a href="https://arxiv.org/abs/2602.12237">arXiv:2602.12237</a></div>
+    <div class="tldr">一句话定位：把 data mixing 从「一次性决定」升级为「贯穿 LM 开发全程的活流程」——域集合会变（新增/删除/拆分数据集），用 mixture reuse 机制以 74% 更少的算力跟上变化。</div>
+    <h4>背景与动机</h4>
+    <p>RegMix 等方法假设域集合固定，但真实 LM 开发中域集合不断演化：新数据集加入、旧数据集修订或拆分。作者指出两个缺口：其一，mixing 方法的设计空间（用哪种小模型、哪种回归器、受哪些数据约束）缺乏共识与实证依据；其二，域集合更新后如何高效重算配比，此前几乎无人研究。</p>
+    <h4>核心方法</h4>
+    <ol>
+      <li>对 mixing 方法的设计空间做系统性实证研究，识别哪些设计选择真正造就强 mixing 方法（包括处理数据量约束等实际问题）；</li>
+      <li>提出 <strong>mixture reuse</strong>：域集合更新时复用既有配比，只对受更新影响的域重算比率，而不是从头再跑一整套小模型实验。</li>
+    </ol>
+    <h4>关键数字与结果</h4>
+    <p>在模拟真实开发流程的<strong>连续五次域集合更新</strong>上，mixture reuse 以<strong>少 74% 的计算量</strong>匹配了「每次更新后完全重算」的性能，并比「不做 mixing」在下游任务上<strong>提升 11.6%</strong>。</p>
+    <h4>影响与传承</h4>
+    <p>Olmix 把 mixing 从研究课题变成运维流程，正好服务下一节「pretraining → mid-training → post-training 三阶段供料」的图景——配比应当随阶段、随数据资产的变化动态调整，而不是训前定死。</p>
+  </div>
+
+  <h4>5. Rewriting / synthetic data（改写与合成）</h4>
+  <div class="paper-card" id="card-wrap">
+    <h3>Rephrasing the Web: A Recipe for Compute and Data-Efficient Language Modeling（WRAP）</h3>
+    <div class="paper-meta"><span class="org">CMU / Google DeepMind</span> · Pratyush Maini 等 · 2024 · <a href="https://arxiv.org/abs/2401.16380">arXiv:2401.16380</a></div>
+    <div class="tldr">一句话定位：用现成的 instruction-tuned 模型把网页「重述」成 Wikipedia 风格或问答风格，真实语料与合成改写联合预训练——C4 上预训练提速约 3 倍。</div>
+    <h4>背景与动机</h4>
+    <p>网络爬取的数据非结构化、噪声大、措辞差；而 scaling laws 表明从这种数据中学习需要随模型规模增长的算力与数据量。两头都贵：算力贵，高质量网页数据还面临枯竭（「impending scarcity of high-quality data on the web」）。WRAP 的思路是把「清洗」升级为「改写」——不只是扔掉坏数据，而是把粗糙数据改写成好数据。</p>
+    <h4>核心方法</h4>
+    <p>Web Rephrase Augmented Pre-training（WRAP）：用一个现成的 instruction-tuned 模型，按指定风格（如「like Wikipedia」「question-answer format」）改写网页文档，然后把<strong>真实原文与合成改写联合</strong>用于预训练。注意不是替换——原文保留分布的广度，改写注入风格的质量。</p>
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>指标</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td>预训练速度（C4 上）</td><td>约 3× 加速</td></tr>
+        <tr><td>同算力下的 perplexity</td><td>在 The Pile 各子集上平均改善超过 10%</td></tr>
+        <tr><td>Zero-shot QA</td><td>13 个任务平均提升超过 2%</td></tr>
+      </tbody>
+    </table>
+    <p>作者还发现改写风格显著影响模型在 OOD 场景的表现——训练数据的「风格构成」本身就是模型行为的旋钮。收益归因于两点：改写文本的风格多样性贴近下游评测风格；且其「质量」高于原始网页抓取数据。</p>
+    <h4>影响与传承</h4>
+    <p>WRAP 是「合成数据改写」路线的代表作，此后「把网页重写成教科书风格」的内部工艺在各 lab 沿此思路展开——它是数据瓶颈论下最主流的应对之一。</p>
+    <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=314">step 314</a></div>
+  </div>
+
+  <div class="note"><span class="tag">易混淆点</span>五件套中，<strong>filtering 与 deduplication 同时服务「省算力」与「安全/合规」两个目标</strong>（过滤省算力 + 去有害内容；去重省算力 + 防逐字记忆）；transformation 主要是格式前提；mixing 与 rewriting 直接决定语料的「价值密度」。别把 rewriting 与 filtering 混为一谈：一个是改写保留，一个是判定去留。</div>
+
+  <h2 id="sec-types">三类数据：一条生命周期的三阶段供料</h2>
+  <table class="kv">
+    <thead><tr><th>阶段</th><th>数据特征</th><th>角色</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Pretraining data</strong></td><td>大而全（large and diverse）</td><td>广覆盖的世界知识；重数量与多样性</td></tr>
+      <tr><td><strong>Mid-training data</strong></td><td>高质量，包含长上下文（long-context）数据</td><td>介于预训练与对齐之间，用精料和长序列继续训练（Llama 3/4、DeepSeek 等实践中固化的阶段）</td></tr>
+      <tr><td><strong>Post-training data</strong></td><td>SFT 对话数据、agent traces（带工具调用的轨迹）</td><td>对齐与能力定型；重任务分布贴合度（对应模块 9 的 weak supervision 主题）</td></tr>
+    </tbody>
+  </table>
+  <p>理解这三类的要点是：<strong>配比和「质量-数量」权衡随阶段翻转</strong>——pretraining 重数量与多样性，mid-training 重质量与长程依赖，post-training 重任务分布贴合度。Olmix 的「配比贯穿开发全程」正是对这一三阶段结构的系统化。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=315">step 315</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=318">step 318</a></div>
+
+  <h2 id="sec-a4">Assignment 4（data）：一条迷你数据管线</h2>
+  <ul>
+    <li><strong>Common Crawl HTML → 文本</strong>：实现 transformation（正文提取）；</li>
+    <li><strong>训练质量分类器与有害内容分类器</strong>：实现 filtering——注意这是「训一个小模型」，把 Unit 1（basics）练出的训练能力直接用在这里；</li>
+    <li><strong>MinHash 去重</strong>：实现 deduplication；</li>
+    <li><strong>Leaderboard：给定 token 预算最小化 perplexity</strong>。评分设计与 Assignment 3 对称：那边是给定 FLOPs 预算最小化 loss，这边是给定 token 预算——把 data mixing 的价值函数显式化：<strong>每个 token 的位置都该留给最降 perplexity 的文档</strong>。</li>
+  </ul>
+  <p>做完 Assignment 4，你就完整走通了「原始网页 → 高质量语料」的工业化流程，也理解了为什么在 frontier lab 里数据团队的规模能与预训练团队分庭抗礼。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=319">step 319</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=324">step 324</a></div>
+
+  <h2 id="sec-quiz">自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1. 为什么讲师说「scaling laws don't happen automatically」？请结合 scaling recipe 的定义回答。</summary>
+      <div class="answer"><span class="tag">参考答案</span>幂律外推只有在各尺度实验共享同一 scaling recipe（一致的架构形状、超参随尺度的调整规则、停止准则）时才成立；零散地训几个不同大小的模型、各用各的调参方式，采出的点不构成一条可外推的曲线。Scaling law 是对「一条 recipe 跨尺度行为」的拟合，不是对任意模型集合的经验规律。</div>
+    </details>
+    <details>
+      <summary>Q2. Kaplan et al. 2020 与 Hoffmann et al. 2022 (Chinchilla) 在方法学上的关键差异是什么？由此得出的 N/D 配比结论有何不同？</summary>
+      <div class="answer"><span class="tag">参考答案</span>Kaplan 未按算力预算为每个模型单独调学习率，拟合出「大模型 + 提前停止、数据不必同步扩」的结论；Chinchilla 对每个预算调学习率取下包络（并以 IsoFLOP 与参数化 L(N,D) 拟合两种方法交叉验证），得出 N 与 D 应等比增长，并推出 D ≈ 20N（70B 配 1.4T tokens）。前者塑造了 GPT-3 的欠训练路线，后者指出当时所有大模型都严重欠训练。</div>
+    </details>
+    <details>
+      <summary>Q3. 给定 FLOPs 预算 C，为什么 Chinchilla 最优配比（D ≈ 20N）在实践中经常被「过度训练」的小模型取代？这在 loss 目标上有什么区别？</summary>
+      <div class="answer"><span class="tag">参考答案</span>C = 6ND 的优化只计训练 loss，没计推理成本；推理 FLOPs 与 N 成正比，一个服务海量请求的模型宁愿把更多算力挪给 D、换更小的 N（如 7B 训 1T tokens）。此外训练 loss 最优不等于任务表现最优，overtrained 研究（arXiv:2403.08540）更关注下游任务指标而非只看验证 loss。</div>
+    </details>
+    <details>
+      <summary>Q4. muP / muTransfer 解决什么问题？它与 scaling-law 拟合分别负责「小尺度实验指导大尺度训练」中的哪一半？</summary>
+      <div class="answer"><span class="tag">参考答案</span>解决超参随宽度漂移导致小模型调参结果无法用于大模型的问题。muP 参数化使最优超参（学习率、初始化等）在宽度变化下近似不变，从而可在 13M/40M 的小 proxy 上调参后零样本迁移到 350M/6.7B，调参成本可忽略（GPT-3 实验中为总预训练成本的 7%）。muP 负责迁移超参数，幂律拟合负责预测 loss；前者保证 recipe 跨尺度一致，后者量化该 recipe 的跨尺度表现。</div>
+    </details>
+    <details>
+      <summary>Q5. 为什么评估要区分 internal 与 external？perplexity 作为 internal 指标使用时最大的陷阱是什么，如何避免？</summary>
+      <div class="answer"><span class="tag">参考答案</span>开发期需要随尺度平滑、看相对排序的信号（internal），发布决策需要贴近真实用途的绝对质量度量（external，讲 ecological validity）。Perplexity 的最大陷阱是 contamination——评测文本若已见于训练集，测的是记忆而非泛化。对策是在未上网的私有文档上评测，并对公开基准做去重/勘污检查。</div>
+    </details>
+    <details>
+      <summary>Q6. 数据处理五件套分别对应什么动机？其中哪两步同时服务于「省算力」和「模型安全/合规」两个目标？</summary>
+      <div class="answer"><span class="tag">参考答案</span>Transformation 提取正文；Filtering 用分类器保质量、去有害；Deduplication 去重；Data mixing 定各源配比；Rewriting 用 LM 合成/改写。Deduplication（省训练算力 + 防逐字记忆引发版权/隐私问题）与 Filtering（省算力 + 有害内容合规）同时服务两个目标。</div>
+    </details>
+  </div>
+
+  <h2>附：本模块核心参考文献</h2>
+  <table class="kv">
+    <thead><tr><th>论文</th><th>角色</th></tr></thead>
+    <tbody>
+      <tr><td><a href="https://arxiv.org/abs/2203.15556">Hoffmann et al. 2022, Chinchilla</a></td><td>compute-optimal scaling laws 的定稿之作，D ≈ 20N 的来源</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2001.08361">Kaplan et al. 2020, Scaling Laws for Neural LM</a></td><td>幂律 scaling 的开山之作，「大模型 + 欠训练」路线之源</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2203.03466">Yang et al. 2022, Tensor Programs V (muP)</a></td><td>超参迁移的理论基础，muTransfer 范式</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2403.08540">Gadre et al. 2024, Overtrained Scaling Laws</a></td><td>把 scaling laws 扩展到 overtrained 区间与下游任务</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2101.00027">Gao et al. 2020, The Pile</a></td><td>开源语料标杆，22 子集配比即早期 data mixing</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2303.15715">Henderson et al. 2023, Foundation Models and Fair Use</a></td><td>训练数据版权问题的综述性论述</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2407.01492">Liu et al. 2024, RegMix</a> / <a href="https://arxiv.org/abs/2602.12237">Chen et al. 2026, Olmix</a></td><td>data mixing 的自动化与全流程化</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2401.16380">Maini et al. 2024, WRAP</a></td><td>网页重述合成数据的代表方法</td></tr>
+    </tbody>
+  </table>
+
+  <div class="nav-footer">
+    <a href="module_07.html"><span class="dir">← 上一模块</span>系统：榨干硬件</a>
+    <a class="next" href="module_09.html"><span class="dir">下一模块 →</span>对齐：PPO / DPO / GRPO</a>
+  </div>
+</div></main>
+</body></html>

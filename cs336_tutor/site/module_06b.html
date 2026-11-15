@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6b · 训练要素与作业一 · CS336 L1 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L1</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 为什么</div>
+    <a href="module_01.html">1 · 课程理念与动机</a>
+    <div class="nav-group">第二部分 · 语言模型七十年</div>
+    <a href="module_02.html">2 · 史前史与神经化零件</a>
+    <a href="module_03.html">3 · 基础模型与规模化</a>
+    <a href="module_04a.html">4a · GPT-3 复刻三杰</a>
+    <a href="module_04b.html">4b · 开放权重家族</a>
+    <a href="module_04c.html">4c · 完全开源与 LM 定义</a>
+    <div class="nav-group">第三部分 · 这门课怎么上</div>
+    <a href="module_05.html">5 · 可执行讲座与课程组织</a>
+    <a href="module_06a.html">6a · 分词概念与架构改良</a>
+    <a href="module_06b.html" class="active">6b · 训练要素与作业一</a>
+    <a href="module_07.html">7 · 系统：榨干硬件</a>
+    <a href="module_08.html">8 · 缩放定律与数据</a>
+    <a href="module_09.html">9 · 对齐：PPO / DPO / GRPO</a>
+    <div class="nav-group">第四部分 · 分词单元</div>
+    <a href="module_10.html">10 · 什么是分词</a>
+    <a href="module_11.html">11 · 字符 / 字节 / 词</a>
+    <a href="module_12.html">12 · BPE 完全剖析</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 1</div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 6B · 第三部分 · 这门课怎么上</div>
+  <h1>训练要素与作业一</h1>
+  <p class="lede">架构图纸画好之后，下一个问题是讲师在幻灯片上写的那句："How do you set the parameters of the model?" 本模块逐一精读讲座 Training 环节的七个旋钮——损失函数（MTP）、优化器（AdamW / SOAP / Muon）、初始化（Xavier / muP）、学习率调度（cosine / WSD）、正则化、batch size、MoE 负载均衡——随后完整拆解 Assignment 1 的五项任务与 45 分钟 B200 打榜赛，最后把所有改良收束进 expressivity × stability × efficiency 三角。</p>
+
+  <div class="page-toc"><div class="toc-title">本页内容</div><ol>
+    <li><a href="#overview">Training 的七个旋钮：总览</a></li>
+    <li><a href="#mtp">MTP：多 token 预测（Gloeckle 2024 + DeepSeek-V3）</a></li>
+    <li><a href="#adamw">AdamW：解耦 weight decay（2017）</a></li>
+    <li><a href="#soap">SOAP：Shampoo 与 Adam 的桥梁（2024）</a></li>
+    <li><a href="#muon">Muon：Newton–Schulz 正交化（2024）</a></li>
+    <li><a href="#glorot">Xavier 初始化（Glorot 2010）</a></li>
+    <li><a href="#mup">muP：超参迁移（2022）</a></li>
+    <li><a href="#cosine">Cosine 衰减与 SGDR（2017）</a></li>
+    <li><a href="#wsd">WSD：warmup–stable–decay（MiniCPM 2024）</a></li>
+    <li><a href="#regularization">正则化的时代变迁：dropout 与 weight decay</a></li>
+    <li><a href="#cbs">Critical batch size（McCandlish 2018）</a></li>
+    <li><a href="#auxfree">Aux-free 负载均衡（Wang 2024）</a></li>
+    <li><a href="#assignment1">Assignment 1 全解与 45 分钟 B200 打榜</a></li>
+    <li><a href="#triangle">总原则：Expressivity × Stability × Efficiency</a></li>
+    <li><a href="#quiz">自测题</a></li>
+  </ol></div>
+
+  <h2 id="overview">Training 的七个旋钮：总览</h2>
+  <p>讲座在讲完分词与架构之后，用一张幻灯片列出 Training 的全部组成部分：损失函数、优化器、初始化尺度、学习率调度、正则化、batch size，以及 MoE 特有的负载均衡。可以把它们理解为七个"旋钮"（knobs）：每一个都对应一篇（或多篇）必读论文，也都在 Assignment 1 中要求你亲手实现或亲手调节。默认基线配方是：<strong>next-token prediction 交叉熵 + AdamW + Xavier 初始化 + cosine 学习率 + weight decay</strong>——这套配方从 GPT-2 时代沿用至今仍是可靠的起点，而 2024 年前后的新工作（MTP、Muon、WSD、aux-free 均衡）正在逐项替换它。</p>
+  <p>阅读本模块时请带着两个框架：其一，每个旋钮都在回答"<strong>如何在固定算力内把 loss 压到最低</strong>"；其二，每个改良最终都会落回本讲收尾的 expressivity × stability × efficiency 三角（见<a href="#triangle">最后一节</a>）。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=186">step 186</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=187">step 187</a></div>
+
+  <h2 id="mtp">损失函数：MTP（Multi-Token Prediction）</h2>
+  <div class="paper-card">
+    <h3>Better &amp; Faster Large Language Models via Multi-token Prediction</h3>
+    <div class="paper-meta"><span class="org">Meta (FAIR)</span> · Fabian Gloeckle, Badr Youbi Idrissi, Baptiste Rozière, David Lopez-Paz, Gabriel Synnaeve · 2024 · <a href="https://arxiv.org/abs/2404.19737">arXiv:2404.19737</a></div>
+    <div class="tldr">让模型在每个位置同时预测未来 n 个 token（而非仅下一个），作为辅助训练任务提升样本效率；训练出的多头还能在推理时自我投机解码，把解码速度提升最高 3 倍。</div>
+    <h4>背景与动机</h4>
+    <p>GPT、Llama 一脉的语言模型全部用 next-token prediction 训练：给定前缀，预测下一个 token 的分布，最小化交叉熵。这个目标简单、可扩展，但有一个结构性浪费——模型每前进一步只得到一个 token 的监督信号，而文本中大量的"局部可预测性"（例如函数名之后的参数列表、引用句之后的句号）并没有被显式利用。更深层的问题是：单步预测奖励的是"下一个词表面合理"，而不直接奖励对整段文本的<strong>规划与压缩式理解</strong>。Gloeckle 等人的假设是：强迫模型一次性预测多个未来 token，会迫使内部表示编码更长程的结构信息，从而获得更高的样本效率（sample efficiency）。</p>
+    <h4>核心方法</h4>
+    <p>方法本身出人意料地简单。共享一个模型主干（shared trunk）产生隐藏状态 h_t，然后在顶部接 <strong>n 个独立的输出头</strong>（output heads），第 k 个头负责预测位置 t+k 的 token。总损失是各头交叉熵的加和：</p>
+    <div class="formula">L = Σₖ CE( headₖ(h_t), x_{t+k} )<small>n 个独立输出头共享主干；推理时可丢弃额外头，或直接用于投机解码。</small></div>
+    <p>几个设计要点值得记住：其一，多 token 预测被定位为<strong>辅助训练任务</strong>——主干参数照常学习，额外头只在训练时提供梯度；其二，作者刻意让 n 个头<strong>独立</strong>（不串联），避免了误差在头之间传播；其三，内存上做了一项关键工程——按顺序计算每个头的 logits 并及时释放，避免 n 个头的 logits 同时驻留显存导致 OOM，因此训练时间几乎零开销。训练完成后，额外的头不必丢弃：推理时可以用头 2…n 作为草稿（draft）一次提出 n−1 个候选 token，再由主头并行验证——这正是 self-speculative decoding，精确解码、不改分布。</p>
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>指标</th><th>数值</th><th>备注</th></tr></thead>
+      <tbody>
+        <tr><td>预测头数 n</td><td>实验中最多 4</td><td>4-token prediction 综合表现最佳</td></tr>
+        <tr><td>代码生成（13B 模型）</td><td>HumanEval 多解 <strong>12%</strong> 的问题，MBPP 多解 <strong>17%</strong></td><td>相对同规格 next-token 基线</td></tr>
+        <tr><td>规模依赖</td><td>模型越大收益越明显</td><td>小模型收益有限，"increasingly useful for larger model sizes"</td></tr>
+        <tr><td>推理加速</td><td>最高 <strong>3×</strong></td><td>4-token 预测 + self-speculative decoding，大 batch 下仍成立</td></tr>
+        <tr><td>机制证据</td><td>促进 induction heads 与算法推理能力发展</td><td>小型算法任务上的受控实验</td></tr>
+      </tbody>
+    </table>
+    <h4>影响与传承</h4>
+    <p>MTP 最重要的落地是 <strong>DeepSeek-V3</strong>（DeepSeek-AI 2024，<a href="https://arxiv.org/pdf/2412.19437.pdf">arXiv:2412.19437</a>）。V3 没有照搬 Gloeckle 的并行多头，而是用一个<strong>串联（sequential）的 MTP 模块</strong>：在主干之后接一个小的 Transformer 块，把第 t 个位置的表示与第 t+1 个 token 的 embedding 拼接后再预测第 t+2 个 token——头与主干共享 embedding 与 unembedding 矩阵。串联结构让每个预测条件于前一个预测，训练信号更强、表示更连贯；推理时该模块整体可丢弃，也可用于投机解码。这套设计与 MLA、aux-free 负载均衡一起，支撑了 V3 那组建议背诵的数字：<strong>671B 总参数、每 token 激活 37B；14.8T tokens 预训练；全训练仅 2.788M H800 GPU 小时；全程无不可恢复的 loss spike、无回滚</strong>。</p>
+    <div class="note"><span class="tag">易混淆点</span>MTP ≠ 投机解码本身。投机解码是推理技术（草稿模型 + 验证），MTP 是训练目标；二者的交点是"MTP 训出的额外头恰好可以充当自己的草稿模型"，因此加速是免费副产品，不改变生成分布。</div>
+  </div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=188">step 188</a></div>
+
+  <h2 id="adamw">优化器之一：AdamW（解耦 weight decay）</h2>
+  <div class="paper-card">
+    <h3>Decoupled Weight Decay Regularization</h3>
+    <div class="paper-meta"><span class="org">University of Freiburg</span> · Ilya Loshchilov, Frank Hutter · 2017（ICLR 2019） · <a href="https://arxiv.org/pdf/1711.05101.pdf">arXiv:1711.05101</a></div>
+    <div class="tldr">指出 L2 正则在 Adam 这类自适应优化器下并不等价于 weight decay，提出把 weight decay 从梯度更新中解耦出来——这就是今天所有 LLM 默认使用的 AdamW。</div>
+    <h4>背景与动机</h4>
+    <p>基线优化器 <strong>Adam</strong>（Kingma &amp; Ba 2014，讲师批注："based on RMSProp and momentum"）维护梯度的一阶动量 m 与二阶矩 v，更新方向为 m̂/(√v̂+ε)。在普通 SGD 中，给损失加 L2 正则项 ½λ‖θ‖²（即梯度加 λθ）与 weight decay（每步令 θ ← (1−ηλ)θ）只差一个学习率因子，完全等价。因此深度学习社区长期混用这两个词，Adam 的标准实现也直接把 L2 项加进梯度——Loshchilov &amp; Hutter 证明，这一"习惯"在自适应方法中是<strong>错的</strong>。</p>
+    <h4>核心方法：推导解耦</h4>
+    <p>把 L2 项 λθ 加进 Adam 的梯度后，整个梯度（数据项 + 正则项）会一起进入二阶矩 v 并被 √v̂ 缩放。后果是：历史梯度大的参数，其 weight decay 也被同比例缩小——<strong>参数越"活跃"被衰减得越轻</strong>，衰减幅度随 v̂ 逐参数变化，语义混乱；且 λ 的最优值与 η 耦合，调学习率就得重调 weight decay。AdamW 的修复是把衰减从自适应更新里拿出来：</p>
+    <div class="formula">θ ← θ − η · m̂/(√v̂ + ε) − η · λ · θ<small>weight decay 只随学习率 η 缩放，与梯度统计量 v̂ 无关——"decoupled"由此得名。</small></div>
+    <p>这样衰减项对每个参数一视同仁（正比于参数自身大小），λ 与 η 的最优值在实验中近似解耦，可以分别调参。</p>
+    <h4>关键数字与结果</h4>
+    <p>论文的两条核心实验结论：(i) 解耦后，weight decay 系数与学习率的最优选择对 SGD 和 AdamW 都近似独立；(ii) AdamW 显著改善 Adam 的泛化，使其在图像分类任务上追平带动量的 SGD——此前 Adam 在这类任务上泛化稳定地输于 SGD。在 LLM 时代，AdamW（配 λ≈0.1 量级）成为全部主流预训练 recipe 的默认优化器，也是 Assignment 1 要求从零实现的组件。</p>
+    <h4>影响与传承</h4>
+    <p>AdamW 是"一行改动改变整个领域"的范例：论文 2017 年挂出，随后被 TensorFlow/PyTorch 原生收录。理解它的推导是理解后续二阶方法（Shampoo/SOAP）与 Muon 的入口——它们都在追问同一个问题：除了逐坐标缩放，我们还能怎样更好地"整形"更新方向？</p>
+    <div class="note"><span class="tag">易混淆点</span>"L2 正则"与"weight decay"只在普通（非自适应）SGD 下等价。凡是带逐坐标预条件的优化器（Adam、RMSProp、Adafactor），把 λθ 加进梯度都会让衰减被预条件矩阵扭曲。面试与笔试中这两个词的混用是最常见的陷阱。</div>
+  </div>
+
+  <div class="paper-card" id="soap">
+    <h3>SOAP: Improving and Stabilizing Shampoo using Adam</h3>
+    <div class="paper-meta"><span class="org">MIT 等</span> · Nikhil Vyas, Depen Morwani, Rosie Zhao, Itai Shapira, David Brandfonbrener, Lucas Janson, Sham Kakade · 2024 · <a href="https://arxiv.org/abs/2409.11321">arXiv:2409.11321</a></div>
+    <div class="tldr">证明 Shampoo（1/2 次幂）等价于"在其预条件矩阵特征基上运行的 Adafactor"，据此设计出 SOAP：在缓慢旋转的特征基里跑 Adam——用近乎 Adam 的成本获得二阶预条件的大部分收益。</div>
+    <h4>背景与动机</h4>
+    <p>Adam 把损失曲面当作逐坐标问题处理，但神经网络的梯度在不同方向上的曲率差异极大，这正是<strong>二阶预条件方法</strong>（preconditioner）要解决的。Shampoo 为每个权重矩阵的左、右两侧分别维护梯度外积的累积预条件矩阵，取其 −1/4 次幂（左/右合起来相当于对梯度做 1/2 次幂预条件）来整形更新，实证上持续优于 Adam。代价是：需要周期性地对预条件矩阵做特征分解（昂贵），且引入额外超参与显存开销，工程上一直没能取代 Adam。</p>
+    <h4>核心方法</h4>
+    <p>SOAP 的第一步是理论观察：Shampoo（取 1/2 次幂的实现）在数学上<strong>等价于在 Shampoo 预条件矩阵的特征基（eigenbasis）中运行 Adafactor</strong>——Adafactor 是 Adam 的省内存近似。既然"旋转空间 + 逐坐标自适应"已经能复现 Shampoo 的效果，那干脆把 Adafactor 换回完整的 Adam：每经过固定步数（preconditioning frequency）计算一次当前预条件矩阵的特征分解，把梯度旋转进该特征基，在基内维护 Adam 的 m、v 并更新，再旋转回原坐标系。两次分解之间特征基缓慢漂移，而基内的二阶矩持续更新，正好弥补了"降低分解频率会导致性能退化"的朴素方案缺陷。相对 Adam，SOAP <strong>只多一个超参数</strong>（预条件频率）。</p>
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>指标</th><th>数值</th><th>备注</th></tr></thead>
+      <tbody>
+        <tr><td>评测规模</td><td>360M / 660M 参数 LM 预训练</td><td>大规模预训练场景</td></tr>
+        <tr><td>vs AdamW（大 batch）</td><td>迭代数减少 <strong>&gt;40%</strong>，wall-clock 减少 <strong>&gt;35%</strong></td><td>含特征分解开销后仍有净收益</td></tr>
+        <tr><td>vs Shampoo</td><td>迭代数与 wall-clock 均改善 <strong>约 20%</strong></td><td>且更稳定、超参更少</td></tr>
+        <tr><td>额外超参数</td><td>1 个（预条件频率）</td><td>相对 Adam</td></tr>
+      </tbody>
+    </table>
+    <h4>影响与传承</h4>
+    <p>SOAP 代表了"用坐标变换逼近二阶信息"路线的成熟形态，与 Muon 同属 2024 年优化器换代浪潮：两者都在对更新矩阵做结构化整形（SOAP 依赖统计量的特征基，Muon 直接正交化），也都在工程上认真核算了额外开销。讲座将二者并列，暗示"优化器"这一旋钮在十年后重新成为活跃变量。</p>
+  </div>
+
+  <div class="paper-card" id="muon">
+    <h3>Muon: An optimizer for hidden layers in neural networks</h3>
+    <div class="paper-meta"><span class="org">个人博客（Keller Jordan）</span> · Keller Jordan · 2024-12-08 · <a href="https://kellerjordan.github.io/posts/muon/">kellerjordan.github.io/posts/muon</a>（无 arXiv 论文）</div>
+    <div class="tldr">对 SGD-momentum 产出的更新矩阵做 Newton–Schulz 迭代正交化——把更新替换为与之最接近的（半）正交矩阵——让所有奇异方向获得均匀幅度的更新。nanoGPT 与 CIFAR-10 speedrun 双料纪录保持者。</div>
+    <h4>背景与动机</h4>
+    <p>Muon 出自 Keller Jordan 的个人技术博客（2024 年 12 月），是讲座中唯一没有 arXiv 论文的引用，却被讲师称为"优化器领域十年来的第一次真正换代"。动机是经验观察：Transformer 隐藏层二维参数的动量更新矩阵<strong>条件数极高、近乎低秩</strong>——更新被少数几个奇异方向主导，其余"稀有方向"幅度很小却可能对学习重要。正交化把更新的所有奇异值都拉向 1，等于放大稀有方向、压缩主导方向，让更新在方向上更"均匀"。Keller 也坦率给出了 Shazeer 式的备选解释："It just is OK?"——优化器研究的证据标准本来就是博客后半部分的主题。</p>
+    <h4>核心方法：Newton–Schulz 正交化</h4>
+    <p>Muon（<strong>M</strong>oment<strong>U</strong>m <strong>O</strong>rthogonalized by <strong>N</strong>ewton–Schulz）只作用于<strong>隐藏层的二维参数矩阵</strong>：对动量缓冲做常规 SGD-momentum 更新，然后在应用到参数之前，对更新矩阵 G 跑 5 步 Newton–Schulz 迭代：</p>
+    <div class="formula">G′ ← a·G + b·(GGᵀ)G + c·(GGᵀ)²G，系数 (a,b,c) = (3.4445, −4.7750, 2.0315)，迭代 5 步，bfloat16<small>迭代前先 G ← G/‖G‖_F 使奇异值落入 [0,1]；若把 G = USVᵀ 做 SVD，N 步迭代输出 U·φᴺ(S)·Vᵀ，其中 φ(x)=ax+bx³+cx⁵ 是逐元素作用在奇异值上的五次多项式，设计上 φᴺ(x)→1。</small></div>
+    <p>收敛结果就是把 G 替换为 UVᵀ——即与 G 在 Frobenius 范数下最近的（半）正交矩阵。为什么不直接做 SVD？太慢。为什么不用 Shampoo 系的 coupled Newton 迭代？它需要 float32 才能数值稳定，在现代 GPU 上拖后腿；而 Newton–Schulz 迭代在 bfloat16 下稳定，且只含矩阵乘法，完全对齐 tensor core。系数 (3.4445, −4.7750, 2.0315) 是调出来的：目标是在奇异值最终落入 [0.7, 1.3] 的宽容约束下最大化 a（即 φ′(0)，控制小奇异值的收敛速度）——Keller 发现 ε 宽容到 0.3 也不伤 loss。搭配规则：embedding、输出头（unembedding）与所有标量/向量参数（如 LayerNorm 增益）<strong>仍交给 AdamW</strong>；4D 卷积参数展平后三维后也可用。</p>
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>任务</th><th>结果</th><th>备注</th></tr></thead>
+      <tbody>
+        <tr><td>CIFAR-10 speedrun（94% 准确率）</td><td>3.3 → <strong>2.6</strong> A100-秒</td><td>训练速度纪录</td></tr>
+        <tr><td>NanoGPT speedrun（FineWeb 3.28 val loss）</td><td>提速 <strong>1.35×</strong></td><td>modded-nanogpt 竞赛纪录</td></tr>
+        <tr><td>规模验证</td><td>774M、1.5B 参数仍持续领先</td><td>非玩具规模</td></tr>
+        <tr><td>1.5B Transformer 训到 GPT-2 XL 级 HellaSwag</td><td>10 个 8×H100 小时（AdamW 需 13.3）</td><td>两个优化器均经调参</td></tr>
+      </tbody>
+    </table>
+    <h4>影响与传承</h4>
+    <p>Muon 的传奇之处在于它的传播路径：先发在 speedrun 社区（CIFAR-10、nanoGPT），用公开可复现的纪录而非论文审稿建立信誉，随后被工业界大模型训练吸收。它也重塑了"优化器研究怎么做"的讨论——博客结尾专门讨论证据标准（standards of evidence），是对"调参炼丹"风气的正面回应。课程后续系统单元还会再讲它。</p>
+    <div class="note"><span class="tag">易混淆点</span>Muon 不是替代 AdamW，而是<strong>分工</strong>：隐藏层矩阵参数 → Muon，embedding/head/标量 → AdamW。把全部参数丢给 Muon（或反过来）都得不到纪录成绩。另外，Newton–Schulz 在这里做的是<strong>正交化</strong>（UVᵀ），不是 Shampoo 式的逆四次方根预条件——两者都用 NS 型迭代但目标不同。</div>
+  </div>
+  <div class="steps-line">对照讲座（优化器）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=189">step 189</a></div>
+
+  <h2 id="glorot">初始化之一：Xavier / Glorot 初始化</h2>
+  <div class="paper-card">
+    <h3>Understanding the difficulty of training deep feedforward neural networks</h3>
+    <div class="paper-meta"><span class="org">Université de Montréal</span> · Xavier Glorot, Yoshua Bengio · 2010（AISTATS） · <a href="https://proceedings.mlr.press/v9/glorot10a/glorot10a.pdf">PMLR v9 (glorot10a)</a></div>
+    <div class="tldr">从方差守恒出发推导初始化尺度：Var(W) ∝ 2/(fan_in+fan_out)，使前向激活与反向梯度在逐层传播中既不爆炸也不消失——深网可训练性的第一性原理方案。</div>
+    <h4>背景与动机</h4>
+    <p>2010 年前后的经验困境是：标准随机初始化（如 N(0, 0.01) 或固定区间的均匀分布）下，深层网络几乎训练不动——sigmoid/tanh 激活在深层饱和，梯度逐层衰减到消失。Glorot &amp; Bengio 的贡献分两半：先是<strong>诊断</strong>（监测各层激活与梯度的方差，发现饱和的 sigmoid 把激活压向 0/1 两端、梯度向顶层集中），再是<strong>处方</strong>（normalized initialization，即后人所称的 Xavier/Glorot 初始化）。</p>
+    <h4>核心方法：方差守恒推导</h4>
+    <p>假设线性激活（tanh 在原点附近近似线性）、各层权重独立同分布、输入与权重独立。对 y = Wx 逐分量分析：<strong>前向</strong>要求 Var(y) = fan_in · Var(W) · Var(x) 在各层保持不变，得 Var(W) = 1/fan_in；<strong>反向</strong>对梯度做同样分析得 Var(W) = 1/fan_out。两个约束一般无法同时满足，于是取调和折中：</p>
+    <div class="formula">Var(W) = 2 / (fan_in + fan_out) ，即 W ~ U[−√(6/(fan_in+fan_out)), +√(6/(fan_in+fan_out))]<small>fan_in / fan_out 是该权重矩阵的输入/输出维度；对 ReLU 族的变体是 He 初始化（方差加倍为 2/fan_in）。</small></div>
+    <p>直觉一句话：初始化的目标不是"小"，而是让信号（前向激活与反向梯度）的<strong>方差在深度方向上守恒</strong>，这是 stability 原则最古老的形态。</p>
+    <h4>关键数字与结果</h4>
+    <p>论文在图像分类（Shapeset、CIFAR-10 等）上验证：normalized initialization 让深层 tanh 网络的各层梯度方差保持均匀、不再饱和，最终性能显著优于标准初始化；同时发现 softsign 等不饱和激活比 sigmoid 更适合深层训练。这篇论文没有大模型数字，但它确立的方法论——用逐层统计量诊断训练困难——至今仍是调试 loss spike 的第一反应。</p>
+    <h4>影响与传承</h4>
+    <p>Xavier 初始化是 PyTorch 众多层的默认初始化，也是 Assignment 1 里你的 Transformer 的起点。但要记住它的假设（线性激活、独立权重）在现代 Transformer 中只是近似成立：残差连接改变了方差传播结构，LayerNorm 部分接管了"钉住尺度"的职责——这正是 muP 重新审查初始化规则的背景（见下篇）。</p>
+  </div>
+
+  <div class="paper-card" id="mup">
+    <h3>Tensor Programs V: Tuning Large Neural Networks via Zero-Shot Hyperparameter Transfer</h3>
+    <div class="paper-meta"><span class="org">Microsoft（后 OpenAI 系）</span> · Greg Yang, Edward J. Hu 等 · 2022 · <a href="https://arxiv.org/abs/2203.03466">arXiv:2203.03466</a></div>
+    <div class="tldr">在 Maximal Update Parametrization（muP）下，许多最优超参数（尤其学习率）不随模型宽度变化——于是可以在 13M 小模型上调参，零样本迁移到数十亿参数的大模型。</div>
+    <h4>背景与动机</h4>
+    <p>大模型训练最贵的不是训练本身，而是<strong>调参</strong>：学习率、初始化、warmup 等超参通常随规模漂移，意味着每次扩大模型都要重新扫参——而全规模扫参在经济上不可行。Greg Yang 的 Tensor Programs 系列建立了无限宽极限下神经网络训练动态的严格理论；muP（maximal update parametrization）是其中一个关键产物：一种参数化规则，使<strong>每层每参数的更新幅度与宽度无关</strong>（"maximal"指在保持稳定的前提下更新幅度尽可能大）。</p>
+    <h4>核心方法</h4>
+    <p>muP 不是单一的初始化技巧，而是一套协调的规则：隐藏层权重初始化方差按 1/fan_in 缩放、隐藏层学习率随宽度按特定幂律缩放、输出层与 embedding 层单独处理，等等。其效果可用一句话概括：把"宽度"从超参空间的因素列表里删除——在 muP 下，随着宽度增加，最优学习率等超参收敛到非零极限而非漂移。由此得到 <strong>muTransfer</strong> 范式：目标模型按 muP 参数化 → 在小 proxy 模型上调好超参 → 直接迁移到全尺寸模型，对后者不做任何直接调参。</p>
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>实验</th><th>数值</th><th>意义</th></tr></thead>
+      <tbody>
+        <tr><td>13M → BERT-large（350M）</td><td>超过 BERT-large 已发表成绩</td><td>总调参成本 ≈ 一次 BERT-large 预训练</td></tr>
+        <tr><td>40M → GPT-3 6.7B</td><td>超过 GPT-3 6.7B 已发表成绩</td><td>调参成本仅为预训练总成本的 <strong>7%</strong></td></tr>
+        <tr><td>适用超参</td><td>学习率、初始化尺度等"稳定族"超参</td><td>正则类超参不保证迁移</td></tr>
+      </tbody>
+    </table>
+    <h4>影响与传承</h4>
+    <p>muP 把"初始化"这个旋钮从数值稳定问题升级为<strong>scaling 工程问题</strong>：它是 Unit 3 scaling laws 的方法论地基之一（讲座后续明确说 scaling recipe 需要 hyperparameter transfer），也是工业界训练 100B+ 模型前在小规模扫参的标准做法。与 Xavier 的关系：Xavier 保证"单层内方差守恒"，muP 保证"跨宽度的训练动态不变"——前者是 stability，后者是 stability 之上的可迁移性。</p>
+    <div class="note"><span class="tag">易混淆点</span>muP 迁移的是<strong>超参</strong>（learning rate 等），不是权重；且迁移在"宽度"方向严格、"深度"方向只有近似结果（depth-muP 是后续工作）。Assignment 1 不要求实现 muP，但打榜时"先小跑调参、再放大"的思路就来自这里。</div>
+  </div>
+  <div class="steps-line">对照讲座（初始化）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=190">step 190</a></div>
+
+  <h2 id="cosine">学习率调度之一：Cosine 衰减与 SGDR</h2>
+  <div class="paper-card">
+    <h3>SGDR: Stochastic Gradient Descent with Warm Restarts</h3>
+    <div class="paper-meta"><span class="org">University of Freiburg</span> · Ilya Loshchilov, Frank Hutter · 2016（ICLR 2017） · <a href="https://arxiv.org/pdf/1608.03983.pdf">arXiv:1608.03983</a></div>
+    <div class="tldr">让学习率按余弦曲线从峰值退火到低谷，再"热重启"回峰值周期重复——今天 LLM 预训练标配的 cosine decay 就是这篇论文的单周期版本。</div>
+    <h4>背景与动机</h4>
+    <p>2016 年的主流学习率策略是阶梯式衰减（step decay）：每若干 epoch 把学习率乘以 0.1。它粗糙、需要手调衰减点，且训练后期学习率仍可能过大。Loshchilov &amp; Hutter 提出把退火曲线换成余弦函数，并在每个周期结束时把学习率重置回峰值（warm restart）：重启让模型跳出当前盆地，配合快照集成（snapshot ensemble）可以白赚多个局部最优解。</p>
+    <h4>核心方法</h4>
+    <div class="formula">η(t) = η_min + ½·(η_max − η_min)·(1 + cos(π·t/T))<small>t 为周期内步数，T 为周期长度；t=0 时 η=η_max，t=T 时 η=η_min。SGDR 令各周期 T 递增（T_mult&gt;1），LLM 实践则取单周期、无重启，并常把 η_min 设为峰值的约 10% 或 0。</small></div>
+    <p>现代 LLM 预训练借用的是它的<strong>形状</strong>而非重启机制：warmup（线性升到峰值）→ 单周期余弦衰减到底。原因很实际——预训练只跑一遍，不需要跳出盆地重来；但"后期小学习率精修"的直觉保留了下来。</p>
+    <h4>关键数字与结果</h4>
+    <p>原论文在 CIFAR-10/100 上：SGDR 用更少 epoch 达到比默认调度更低的误差，快照集成进一步白赚若干个点。对 LLM 更重要的是一个<strong>结构性缺陷</strong>：cosine 的 T 必须预先设定为总训练步数——中途想延长训练、追加数据，余弦曲线就对不上了，要么从头重训，要么接受次优的接续曲线。这个缺陷正是 WSD 兴起的直接动因（见下篇）。</p>
+    <h4>影响与传承</h4>
+    <p>cosine decay 在 GPT-3 之后的几乎每一份预训练 recipe 中出现，是 Assignment 1 的默认调度。它与 AdamW 出自同一对作者，堪称"2017 年双璧"——一个管更新方向，一个管更新幅度的时间演化。</p>
+  </div>
+
+  <div class="paper-card" id="wsd">
+    <h3>MiniCPM: Unveiling the Potential of Small Language Models with Scalable Training Strategies（WSD 调度）</h3>
+    <div class="paper-meta"><span class="org">Tsinghua（面壁智能）</span> · Shengding Hu, Yuge Tu, Xu Han 等 · 2024 · <a href="https://arxiv.org/pdf/2404.06395.pdf">arXiv:2404.06395</a></div>
+    <div class="tldr">提出并系统验证 Warmup–Stable–Decay（WSD）学习率：warmup 后长期恒定峰值学习率，仅在最后约 10–20% 步数衰减——任何时刻都能取出"已训好"的 checkpoint，天然支持连续训练与实验迭代。</div>
+    <h4>背景与动机</h4>
+    <p>MiniCPM 论文的目标是用小模型（1.2B、2.4B 非 embedding 参数）做"风洞实验"（model wind tunnel），为小团队探索大模型训练策略。他们发现 cosine 调度的根本不便在于<strong>不可中断</strong>：checkpoint 只有训完整个余弦周期才"成熟"，中途取出的模型性能远未兑现。这让数据混合、scaling law 这类需要大量中断-续训的研究极其昂贵。</p>
+    <h4>核心方法：三阶段</h4>
+    <div class="formula">WSD = Warmup（短）→ Stable（恒定峰值 η_max，占绝大部分步数）→ Decay（最后约 10–20% 步数快速衰减）<small>decay 段的具体形状（线性/余弦/指数）不敏感；关键是稳定段可以随时切出一个 decay 分支，得到一个性能完整的模型。</small></div>
+    <p>论文细致分析了 decay 段的训练动力学：学习率一开始衰减，loss 便快速下潜到低于"同算力 cosine 模型"的水平，说明<strong>稳定段积累的学习成果被 decay 段集中兑现</strong>。由此 WSD 带来三种可复用性：(i) <strong>checkpoint 复用</strong>——稳定段任意时刻的 checkpoint，接一个短 decay 即成完整模型；(ii) <strong>连续训练</strong>——新数据来了直接在稳定段续训，无需重排调度；(iii) <strong>实验复用</strong>——同一份稳定段训练可以分叉出多个 decay 实验，用来比较数据配方，成本只为 decay 段。MiniCPM 借此在不做大规模重训的情况下研究了 data–model scaling law，得出比 Chinchilla 高得多的 compute-optimal 数据-参数比。</p>
+    <h4>关键数字与结果</h4>
+    <p>MiniCPM 1.2B / 2.4B（非 embedding 参数）在各自级别领先，并与 7B–13B 级 LLM 打平；论文同时发布 MiniCPM-DPO、MiniCPM-MoE、MiniCPM-128K 衍生模型。WSD 本身经受了更大规模的检验：此后 Llama 系、DeepSeek 系等主流预训练纷纷采用 warmup–stable–decay 形态（DeepSeek-V3 即 multi-stage 的稳定+衰减变体），成为近年 LLM 预训练的事实主流调度。</p>
+    <h4>影响与传承</h4>
+    <p>WSD 是"调度为工程服务"的典范：它不声称在受控对比中击败 cosine（同等效果），而是把<strong>训练过程的流动性</strong>还给了研究者。对课程而言，它直接降低了 Assignment 3 scaling laws 与打榜实验的迭代成本——你随时可以从稳定段 checkpoint 出发做受控比较。</p>
+    <div class="note"><span class="tag">易混淆点</span>WSD 的"stable"段学习率恒定<strong>不等于</strong>学习率不调。它依赖 decay 段兑现性能——只跑稳定段不收尾的模型，loss 明显高于收尾后的版本。打榜时务必给 decay 留足约 10–20% 的步数预算。</div>
+  </div>
+  <div class="steps-line">对照讲座（学习率）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=191">step 191</a></div>
+
+  <h2 id="regularization">正则化的时代变迁：dropout 与 weight decay</h2>
+  <div class="paper-card">
+    <h3>Dropout 与 Weight Decay：从标配到分工</h3>
+    <div class="paper-meta"><span class="org">经典技术</span> · dropout（Srivastava+ 2014）；weight decay（见 AdamW 一节） · 讲座未单列论文，属于"七个旋钮"之第五项</div>
+    <div class="tldr">正则化的地位随数据规模倒转：小数据时代的标配 dropout，在单 epoch、数万亿 token 的 LLM 预训练中基本退场；weight decay 则以 AdamW 解耦项的形式存活下来，并悄悄参与 shaping 训练动态。</div>
+    <h4>背景与动机</h4>
+    <p>正则化的经典使命是防过拟合。dropout 训练时以概率 p 随机置零激活，阻止神经元之间的共适应（co-adaptation），推理时整体缩放——它在 2012–2018 年的小数据深度学习中是默认组件，GPT-1/GPT-2、BERT 时代仍普遍使用。weight decay 则通过惩罚参数范数隐式平滑 loss landscape。</p>
+    <h4>为什么 LLM 预训练不用 dropout</h4>
+    <p>关键变化是<strong>数据量级与训练范式</strong>：现代预训练在数万亿 token 上只跑不到一个 epoch，模型根本见不完数据，过拟合无从谈起；此时 dropout 反而损害拟合能力、拖慢收敛。因此 Nemotron、OLMo 等公开 recipe 明确写 no dropout。dropout 的用武之地退回到小数据微调、RLHF 等数据稀缺阶段——它是"数据约束"时代的工具，而本讲反复强调：今天是 compute-constrained。weight decay 则不同：在 LLM 上它不再主要为防过拟合，而是与 AdamW 配合控制参数范数增长（防止 logits 爆炸、维持有效学习率），典型取值 λ≈0.1 量级，并对 scaling law 的形状有轻微改善作用。</p>
+    <div class="warn"><span class="tag">常见误解</span>"大模型不需要正则化"是错的——大模型不需要的是 <em>dropout 式的容量惩罚</em>。weight decay、梯度裁剪（grad clipping）、z-loss 这些数值/范数层面的正则在大模型上不仅没有退场，反而是 stability 的支柱。</div>
+  </div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=192">step 192</a></div>
+
+  <h2 id="cbs">Batch size：Critical Batch Size</h2>
+  <div class="paper-card">
+    <h3>An Empirical Model of Large-Batch Training</h3>
+    <div class="paper-meta"><span class="org">OpenAI</span> · Sam McCandlish, Jared Kaplan, Dario Amodei, OpenAI Dota Team · 2018 · <a href="https://arxiv.org/pdf/1812.06162.pdf">arXiv:1812.06162</a>（讲师批注："Introduced critical batch size"）</div>
+    <div class="tldr">用一个可直接测量的统计量——gradient noise scale——预测各领域"最大有用 batch size"，把大批量训练的收益拐点定量化。</div>
+    <h4>背景与动机</h4>
+    <p>2018 年前后的经验谜题：不同领域能消化的 batch size 差异巨大——ImageNet 大约数万样本就到头，OpenAI 的 Dota 2 强化学习却能用上百万级 batch 而不损失样本效率。为什么？没人能给出一个领域无关的判据。McCandlish 等人（Jared Kaplan 后来正是 scaling laws 的作者）给出的答案是：梯度本身是噪声估计，<strong>batch 的作用是降低梯度噪声</strong>；当噪声已经够小，继续加大 batch 就只是浪费算力。</p>
+    <h4>核心方法：gradient noise scale</h4>
+    <p>把 per-sample 梯度的协方差记为 Σ、真实梯度记为 G，定义 noise scale B_noise = tr(Σ)/‖G‖²。它度量"需要多少样本才能把蒙特卡洛梯度噪声压到与信号同量级"。理论分析给出：小 batch 时（B ≪ B_noise），增大 batch 近似线性减少达到目标 loss 所需步数；大 batch 时（B ≫ B_noise），步数几乎不再下降，纯浪费样本与算力。<strong>转折点 B ≈ B_noise 即 critical batch size</strong>。</p>
+    <div class="formula">步数收益 ∝ B/(B + B_noise)<small>batch 从 B 翻倍到 2B：当 B ≪ B_noise 时步数约减半（时间效率）；当 B ≫ B_noise 时步数几乎不变（算力浪费）。大规模训练应把 batch 设在 critical batch size 附近。</small></div>
+    <p>两个可操作的推论：(i) noise scale <strong>随训练推进而增大</strong>（loss 下降后梯度信号变弱、相对噪声变大），因此后期可以（且应该）增大 batch——这是"自适应 batch size"与"batch size ramp"方案的理论依据；(ii) noise scale 与模型规模的关系主要通过性能体现，不是简单的参数函数。</p>
+    <h4>关键数字与结果</h4>
+    <p>论文在横跨监督学习（MNIST、SVHN、CIFAR-10、ImageNet、Billion Word）、强化学习（Atari、Dota 2）与生成模型（SVHN 自编码器）的任务上验证：同一个 gradient noise scale 统计量准确预测了各领域的最大有用 batch size——从 ImageNet 的数万到 Dota 的百万级，统一在一个公式下。</p>
+    <h4>影响与传承</h4>
+    <p>critical batch size 把"数据并行度不是越大越好"从经验之谈变成可测量、可预测的工程量。它是 Assignment 1 resource accounting 与打榜调参的理论背景：45 分钟内，batch 设小了浪费 wall-clock（步数不够），设大了浪费样本效率（步数收益饱和）——正确区间就在 noise scale 附近。它也是后来"batch size 随训练 ramp up"等大规模 recipe 的始祖。</p>
+    <div class="note"><span class="tag">易混淆点</span>critical batch size 不是硬件约束（显存能装多大），而是<strong>统计效率</strong>约束（多大的 batch 还在产生新的梯度信息）。两个约束独立：显存装得下 8M token 的 batch，不代表 8M 比 4M 训得更快到目标 loss。</div>
+  </div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=193">step 193</a></div>
+
+  <h2 id="auxfree">MoE 特有：Aux-free 负载均衡</h2>
+  <div class="paper-card">
+    <h3>Auxiliary-Loss-Free Load Balancing Strategy for Mixture-of-Experts（Loss-Free Balancing）</h3>
+    <div class="paper-meta"><span class="org">DeepSeek-AI</span> · Lean Wang, Huazuo Gao, Chenggang Zhao, Xu Sun, Damai Dai · 2024 · <a href="https://arxiv.org/abs/2408.15664">arXiv:2408.15664</a></div>
+    <div class="tldr">不加辅助 loss，而是给每个专家的 routing score 加一个按负载动态更新的偏置项 b_i——超载专家被自动调低、冷门专家被抬高，负载均衡零干扰梯度地随训练收敛。</div>
+    <h4>背景与动机</h4>
+    <p>MoE 的 router 有赢者通吃（winner-take-all）倾向：少数"明星专家"被反复选中，其余专家闲置——既造成 capacity overflow（token 被丢弃）与表示浪费，又加剧训练不稳（routing collapse）。自 Switch Transformers（Fedus+ 2021）以来的标准解法是加一个<strong>辅助负载均衡 loss</strong>（形如 L_aux = N·Σ fᵢ·Pᵢ，fᵢ 为专家 i 实际分到的 token 比例，Pᵢ 为 router 给它的平均概率），惩罚不均衡。问题在于这个辅助 loss 与主 loss 同向进入梯度：系数调大了伤主任务性能（"non-negligible interference gradients"），调小了均衡失效——调它本身成了新的超参地狱。</p>
+    <h4>核心方法：偏置项方案</h4>
+    <div class="formula">routing score sᵢ = softmax(hᵀeᵢ) → top-K 选择改用 sᵢ + bᵢ；每步按专家近期负载更新 bᵢ：超载则 bᵢ ← bᵢ − u，欠载则 bᵢ ← bᵢ + u<small>bᵢ 只影响"选谁"，不影响选中后的 gate 加权值——因此负载均衡不引入任何干扰梯度，主 loss 的优化方向完全不受影响。u 为偏置更新率。</small></div>
+    <p>与辅助 loss 的本质区别在于<strong>解耦了"均衡信号"与"学习目标"</strong>：aux loss 把均衡塞进梯度（污染主任务），bias 方案把均衡放进离散的路由决策（只改分配，不改梯度）。</p>
+    <h4>关键数字与结果</h4>
+    <p>论文在最大 3B 参数、200B tokens 的 MoE 模型上验证：Loss-Free Balancing 同时取得<strong>更好的负载均衡</strong>与<strong>更好的最终性能</strong>（相比传统 aux-loss 方案），并因无干扰梯度而抬高了 MoE 训练的性能上限。该方案随后被 DeepSeek-V3 采用并工程化（配合极小的序列级均衡项兜底），是 V3 "2.788M H800 小时、零不可恢复 loss spike"训练故事的组成部分——也与 MTP 并列 V3 的两大训练侧创新。</p>
+    <h4>影响与传承</h4>
+    <p>aux-free 均衡是"少一个 loss，多一分稳定"哲学在 MoE 上的体现，此后被多个开源 MoE recipe 吸收。课程在这里只立坐标：MoE 的系统实现（expert parallelism、容量因子）与更细的均衡机制会在 Unit 2/后续单元展开。</p>
+  </div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=194">step 194</a></div>
+
+  <h2 id="assignment1">Assignment 1（basics）全解：把本讲亲手实现一遍</h2>
+  <p>Assignment 1 是整门课的"成人礼"，仓库与 PDF 见 <a href="https://github.com/stanford-cs336/assignment1-basics">GitHub: stanford-cs336/assignment1-basics</a>（<a href="https://github.com/stanford-cs336/assignment1-basics/blob/main/cs336_spring2026_assignment1_basics.pdf">作业 PDF</a>）。课程不提供脚手架代码，但提供 unit tests 与 adapter 接口供自检；本地实现验证正确性，再上集群跑基准。往届评价是"一个作业的工作量约等于 CS224n 全部五个作业加期末项目"。五块内容逐一对应本讲的知识线：</p>
+  <table class="kv">
+    <thead><tr><th>任务</th><th>对应讲座内容</th><th>实现要点与考点</th></tr></thead>
+    <tbody>
+      <tr><td><strong>1. BPE tokenizer</strong></td><td>模块 6a：分词概念</td><td>从零训练 merge 表（从 256 个字节开始反复合并最高频相邻对）、encode/decode 双向映射；要求超越讲座里的朴素实现：只遍历"真正用得上"的 merge、检测并保留 special tokens（如 &lt;|endoftext|&gt;）、用 GPT-2 风格 pre-tokenization 正则切块、把实现优化到足够快。</td></tr>
+      <tr><td><strong>2. Transformer + 交叉熵 + AdamW + 训练循环</strong></td><td>模块 6a(b)、6b(c)</td><td>不许用框架高层封装：手写 embedding、RoPE、RMSNorm、SwiGLU、multi-head attention、残差流；手写交叉熵（注意 log-sum-exp 数值稳定）；按本页 adamw 卡片公式手写 AdamW（含 bias correction 与解耦 weight decay）；训练循环含 grad clipping、LR schedule、checkpoint。</td></tr>
+      <tr><td><strong>3. Resource accounting</strong></td><td>本页 cbs 卡片；Unit 2 先修</td><td>给定模型 shape 与训练配置，手算参数量、FLOPs（训练 ≈ 6ND）、显存占用（参数 + 梯度 + AdamW 双份状态 + 激活）；建立"45 分钟 B200 能买多少 FLOPs"的量级感。</td></tr>
+      <tr><td><strong>4. 在 TinyStories 与 OpenWebText 上训练</strong></td><td>数据概念</td><td>TinyStories 是合成小故事语料，用于快速迭代验证实现正确性；OpenWebText（2019 年 GPT-2 复刻社区语料）是最终成绩单战场——在真实网页语料上验证 perplexity。</td></tr>
+      <tr><td><strong>5. Leaderboard 打榜</strong></td><td>本页全部七个旋钮</td><td>在<strong>单张 NVIDIA B200、45 分钟</strong>的硬约束下最小化 OpenWebText perplexity（<a href="https://github.com/stanford-cs336/spring2025-assignment1-basics-leaderboard">去年 leaderboard</a> 可查）。架构 shape、词表大小、batch size、LR schedule、优化器、训练 token 数全部是可调旋钮。</td></tr>
+    </tbody>
+  </table>
+  <p>打榜之所以是这门课的精髓，在于它把"理解"强制兑换成"决策"：固定算力下，更深的层数还是更宽的 hidden？更大词表（更好压缩、更贵 embedding）还是更小词表？cosine 还是 WSD？AdamW 还是试试 Muon？batch size 是否落在 critical 区间？——每一个选择都对应本讲的一篇论文，也都要在三角里付账。建议策略（供起跑参考）：先用 resource accounting 算出预算能覆盖的 (N, D) 组合；在 TinyStories 上快速验证实现与初始超参；用 muP 式"小规模调参、按比例放大"的思路锁定学习率；batch size 参考 gradient noise scale 的直觉设在 critical 附近；最后给 LR decay 留足收尾预算。</p>
+  <div class="insight"><span class="tag">导师点评</span>Assignment 1 与讲座是镜像关系：讲座里的每个名词（BPE、RoPE、AdamW、cosine……）都是作业里的一段代码。读论文时多问一句"这条公式落到代码里长什么样、显存里占几个字节"——这正是 CS336 区别于论文研讨课的地方。</div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=195">step 195</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=196">step 196</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=197">step 197</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=198">step 198</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=199">step 199</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=200">step 200</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=201">step 201</a></div>
+
+  <h2 id="triangle">总原则：Expressivity × Stability × Efficiency 三角</h2>
+  <p>全讲收束于一句话："everything is about balancing the following"——<strong>Expressivity</strong>（能否表示数据中复杂的依赖）、<strong>Stability</strong>（把参数与梯度范数钉在 goldilocks zone，不爆炸不消失）、<strong>Efficiency</strong>（在硬件上跑得快，训练与推理都算）。这三个词不是口号，而是给每项改良"记账"的科目。把模块 6a 的架构改良与本模块的训练改良合并，得到总表：</p>
+  <table class="kv">
+    <thead><tr><th>改良</th><th>主要收益（三角科目）</th><th>代价 / 折价</th><th>一句话定位</th></tr></thead>
+    <tbody>
+      <tr><td>BPE 分词</td><td>Efficiency（约 4× 压缩上下文）</td><td>引入 tokenizer artifact、非端到端</td><td>用预处理换序列长度</td></tr>
+      <tr><td>SwiGLU</td><td>Expressivity（几乎免费）</td><td>hidden dim 取 2/3 补回参数量</td><td>免费午餐级改良</td></tr>
+      <tr><td>RoPE</td><td>Expressivity + Efficiency</td><td>长上下文需调 base 频率</td><td>位置信息乘进 q/k 结构</td></tr>
+      <tr><td>RMSNorm / pre-norm</td><td>Stability（恒等通路、可免 warmup）</td><td>最终性能略损（靠 QK-norm 等补丁补回）</td><td>stability 优先的现代共识</td></tr>
+      <tr><td>GQA / MLA</td><td>Efficiency（压缩 KV cache）</td><td>GQA 轻微掉点；MLA 靠联合低秩压缩补回</td><td>expressivity→efficiency 的显式折价</td></tr>
+      <tr><td>Sparse / linear attention、SSM</td><td>Efficiency（O(N²)→O(N)）</td><td>长程质量上限仍靠 full attention 兜底</td><td>hybrid 架构的由来</td></tr>
+      <tr><td>MoE</td><td>Expressivity（参数暴涨）× Efficiency（每 token 只激活 1/N）</td><td>路由不稳、负载不均 → 见 aux-free</td><td>条件计算的复兴</td></tr>
+      <tr><td>MTP</td><td>Expressivity（更强表示）+ Efficiency（3× 解码）</td><td>训练时多头显存工程</td><td>一个目标两头赚</td></tr>
+      <tr><td>AdamW</td><td>Stability（语义正确的范数控制）</td><td>—</td><td>现代训练的默认地基</td></tr>
+      <tr><td>SOAP</td><td>Efficiency（迭代数 −40%）</td><td>周期性特征分解开销 + 1 个超参</td><td>二阶信息的平价近似</td></tr>
+      <tr><td>Muon</td><td>Stability + Efficiency（均匀更新、speedrun 纪录）</td><td>只管隐藏层矩阵，需与 AdamW 分工</td><td>优化器十年首次换代</td></tr>
+      <tr><td>Xavier</td><td>Stability（方差守恒）</td><td>线性假设对 Transformer 仅近似</td><td>stability 的第一性原理</td></tr>
+      <tr><td>muP</td><td>Stability → 跨规模可调性</td><td>参数化规则需全局遵守</td><td>把调参成本从 O(大模型) 降到 O(小模型)</td></tr>
+      <tr><td>Cosine</td><td>Stability（后期精修）</td><td>必须预知总步数、不可中断</td><td>2017 年遗产</td></tr>
+      <tr><td>WSD</td><td>Efficiency（实验/数据迭代成本）</td><td>decay 段必须收尾才兑现性能</td><td>把流动性还给训练</td></tr>
+      <tr><td>Weight decay / 弃用 dropout</td><td>Stability（范数控制）</td><td>dropout 在大数据下反噬拟合</td><td>正则化随数据规模重新分工</td></tr>
+      <tr><td>Critical batch size</td><td>Efficiency（算力-时间的定量权衡）</td><td>需要估计 noise scale</td><td>数据并行的理论上限</td></tr>
+      <tr><td>Aux-free 均衡</td><td>Stability（无干扰梯度）</td><td>引入偏置更新率 u</td><td>少一个 loss 的 MoE</td></tr>
+    </tbody>
+  </table>
+  <p>记住这张表的方式不是背，而是用它做题：Assignment 1 打榜时你每动一个旋钮，就问自己"我为哪一角付了账、买了哪一角"。Unit 1 之后的数据、系统、对齐单元，只是在更难的约束下重解这同一道题。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=202">step 202</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=203">step 203</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=204">step 204</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=205">step 205</a></div>
+
+  <h2 id="quiz">自测题</h2>
+  <div class="quiz">
+    <details><summary>Q1. MTP 的训练损失如何构造？为什么它能同时提升模型质量与推理速度？DeepSeek-V3 对原始方案做了什么改动？</summary>
+      <div class="answer"><span class="tag">参考答案</span>损失构造：共享主干产生 h_t，顶部 n 个独立输出头分别预测 x_{t+1}…x_{t+n}，总损失为各头交叉熵之和；作为辅助任务，训练时间几乎零开销。质量提升来自强迫表示编码更长程结构（实验显示促进 induction heads 与算法推理，13B 模型 HumanEval/MBPP 分别多解 12%/17%）；推理加速来自额外头可充当 self-speculative decoding 的草稿，一次提出多个候选再由主头并行验证，4-token 预测最高 3× 加速且不改生成分布。DeepSeek-V3 改为串联 MTP 模块：把位置 t 的表示与 token t+1 的 embedding 拼接后过一个共享 embedding/unembedding 的小 Transformer 块再预测，信号更强、表示更连贯，推理时可整体丢弃。</div>
+    </details>
+    <details><summary>Q2. 推导：为什么 L2 正则在 Adam 下不等价于 weight decay？AdamW 的修复改变了什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>普通 SGD 中，损失加 ½λ‖θ‖² 使梯度变为 g+λθ，更新 θ ← θ−ηg−ηλθ，与 weight decay（θ ← (1−ηλ)θ−ηg）逐项等价。Adam 中 L2 项 λθ 进入梯度后被统一送入二阶矩 v̂，更新为 θ − η·(m̂(g+λθ))/(√v̂+ε)：衰减被 √v̂ 逐参数缩放——历史梯度大的参数相对衰减弱、小的强，衰减语义被扭曲，且 λ 最优值与 η 耦合。AdamW 把衰减移出自适应项：θ ← θ − η·m̂/(√v̂+ε) − ηλθ，衰减只随 η 缩放、对所有参数一致。效果：λ 与 η 近似解耦可分别调参，Adam 的泛化追平 SGD+momentum；成为 LLM 默认优化器与 Assignment 1 实现对象。</div>
+    </details>
+    <details><summary>Q3. Xavier 初始化与 muP 都在管"初始化尺度"，它们解决的问题有何本质区别？为什么说 muP 把初始化升级成了 scaling 问题？</summary>
+      <div class="answer"><span class="tag">参考答案</span>Xavier 解决的是单层/单模型内的数值稳定：取 Var(W)=2/(fan_in+fan_out) 使前向激活与反向梯度方差逐层守恒，避免深网爆炸/消失——这是 stability 科目。muP 解决的是跨宽度的训练动态不变性：通过一套协调的参数化规则（初始化方差、各层学习率随宽度的幂律缩放），让每层每参数更新幅度与宽度无关，于是最优学习率等超参不随规模漂移，可在小模型调好后零样本迁移（13M→BERT-large 350M 超已发表成绩；40M→GPT-3 6.7B，调参成本仅 7%）。说它是 scaling 问题，是因为它把"调参"从全规模不可行变成小规模可完成的工程，直接构成 Unit 3 scaling laws 的 hyperparameter transfer 地基。</div>
+    </details>
+    <details><summary>Q4. 对比 cosine 与 WSD 调度：各自的形状、缺陷与工程后果是什么？为什么 WSD 更适合做数据/实验迭代？</summary>
+      <div class="answer"><span class="tag">参考答案</span>cosine：warmup 后按 η_min + ½(η_max−η_min)(1+cos(πt/T)) 单周期衰减，效果成熟，但 T 必须预设为总步数——中途延长训练或加数据，曲线即作废；checkpoint 只有跑完整周期才"成熟"。WSD：warmup → 长期恒定峰值（stable 段）→ 最后约 10–20% 步数快速 decay；decay 段形状不敏感。工程后果：稳定段任意 checkpoint 接一个短 decay 即成完整模型（checkpoint 复用）；新数据可在稳定段直接续训（连续训练）；同一稳定段可分叉多个 decay 实验比较数据配方（实验复用，成本仅 decay 段）。MiniCPM 借此低成本研究 data–model scaling；打榜与 scaling-law 实验中 WSD 显著降低迭代成本——代价是稳定段不收尾时模型性能未兑现，必须给 decay 留预算。</div>
+    </details>
+    <details><summary>Q5.（Assignment 1 情境）你在单张 B200 上有 45 分钟最小化 OpenWebText perplexity。用 critical batch size 与三角框架给出 batch size 的选择逻辑，并再说出两条具体策略（各注明动了三角的哪一角）。</summary>
+      <div class="answer"><span class="tag">参考答案</span>batch size 逻辑：gradient noise scale B_noise = tr(Σ)/‖G‖² 决定最大有用 batch——B ≪ B_noise 时增大 batch 近似线性减少所需步数（45 分钟硬约束下直接买 wall-clock），B ≫ B_noise 时步数收益饱和、纯浪费样本。故应把 batch 设在 noise scale 附近（可借小规模试跑估计），并注意 noise scale 随 loss 下降而增大，后期可 ramp up——这是 efficiency 角。其余策略（任两条）：(i) muP 式小模型调参：先在 TinyStories/缩小版上扫学习率再迁移——stability→efficiency（省全规模调参）；(ii) 用 WSD 调度保证任意时刻可取成熟 checkpoint，decay 段留约 10–20% 预算——efficiency（迭代流动性）；(iii) 采用 SwiGLU/RoPE/RMSNorm/pre-norm 免费午餐组合，把省下的 FLOPs 换更深/更宽 shape——expressivity×efficiency；(iv) 优化器用 AdamW 起步（λ≈0.1），有时间再试 Muon 管隐藏层——stability+efficiency。回答须明确每笔账落在三角的哪一角。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_06a.html"><span class="dir">← 上一模块</span>6a · 分词概念与架构改良</a>
+    <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · 系统：榨干硬件</a>
+  </div>
+</div></main>
+</body></html>

@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 10 · 什么是分词 · CS336 L1 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L1</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 为什么</div>
+    <a href="module_01.html">1 · 课程理念与动机</a>
+    <div class="nav-group">第二部分 · 语言模型七十年</div>
+    <a href="module_02.html">2 · 史前史与神经化零件</a>
+    <a href="module_03.html">3 · 基础模型与规模化</a>
+    <a href="module_04a.html">4a · GPT-3 复刻三杰</a>
+    <a href="module_04b.html">4b · 开放权重家族</a>
+    <a href="module_04c.html">4c · 完全开源与 LM 定义</a>
+    <div class="nav-group">第三部分 · 这门课怎么上</div>
+    <a href="module_05.html">5 · 可执行讲座与课程组织</a>
+    <a href="module_06a.html">6a · 分词概念与架构改良</a>
+    <a href="module_06b.html">6b · 训练要素与作业一</a>
+    <a href="module_07.html">7 · 系统：榨干硬件</a>
+    <a href="module_08.html">8 · 缩放定律与数据</a>
+    <a href="module_09.html">9 · 对齐：PPO / DPO / GRPO</a>
+    <div class="nav-group">第四部分 · 分词单元</div>
+    <a href="module_10.html" class="active">10 · 什么是分词</a>
+    <a href="module_11.html">11 · 字符 / 字节 / 词</a>
+    <a href="module_12.html">12 · BPE 完全剖析</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 1</div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 10 · 第四部分 · 分词单元</div>
+  <h1>什么是分词：从 Unicode 字符串到 GPT-5 的 20 万词表</h1>
+  <p class="lede">语言模型只认识整数，人类只写得出字符串——tokenizer 就是横在这两个世界之间的那座桥。本模块是 Tokenization 单元的开篇：先讲清楚为什么这座桥必须存在、它的接口契约（encode/decode 与 roundtrip）是什么，然后不空谈概念，直接用 GPT-5 实际使用的 tokenizer（tiktoken 的 <code>o200k_base</code>）跑通第一个端到端例子——把一个含 emoji 和中文的字符串拆成 8 个 token，逐个 id 解剖字节内容，算出 compression ratio，再打开 20 万行的真实词表文件看一眼里面到底装了什么。最后以"任何方案必须满足的两个条件"收束，引出 tokenizer-free 这条 2023 年以来最活跃的研究支线。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#why">为什么需要 tokenizer：Unicode 字符串 vs token 序列</a></li>
+      <li><a href="#abc">Tokenizer ABC：encode / decode 契约与 roundtrip</a></li>
+      <li><a href="#tiktokenizer">直观感受：tiktokenizer 与 tokenizer 的三大怪癖</a></li>
+      <li><a href="#gpt5">GPT-5 tokenizer 实战：8 个 token 的逐 id 解剖</a></li>
+      <li><a href="#compression">compression ratio：每 token 的字节数与序列长度经济学</a></li>
+      <li><a href="#vocabsize">词表大小与 sparsity 的权衡</a></li>
+      <li><a href="#vocabfile">打开真实词表：三类典型条目</a></li>
+      <li><a href="#free">tokenizer-free 文献小卡片：ByT5 / MEGABYTE / BLT / T-FREE / HNet</a></li>
+      <li><a href="#twoconds">收束：任何方案必须满足的两个条件</a></li>
+      <li><a href="#quiz">自测题（5 道）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="why">为什么需要 tokenizer：Unicode 字符串 vs token 序列</h2>
+
+  <p>我们写下的所有原始文本（raw text），在程序内部都是 <strong>Unicode 字符串</strong>（Python 的 <code>str</code>）。Unicode 给世界上每个字符——包括 emoji——分配了一个<strong>码点（code point）</strong>，比如 <code>ord("a") == 97</code>、<code>ord("🌍") == 127757</code>（这两个断言在下一个模块实现 character tokenizer 时会真正用到）。字符串是"给人看的表示"，它连续、可变长、没有上界——世界上不存在一张"所有可能字符串"的表。</p>
+
+  <p>而语言模型活在另一个世界。它的本质是在一个<strong>离散符号序列</strong>上放置概率分布：</p>
+
+  <div class="formula">p(x₁, x₂, …, x_L) = ∏<sub>i=1..L</sub> p(xᵢ | x₁, …, x_{i−1})<small>自回归分解：每个位置的条件概率定义在有限离散词表上</small></div>
+
+  <p>关键在于，这里的 xᵢ 是 <strong>token</strong>，工程上用<strong>整数索引（integer indices）</strong>表示——例如讲座在屏幕上随手写下的 <code>indices = [15496, 11, 995, 0]</code>。为什么必须是有限离散集合？因为模型两端的结构都强制如此：</p>
+
+  <ul>
+    <li><strong>输入侧</strong>：<code>nn.Embedding</code> 是一张 V × d 的查找表，只能接受 <code>0 ≤ index &lt; V</code> 的整数，取出对应行向量；</li>
+    <li><strong>输出侧</strong>：最后一层线性变换产出 V 个 logits，softmax 在这 V 个候选上归一化——V 必须有限，概率才有意义。</li>
+  </ul>
+
+  <p>浮点向量、字符串本身都没有"有限词表"可言。于是从"人读的字符串"到"模型读的整数序列"之间必须有一座桥——这座桥就是 tokenizer，它同时决定了模型的输入单元、词表大小、序列长度，进而决定了训练成本和推理成本。</p>
+
+  <div class="insight"><span class="tag">课外延伸</span>讲座开篇特别推荐 Andrej Karpathy 的视频《Let's build the GPT Tokenizer》（YouTube，视频 ID <code>zduSFxRajkE</code>，约 2 小时），并明说整个 Tokenization 单元"深受其启发"。视频从零开始逐字节实现 BPE，还讨论了著名的诡异 token（如 <code>SolidGoldMagikarp</code>——一个因训练语料污染而进入词表、模型见到就行为异常的 Reddit 用户名）以及 tokenizer 对模型行为的隐性影响。建议课后完整看一遍，它把本单元所有抽象概念都落了地。</div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=361">step 361</a>（Karpathy 视频推荐）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=364">step 364</a>（Unicode 字符串）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=366">step 366</a>（token 序列上的概率分布）</div>
+
+  <h2 id="abc">Tokenizer ABC：encode / decode 契约与 roundtrip</h2>
+
+  <p>讲座把这座桥抽象成一个抽象基类（ABC），契约只有两个方法：</p>
+
+  <p><code>class Tokenizer(ABC)</code><br>
+  <code>&nbsp;&nbsp;&nbsp;&nbsp;def encode(self, string: str) -&gt; list[int]: ...</code><br>
+  <code>&nbsp;&nbsp;&nbsp;&nbsp;def decode(self, indices: list[int]) -&gt; str: ...</code></p>
+
+  <ul>
+    <li><code>encode: str → list[int]</code>：把字符串切成 token，并查词表换成整数索引；</li>
+    <li><code>decode: list[int] → str</code>：逆过程，把索引序列还原成字符串。</li>
+  </ul>
+
+  <p>一个合格的 tokenizer 必须满足 <strong>roundtrip（往返一致）</strong>：<code>decode(encode(s)) == s</code>。这不是锦上添花的单元测试，而是<strong>信息无损</strong>的硬性要求——否则训练语料在预处理阶段就已经失真，模型生成出来的文本也无法可靠还原给用户。讲座在 GPT-5 实例里用一行 <code>assert string == reconstructed_string</code> 把它钉死。</p>
+
+  <p>接口设计上有一个值得咀嚼的细节：<strong>encode 与 decode 在结构上并不对称</strong>。decode 是确定性的字节拼接（对 BPE 而言就是 <code>b"".join(bytes_list).decode("utf-8")</code>，纯粹的查表加拼接）；而 encode 是数据驱动的切分策略（BPE 里是贪心地按 merge 表反复替换）。二者不是"同一个算法的逆运算"，只要求复合之后等于恒等映射。这也解释了为什么 tokenizer 是<strong>模型之外的独立组件</strong>：它可以单独训练、单独发版——词表文件与模型权重历来是分开发布的，换 tokenizer 不必重训模型架构代码（当然 embedding 层要重训）。</p>
+
+  <div class="note"><span class="tag">易混淆点</span>roundtrip 是<strong>序列级</strong>性质，不是 token 级性质：单个 token 的字节内容可以是非法 UTF-8（马上会看到 🌍 被拦腰切成两个 token），只要求<strong>整段字节序列拼接后</strong>能无损解码回原串。不要用"每个 token 都能单独 decode 成正常字符"来要求 tokenizer。</div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=368">step 368</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=369">step 369</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=370">step 370</a>（"A Tokenizer is a class that implements the encode and decode methods"——trace 中 "Tokenizer" 字样是 internal link，点开直达源码 ABC 定义）</div>
+
+  <h2 id="tiktokenizer">直观感受：tiktokenizer 与 tokenizer 的三大怪癖</h2>
+
+  <p>写任何代码之前，讲座先给了一个零成本的体验入口：交互站点 <strong>tiktokenizer</strong>（<code>tiktokenizer.vercel.app</code>，trace 里默认打开 GPT-2 词表 <code>?encoder=gpt2</code>）。在输入框里随手敲文本，就能稳定复现三条观察：</p>
+
+  <ol>
+    <li><strong>A word and its preceding space are part of the same token</strong>——<code>" world"</code>（带前导空格）整体是一个 token；</li>
+    <li><strong>句首与句中的同一单词表示不同</strong>——<code>"hello hello"</code> 里两个 hello 的 token id 不一样；</li>
+    <li><strong>数字每隔几位就被切开</strong>。</li>
+  </ol>
+
+  <p>这三条不是巧合，而是 BPE 词表的<strong>结构性指纹</strong>（模块 12 实现 BPE 后会完全看透，这里先建立直觉）：</p>
+
+  <p><strong>词与前导空格合并。</strong>BPE 的训练规则是"反复合并语料中最高频的相邻字节对"。在英文预训练语料里，"空格 + 单词"的组合频次极高，于是空格被吸进了词内 token。好处是词表利用率高、序列更短；副作用是同一个单词派生出"句首无空格版"和"句中带空格版"两个（甚至多个）词表条目——这正是第二条观察的来源。在词表文件里可以亲眼看它们并列存在（见下文"打开真实词表"一节）。</p>
+
+  <p><strong>数字切分。</strong>数字的字符级分布与自然语言差异巨大，BPE 学到的合并呈"每 2–3 位一切"的碎片状。用 <code>o200k_base</code> 实测：<code>"2017" → ["20", "17"]</code> 两个 token；<code>"3.14159265358979" → ["3", ".", "141", "592", "653", "589", "79"]</code> 七个 token。这被广泛认为是 LLM 算术能力差的结构性嫌疑犯之一——乘法的进位恰好发生在 token 边界之间，模型从未把完整的数字当作一个整体见过。</p>
+
+  <div class="note"><span class="tag">易混淆点</span>"句首句中 id 不同"不是 bug 而是设计后果：它让模型天然区分了"词在句中"的高频情形，代价是词表里冗余存放了同一单词的多个变体，embedding 学习信号被分摊。这与后文"词表大小 vs sparsity"的权衡是同一件事的两面。</div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=374">step 374</a>（交互站点）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=375">step 375</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=376">step 376</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=377">step 377</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=378">step 378</a>（Observations 三条）</div>
+
+  <h2 id="gpt5">GPT-5 tokenizer 实战：8 个 token 的逐 id 解剖</h2>
+
+  <p>接下来是本模块的硬核环节。讲座用一行代码拿到 GPT-5 使用的 tokenizer——OpenAI 的 tiktoken 库，<code>o200k_base</code> 编码（名字即 "open 200k base"，约 20 万词表，自 GPT-4o 起启用并沿用至今）：</p>
+
+  <p><code>tokenizer = tiktoken.get_encoding("o200k_base")</code><br>
+  <code>string = "Hello, 🌍! 你好!"</code><br>
+  <code>indices = tokenizer.encode(string)&nbsp;&nbsp;&nbsp;# → [13225, 11, 130321, 235, 0, 220, 177519, 0]</code><br>
+  <code>assert string == tokenizer.decode(indices)&nbsp;&nbsp;&nbsp;# roundtrip 通过</code></p>
+
+  <p>trace 的 <code>@inspect</code> 记录下了真实运行值：<code>indices = [13225, 11, 130321, 235, 0, 220, 177519, 0]</code>，共 8 个 token；<code>decode</code> 回来的 <code>reconstructed_string</code> 与原串逐字符相等，断言通过。把这 8 个 id 逐一查词表、展开成字节，是理解 tokenizer 最好的一课：</p>
+
+  <table class="kv">
+    <thead><tr><th>#</th><th>token id</th><th>字节内容</th><th>可见形式</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>13225</td><td><code>Hello</code></td><td>Hello</td><td>句首词，无前导空格</td></tr>
+      <tr><td>2</td><td>11</td><td><code>,</code></td><td>,</td><td>标点独占一个 token</td></tr>
+      <tr><td>3</td><td>130321</td><td><code>0x20 0xF0 0x9F 0x8C</code></td><td>""（尾部非法 UTF-8）</td><td>空格 + 🌍 的<strong>前 3 个字节</strong></td></tr>
+      <tr><td>4</td><td>235</td><td><code>0x8D</code></td><td>（非法 UTF-8）</td><td>🌍 的<strong>最后 1 个字节</strong></td></tr>
+      <tr><td>5</td><td>0</td><td><code>!</code></td><td>!</td><td>感叹号的 id 恰好是 0</td></tr>
+      <tr><td>6</td><td>220</td><td><code>0x20</code></td><td>（单个空格）</td><td>空格本身也是 token</td></tr>
+      <tr><td>7</td><td>177519</td><td><code>0xE4 0xBD 0xA0 0xE5 0xA5 0xBD</code></td><td>你好</td><td><strong>6 个 UTF-8 字节压进 1 个 token</strong></td></tr>
+      <tr><td>8</td><td>0</td><td><code>!</code></td><td>!</td><td>与第 5 个同一个 id</td></tr>
+    </tbody>
+  </table>
+
+  <p>这张表里藏着两个值得停下来咀嚼的教学细节：</p>
+
+  <p><strong>细节一：token 不保证落在 Unicode 字符边界上。</strong>🌍 是 U+1F30D，UTF-8 编码占 4 个字节（<code>F0 9F 8C 8D</code>）。BPE 的切分结果是：前 3 个字节跟前导空格粘在一起成了 token 130321，最后 1 个字节 <code>0x8D</code> 单独成了 token 235。也就是说，<strong>单个 token 的字节内容可以是截断的、非法的 UTF-8</strong>——试图单独 decode token 130321 或 235 都会撞上替换字符。只有按完整序列把 8 个 token 的字节拼接起来，<code>0x8C</code> 和 <code>0x8D</code> 在拼接处重逢，整个 emoji 才能正确解码。这就是 roundtrip 断言存在的意义：encode/decode 的互逆性是序列级的承诺，不承诺每个 token 自立门户。</p>
+
+  <p><strong>细节二：压缩率对语言高度敏感。</strong>同一个词表里，"你好"两个汉字（6 个 UTF-8 字节）只占 1 个 token（6 bytes/token），因为这个高频组合在训练语料里足够常见，被 BPE 一路合并成了整体；而 emoji 被拦腰切开，暴露了词表对低频符号覆盖的缝隙。token id 的分布也在说话：高频英文小词与标点占据小 id 区段（逗号 11、感叹号 0、空格 220——这些是从 GPT-2 时代继承下来的字节级基础 token），"你好"这样的整词在 177519 的高位区段。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=379">step 379</a>（引入 GPT-5 tokenizer）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=381">step 381</a>（@inspect string）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=383">step 383</a>（@inspect indices）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=384">step 384</a>（@inspect reconstructed_string）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=385">step 385</a>（assert roundtrip）</div>
+
+  <h2 id="compression">compression ratio：每 token 的字节数与序列长度经济学</h2>
+
+  <p>怎么量化一个 tokenizer 的"压缩能力"？讲座定义了本单元最核心的指标：</p>
+
+  <p><code>def get_compression_ratio(string, indices):</code><br>
+  <code>&nbsp;&nbsp;&nbsp;&nbsp;num_bytes = len(bytes(string, encoding="utf-8"))&nbsp;&nbsp;# UTF-8 字节数</code><br>
+  <code>&nbsp;&nbsp;&nbsp;&nbsp;num_tokens = len(indices)</code><br>
+  <code>&nbsp;&nbsp;&nbsp;&nbsp;return num_bytes / num_tokens&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# bytes per token</code></p>
+
+  <div class="formula">compression ratio = UTF-8 字节数 ÷ token 数 = 20 ÷ 8 = 2.5 bytes/token<small>trace @inspect 实测值：num_bytes = 20，num_tokens = 8，compression_ratio = 2.5</small></div>
+
+  <p><strong>为什么这个数越大越好？</strong>对一段固定文本，compression ratio 越大 → token 数 L 越小 → 模型要处理的序列越短。而 Transformer 的 attention 计算量对序列长度是<strong>平方级</strong>的：</p>
+
+  <div class="formula">Attention FLOPs ∝ O(L² · d)<small>序列缩短一半，attention 的 FLOPs 降到约四分之一</small></div>
+
+  <p>推理侧的收益同样直接：每生成一个 token 的前向计算量、KV cache 的内存占用都随 L 线性（乃至更重地）下降。还有一层商业含义：token 是 LM 的<strong>计费单位</strong>——API 按 token 计价、上下文窗口按 token 计量、训练吞吐按 tokens/sec 统计。压缩率直接就是效率与成本。</p>
+
+  <div class="note"><span class="tag">易混淆点</span>① compression ratio 不是信息论意义的"无损压缩"——tokenizer 不减少信息量（roundtrip 保证可还原），"压缩"指的是<strong>序列长度</strong>意义上的。② 分子用 UTF-8 字节数而不是字符数，因为存储与带宽的真实代价以字节计："你好"是 2 个字符但 6 个字节，🌍 是 1 个字符但 4 个字节；只有 bytes/token 才能跨语言公平比较。③ 单句 2.5 bytes/token 偏低（emoji 被切、两个感叹号各占一个 token 拖了后腿）；典型英文文本在 <code>o200k_base</code> 下约 4 bytes/token。衡量词表质量应在大规模语料上统计<strong>平均</strong>压缩率。</div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=386">step 386</a>（提出指标）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=389">step 389</a>（@inspect num_bytes = 20）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=390">step 390</a>（@inspect num_tokens = 8）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=392">step 392</a>（@inspect compression_ratio = 2.5）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=393">step 393</a>（"attention is quadratic in sequence length"）</div>
+
+  <h2 id="vocabsize">词表大小与 sparsity 的权衡</h2>
+
+  <p>既然压缩率这么重要，是不是词表越大越好？直觉上确实：<strong>vocabulary size V 越大</strong>，能整词收录的长词、罕见组合越多，平均压缩率单调上升。极限情形是 V = 语料中全部 n-gram 的数量，每句话 1 个 token——但那已经退化成 lookup table，模型学不到任何组合结构，完全失去泛化。</p>
+
+  <p>代价在<strong>稀疏性（sparsity）</strong>与参数/计算开销：</p>
+
+  <ul>
+    <li><strong>Zipf 分布的铁律</strong>：词表翻倍，新进来的几乎全是长尾 token，每个在训练语料中出现次数极少，其 embedding 行与输出层对应行的梯度更新极其稀疏，学不充分；</li>
+    <li><strong>参数量</strong>：输入 embedding 是 V × d<sub>model</sub>，输出层是 d<sub>model</sub> × V，词表翻倍两者参数直接翻倍（对小模型，embedding 占比尤其刺眼）；</li>
+    <li><strong>计算量</strong>：输出 softmax 要在 V 个候选上归一化，V 越大每步推理越贵；</li>
+    <li><strong>开放世界的追击战</strong>：词表再大也追不上新词、拼写变体与罕见 Unicode 符号，所以实践上用 subword 在 OOV 上回退，而不是无限扩词表。</li>
+  </ul>
+
+  <p>GPT-5 的 <code>o200k_base</code> 实测 <code>tokenizer.n_vocab = 200019</code>（trace step 395 的 @inspect 渲染值）：约 200,000 个普通 token 加少量 special token（如 endoftext 类控制符号），故略大于 200,000。对照历史坐标：GPT-2 用 50,257 词表的 byte-level BPE（2019），Llama 3 约 128,000（2024），o200k 约 200,000——主流词表在六年间从 5 万涨到 20 万，正是"压缩率 vs 稀疏性"这条权衡曲线随算力增长缓慢右移的脚印。这条曲线也是 CS336 后续讨论模型结构时的 recurring theme：embedding 占比、输出层成本在 MoE 与大词表模型里尤其痛。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=394">step 394</a>（vocabulary size → sparsity 的论述）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=395">step 395</a>（@inspect vocabulary_size = 200019）</div>
+
+  <h2 id="vocabfile">打开真实词表：三类典型条目</h2>
+
+  <p>讲座的 <code>output_tokenizer()</code> 把 <code>o200k_base</code> 的全部 token 导出成文本文件（仓库里 <code>var/gpt5_tokenizer_vocab.txt</code>，共 <strong>203,295 行</strong>，每行一个 token；行数略多于 <code>n_vocab = 200019</code>，因为导出按 <code>token_byte_values()</code> 的全量字节条目计，且部分 special token 处理口径不同）。注意文件按 <strong>token 字节的字典序</strong>排列，所以<strong>行号不是 token id</strong>——开头部分全是 <code>^@</code>、<code>^A</code> 这样的控制字符条目。通览全文件，能看到三类典型条目：</p>
+
+  <p><strong>第一类：字节级基础 token。</strong>文件最前面是单个字节（含不可打印控制字符）的条目。它们的意义是<strong>回退能力</strong>：任何字节序列都能被 encode，永不 OOV——这正是 GPT-2 当年把 BPE 从字符层面搬到字节层面的关键动机，也是 🌍 被切开后系统仍然不崩的原因（最差情况无非退回单字节 token）。</p>
+
+  <p><strong>第二类：带前导空格的词首变体。</strong>文件里 <code>" App"</code>（第 4253 行）、<code>" Application"</code>（第 4276 行）、<code>" world"</code>（第 77349 行）与不带空格的版本并列存在——这就是 10.2 节"句首/句中 id 不同"的微观证据：BPE 把"空格 + 词"吸成了独立条目。</p>
+
+  <p><strong>第三类：代码与英文高频串。</strong>中段大量出现编程标识符——<code>Array</code>（第 126406 行）、<code>Assert</code>（第 126447 行）、<code>Config</code>（第 127882 行）——以及英文单词（<code>hello</code>，第 152915 行）；高位区段则有多语种整词，比如 <code>你好</code>（第 195959 行）。这说明词表是在以英文/代码为主的语料上用 BPE 学出来的，语料的构成直接决定词表的构成——也再次解释了为什么"你好"能整词入表而 🌍 被切。反过来，<code>"2017"</code> 作为整体<strong>不在</strong>词表里（只能切成 <code>"20"</code>（第 122851 行）+ <code>"17"</code>），印证了数字切分的观察。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=396">step 396</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=397">step 397</a>（"Let's take a look at the actual vocabulary"，trace 中链接指向词表文件）</div>
+
+  <h2 id="free">tokenizer-free 文献小卡片：ByT5 / MEGABYTE / BLT / T-FREE / HNet</h2>
+
+  <p>讲座在分词单元之外（源码第 279 行，模块 6a 的架构综述里）埋了一条支线："The dream: tokenizer-free model architectures, which operate directly on bytes"，并一口气挂了五篇文献。它们构成本模块"两个条件"讨论的文献底座，这里逐一精读。注意讲座同时也泼了冷水："These are promising, but have not yet been scaled up to the frontier"——截至 2026 年，前沿模型仍全部使用 tokenizer。</p>
+
+  <div class="paper-card" id="byt5">
+    <h3>ByT5: Towards a Token-Free Future with Pre-Trained Byte-to-Byte Models</h3>
+    <div class="paper-meta"><span class="org">Google</span> · Linting Xue, Noah Constant, Adam Roberts 等 · 2021（ACL 2022） · <a href="https://arxiv.org/abs/2105.13626">arXiv:2105.13626</a></div>
+    <div class="tldr">证明"标准 Transformer 几乎不改就能直接吃 UTF-8 字节"，是 tokenizer-free 路线第一次在大规模预训练上站住脚。</div>
+    <p>动机：token-free 模型开箱即用地处理任意语言、对噪声天然鲁棒、并且移除复杂易错的文本预处理管线（作者称之为减少 technical debt）；过去的工作总要为此发明新架构来摊销长序列成本。方法：直接把 T5 的输入输出从 SentencePiece subword 换成 UTF-8 字节序列，其余架构保持标准 Transformer，并系统刻画参数量、训练 FLOPs 与推理速度三者的权衡。结果：字节级模型与同规格 token 级模型<strong>竞争力相当</strong>，且在噪声鲁棒性上<strong>显著更强</strong>，对拼写与发音敏感的任务表现更好；代价是字节序列比 token 序列长数倍，推理更重。作者开源了全套基于 T5 架构的字节级预训练模型（ByT5 Small 到 XXL）与代码数据。影响：ByT5 确立了"字节序列可行"的事实，但它没有解决序列变长带来的效率问题——这个缺口正是 MEGABYTE 与 BLT 的切入点。</p>
+  </div>
+
+  <div class="paper-card" id="megabyte">
+    <h3>MEGABYTE: Predicting Million-byte Sequences with Multiscale Transformers</h3>
+    <div class="paper-meta"><span class="org">Meta AI</span> · Lili Yu, Dániel Simig, Colin Flaherty 等 · 2023（NeurIPS 2023） · <a href="https://arxiv.org/abs/2305.07185">arXiv:2305.07185</a></div>
+    <div class="tldr">用"定长 patch + patch 内 local 模型 / patch 间 global 模型"的多尺度结构，把字节级自回归建模推到百万字节量级。</div>
+    <p>动机：自回归 Transformer 对长序列（高分辨率图像、播客、代码、书籍）扩展性差，字节级建模首当其冲——序列长度比 token 级长数倍，全注意力是平方成本。方法：把字节序列切成<strong>定长 patch</strong>，patch 内部用小 local model、patch 之间用大 global model 做两层自回归；这带来亚平方（sub-quadratic）自注意力、同等算力下更大的 FFN、以及解码时的并行性提升，使端到端可微地建模<strong>超过 100 万字节</strong>的序列成为可能。结果：字节级 MEGABYTE 在长上下文语言建模上与 subword 模型<strong>竞争力相当</strong>，在 ImageNet 密度估计上达到 SOTA，并能直接对原始音频文件建模。局限（对照本模块条件 2）：patch 边界是固定的，不能按内容把容量倾斜到信息密度高的区域——定长切分浪费了可预测区域的算力，也在复杂区域分配不足。这个局限后来被 BLT 正面解决。</p>
+  </div>
+
+  <div class="paper-card" id="blt">
+    <h3>Byte Latent Transformer: Patches Scale Better Than Tokens</h3>
+    <div class="paper-meta"><span class="org">Meta AI</span> · Artidoro Pagnoni, Ram Pasunuru, Pedro Rodriguez 等 · 2024 · <a href="https://arxiv.org/abs/2412.09871">arXiv:2412.09871</a></div>
+    <div class="tldr">第一个在规模上打平 token-based LLM 的字节级架构：按下一字节预测熵动态切 patch，把算力花在"难"的地方。</div>
+    <p>方法：BLT 把字节编码成<strong>动态大小</strong>的 patch 作为主要计算单元，patch 的切分依据是<strong>下一字节的预测熵</strong>——熵低（内容可预测，如常见单词的后续字母）就切长 patch 省算力，熵高（内容复杂）就切短 patch 多分配容量。相比 MEGABYTE 的定长 patch，这同时满足了本模块的两个条件。结果：论文给出了<strong>首个 FLOP 受控的字节级模型 scaling 研究</strong>，做到 <strong>8B 参数、4T 训练字节</strong>，性能首次在规模上追平 tokenizer-based LLM，同时带来显著的<strong>推理效率与鲁棒性提升</strong>；在推理与长尾泛化上还有定性改善。核心结论：固定推理成本下，BLT 通过同时放大 patch 尺寸与模型尺寸，展现出比 token-based 模型<strong>更好的 scaling</strong>。影响：BLT 是"端到端从 bytes 学"路线目前的代表性答案，也把"动态切分"立成了后续工作（如 HNet）必须回应的标杆。</p>
+  </div>
+
+  <div class="paper-card" id="tfree">
+    <h3>T-FREE: Tokenizer-Free Generative LLMs via Sparse Representations for Memory-Efficient Embeddings</h3>
+    <div class="paper-meta"><span class="org">Aleph Alpha 等</span> · Björn Deiseroth 等 · 2024（ICLR 2025） · <a href="https://arxiv.org/abs/2406.19223">arXiv:2406.19223</a></div>
+    <div class="tldr">不从序列侧动刀，而是直接替换 embedding/输出层：用词内字符三元组（character triplets）的稀疏激活模式嵌入单词，省掉词表。</div>
+    <p>视角独特：作者诊断 tokenizer 的病灶为计算开销、词表利用低效、embedding 与输出 head 层不必要地庞大，以及对参考语料的偏置（损害低资源语言）。方法：T-FREE <strong>不需要 tokenizer 与参考语料</strong>——把每个词映射为其字符三元组集合上的稀疏激活模式（哈希式嵌入），天然利用形态学相似性（形态相近的词共享三元组，嵌入自然接近），从而<strong>强力压缩 embedding 层</strong>。结果：在详尽的实验评估中取得有竞争力的下游性能，同时在 embedding 与 head 层上实现<strong>超过 85% 的参数削减</strong>；跨语言迁移学习显著提升。影响：T-FREE 证明"去词表"可以从表示层而非序列层切入，与 ByT5/BLT 的字节序列路线互补；对多语言与低资源场景尤其有吸引力。</p>
+  </div>
+
+  <div class="paper-card" id="hnet">
+    <h3>Dynamic Chunking for End-to-End Hierarchical Sequence Modeling (H-Net)</h3>
+    <div class="paper-meta"><span class="org">Cartesia AI</span> · Sukjun Hwang, Brandon Wang, Albert Gu, Tri Dao 等 · 2025 · <a href="https://arxiv.org/abs/2507.07955">arXiv:2507.07955</a></div>
+    <div class="tldr">把"动态 chunk 化"本身变成可学习组件：端到端学出的层级网络，整体替代 tokenization–LM–detokenization 流水线。</div>
+    <p>动机：tokenization 是通往真正端到端基础模型的最后一块预处理残迹。方法：提出一组新技术实现<strong>动态分块机制（dynamic chunking）</strong>——分割策略与模型其余部分<strong>联合学习</strong>，依内容与上下文自动调整；嵌入显式的层级网络（H-Net）后，用单一端到端模型取代"tokenizer + LM + detokenizer"三段流水线。与 BLT 用预测熵做启发式切分不同，H-Net 的边界是<strong>学出来的</strong>。结果：算力与数据匹配时，单层级字节级 H-Net <strong>超过</strong>运行在 BPE token 上的强 Transformer；迭代到多层级后进一步提升（建模多层抽象），<strong>数据效率显著更优，并追平两倍于己的 token-based Transformer</strong>。英文预训练的 H-Net 字符级鲁棒性显著增强，且在无任何启发式或显式监督下<strong>定性学出了有意义的数据依赖分块</strong>。在 tokenizer 启发式更弱的语言与模态上优势放大：中文、代码，以及 DNA 序列（相对基线接近 <strong>4× 数据效率提升</strong>）。影响：H-Net 把条件 1（chunk 化）与条件 2（可变 chunk）从设计原则变成了可微的学习目标，是 2025 年 tokenizer-free 路线最激进也最有说服力的进展之一。</p>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=173">step 173</a>（"The dream: tokenizer-free model architectures"，五篇文献链接并列处）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=612">step 612</a>（"maybe one day do it end-to-end from bytes..."）</div>
+
+  <h2 id="twoconds">收束：任何方案必须满足的两个条件</h2>
+
+  <p>Tokenization 单元的官方总结（渲染于 trace 步骤 608–615，完整的单元总结在模块 12 讲 BPE 之后回收）浓缩成四句话加两个条件：</p>
+
+  <ul>
+    <li>Tokenizer = <strong>strings ↔ tokens (indices)</strong>；</li>
+    <li>character / byte / word 三种朴素方案都<strong>高度次优</strong>（下一个模块逐一证伪）；</li>
+    <li>BPE 是<strong>有效的、数据驱动的启发式</strong>（模块 12 完整实现）；</li>
+    <li>Tokenization 是与模型解耦的独立步骤——"也许有一天直接从 bytes 端到端学习"。</li>
+  </ul>
+
+  <p>而那句 "maybe one day" 不是随口一说，讲座紧接着给出了判定任何候选方案的两条设计公理：</p>
+
+  <ol>
+    <li><strong>Model（e.g. Transformer）应在序列的 chunk（抽象）上操作</strong>——无论输入是文本、视频还是 DNA，模型不该在原始字节/像素的最细粒度上直接做长程 attention，而要先聚成更高层的单元；</li>
+    <li><strong>chunk 必须是可变长的（variable）</strong>——把更多模型容量分配给"有趣"的 chunk（信息密度高的区域）。</li>
+  </ol>
+
+  <p>用这两条公理回看上面的文献，tokenizer-free 的演进史一目了然：</p>
+
+  <table class="kv">
+    <thead><tr><th>方案</th><th>条件 1：chunk 化操作</th><th>条件 2：可变 chunk</th><th>切分机制</th></tr></thead>
+    <tbody>
+      <tr><td>传统 BPE tokenizer</td><td>✅（token 即 chunk）</td><td>✅（但 chunk 边界离线固定、与模型解耦）</td><td>词频驱动的离线 merge 表</td></tr>
+      <tr><td>ByT5（2021）</td><td>❌（直接在字节上做全序列 attention）</td><td>—</td><td>不切分</td></tr>
+      <tr><td>MEGABYTE（2023）</td><td>✅（patch 内 local + patch 间 global）</td><td>❌（定长 patch）</td><td>固定窗口</td></tr>
+      <tr><td>BLT（2024）</td><td>✅（patch 为主要计算单元）</td><td>✅（熵低切长、熵高切短）</td><td>下一字节预测熵（启发式）</td></tr>
+      <tr><td>H-Net（2025）</td><td>✅（层级 chunk）</td><td>✅（边界与模型联合学习）</td><td>可微的动态分块（端到端学习）</td></tr>
+    </tbody>
+  </table>
+
+  <p><strong>MEGABYTE vs BLT 是最干净的一组对照</strong>：两者都把字节聚成 patch、都用 local/global 分层把 attention 降到亚平方（条件 1 打平）；差别只在边界——MEGABYTE 的定长 patch 在可预测区域浪费算力、在复杂区域分配不足，BLT 按预测熵动态切分，把容量花在刀刃上。正是这一个差别，让 BLT 第一次把字节级模型推到了与 token-based 模型规模打平的位置（8B 参数 / 4T 字节）。H-Net 更进一步：连"熵"这个启发式都不要，让 chunk 边界本身成为学习目标。这就是为什么讲座说"任何方案必须满足两个条件"——它们不是对现状的描述，而是这条研究路线的设计公理。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=608">step 608</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=609">step 609</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=610">step 610</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=611">step 611</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=612">step 612</a>（单元总结四句）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=613">step 613</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=614">step 614</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&amp;step=615">step 615</a>（两个条件）</div>
+
+  <h2 id="quiz">自测题（5 道）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>Q1. 讲座定义的 Tokenizer ABC 只有两个方法。为什么 decode(encode(s)) == s（roundtrip）是必须保证的性质？它与"token 不保证对齐 Unicode 字符边界"矛盾吗？</summary>
+      <div class="answer"><span class="tag">参考答案</span>encode 是数据驱动的切分、decode 是按词表做字节拼接，二者结构不同，roundtrip 是信息无损（训练语料不失真、生成文本可还原）的唯一兜底，所以要用断言强制。不矛盾：roundtrip 是<strong>序列级</strong>性质——🌍 的 4 个字节被拆进 token 130321（前 3 字节）和 235（最后 1 字节），单个 token 各自都不是合法 UTF-8，但字节序列整体拼接后再解码仍还原原串。</div>
+    </details>
+    <details>
+      <summary>Q2. 用 o200k_base 计算 "Hello, 🌍! 你好!" 的 compression ratio，并解释为什么该指标越大越好、它与 vocabulary size 之间的权衡是什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>20 个 UTF-8 字节 ÷ 8 个 token = <strong>2.5 bytes/token</strong>（trace step 392 实测）。ratio 越大 → 同等文本的序列 L 越短 → attention O(L²·d) 的 FLOPs、KV cache 占用、API 成本都下降。增大 vocabulary size V 可以提升压缩率，但词表呈 Zipf 分布，新增 token 多为稀疏长尾（embedding 学不充分），且 embedding（V×d）与输出 softmax 的参数和计算随 V 线性增长——这就是 sparsity 代价。GPT-5 的 <code>n_vocab = 200019</code>；历史对照 GPT-2 为 50,257。</div>
+    </details>
+    <details>
+      <summary>Q3. 在 tiktokenizer 上观察到 " world"（带空格）是一个 token、句首与句中的 hello id 不同、数字每 2–3 位被切开。这些现象与 BPE 的训练机制有什么关系？</summary>
+      <div class="answer"><span class="tag">参考答案</span>BPE 反复合并<strong>语料中最高频的相邻字节对</strong>："空格 + 词"的组合频次高，故被吸收进同一 token；同一单词由此派生出"句首无空格版"和"句中带空格版"等多个词表条目（词表文件中 <code>" App"</code> 与 <code>App</code> 并列可见）。数字的字符级分布与自然语言不同，BPE 学出的合并呈"每几位一切"的碎片状（<code>"3.14159265358979" → ["3",".","141","592","653","589","79"]</code>；<code>"2017"</code> 甚至不在词表中），这被认为是 LLM 算术弱的结构性嫌疑之一。</div>
+    </details>
+    <details>
+      <summary>Q4. 讲座说"任何方案需满足两个条件"。MEGABYTE 与 BLT 分别如何对待这两个条件？</summary>
+      <div class="answer"><span class="tag">参考答案</span>条件 1 = 模型在 chunk 上操作（不在最细粒度上做长程 attention）；条件 2 = chunk 可变长、按内容分配容量。MEGABYTE 把字节切成<strong>定长 patch</strong> 并做 local/global 两层建模，满足 1 但违反 2（边界固定，可预测区域浪费算力）；BLT 按<strong>下一字节预测熵</strong>动态切 patch，熵低切长、熵高切短，同时满足 1 和 2，因而成为首个在规模上（8B 参数、4T 字节）打平 token-based LLM 的字节级架构。H-Net（2025）则把切分策略本身变为端到端学习目标。</div>
+    </details>
+    <details>
+      <summary>Q5.（概念辨析）compression ratio 是"压缩算法"意义下的压缩吗？为什么用 UTF-8 字节数而不是字符数做分子？</summary>
+      <div class="answer"><span class="tag">参考答案</span>不是无损压缩：tokenizer 不减少信息量（roundtrip 保证可还原），只是把变长字符串映射为有限词表上的整数序列；"压缩"指<strong>序列长度</strong>意义上的压缩。用 UTF-8 字节而非字符数做分子，是因为存储/带宽的真实代价以字节计（"你好"是 2 个字符但 6 个字节，🌍 是 1 个字符但 4 个字节），bytes/token 才能公平比较不同语言的压缩率，并与模型的实际序列长度挂钩。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_09.html"><span class="dir">← 上一模块</span>9 · 对齐：PPO / DPO / GRPO</a>
+    <a class="next" href="module_11.html"><span class="dir">下一模块 →</span>11 · 字符 / 字节 / 词</a>
+  </div>
+
+</div></main>
+</body></html>

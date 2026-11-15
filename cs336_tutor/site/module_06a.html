@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6a · 分词概念与架构改良全景 · CS336 L1 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L1</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 为什么</div>
+    <a href="module_01.html">1 · 课程理念与动机</a>
+    <div class="nav-group">第二部分 · 语言模型七十年</div>
+    <a href="module_02.html">2 · 史前史与神经化零件</a>
+    <a href="module_03.html">3 · 基础模型与规模化</a>
+    <a href="module_04a.html">4a · GPT-3 复刻三杰</a>
+    <a href="module_04b.html">4b · 开放权重家族</a>
+    <a href="module_04c.html">4c · 完全开源与 LM 定义</a>
+    <div class="nav-group">第三部分 · 这门课怎么上</div>
+    <a href="module_05.html">5 · 可执行讲座与课程组织</a>
+    <a href="module_06a.html" class="active">6a · 分词概念与架构改良</a>
+    <a href="module_06b.html">6b · 训练要素与作业一</a>
+    <a href="module_07.html">7 · 系统：榨干硬件</a>
+    <a href="module_08.html">8 · 缩放定律与数据</a>
+    <a href="module_09.html">9 · 对齐：PPO / DPO / GRPO</a>
+    <div class="nav-group">第四部分 · 分词单元</div>
+    <a href="module_10.html">10 · 什么是分词</a>
+    <a href="module_11.html">11 · 字符 / 字节 / 词</a>
+    <a href="module_12.html">12 · BPE 完全剖析</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 1</div>
+</aside>
+<main><div class="content">
+
+<div class="kicker">MODULE 6a · 第三部分 · 这门课怎么上</div>
+<h1>分词概念与架构改良全景</h1>
+<p class="lede">这是整门课的知识地图第一页。讲师用三张幻灯片把"训练一个基础语言模型"拆成三大支柱：<strong>tokenization</strong>（模型的"原子"是什么）、<strong>model architecture</strong>（从 2017 年原始 Transformer 出发的六组部件改良）、<strong>training</strong>（如何设置参数，见下一模块）。本页逐篇精读前两大支柱涉及的约二十篇论文：每一篇都要回答同一个问题——它在 expressivity、stability、efficiency 这个三角里动了哪一角。学习目标（讲师原话）："be able to train a basic language model"。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-tok">(a) Tokenization：字符串 ↔ 整数序列</a></li>
+    <li><a href="#sec-bpe">BPE：Sennrich et al. 2016</a></li>
+    <li><a href="#sec-eff">效率视角：压缩与自适应计算</a></li>
+    <li><a href="#sec-dream">The Dream：五篇 tokenizer-free 工作</a></li>
+    <li><a href="#sec-transformer">(b) 起点：原始 Transformer 2017</a></li>
+    <li><a href="#sec-swiglu">激活函数：SwiGLU（Shazeer 2020）</a></li>
+    <li><a href="#sec-rope">位置编码：RoPE（Su et al. 2021）</a></li>
+    <li><a href="#sec-norm">归一化四篇：LayerNorm / RMSNorm / QK-norm / pre vs post</a></li>
+    <li><a href="#sec-attn">注意力变体：Sparse / GQA / MLA</a></li>
+    <li><a href="#sec-ssm">线性注意力与 SSM：从 Katharopoulos 到 Mamba-3</a></li>
+    <li><a href="#sec-moe">MLP：MoE 与 Switch Transformer</a></li>
+    <li><a href="#sec-shape">Shape：模型的体积与形状</a></li>
+    <li><a href="#sec-quiz">自测题</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-tok">(a) Tokenization：字符串 ↔ 整数序列</h2>
+
+<p>语言模型只认识整数。幻灯片给出的形式定义非常简短，但值得逐字咀嚼：<strong>tokenizer 是 raw inputs（bytes）与整数序列（tokens）之间的双向转换器</strong>——编码（encode）把字符串映射成整数序列，解码（decode）把它还原。幻灯片上配了一张 tokenized example 图：一段自然语言文本被切成一串整数 id，这些 id 就是模型视野里语言的"原子"（atoms）。</p>
+
+<p>这个定义有三个容易被忽略、但后果深远的推论：</p>
+
+<ul>
+  <li><strong>词表是有限的。</strong>GPT-2 的 byte-level BPE 词表是 50,257；现代 SOTA 模型常用 100k–256k 级词表（本讲后面会用 GPT-5 的 o200k 词表做实验）。无论输入多罕见、多怪异，都必须能映射进这个有限集合——这就是 NLP 里经典的"开放词表问题"（open-vocabulary problem）。词表大小本身是效率三角里的一次取舍：词表越大压缩率越高，但 embedding 矩阵参数越多、罕见 token 的训练信号越稀疏。</li>
+  <li><strong>分词是不可逆的预处理层，且发生在模型之外。</strong>tokenizer 在模型训练之前就固化了对"什么是语言原子"的判断，模型从不接触原始字节。这意味着 tokenizer 的一切偏差——拼写变体被切碎、算术按位分 token、低资源语言压缩率低——都会原封不动地传导给模型，成为后文要反复见到的"tokenizer artifact"。</li>
+  <li><strong>token 序列长度就是计算的计量单位。</strong>架构上每一次注意力操作、每一次位置编码都作用在 token 上；Transformer 自注意力的成本是序列长度的二次函数。因此"原子选多大"不是一个语言学问题，而是一个直接的算力问题——这引出下面的效率视角。</li>
+</ul>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=164">step 164</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=165">step 165</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=166">step 166</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=167">step 167</a></div>
+
+<h2 id="sec-bpe">BPE：最流行的 tokenizer</h2>
+
+<div class="paper-card" id="card-sennrich">
+  <h3>Neural Machine Translation of Rare Words with Subword Units</h3>
+  <div class="paper-meta"><span class="org">爱丁堡大学</span> · Rico Sennrich, Barry Haddow, Alexandra Birch · 2016（ACL） · <a href="https://arxiv.org/abs/1508.07909">arXiv:1508.07909</a></div>
+  <div class="tldr">把数据压缩算法 BPE 改造成子词切分器：罕见词拆成高频子词单元，一次性解决神经机器翻译的开放词表问题——这就是现代 LLM 词表的源头。</div>
+
+  <h4>背景与动机</h4>
+  <p>2015 年前后的神经机器翻译（NMT）沿用固定词表工作：源语言、目标语言各取最高频的若干万个词，其余词一律映射为 <code>UNK</code>。但翻译恰恰是一个<strong>开放词表问题</strong>——人名、地名、复合词、新造词在测试时源源不断出现，词典回退（back-off dictionary）这种外挂式修补既不优雅也不可靠。Sennrich 等人的核心观察是：<strong>很多"罕见词"其实并不需要按整词翻译</strong>。人名可以靠字符级复制或转写（"Zetsche"→"蔡澈"），德语复合词可以靠成分组合（"Abwasserbehandlungsanlange"→"Abwasser|behandlungs|anlage"），同源词可以靠语音/形态变换。既然这些操作都在"比词更小"的粒度上发生，那么把罕见词编码为 subword units 序列，让模型在子词层面学习这些变换，就是顺理成章的方案。</p>
+  <p>他们比较了两类候选：character n-gram 分词，与借用自数据压缩领域的 <strong>Byte-Pair Encoding（BPE）</strong>——后者由 Philip Gage 在 1994 年提出，本来是通用的无损压缩算法。压缩版 BPE 的思想是"反复把出现最频繁的字节对替换成一个新符号"；Sennrich 等人发现，只要停止替换的时机合适，这套过程恰好会学出语言学上有意义的子词边界。NLP 版的 BPE 就此诞生。</p>
+
+  <h4>核心方法</h4>
+  <p>讲师用一句话概括算法直觉：<strong>"break input into frequently-occurring chunks"</strong>（把输入切成高频出现的块）。训练过程可以从零复现：</p>
+  <ol>
+    <li>把训练语料表示成字符（或字节）序列，每个字符一个符号，词尾加特殊结束符。</li>
+    <li>统计所有相邻符号对的频率，合并<strong>频率最高</strong>的那一对，生成一个新符号并加入词表。</li>
+    <li>重复步骤 2，直到词表达到目标大小（例如 32k 次合并）。</li>
+    <li>推理时，对新的输入按学习到的合并规则<strong>依序贪心</strong>应用——先学出来的规则优先级更高。</li>
+  </ol>
+  <p>这套算法的决定性性质是<strong>频率决定粒度</strong>：常见片段（"the"、"ing"、常见整词）合并得早，占据短 token；罕见片段合并得晚甚至从未合并，被拆成一串子词。于是词表里的每一个符号都是"数据驱动的高频块"，而非任何人工语言学的先验。开源生态里与 BPE 并列的还有 WordPiece（按似然而非频率合并，BERT 使用）与 SentencePiece/unigram（子词正则化），但本课程从 GPT-2 一脉相承，Assignment 1 只要求实现 BPE。</p>
+
+  <h4>关键数字与结果</h4>
+  <table class="kv">
+    <thead><tr><th>项目</th><th>数值 / 内容</th></tr></thead>
+    <tbody>
+      <tr><td>任务</td><td>WMT'15 英→德、英→俄 机器翻译</td></tr>
+      <tr><td>相对词典回退 baseline 的提升</td><td>英德 +1.1 BLEU；英俄 +1.3 BLEU</td></tr>
+      <tr><td>算法来源</td><td>Philip Gage 1994 年数据压缩算法改造</td></tr>
+      <tr><td>典型现代词表规模</td><td>GPT-2：50,257；现代 SOTA：约 100k–256k</td></tr>
+    </tbody>
+  </table>
+  <p>+1 BLEU 量级看似不大，但这是用一套<strong>十几行的压缩算法</strong>换掉精心维护的手工词典换来的，而且方案对任何语言、任何新词天然成立——"简单方法 + 正确归纳偏置"击败手工工程的标志性案例，也是后来 GPT-2 把它推广到 byte-level（直接在 UTF-8 字节上跑 BPE，词表基元固定为 256 个字节）的先声。</p>
+
+  <h4>影响与传承</h4>
+  <p>从 GPT-2 开始，byte-level BPE 成为几乎所有大语言模型的默认前端：GPT 系、LLaMA 系、Qwen、DeepSeek 无一例外。它也是 Assignment 1 的第一道题：你将亲手实现合并表、编解码循环与特殊 token 处理，并实测压缩率。讲师在 trace 里把链接标签写作 "[Sennrich+ 2015]"（v1 提交于 2015 年 8 月），正式发表为 ACL 2016——同一篇论文。</p>
+  <div class="note"><span class="tag">易混淆点</span>BPE 是<strong>训练出来的分词器</strong>，不是固定规则：同一份代码在不同语料上训练会得到完全不同的词表。另外 BPE 的"贪心按序合并"意味着推理切分结果由合并表的顺序唯一决定——这与 WordPiece 的最大匹配、unigram 的概率切分都不同。</div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=168">step 168</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=169">step 169</a></div>
+</div>
+
+<h2 id="sec-eff">效率视角：tokenizer 的两个作用</h2>
+
+<p>讲师不从语言学、而从<strong>效率</strong>（efficiency）角度总结为什么所有现代 LLM 都坚持用 subword tokenizer：</p>
+
+<h4>作用一：压缩上下文长度（1000 bytes → ~250 tokens）</h4>
+<p>一个训练良好的 BPE tokenizer 对英文文本大约做到 <strong>4 bytes/token</strong> 的压缩率——1000 个字节的原文变成约 250 个 token。Transformer 自注意力的计算量与序列长度呈 <strong>O(N²)</strong> 关系，把序列从 1000 个字符位置压到 250 个 token 位置，注意力矩阵的规模直接缩小 16 倍；同样的 8K / 128K 上下文窗口能装下 4 倍的原文。换句话说，tokenizer 是架在模型前面的一个<strong>免费的无损压缩器</strong>，而且压缩比就是它训练时的优化目标之一。</p>
+
+<h4>作用二：自适应计算（adaptive computation）</h4>
+<p>BPE"频率决定粒度"的性质有一个深刻的副产品：<strong>模型把更多建模容量花在输入中"有趣"的部分</strong>。高频、可预测的文本（常见词、固定搭配）吃掉的 token 少，每个 token 摊到的计算少；罕见、信息密度高的内容（生僻词、数字、代码标识符）被切得更碎，每个字节摊到的计算多。模型的"思考粒度"随内容局部变化——这与后面 BLT 用熵驱动动态 patch 的思想一脉相承，只不过 BPE 用一张静态合并表离线地实现了它。</p>
+<p>这两条正是 Assignment 1 要你亲手体会的权衡：合并次数、词表大小、压缩率三者之间存在可量化的此消彼长；词表再大下去，压缩率的边际收益递减，而 embedding 参数与罕见 token 的稀疏性代价开始主导。</p>
+
+<div class="insight"><span class="tag">导师点评</span>注意这两个作用的方向恰好相反地作用于"原子大小"：作用一希望原子越大越好（更短的序列），作用二则是"原子大小应当随内容变化"。后面 tokenizer-free 路线的全部努力，本质上都是想在<strong>不放弃这两个收益</strong>的前提下消灭静态词表。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=170">step 170</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=171">step 171</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=172">step 172</a></div>
+
+<h2 id="sec-dream">The Dream：tokenizer-free 架构</h2>
+
+<p>如果模型能直接在字节上工作，tokenizer 这整层人工预处理——连同它带来的拼写敏感、多语言不公平、怪异 token——都可以消失。幻灯片列出五篇代表工作，讲师的判断很明确：<strong>"These are promising, but have not yet been scaled up to the frontier."</strong>（前景很好，但还没有任何一家把它 scale 到 frontier 级。）逻辑线索是：ByT5 证明"可行但贵"→ MegaByte/BLT 用 <strong>patching</strong> 把成本打下来 → BLT/HNet 把"自适应计算"推到极限（动态、可学习的切分）。</p>
+
+<div class="paper-card" id="card-byt5">
+  <h3>ByT5: Towards a token-free future with pre-trained byte-to-byte models</h3>
+  <div class="paper-meta"><span class="org">Google</span> · Linting Xue 等 · 2021 · <a href="https://arxiv.org/abs/2105.13626">arXiv:2105.13626</a></div>
+  <div class="tldr">把 T5 原样搬到 UTF-8 字节上：词表只有 256，彻底没有 OOV 与分词错误。</div>
+  <h4>核心方法</h4>
+  <p>思路朴素到底：把 T5 的 SentencePiece 前端整个拿掉，输入输出都改为 UTF-8 字节序列，词表退化为 256 个字节加少量特殊符号。为了补偿字节级序列变长带来的成本，作者调整了深度配比（encoder 更深、decoder 更浅）。</p>
+  <h4>关键数字与结果</h4>
+  <p>在多语言与噪声敏感任务（拼写纠错、带噪声文本、字符级操作）上 ByT5 与同等规模的 T5 相当甚至更鲁棒；但在干净英文任务上要达到同等质量需要明显更多算力——序列长度是 subword 版的数倍，注意力和解码成本随之数倍上涨。</p>
+  <h4>影响与传承</h4>
+  <p>ByT5 是这条路的"可行性证明"：<strong>tokenizer-free 在质量上没有问题，问题全部在成本结构上</strong>。它留下的挑战——"怎样在字节级上把序列重新变短"——正是后面四篇工作的共同主题。</p>
+</div>
+
+<div class="paper-card" id="card-megabyte">
+  <h3>MegaByte: Predicting Million-byte Sequences with Multiscale Transformers</h3>
+  <div class="paper-meta"><span class="org">Meta AI</span> · Lili Yu 等 · 2023 · <a href="https://arxiv.org/abs/2305.07185">arXiv:2305.07185</a></div>
+  <div class="tldr">把字节切成<strong>固定大小</strong>的 patch，local（patch 内）+ global（patch 间）两级 Transformer 分工，把 byte-level 的成本结构拉回可接受范围。</div>
+  <h4>核心方法</h4>
+  <p>关键洞察：字节序列的成本问题在于"全局注意力的长度"。MegaByte 把字节流切成定长 patch（例如每 8 字节），用一个小的 <strong>local model</strong> 在 patch 内建模字节间关系、输出 patch 表示，再用一个大的 <strong>global model</strong> 在 patch 序列上建模长程依赖。全局注意力的长度因此缩小为原来的 1/patch_size，长程能力的成本被大幅摊薄。</p>
+  <h4>关键数字与结果</h4>
+  <p>论文报告在当时即<strong>匹敌同规模 subword 模型</strong>，并且序列长度可扩展到百万字节级（标题中的 "million-byte sequences"）。它证明了 patching 这一结构先验足以修复 byte-level 的成本问题。</p>
+  <h4>影响与传承</h4>
+  <p>MegaByte 的 patch 是<strong>固定</strong>的——内容无关。这个妥协留下了明显的改进空间：可预测的内容理应切更长的 patch。BLT 两年后补上了这一块。</p>
+</div>
+
+<div class="paper-card" id="card-blt">
+  <h3>Byte Latent Transformer: Patches Scale Better Than Tokens</h3>
+  <div class="paper-meta"><span class="org">Meta AI</span> · Artidoro Pagnoni 等 · 2024 · <a href="https://arxiv.org/abs/2412.09871">arXiv:2412.09871</a></div>
+  <div class="tldr">第一个在受控 FLOP scaling study 下追平 tokenization 模型的 byte-level 架构：patch 边界由<strong>下一字节的熵</strong>动态决定。</div>
+  <h4>背景与动机</h4>
+  <p>BLT 直接对着幻灯片前面"adaptive computation"的思想去：既然信息密度高的内容值得更细粒度、更多算力，那就不该让一张静态 BPE 合并表离线决定切分，而应该让切分本身成为<strong>数据依赖的在线决策</strong>。</p>
+  <h4>核心方法</h4>
+  <p>架构仍是 local/global 两级，但 patch 边界不再固定：先用一个小的字节级语言模型估计<strong>下一字节的熵</strong>，熵超过阈值就开一个新 patch。于是可预测的文本（模板化内容、常见拼写）被切成长 patch，省算力；高熵处（数字、罕见拼写、语义转折点）被切成短 patch，每个字节都获得完整的模型容量。patch 是计算的主单位——全局 Transformer 只看见 patch 序列。</p>
+  <h4>关键数字与结果</h4>
+  <p>论文完成了<strong>首个 FLOP 受控的 byte-level scaling study，规模到 8B 参数、4T 训练字节</strong>：BLT 在同等训练 FLOPs 下追平 tokenization 模型；由于长 patch 省了全局注意力长度，<strong>固定推理成本下 BLT 的 scaling 显著优于 tokenization 模型</strong>（可以同时增大 patch 与模型尺寸）；在长尾泛化与推理任务上还有定性提升。</p>
+  <h4>影响与传承</h4>
+  <p>BLT 把"自适应计算"从 BPE 的静态近似升级成了显式机制，是 tokenizer-free 路线目前最有说服力的 scaling 证据。但注意讲师的保留意见：8B 仍不是 frontier 规模。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=173">step 173</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=174">step 174</a></div>
+</div>
+
+<div class="paper-card" id="card-tfree">
+  <h3>T-FREE: Tokenizer-Free Generative LLMs via Sparse Representations</h3>
+  <div class="paper-meta"><span class="org">TU Darmstadt / Aleph Alpha</span> · Björn Deiseroth 等 · 2024 · <a href="https://arxiv.org/abs/2406.19223">arXiv:2406.19223</a></div>
+  <div class="tldr">不学习词表：用 character-trigram 哈希为每个"词"构造稀疏向量表示，消灭词表膨胀。</div>
+  <h4>核心方法</h4>
+  <p>换一个角度消灭 tokenizer：保留"词"作为切分单位，但<strong>放弃学习得到的词表 embedding</strong>。每个词被哈希成其 character-trigram 集合，再映射成一个高维稀疏向量作为 embedding；输出层同样基于 trigram 重叠评分。词表大小不再随语言数增长，形态相近的词（"house"/"houses"）天然共享大量 trigram，表示自带相似性结构。</p>
+  <h4>关键数字与结果</h4>
+  <p>论文报告在保持竞争力的同时大幅缩小 embedding 层参数，并对形态丰富的语言更公平（这些语言恰是 BPE 压缩率最差的重灾区）。</p>
+  <h4>影响与传承</h4>
+  <p>T-FREE 攻击的是词表膨胀与多语言不公平这两个具体痛点，路线与 BLT 正交：一个改"怎么嵌入"，一个改"怎么切分"。</p>
+</div>
+
+<div class="paper-card" id="card-hnet">
+  <h3>Dynamic Chunking for End-to-End Hierarchical Sequence Modeling（H-Net）</h3>
+  <div class="paper-meta"><span class="org">Cartesia AI / Together AI</span> · Sukjun Hwang 等 · 2025 · <a href="https://arxiv.org/abs/2507.07955">arXiv:2507.07955</a></div>
+  <div class="tldr">让切分策略<strong>与模型联合学习</strong>：端到端的分层网络替代"tokenizer–LM–detokenizer"三段管线。</div>
+  <h4>核心方法</h4>
+  <p>H-Net（Hierarchical Network）把 BLT 式的动态切分再推进一步：切分不再依赖外部熵估计器，而是通过一组可学习的路由/平滑机制（dynamic chunking）<strong>与主模型端到端联合训练</strong>，自动学出内容相关、上下文相关的分割策略。多个这样的层级堆叠起来，模型在不同抽象层次（字节 → 词级块 → 更大单元）上建模。</p>
+  <h4>关键数字与结果</h4>
+  <p>在算力与数据匹配的受控比较下，<strong>单层级 byte-level H-Net 超过强 BPE Transformer 基线；迭代到多层级后可匹配两倍于自身规模的 token-based Transformer</strong>；在切分启发式较弱的领域优势更大——中文、代码，尤其是 DNA 序列（报告数据效率接近 baseline 的 4 倍）。同时字符级鲁棒性显著增强，且切分边界无需任何人工启发式监督即呈现语言学意义。</p>
+  <h4>影响与传承</h4>
+  <p>H-Net 代表了 tokenizer-free 的"完全体"形态：切分、建模、解码一个模型全部内生化。它与 BLT 一起构成这门课分词单元末尾"有朝一日端到端"的技术路标——但截至本讲，frontier 模型仍全部使用 BPE 类 tokenizer。</p>
+</div>
+
+<div class="warn"><span class="tag">现状</span>尽管五篇工作各有所长，讲师在幻灯片上明确写下：tokenizer-free 尚未被 scale 到 frontier。GPT / Llama / DeepSeek / Qwen 全系仍是 BPE。原因回到效率三角：subword tokenizer 用一次离线训练换来 4× 的序列压缩，这笔钱到目前为止还没有任何端到端方案能更省地赚到。</div>
+
+<h2 id="sec-transformer">(b) 起点：原始 Transformer 2017</h2>
+
+<div class="paper-card" id="card-transformer">
+  <h3>Attention Is All You Need</h3>
+  <div class="paper-meta"><span class="org">Google</span> · Ashish Vaswani 等 · 2017 · <a href="https://arxiv.org/abs/1706.03762">arXiv:1706.03762</a></div>
+  <div class="tldr">Self-attention + 逐位置 FFN 的 encoder–decoder 架构——此后八年所有架构改良的坐标原点。</div>
+  <h4>背景与动机</h4>
+  <p>详见模块 2 的完整精读。此处只需记住讲师批注的一句话："Introduced Transformer (for machine translation)"。原始设计的四个成分——多头自注意力、逐位置前馈网络（ReLU 激活）、残差连接 + <strong>post-norm</strong> 的 LayerNorm、sinusoidal 绝对位置编码——构成了一切后续改良的"出厂配置"。</p>
+  <div class="formula">Attention(Q, K, V) = softmax(QKᵀ/√d_k) · V<small>scaled dot-product attention；√d_k 的缩放防止 softmax 在大维度下进入饱和区</small></div>
+  <h4>影响与传承</h4>
+  <p>从本节视角看，2017 年之后的全部架构史可以写成一句话：<strong>在几乎不动"attention + MLP + residual"骨架的前提下，逐个部件替换，以换取 expressivity / stability / efficiency 之一</strong>。下面六组改良就是这张替换清单——每一组都对应幻灯片上的一行 bullet。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=175">step 175</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=176">step 176</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=177">step 177</a></div>
+</div>
+
+<h2 id="sec-swiglu">激活函数：ReLU → SwiGLU</h2>
+
+<div class="paper-card" id="card-swiglu">
+  <h3>GLU Variants Improve Transformer</h3>
+  <div class="paper-meta"><span class="org">Google</span> · Noam Shazeer · 2020 · <a href="https://arxiv.org/abs/2002.05202">arXiv:2002.05202</a></div>
+  <div class="tldr">把门控线性单元（GLU）塞进 Transformer 的 FFN：多一个权重矩阵，换来免费的 expressivity。</div>
+
+  <h4>背景与动机</h4>
+  <p>原始 Transformer 的 FFN 是两层全连接加 ReLU：FFN(x) = max(0, xW₁)W₂。Shazeer 注意到 LSTM 时代遗留的<strong>门控线性单元（Gated Linear Unit, GLU）</strong>——一个分支做线性变换、另一个分支过 sigmoid 当门，逐元素相乘——在卷积语言模型里效果很好，于是系统性地把"门控"思想移植进 FFN，对激活函数做了一组对照实验：ReLU、GeLU、Swish 三种基础激活，各自配上 GLU 结构得到 ReGLU、GeGLU、SwiGLU。顺带一提，讲师在讲"intuitions 不一定可解释"时用的正是这篇论文——幻灯片配了 "divine benevolence" 的梗图：SwiGLU 为什么好，某种程度上是实验说了算。</p>
+
+  <h4>核心方法</h4>
+  <div class="formula">FFN-SwiGLU(x) = ( Swish(xW₁) ⊙ xV ) · W₂<small>Swish(x) = x · σ(βx)，β=1 时即 SiLU；⊙ 为逐元素乘；W₁、V、W₂ 三个权重矩阵</small></div>
+  <p>关键变化是结构而非激活函数本身：一个分支过 Swish 做非线性变换，另一个分支做线性投影当"门"，两者逐元素相乘后再投影回 d_model。门控分支让 FFN 可以按维度<strong>选择性地通过或抑制信息</strong>——这相当于给 FFN 加了一个数据依赖的调制机制。</p>
+  <p>代价是权重矩阵从 2 个变成 3 个。若 hidden dimension 不变，参数与 FLOPs 都会上涨 50%。Shazeer 的解法直接而优雅：<strong>把 hidden dimension 缩为原来 ReLU 版的 2/3</strong>，三个矩阵的总参数量正好与原来两个矩阵持平。这就是现代模型里 hidden ≈ 8/3 · d_model 这个奇怪数字的来源（8/3 = 4 × 2/3，原来 FFN 惯例 hidden = 4 · d_model）；OLMo 的实现还把它向上取整到 128 的倍数以对齐硬件。</p>
+
+  <h4>关键数字与结果</h4>
+  <p>论文在 T5 风格的任务上对照：所有 GLU 变体都优于对应的无门控版本，其中 SwiGLU 与 GeGLU 最好——训练更快、最终 loss 更低，而总参数/算力保持不变。属于罕见的"免费午餐"级改良。</p>
+
+  <h4>影响与传承</h4>
+  <p>LLaMA（2023）把 "Pre-norm + SwiGLU + RoPE" 定为标准配方后，SwiGLU 成为 Llama / Qwen / DeepSeek 等模型的事实标准；PaLM 更早采用 SwiGLU；Gemma 用的是同族的 GeGLU；Nemotron 用 squared ReLU 走了另一条小路。今天读到任何一张模型卡上的 "hidden = 8/3 · d_model"，都可以溯源到这篇 6 页的论文。</p>
+  <div class="note"><span class="tag">易混淆点</span><strong>GLU 是门控结构（多一个矩阵 V），SwiGLU 是 "GLU 结构 + Swish 激活"的具体实例</strong>；GeGLU（Gemma）与 SwiGLU 同族。另外 2/3 规则是为了参数/算力持平，不是理论推导——Assignment 1 里你会亲手验证这个换算。</div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=178">step 178</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=179">step 179</a></div>
+</div>
+
+<h2 id="sec-rope">位置编码：sinusoidal → RoPE</h2>
+
+<div class="paper-card" id="card-rope">
+  <h3>RoFormer: Enhanced Transformer with Rotary Position Embedding</h3>
+  <div class="paper-meta"><span class="org">追一科技（Zhuiyi Technology）</span> · Jianlin Su 等 · 2021 · <a href="https://arxiv.org/abs/2104.09864">arXiv:2104.09864</a></div>
+  <div class="tldr">用旋转矩阵编码绝对位置，却在 self-attention 内积里得到纯粹的相对位置依赖——两全其美的位置编码。</div>
+
+  <h4>背景与动机</h4>
+  <p>原始 Transformer 的 sinusoidal 位置编码是一个<strong>加</strong>在输入 embedding 上的绝对位置向量：位置信息从第一层进入网络，靠逐层传播保留。它有两个结构性弱点：(i) 绝对编码与 attention 的相对性质不匹配——两个 token 该不该互相注意，本质取决于它们的<strong>相对距离</strong>而非各自的绝对位置；(ii) 长度外推能力差——训练时见过的最大长度就是推理上限，更长的位置向量从未被训练过。中间几年出现过可学习位置 embedding（GPT-2）、相对位置 bias（T5）等方案，各有取舍。RoPE 的出发点是：能不能让位置信息以<strong>乘法</strong>方式进入 q/k 的内部结构，使内积自动只含相对位置？</p>
+
+  <h4>核心方法</h4>
+  <p>做法：对位置 m 处的 query（和 key）施加一个<strong>依赖 m 的正交变换</strong>——把 d 维向量两两配对成 d/2 个二维平面，对第 i 个平面施加角度 m·θ_i 的旋转，其中 θ_i = base^(−2i/d)（经典 base = 10000；长上下文时代出现 base = 500k / 1M 的变体）。所有平面的旋转矩阵拼起来，就是一个 <strong>d/2 个 2×2 旋转矩阵组成的块对角矩阵 R(m)</strong>（论文 Eq. 13，讲师批注原话："Key: R W x, where R is a block-diagonal sequence of d/2 rotation matrices"）。</p>
+  <div class="formula">q̃_m = R(m)·W_q·x_m &nbsp;&nbsp;·&nbsp; &nbsp;&nbsp;k̃_n = R(n)·W_k·x_n &nbsp;⇒&nbsp; q̃_mᵀ k̃_n = x_mᵀ W_qᵀ R(n−m) W_k x_n<small>旋转矩阵的正交性 R(m)ᵀR(n) = R(n−m) 使内积只依赖相对距离 n−m</small></div>
+  <p>不同平面使用几何级数的频率 θ_i：低频平面编码粗粒度距离、高频平面编码细粒度距离——这与 sinusoidal 编码的频率设计一脉相承，只是从"加性特征"变成了"乘性旋转"。</p>
+
+  <h4>关键数字与结果</h4>
+  <p>论文声称的三条性质（讲师在幻灯片批注中直接引用）：<strong>序列长度灵活</strong>（无需固定长度的嵌入表，任意长度的位置只需计算旋转角）；<strong>token 间依赖随相对距离自然衰减</strong>（旋转在高频平面累积，远距离内积趋于平均化，符合语言直觉）；<strong>线性注意力可兼容 / 可外推到更长序列</strong>（编码天然递推）。</p>
+
+  <h4>影响与传承</h4>
+  <p>GPT-NeoX（2022）率先大规模采用，随后 PaLM、LLaMA 跟进，RoPE 自此成为开放模型的默认位置编码，与 SwiGLU、pre-norm 并称 "LLaMA 三件套"。长上下文研究的大部分技巧（位置插值、NTK-aware 缩放、YaRN）都是围绕 RoPE 的频率结构做文章——理解 m·θ_i 这个式子是理解这一切的前提。</p>
+  <div class="note"><span class="tag">易混淆点</span>RoPE 编码的是<strong>绝对位置 m</strong>（旋转角随 m 线性增长），但因为内积中旋转矩阵复合成 R(n−m)，<strong>attention score 表现出的却是纯相对位置</strong>。"绝对编码、相对效果"正是标题那句 "encodes absolute position with rotation matrix, incorporate relative position dependency in self-attention" 的含义。</div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=180">step 180</a></div>
+</div>
+
+<h2 id="sec-norm">归一化四篇：把数值尺度钉在 goldilocks zone</h2>
+
+<p>幻灯片一行 bullet 引了四篇论文，它们覆盖了现代 Transformer 归一化设计空间的四个坐标：<strong>归一化什么统计量</strong>（LayerNorm → RMSNorm）、<strong>归一化谁</strong>（QK-norm）、<strong>归一化放在哪</strong>（pre vs post）。一句话记忆：<strong>归一化的一切变体都是同一个问题的不同答案——"怎么把每层的数值尺度钉在 goldilocks zone"</strong>。</p>
+
+<div class="paper-card" id="card-layernorm">
+  <h3>Layer Normalization</h3>
+  <div class="paper-meta"><span class="org">多伦多大学</span> · Jimmy Lei Ba, Jamie Ryan Kiros, Geoffrey Hinton · 2016 · <a href="https://arxiv.org/abs/1607.06450">arXiv:1607.06450</a></div>
+  <div class="tldr">对每个样本的每层激活单独做零均值单位方差归一化——深度网络稳定训练的基石部件。</div>
+  <h4>背景与动机</h4>
+  <p>深度网络训练时，每层参数更新都会改变其输出的分布，迫使下一层不断适应移动的输入分布（internal covariate shift）。BatchNorm 沿 batch 维归一化解决了这个问题，但它依赖 batch 统计量，在 RNN 与小 batch 场景失效。LayerNorm 的洞察是：<strong>改沿特征维归一化</strong>——同一个样本、同一层的所有激活共享均值与方差，与 batch 完全解耦。</p>
+  <h4>核心方法</h4>
+  <div class="formula">LN(x) = γ ⊙ (x − μ) / σ + β<small>μ、σ 为该层激活的均值与标准差；γ、β 为可学习的缩放与平移参数</small></div>
+  <p>"recenter（减均值）+ rescale（除方差）"两步把每层输入拉回零均值单位方差，可学习参数再恢复必要的表达能力。2017 年原始 Transformer 采用后，它成为所有深度序列模型的标配。</p>
+</div>
+
+<div class="paper-card" id="card-rmsnorm">
+  <h3>Root Mean Square Layer Normalization（RMSNorm）</h3>
+  <div class="paper-meta">Biao Zhang, Rico Sennrich · 2019 · <a href="https://arxiv.org/abs/1910.07467">arXiv:1910.07467</a></div>
+  <div class="tldr">只做 rescale、不做 recenter：省掉均值平移，效果近似 LayerNorm 而计算更便宜。</div>
+  <h4>核心方法</h4>
+  <div class="formula">RMSNorm(x) = γ ⊙ x / √( mean(x²) + ε )<small>用均方根代替标准差，无均值平移、无 β</small></div>
+  <p>作者的假设是：LayerNorm 的收益主要来自 <strong>rescale 不变性</strong>（把数值尺度钉住），而 recenter（减均值）贡献有限。实验验证了这一假设——RMSNorm 在多个任务上与 LayerNorm 效果相当，同时省掉一次均值归约与平移，计算更便宜、kernel 更好写（Assignment 2 里你会用 Triton 亲手写一个融合 RMSNorm）。</p>
+  <h4>影响与传承</h4>
+  <p>如今 Llama / Gemma / Qwen 等几乎全部主流开放模型使用 RMSNorm；Gemma 与 OLMo 等甚至用非参数版本（去掉 γ）。它与 pre-norm 一起构成现代 LLM 稳定性的第一道防线。</p>
+</div>
+
+<div class="paper-card" id="card-qknorm">
+  <h3>Scaling Vision Transformers to 22 Billion Parameters（QK-norm 出处）</h3>
+  <div class="paper-meta"><span class="org">Google</span> · Mostafa Dehghani 等 · 2023 · <a href="https://arxiv.org/abs/2302.05442">arXiv:2302.05442</a></div>
+  <div class="tldr">对 attention 的 query 和 key 单独归一化，把 logit 幅度钉住——超大模型训练防 loss spike 的"保险丝"。</div>
+  <h4>背景与动机</h4>
+  <p>把模型 scale 到几十亿、几百亿参数后，训练开始出现新病症：<strong>attention logit（QKᵀ 内积）的幅度无约束增长</strong>，导致 softmax 饱和、梯度异常，表现为训练曲线上突如其来的 loss spike，严重时整个 run 报废。</p>
+  <h4>核心方法</h4>
+  <p>解法直接：在计算内积之前，<strong>对 q 和 k 分别做 LayerNorm/RMSNorm</strong>。归一化后 |q|、|k| 的范数被固定，logit 幅度有了硬上界，注意力分布不再能无限尖锐化。这篇 22B 视觉 Transformer 论文里它只是众多稳定性技巧之一，但在 LLM 圈被单独提炼为 "QK-norm" 部件。</p>
+  <h4>影响与传承</h4>
+  <p>OLMo 2、Gemma 2 及多种现代配方都把 QK-norm 列为默认组件。它的定位值得记住：QK-norm 不改变架构的表达上限，而是为训练稳定性买的保险——典型的 stability 角改良。</p>
+</div>
+
+<div class="paper-card" id="card-prepostnorm">
+  <h3>On Layer Normalization in the Transformer Architecture（pre-norm vs post-norm）</h3>
+  <div class="paper-meta"><span class="org">Microsoft</span> · Ruibin Xiong 等 · 2020 · <a href="https://arxiv.org/abs/2002.04745">arXiv:2002.04745</a></div>
+  <div class="tldr">归一化放在残差支路里（pre）还是残差相加之后（post）？深模型时代 stability 胜出，pre-norm 一统天下。</div>
+  <h4>背景与动机</h4>
+  <p>原始 Transformer 用 post-norm：x + Sublayer(x) 之后再 LayerNorm。论文用梯度理论证明：<strong>post-norm 在输出层附近造成过大的梯度</strong>，这就是深层 Transformer 必须配 learning rate warmup 才能收敛的原因——warmup 不是玄学，而是在等 post-norm 的梯度尺度稳定下来。</p>
+  <h4>核心方法</h4>
+  <div class="formula">post-norm: &nbsp;y = LN(x + Sublayer(x)) &nbsp;&nbsp;&nbsp; vs &nbsp;&nbsp;&nbsp; pre-norm: &nbsp;y = x + Sublayer(LN(x))<small>pre-norm 让残差主干成为近似恒等通路，梯度可直达浅层</small></div>
+  <p>pre-norm 把归一化移进残差支路：主干上只剩纯粹的加法，每层近似拥有恒等通路，深层网络的前向尺度与反向梯度天然稳定，<strong>可以不用 warmup</strong>。代价是理论表达"干净度"略损——post-norm 下残差主干经过逐层归一化塑形，被部分研究认为上限略高。</p>
+  <h4>影响与传承</h4>
+  <p>现代 LLM 全部选择 pre-norm（GPT-NeoX、LLaMA 以来无一例外），再用 QK-norm、z-loss 等补丁补回细微差距。这节课反复强调的稳定性原则在此体现得最清楚：当 expressivity 与 stability 冲突时，先保 stability，再想办法用零件把 expressivity 赎回来。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=181">step 181</a></div>
+</div>
+
+<h2 id="sec-attn">注意力变体：KV cache 与复杂度的三次折价</h2>
+
+<p>Full attention 是表达力的上限，也是成本的重灾区：训练时 O(N²) 的计算，自回归推理时每一步都要重读全量 KV cache。下面三篇工作分别对这两个成本动刀，代价各不相同。</p>
+
+<div class="paper-card" id="card-sparse">
+  <h3>Generating Long Sequences with Sparse Transformers</h3>
+  <div class="paper-meta"><span class="org">OpenAI</span> · Rewon Child 等 · 2019 · <a href="https://arxiv.org/abs/1904.10509">arXiv:1904.10509</a></div>
+  <div class="tldr">Local attention：只让 token 注意滑窗内的邻居，把复杂度从 O(N²) 压到 O(N·w)。</div>
+  <h4>核心方法</h4>
+  <p>讲师批注就两个字："Local attention"。论文提出稀疏注意力模式（包括 strided 与 fixed 两种因子化模式），其中局部滑窗模式成为后世标配：每个 token 只 attends 到窗口 w 内的邻居，复杂度降为 O(N·w)，对超长序列（图像、音乐、万 token 文本）首次可行。代价是长程依赖必须靠层数逐跳传递——d 层只能覆盖 d·w 的感受野。</p>
+  <h4>关键数字与结果</h4>
+  <p>论文在万 token 级序列上训练出深达 128 层的模型。更重要的是传承：GPT-3 采用"<strong>交替稀疏与稠密层</strong>"的折中（讲师批注 GPT-3 条目："Same as GPT-2, but alternating sparse and dense attention layers"）；Longformer 在滑窗外加少量 global token；Mistral 把 sliding window attention 与 GQA 组合成标配。今天许多模型仍用"大部分层滑窗 + 少数层全局"的混合策略省钱。</p>
+</div>
+
+<div class="paper-card" id="card-gqa">
+  <h3>GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints</h3>
+  <div class="paper-meta"><span class="org">Google</span> · Joshua Ainslie 等 · 2023 · <a href="https://arxiv.org/abs/2305.13245">arXiv:2305.13245</a></div>
+  <div class="tldr">在 MQA 与 MHA 之间取中间值：Q heads 分组共享 K/V head，推理带宽与表达性的甜点。</div>
+  <h4>背景与动机</h4>
+  <p>自回归推理的 decode 阶段是 memory-bound 的：每生成一个 token，都要把全部 K/V cache 从 HBM 读进计算单元。<strong>MQA（multi-query attention，PaLM 采用）让所有 Q head 共享同一份 K/V</strong>——cache 缩小 h 倍，解码大幅加速，但注意力模式的多样性受损，质量下降（讲师批注："Multi-query attention (MQA) speeds up, but less expressive"）。</p>
+  <h4>核心方法</h4>
+  <p>GQA 的参数化异常简单：<strong>把 h 个 Q heads 分成 g 组，每组共享一份 K/V head</strong>（1 &lt; g &lt; h）。g = h 退化为标准 MHA，g = 1 退化为 MQA，中间全是可调折中。论文另一个实用贡献：可以从已训练好的 MHA checkpoint 出发，把同组 K/V heads 做平均池化得到 GQA 初始化，再轻量继续训练（uptraining），不必从头预训练。实验在 T5 系列上完成（讲师批注："Experiments on T5"）。</p>
+  <h4>关键数字与结果</h4>
+  <p>质量几乎持平 MHA，推理速度接近 MQA。这组数字说服了工业界：Llama-2-70B、Mistral、Nemotron、DeepSeek-67B（为 GQA 甚至加深了网络）普遍采用；num_kv_heads 从此成为每张模型卡上的标准栏位。</p>
+  <div class="note"><span class="tag">易混淆点</span>GQA 改的是<strong>推理的内存带宽</strong>（cache 更小、读取得更少），不改变训练 FLOPs 的量级；它与 sparse attention（改训练+推理的渐进复杂度）是两个正交的省钱方向，可以同时使用（Mistral 即两者并用）。</div>
+</div>
+
+<div class="paper-card" id="card-mla">
+  <h3>DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model（MLA 出处）</h3>
+  <div class="paper-meta"><span class="org">DeepSeek-AI</span> · 2024 · <a href="https://arxiv.org/abs/2405.04434">arXiv:2405.04434</a></div>
+  <div class="tldr">Multi-head Latent Attention：把全部 K/V 联合低秩压缩成一个 latent 向量，cache 比 GQA 更小、性能不降反升。</div>
+  <h4>核心方法</h4>
+  <p>GQA 的压缩方式是"砍掉"K/V heads——粗暴且损失表达能力。MLA 的思路精细得多：<strong>用一个可学习的低秩投影，把该位置所有 heads 的 K、V 联合压缩成一个维度远小于原总量的 latent 向量 c</strong>；cache 里只存 c；计算注意力时再用两个解压矩阵在线还原各 head 的 K/V。因为压缩矩阵是可学习的，模型可以把最重要的信息优先编码进 latent——压缩是"学会舍什么"，而非"被迫砍什么"。RoPE 与低秩压缩不兼容（旋转无法穿过投影矩阵），DeepSeek 的处理是把位置信息单独放在一条不压缩的小维度支路上。</p>
+  <h4>关键数字与结果</h4>
+  <p>DeepSeek-V2 报告 MLA 的 KV cache 显著小于 GQA 方案，而模型性能不输甚至优于同规模 MHA 模型。这套机制随后被 DeepSeek-V3 继承——后者以 671B 总参数、全程 2.788M H800 GPU 小时完成训练，MLA 是其推理经济性的关键工程之一。</p>
+  <h4>影响与传承</h4>
+  <p>MLA 示范了一种方法论：<strong>凡是"为了效率砍自由度"的地方，先试试"低秩可学习压缩"能不能两全</strong>。同样的思想也出现在 MoE 的细粒度专家、长上下文的 latent 压缩等后续工作中。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=182">step 182</a></div>
+</div>
+
+<h2 id="sec-ssm">线性注意力与 SSM：O(n) 的诱惑与代价</h2>
+
+<p>另一条路线更激进：既然注意力的 O(N²) 和随序列增长的 KV cache 是病根，能不能干脆<strong>不用注意力</strong>，用一个固定大小的递归状态替代？这样推理变为每步 O(1) 内存、O(N) 总计算。下面四篇论文构成这条路线 2020–2026 年的主线。课程的立场要先讲清楚：这些模型在长序列效率上理论占优，但注意力仍是质量上限的标杆，所以前沿实践多为 <strong>hybrid</strong>（大量线性/SSM 层提效 + 少数 full-attention 层兜底，如 Nemotron-3-Super）。</p>
+
+<div class="paper-card" id="card-linearattn">
+  <h3>Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention</h3>
+  <div class="paper-meta"><span class="org">EPFL / Idiap</span> · Angelos Katharopoulos 等 · 2020 · <a href="https://arxiv.org/abs/2006.16236">arXiv:2006.16236</a></div>
+  <div class="tldr">把 softmax 换成核函数，交换求和次序：注意力变身 RNN，复杂度降为线性。</div>
+  <h4>核心方法</h4>
+  <p>全部魔法是一次代数变形。标准注意力 softmax(QKᵀ)V 要求先算 N×N 的相似度矩阵；若把相似度函数换成可分解的核 sim(q, k) = φ(q)ᵀφ(k)，则可以利用结合律：</p>
+  <div class="formula">Attn(q_i) = Σ_j φ(q_i)ᵀφ(k_j) · v_j &nbsp;=&nbsp; φ(q_i)ᵀ · Σ_j [ φ(k_j) v_jᵀ ]<small>先累加所有 key/value 的外积为一个 d×d 状态矩阵，query 再与状态相乘</small></div>
+  <p>于是整个序列的计算转化为：递推地维护一个 <strong>d×d 的固定大小状态 S = Σ φ(k_j)v_jᵀ</strong>，每个新 token 只做一次矩阵-向量更新与一次查询——这就是 RNN。代价同样写在代数里：<strong>softmax 的锐度消失了</strong>，核函数近似让注意力分布变平滑，模型失去了"精确地盯住某一个历史 token"的能力，需要额外的归一化技巧维持数值稳定。</p>
+  <h4>影响与传承</h4>
+  <p>这篇论文是后来所有"线性注意力 / SSM / RNN 复兴"工作的代数原型：状态固定大小、递推更新、线性复杂度。它提出的核心矛盾——<strong>O(n) 效率 vs softmax 的检索精度</strong>——定义了此后六年整个子领域的研究议程。</p>
+</div>
+
+<div class="paper-card" id="card-mamba2">
+  <h3>Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality（Mamba-2）</h3>
+  <div class="paper-meta"><span class="org">Princeton / CMU（Together AI）</span> · Tri Dao, Albert Gu · 2024（ICML） · <a href="https://arxiv.org/abs/2405.21060">arXiv:2405.21060</a></div>
+  <div class="tldr">证明 SSM 与结构化注意力是同一对象的两种视角，据此造出比一代 Mamba 快 2–8× 的核心层。</div>
+  <h4>背景与动机</h4>
+  <p>一代 Mamba（Gu &amp; Dao 2023）用选择性状态空间模型在中小规模上追平 Transformer，但其递推形式对 GPU 不友好——tensor core 喜欢大矩阵乘，而逐元素递推扫描把硬件利用率打了骨折。</p>
+  <h4>核心方法</h4>
+  <p>Mamba-2 的理论贡献是 <strong>SSD（State Space Duality）</strong>：通过一族结构化的半可分（semiseparable）矩阵分解，证明 linear-attention 形式的注意力与 selective SSM 本质上是<strong>同一个映射的两种计算路径</strong>。理论一旦打通，工程上就可以两全：训练时走"注意力视角"的矩阵乘形式（充分并行、对齐 tensor core），推理时走"SSM 视角"的递推形式（O(1) 状态）。据此设计的 Mamba-2 核心层比一代快 <strong>2–8 倍</strong>，语言建模质量继续与 Transformer 竞争。</p>
+  <h4>影响与传承</h4>
+  <p>SSD 框架统一了 2020 年以来线性注意力与 SSM 两条平行文献，此后大量工作（包括下面的 Gated DeltaNet 与 Mamba-3）都在这个统一视角下叙述。它也是 hybrid 架构的理论底气：既然两者是同一对象的两面，混用就没有原理性障碍。</p>
+</div>
+
+<div class="paper-card" id="card-gdn">
+  <h3>Gated Delta Networks: Improving Mamba2 with Delta Rule</h3>
+  <div class="paper-meta"><span class="org">MIT / NVIDIA / Together AI</span> · Songlin Yang 等 · 2024 · <a href="https://arxiv.org/abs/2412.06464">arXiv:2412.06464</a></div>
+  <div class="tldr">给线性注意力加上"主动遗忘"：Delta rule 更新 + 数据依赖的门控。</div>
+  <h4>核心方法</h4>
+  <p>普通线性注意力的状态是<strong>纯累加</strong>的：S 只增不减，长序列下旧信息永远擦不掉，容量很快被耗尽。DeltaNet 的思路源自经典学习规则中的 delta rule：更新前先把状态中与新 key 冲突的旧关联<strong>减掉</strong>再写入（S ← S(I − βkkᵀ) + βkvᵀ），相当于给状态装了"纠错式重写"。Gated DeltaNet 再加一个<strong>数据依赖的遗忘门</strong>（类似 LSTM 的 forget gate），让模型学会决定每一步忘掉多少。论文同时给出硬件友好的 chunked 并行算法，训练可并行、推理 O(1)。</p>
+  <h4>关键数字与结果</h4>
+  <p>在语言建模与检索类任务上超过 Mamba-2 等同期线性模型，随后迅速成为 hybrid 架构的主力线性组件——NVIDIA Nemotron-3-Super 等 2025–2026 年的 hybrid 模型大量使用 Gated DeltaNet 层搭配少量 full-attention 层。</p>
+</div>
+
+<div class="paper-card" id="card-mamba3">
+  <h3>Mamba-3: Improved Sequence Modeling using State Space Principles</h3>
+  <div class="paper-meta">Kevin Li, Tri Dao, Albert Gu 等 · 2026（ICLR） · <a href="https://arxiv.org/abs/2603.15569">arXiv:2603.15569</a></div>
+  <div class="tldr">推理优先（inference-first）的 SSM 再设计：更富表达力的递推、复数状态、MIMO 结构。</div>
+  <h4>背景与动机</h4>
+  <p>论文开篇点题：推理成本已成为模型设计的中心约束，而此前许多线性模型"为了算法效率牺牲了质量与能力"——在 state tracking（状态跟踪）类任务上掉链子，且理论上的线性推理在实际硬件上并不高效。Mamba-3 以"推理优先"为准则重做了三个核心部件。</p>
+  <h4>核心方法</h4>
+  <ol>
+    <li><strong>更富表达力的递推</strong>：从 SSM 离散化原理导出的新状态更新式；</li>
+    <li><strong>复数值状态更新规则</strong>：引入复数状态以实现更丰富的状态跟踪能力；</li>
+    <li><strong>MIMO（multi-input multi-output）形式化</strong>：在不增加解码延迟的前提下提升模型性能。</li>
+  </ol>
+  <h4>关键数字与结果</h4>
+  <p>1.5B 规模上，Mamba-3 平均下游精度比次优模型（Gated DeltaNet）高 <strong>0.6 个百分点</strong>；MIMO 变体再增 <strong>1.2 点</strong>，合计 <strong>1.8 点</strong>。状态规模实验中，Mamba-3 用 <strong>Mamba-2 一半的状态大小</strong>达到同等 perplexity。论文声称把线性模型的"性能-效率 Pareto 前沿"向前推进了一步。</p>
+  <h4>影响与传承</h4>
+  <p>作为本页引用中最新的一篇（出现在课程 references 的 2026 年条目），Mamba-3 说明线性/SSM 路线仍在快速迭代，"注意力 vs 递归"不是已完结的竞赛。但讲师的坐标判断依旧：frontier 上的答案目前是 hybrid，不是替代。</p>
+  <div class="insight"><span class="tag">导师点评</span>这条线四篇论文放在一起读，能看到一个清晰的辩证过程：Katharopoulos 给出线性化的代数可能性（牺牲 softmax）→ Mamba-2 证明它与 SSM 同一 → Gated DeltaNet 补"遗忘" → Mamba-3 补"表达力与硬件效率"。每一步都在偿还第一步欠下的 expressivity 债——而账单至今未还清，这就是 hybrid 架构存在的原因。</div>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=183">step 183</a></div>
+</div>
+
+<h2 id="sec-moe">MLP：dense → MoE</h2>
+
+<div class="paper-card" id="card-moe">
+  <h3>Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer</h3>
+  <div class="paper-meta"><span class="org">Google</span> · Noam Shazeer 等 · 2017 · <a href="https://arxiv.org/abs/1701.06538">arXiv:1701.06538</a></div>
+  <div class="tldr">条件计算复兴：把 FFN 换成上千个专家，每个 token 只激活其中 2 个——参数量暴涨而 FLOPs 几乎不变。</div>
+  <h4>背景与动机</h4>
+  <p>模型容量（装知识的能力）随参数量增长，但计算成本也随参数量增长——dense 模型里两者锁死。MoE 把锁打开：<strong>把 FFN 替换成 N 个并行的"专家"子网络，外加一个可学习的路由（gating）网络；每个 token 只被路由到得分最高的 k 个专家（k ≪ N）</strong>。总参数量随 N 线性增长，而每个 token 的计算量只看 k。</p>
+  <h4>核心方法</h4>
+  <p>关键是 <strong>noisy top-k gating</strong>：路由 logits 加上可调噪声后再取 top-k 并 softmax 归一——噪声在训练期鼓励探索、避免路由塌缩到少数专家；推理时关掉噪声。论文在 LSTM 语言模型上堆叠 MoE 层，做出了当年骇人听闻的 <strong>137B 参数模型</strong>，而每 token 的激活计算量只对应其中约 2 个专家。</p>
+  <h4>影响与传承</h4>
+  <p>2017 年这篇论文提出的全部问题——负载不均、专家塌缩、路由不稳定——至今仍是 MoE 工程的核心议题（下一模块的 aux-free load balancing 就是 2024 年的最新答案）。它确立的信条"参数量 ≈ 知识容量，激活量 ≈ 成本"是 DeepSeek、Mixtral、Qwen-MoE 等全部稀疏模型的第一性原理。</p>
+</div>
+
+<div class="paper-card" id="card-switch">
+  <h3>Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity</h3>
+  <div class="paper-meta"><span class="org">Google</span> · William Fedus, Barret Zoph, Noam Shazeer · 2021 · <a href="https://arxiv.org/abs/2101.03961">arXiv:2101.03961</a></div>
+  <div class="tldr">把路由简化到极致的 top-1：每个 token 只去一个专家，配合工程细节把 MoE 推上万亿参数。</div>
+  <h4>核心方法</h4>
+  <p>Shazeer 2017 的 top-k（k=2）路由在超大规模下暴露出通信与稳定性成本。Switch Transformer 的反直觉决定是<strong>再砍一刀：k = 1</strong>——每个 token 只发给得分最高的单个专家。简化带来连锁收益：路由决策更便宜、专家并行的 all-to-all 通信量减半、实现大幅简化。为兜住负载均衡，论文引入 <strong>capacity factor</strong>（每个专家的缓冲区上限，溢出 token 直接走残差跳过）与<strong>辅助负载均衡 loss</strong>（惩罚路由分布的不均匀），配合专家 dropout 等细节，把 MoE 稳定地训练到 T5 系规模。</p>
+  <h4>关键数字与结果</h4>
+  <p>论文报告在相同计算预算下比 dense T5 基线大幅加速收敛（预训练速度提升数倍），并把模型规模推到万亿参数级。top-1 路由 + 辅助 loss + capacity factor 这套配方成为此后数年 MoE 的工业标准，直到 DeepSeek-V3 的 aux-free 方案才动其中的辅助 loss。</p>
+  <h4>影响与传承</h4>
+  <p>MoE 的核心权衡可以写成三元组：<strong>expressivity</strong>（更多参数 = 更多知识容量）× <strong>efficiency</strong>（每次只用 1/N 的参数）× <strong>stability</strong>（路由抖动、负载不均）。第三项是 MoE 特有的代价，它直接催生了下一模块 training 部分要讲的 aux-free load balancing——先在这里立坐标。</p>
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=184">step 184</a></div>
+</div>
+
+<h2 id="sec-shape">Shape：模型的体积与形状</h2>
+
+<p>幻灯片的最后一条没有论文链接，只有一行字：<strong>"Shape (hidden dimension, depth, number of heads, number of experts)"</strong>。这几个标量超参数决定模型的"体积与形状"，值得单独说三句话：</p>
+<ul>
+  <li><strong>形状不是自由的。</strong>head 维度（d_model / num_heads）惯例取 64–128；FFN hidden 被 SwiGLU 的 8/3 规则锁死；GQA 的 num_kv_heads、MoE 的 experts 数都受硬件对齐（128 的倍数等）约束。</li>
+  <li><strong>深 vs 宽是真实的取舍。</strong>同样参数量下，更深带来更强的组合能力但更难训练（稳定性成本更高）、更宽则相反；DeepSeek-67B 为配合 GQA 特意选择了加深。层数还决定 sliding-window attention 的有效感受野（d 层 × w 窗口）。</li>
+  <li><strong>形状选择本身是 scaling law 的研究对象。</strong>给定 FLOPs 预算 C = 6ND，参数 N 与数据 D 怎么配、深宽比怎么定，正是 Unit 4/5（scaling laws）要系统回答的问题——本讲只需记住：shape 是与 SwiGLU、RoPE 同等级的"改良旋钮"，而且它的最优值随规模移动。</li>
+</ul>
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=185">step 185</a></div>
+
+<h2 id="sec-quiz">自测题</h2>
+
+<div class="quiz">
+  <details>
+    <summary>Q1. 幻灯片说 tokenizer 把 1000 bytes 压成 ~250 tokens。请从效率角度解释这 4× 压缩的价值，并说明 BLT 如何把这个思路再推进一步。</summary>
+    <div class="answer"><span class="tag">参考答案</span>序列长度 N 同时决定注意力 O(N²) 的计算量与每步推理要读的 KV cache 规模；约 4 bytes/token 意味着同一段文本用 1/4 的序列长度表示，注意力矩阵缩小约 16 倍，同样的上下文窗口装 4 倍原文。BLT 在字节级上做<strong>熵驱动的动态 patch</strong>：下一字节可预测时长 patch（少花算力），信息密度高时切短（多花容量）——把 BPE 用静态合并表离线实现的"自适应计算"升级为数据依赖的在线决策，并在 8B / 4T 字节的受控 FLOP scaling study 下追平 tokenization 模型、推理效率更优。</div>
+  </details>
+  <details>
+    <summary>Q2. SwiGLU 相对 ReLU-FFN 改了什么？为什么标准实现把 hidden dimension 设为原来的 2/3？</summary>
+    <div class="answer"><span class="tag">参考答案</span>引入 GLU 门控结构：FFN-SwiGLU(x) = ( Swish(xW₁) ⊙ xV ) W₂，一个分支做 Swish 非线性、一个分支做线性门控，逐元素相乘。权重矩阵因此从 2 个变 3 个；为保持总参数量与 FLOPs 不变，hidden dimension 取 ReLU 版的 2/3（故现代模型 hidden ≈ 8/3 · d_model，工程上常向上对齐到 128 的倍数，如 OLMo）。效果是训练更快、loss 略降而成本不变——"免费午餐"级改良。</div>
+  </details>
+  <details>
+    <summary>Q3. MQA、GQA、MLA 都在削减 KV cache。分别说明机制与表达性代价，并解释 MLA 为何被认为"两全"。</summary>
+    <div class="answer"><span class="tag">参考答案</span>MQA：所有 Q head 共享一份 K/V——cache 缩小 h 倍、解码最快，但注意力模式多样性受损、表达性下降。GQA：Q heads 分 g 组共享 K/V head（1 &lt; g &lt; h），在带宽与质量间取中间点，代价可控。MLA：把该位置所有 heads 的 K、V <strong>联合低秩压缩</strong>成一个 latent 向量，cache 只存 latent、用时在线解压——因为压缩矩阵是可学习的，模型能自主决定哪些信息优先保留，故 cache 比 GQA 更小而性能不降反升（DeepSeek-V2/V3 实证）。三者共同点是只动推理成本，基本不动训练 FLOPs。</div>
+  </details>
+  <details>
+    <summary>Q4. 为什么现代 LLM 普遍选 pre-norm 而非原始 Transformer 的 post-norm？训练特别深、特别大时还要加什么保险丝？</summary>
+    <div class="answer"><span class="tag">参考答案</span>post-norm 把归一化放在残差相加之后，深层时输出层附近梯度过大、激活尺度不稳，必须配 LR warmup 才能收敛（Xiong+ 2020 的梯度分析）。pre-norm 让残差主干保留近似恒等通路，前向尺度与反向梯度天然稳定、可免 warmup，代价是理论表达上限略损。补救保险丝：QK-norm 钉住 attention logit 幅度防 loss spike、z-loss 等数值稳定补丁；RMSNorm 取代 LayerNorm 进一步省掉均值平移的开销。</div>
+  </details>
+  <details>
+    <summary>Q5. 线性注意力/SSM 路线用固定大小状态换来了 O(N) 推理，它付出的 expressivity 代价具体是什么？为什么说 hybrid 是目前的最优解？</summary>
+    <div class="answer"><span class="tag">参考答案</span>代价的根源在代数：softmax 被可分解核函数替代后，注意力分布变平滑，模型失去"精确检索某一个历史 token"的锐度（state tracking、长程精确复制类任务受损）；固定大小状态是纯累加/有限容量的，长序列下旧信息互相干扰（Gated DeltaNet 的遗忘门正是补这个）。Mamba-3 自己也在摘要中承认许多线性模型"为了算法效率牺牲了质量与能力"。hybrid——大量线性/SSM 层承担效率 + 少数 full-attention 层兜底检索精度——同时吃到两边的收益，SSD 框架（Mamba-2）还从理论上保证两类层是同一对象的两面、混用无原理障碍，故 Nemotron-3-Super 等前沿实践都采用此结构。</div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_05.html"><span class="dir">← 上一模块</span>5 · 可执行讲座与课程组织</a>
+  <a class="next" href="module_06b.html"><span class="dir">下一模块 →</span>6b · 训练要素与作业一</a>
+</div>
+
+</div></main>
+</body></html>

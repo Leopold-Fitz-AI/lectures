@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · 系统：榨干硬件 · CS336 L1 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L1</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 为什么</div>
+    <a href="module_01.html">1 · 课程理念与动机</a>
+    <div class="nav-group">第二部分 · 语言模型七十年</div>
+    <a href="module_02.html">2 · 史前史与神经化零件</a>
+    <a href="module_03.html">3 · 基础模型与规模化</a>
+    <a href="module_04a.html">4a · GPT-3 复刻三杰</a>
+    <a href="module_04b.html">4b · 开放权重家族</a>
+    <a href="module_04c.html">4c · 完全开源与 LM 定义</a>
+    <div class="nav-group">第三部分 · 这门课怎么上</div>
+    <a href="module_05.html">5 · 可执行讲座与课程组织</a>
+    <a href="module_06a.html">6a · 分词概念与架构改良</a>
+    <a href="module_06b.html">6b · 训练要素与作业一</a>
+    <a href="module_07.html" class="active">7 · 系统：榨干硬件</a>
+    <a href="module_08.html">8 · 缩放定律与数据</a>
+    <a href="module_09.html">9 · 对齐：PPO / DPO / GRPO</a>
+    <div class="nav-group">第四部分 · 分词单元</div>
+    <a href="module_10.html">10 · 什么是分词</a>
+    <a href="module_11.html">11 · 字符 / 字节 / 词</a>
+    <a href="module_12.html">12 · BPE 完全剖析</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 1</div>
+</aside>
+<main><div class="content">
+  <div class="kicker">MODULE 7 · 第三部分 · 这门课怎么上</div>
+  <h1>系统：榨干硬件（Kernels · Parallelism · Inference）</h1>
+  <p class="lede">本模块对应讲座中的 <code>systems()</code> 一节（源码 <code>lecture_01_trace.py:319-375</code>，trace 步骤 208-256），是 Assignment 2 的总纲。Unit 1（basics）回答"模型是什么、怎么稳定训练"；Unit 2 回答的是一个更朴素也更昂贵的问题：<strong>同样的模型、同样的数学，如何让它在真实硬件上跑得尽可能快、尽可能便宜</strong>。讲师把这个单元拆成三块——kernels（单机内）、parallelism（机器之间）、inference（模型训好之后），而串起它们的是同一条物理约束：数据搬运远比计算稀缺。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-mainline">导读：一条贯穿全模块的主线</a></li>
+      <li><a href="#sec-basics">资源核算与硬件直觉：6ND、Roofline、DGX 拓扑</a></li>
+      <li><a href="#sec-kernels">Kernels：融合、tiling 与 GPU 微观世界</a></li>
+      <li><a href="#card-flashattention">论文深读：FlashAttention（arXiv:2205.14135）</a></li>
+      <li><a href="#sec-parallelism">Parallelism：Collective 原语、内存账与五种并行</a></li>
+      <li><a href="#sec-parallelism-cards">论文卡片：Megatron-LM 与 ZeRO</a></li>
+      <li><a href="#sec-inference">Inference：prefill 与 decode 的两相世界</a></li>
+      <li><a href="#card-speculative">论文深读：Speculative Decoding（arXiv:2211.17192）</a></li>
+      <li><a href="#card-vllm">论文深读：vLLM / PagedAttention（arXiv:2309.06180）</a></li>
+      <li><a href="#sec-assignment">Assignment 2 映射表与推荐书</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-mainline">1 · 导读：一条贯穿全模块的主线</h2>
+
+  <p>讲师在 <code>systems()</code> 开头写下两句纲领："Goal: squeeze the most out of the hardware (GPU or TPU)"，"Components: kernels, parallelism, inference"。这三块看似分散，实则被同一条物理约束串起来：</p>
+
+  <div class="formula">算力在 SM 上，数据在 HBM 里，两者之间搬运数据的带宽远比算力稀缺。<small>因此：优化系统 = 组织计算，使数据搬运最小化（organize computation to minimize data movement）。</small></div>
+
+  <p>这条主线在三个尺度上各自具体化：</p>
+  <ul>
+    <li><strong>单机内</strong>：HBM → SM 的搬运靠 <strong>kernel 设计</strong>（operator fusion、tiling）来减少；</li>
+    <li><strong>机器间</strong>：GPU → GPU 的搬运（NVLink / 跨机网络）比 HBM 更慢更贵，靠 <strong>并行策略</strong>（切分什么、每步通信多少、走哪条链路）来减少；</li>
+    <li><strong>推理时</strong>：decode 阶段每生成一个 token 都要把全部权重从 HBM 读一遍，靠 <strong>算法 + 系统联合优化</strong>（speculative decoding、continuous batching）把这次读取摊薄到多个 token、多个请求上。</li>
+  </ul>
+
+  <p>记住这条主线，后面所有名词——ridge point、occupancy、all-reduce、PagedAttention——都是它在不同层级上的化身。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=209">step 209</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=210">step 210</a></div>
+
+  <h2 id="sec-basics">2 · 资源核算与硬件直觉：6ND、Roofline、DGX 拓扑</h2>
+
+  <h3>2.1 先算一笔 FLOPs 账：6ND 算例</h3>
+
+  <p>训练一个模型的总计算量有一阶近似公式（推导可参见 EleutherAI 的 <a href="https://blog.eleuther.ai/transformer-math/">Transformer Math 101</a> 与 Dzmitry Bahdanau 的博文 <a href="https://medium.com/@dzmitrybahdanau/the-flops-calculus-of-language-model-training-3b19c1f025e4">The FLOPs Calculus of Language Model Training</a>）：</p>
+
+  <div class="formula">C ≈ 6 × N × D<small>N = 参数量，D = 训练 token 数；系数 6 = forward 2ND（每参数每 token 一次乘加各计 1 FLOP）+ backward 4ND（对激活与对参数各求一次梯度，约 2 倍 forward）。</small></div>
+
+  <p>可执行讲稿里，讲师当场算了这笔账并 <code>@inspect</code> 展示在环境面板中：</p>
+
+  <div class="formula">total_flops = 6 × 70e9 × 1e12 = 4.2e23 FLOPs<small>训练 70B 参数模型、消耗 1T tokens（trace step 213 的 env 面板实时显示 4.2e+23）。</small></div>
+
+  <p><strong>这个数有多大？</strong>以 NVIDIA B200 为例：bf16 稠密峰值算力 2.25 PFLOP/s（即 2.25×10¹⁵ FLOP/s）。即使堆 1024 张 B200，并假设 MFU（Model FLOPs Utilization，实际达成 FLOPs 占理论峰值的比例）做到 50%——这已是相当优秀的水平，工业界旗舰训练的典型 MFU 在 40%–55% 之间（PaLM 在 6144 TPU v4 上报 46.2%，MegaScale 在 12288 GPU 上报 55.2%）——聚合有效吞吐也只有：</p>
+
+  <div class="formula">1024 × 2.25×10¹⁵ × 0.5 ≈ 1.15×10¹⁸ FLOP/s<small>⇒ 训练时长 ≈ 4.2×10²³ ÷ 1.15×10¹⁸ ≈ 3.65×10⁵ 秒 ≈ 101 小时 ≈ 4.2 天。</small></div>
+
+  <p>这就是大模型训练的"物理账单"：一次像样的训练动辄数千张卡、跑上数周。<strong>资源核算（resource accounting）是任何训练之前先把这笔账算出来的习惯</strong>——Assignment 1 里就有专门的 resource accounting 任务，Assignment 2 与之后所有实验都以它为前提。算错一个数量级，烧掉的就是真金白银。</p>
+
+  <div class="insight"><span class="tag">导师点评</span>6ND 是一阶近似：它忽略了 attention 的序列相关项（O(L·d) 每层的 score 计算）与非矩阵乘开销，对小模型 / 长序列会低估。但作为资源核算的起点，它的价值在于<strong>让你对数字有直觉</strong>——看到 "70B × 1T" 能立刻反应出 "10²³ 量级、千卡数天"，而不是打开计算器。</div>
+
+  <h3>2.2 数据搬运：HBM → SM 才是瓶颈本体</h3>
+
+  <p>讲座展示的 <code>compute-memory.png</code> 画了一台 GPU 的极简结构：上方是 Compute（SM，streaming multiprocessor，真正干活的功能单元），下方是 Memory（HBM，high bandwidth memory），中间一条窄带相连。两个关键事实：</p>
+
+  <ul>
+    <li><strong>每个参数要被反复搬运</strong>：训练一步，所有权重都要从 HBM 搬到 SM 参与矩阵乘；推理每生成一个 token，70B bf16 模型的全部权重（70×10⁹ × 2 bytes = 140 GB）都要从 HBM 完整过一遍。</li>
+    <li><strong>搬运速度有硬上限</strong>：B200 的 HBM3e 带宽约 8 TB/s。把 140 GB 权重完整读一遍，理论极限也要 140 ÷ 8 = 17.5 ms——也就是说<strong>单卡单请求解码 70B 模型的速度上限约 57 token/s</strong>，无论 SM 多快都突破不了。这就是为什么 "minimize data movement" 不是口号，而是第一性约束。</li>
+  </ul>
+
+  <p>HBM 与片上 SRAM（shared memory，每 SM 只有几十到几百 KB 量级）之间还有更细的层级，寄存器 → SRAM → HBM 的带宽逐级骤降。kernel 优化的很多技巧（tiling、<code>cp.async</code> / TMA）就是在管这两级之间的搬运——详见 §3。</p>
+
+  <h3>2.3 Roofline 分析：compute-bound 还是 memory-bound？</h3>
+
+  <p>判断一段代码"慢在算还是慢在搬"，用 <strong>roofline 模型</strong>：把 kernel 的 <strong>arithmetic intensity</strong>（AI，算术强度 = FLOPs ÷ 搬运字节数）与机器的<strong>脊点（ridge point）</strong>比较：</p>
+
+  <div class="formula">ridge point = 峰值算力 ÷ 内存带宽 = 2.25×10¹⁵ ÷ 8×10¹² ≈ 281 FLOP/byte（B200, bf16）<small>AI &gt; 281 → compute-bound（SM 打满）；AI &lt; 281 → memory-bound（带宽打满，SM 空转）。</small></div>
+
+  <p>两个直觉例子：</p>
+  <ul>
+    <li><strong>大矩阵乘</strong>（训练主力）：O(N²d) 次 FLOP 只需 O(Nd) 次搬运，AI 轻松上千 → compute-bound。这是好事，说明硬件的钱花在了算力上。</li>
+    <li><strong>elementwise 算子</strong>（激活函数、normalization、朴素 softmax）：每个元素 1 次 FLOP 配 2–4 byte 读写 → AI ≈ 0.3–0.5，比 281 低三个数量级 → memory-bound。<strong>这类算子不优化，训练时间就白白浪费在搬运上</strong>——这正是 fusion 的动机。</li>
+  </ul>
+
+  <h3>2.4 Benchmarking 与 Profiling：nsight</h3>
+
+  <p>模型（roofline）告诉你"<em>应该</em>"多快，<strong>benchmark 与 profiler 告诉你"<em>实际</em>"多快、时间花在哪</strong>。NVIDIA 的工具链是 <strong>nsight</strong> 家族：<code>nsys</code>（Nsight Systems）做时间线 trace，看 kernel 调度与空隙；<code>ncu</code>（Nsight Compute）做 kernel 级硬件计数器，看 HBM 读写量、SM 利用率、occupancy。由此构成系统研究的闭环：<strong>核算 → 预测瓶颈 → 实测 → 回到 kernel 层优化</strong>。Assignment 2 明确要求 "Benchmark and profile the implementations"，就是训练这个闭环习惯。</p>
+
+  <h3>2.5 DGX B200 拓扑：单机内部也是一台"小集群"</h3>
+
+  <p>讲义展示了 <a href="https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html">DGX B200</a> 的系统拓扑图。要点：</p>
+  <ul>
+    <li>一台 DGX B200 含 <strong>8 张 B200 GPU</strong>，以及 CPU、NVMe 存储，通过 PCIe / NVSwitch 互联；</li>
+    <li>8 张 GPU 之间由 <strong>NVSwitch</strong> 实现全交换（all-to-all）互联，单 GPU 双向 NVLink 带宽约 1.8 TB/s 量级——比 HBM 带宽（8 TB/s）低约 4 倍，但比跨机网络（数百 Gb/s 到数百 GB/s）高一个数量级；</li>
+    <li>由此得到一条<strong>带宽阶梯</strong>：SM 寄存器 / SRAM ≫ HBM ≫ NVLink ≫ 跨机网络。这条阶梯直接决定并行策略的分层设计（§5）：通信频繁的并行方式（tensor parallelism）必须放在单机 NVLink 域内，通信稀疏的（data / pipeline parallelism）可以跨机。</li>
+  </ul>
+  <p>读拓扑图时的关注点不是"有几根线"，而是<strong>哪条路径快、哪条路径慢</strong>——训练集群的典型组织正是：单台 DGX 内部跑 TP=8，跨 DGX 跑 DP / PP。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=211">step 211</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=212">step 212</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=213">step 213</a>（@inspect total_flops = 4.2e+23）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=214">step 214</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=215">step 215</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=216">step 216</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=217">step 217</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=218">step 218</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=219">step 219</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=220">step 220</a></div>
+
+  <h2 id="sec-kernels">3 · Kernels：单机性能的核心手艺</h2>
+
+  <h3>3.1 Kernel 是什么；PyTorch eager 的"每算子一 kernel"问题</h3>
+
+  <p><strong>Kernel 是运行在 GPU 上的一个函数</strong>，由海量线程以 SIMT（single instruction, multiple threads）方式执行，按 grid → block → warp（32 线程一组）的层级组织。在 PyTorch eager 模式下，每个基础算子（一次 matmul、一次逐元素乘法、一次 softmax）都会单独 launch 一个标准 kernel。问题有二：</p>
+  <ol>
+    <li><strong>HBM 往返</strong>：朴素流程是 "read HBM; compute A; write HBM; read HBM; compute B; write HBM"——每个中间结果都写回 HBM 再读回来。而 elementwise 算子全是 memory-bound（AI ≈ 0.3–0.5），这些往返是纯浪费；</li>
+    <li><strong>launch 开销</strong>：成千上万个 kernel launch 本身有调度成本，小 kernel 之间还会留下 SM 空闲的气泡。</li>
+  </ol>
+
+  <h3>3.2 融合（fusion）与 tiling：两个基本策略</h3>
+
+  <ul>
+    <li><strong>Operator fusion</strong>：把 A、B 两个计算放进一个 kernel——"read HBM; compute A and B; write HBM"，中间结果留在片上（SRAM / registers）。典型例子：matmul 后紧跟的 activation、residual add 紧跟 RMSNorm。Assignment 2 的 fused RMSNorm 就是这一课的直接作业；</li>
+    <li><strong>Tiling（分块）</strong>：当数据放不进片上 SRAM 时，把大矩阵 / 长序列切成块，逐块载入片上计算、即时归并结果，避免完整物化中间量。最著名的案例是 FlashAttention（§4 深读）。</li>
+  </ul>
+
+  <h3>3.3 GPU 微观世界：讲师点名的五个进阶概念</h3>
+
+  <p>写 CUDA / Triton kernel 时的日常词汇，每一个都对应一种"看不见的慢"：</p>
+  <ul>
+    <li><strong>Warp divergence</strong>：同一 warp 内 32 个线程因分支走了不同路径，硬件必须串行执行各条路径再汇合——SIMT 下的隐性成本；</li>
+    <li><strong>Memory coalescing</strong>：理想情况下 warp 内 32 线程访问连续地址，访存请求才能合并成少量 transaction；随机 / 大步幅访问会把有效带宽打骨折；</li>
+    <li><strong>Bank conflicts</strong>：shared memory 分 32 个 bank，不同线程同时访问同一 bank 的不同地址要串行化（经典对策：数组加 padding）；</li>
+    <li><strong>Occupancy</strong>：每个 SM 上活跃 warp 数与理论上限之比。寄存器、shared memory 用量过大都会压低 occupancy，从而掩盖不了访存延迟；</li>
+    <li><strong>Bulk-async memory transfers</strong>：<code>cp.async</code>（Ampere 起）、<strong>TMA</strong>（Tensor Memory Accelerator，Hopper / Blackwell）让 global → shared 的拷贝不经寄存器、与计算异步重叠——配合 tiling，是近年 kernel 性能跃升的关键硬件特性，FlashAttention-3 即重度依赖 TMA。</li>
+  </ul>
+
+  <h3>3.4 Kernel 编程工具谱系：CUDA / Triton / CUTLASS / ThunderKittens</h3>
+
+  <table class="kv">
+    <thead><tr><th>工具</th><th>定位</th><th>本课语境</th></tr></thead>
+    <tbody>
+      <tr><td><strong>CUDA</strong></td><td>NVIDIA 原生并行编程模型，控制最细、上限最高、学习曲线最陡</td><td>理解 warp / bank / occupancy 等概念的最终落点</td></tr>
+      <tr><td><strong>Triton</strong></td><td>OpenAI（Philippe Tillet）的 Python DSL，以 tile 为基本抽象，屏蔽 block / warp 级细节，几十行即可逼近手写 CUDA</td><td>讲师在源码中把它<strong>加粗</strong>（CUDA/**<strong>Triton</strong>**/CUTLASS/ThunderKittens），Assignment 2 指定用它写 fused RMSNorm——本课主力工具</td></tr>
+      <tr><td><strong>CUTLASS</strong></td><td>NVIDIA 官方 C++ GEMM 模板库（底层抽象 CuTe），手调矩阵乘的事实标准</td><td>追求极限性能时的去处</td></tr>
+      <tr><td><strong>ThunderKittens</strong></td><td>Stanford Hazy Research 组的 tile 级 CUDA DSL（CS336 的同门工作），设计上特别适合 attention 类 kernel</td><td>FlashAttention-3 即在其上开发</td></tr>
+    </tbody>
+  </table>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=221">step 221</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=222">step 222</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=223">step 223</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=224">step 224</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=225">step 225</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=226">step 226</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=227">step 227</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=228">step 228</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=229">step 229</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=230">step 230</a></div>
+
+  <h2 id="card-flashattention">4 · 论文深读：FlashAttention</h2>
+
+  <div class="paper-card" id="paper-flashattention">
+    <h3>FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</h3>
+    <div class="paper-meta"><span class="org">Stanford / Cornell 等</span> · Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, Christopher Ré · 2022 · <a href="https://arxiv.org/abs/2205.14135">arXiv:2205.14135</a></div>
+    <div class="tldr">一句话定位：不改变 attention 的任何数学，只按 GPU 内存层级重新组织计算——用 tiling + online softmax 把 HBM 读写量降一个量级，拿下 3× 真实墙钟加速，是"IO-aware 算法设计"的标杆。</div>
+
+    <h4>背景与动机</h4>
+    <p>朴素 attention 要显式物化 N×N 的 attention 矩阵：先算 S = QKᵀ 写回 HBM，读回做 softmax 写回 P，再读回算 PV。其 HBM 访问量为 O(Nd + N²)——长序列下 attention 慢的原因不是"算得慢"（matmul 是 compute-bound 的好公民），而是<strong>搬得慢</strong>。此前大量工作用近似 / 稀疏 attention 降低 FLOPs（稀疏、低秩、核方法），却常常拿不到真实 wall-clock 加速——因为它们减少的是计算量，而瓶颈在 IO。FlashAttention 的论点因此格外锋利：<strong>attention 算法缺的那条设计原则是 IO-awareness</strong>——把 GPU 内存层级间的读写次数作为一等优化目标。</p>
+
+    <h4>核心方法</h4>
+    <p>两个相互咬合的技术：</p>
+    <ul>
+      <li><strong>Tiling</strong>：把 Q、K、V 按块（block）从 HBM 载入片上 SRAM，在片上完成该块的 QKᵀ、softmax 中间量与 PV 累加，全程不把 N×N 矩阵写回 HBM；</li>
+      <li><strong>Online softmax</strong>：softmax 需要整行的 max 与归一化因子，分块后无法一次看到整行。解法是维护 running max m 与 running sum ℓ，每处理一个新块就重标定（rescale）已有的累加结果——数学上与一次性 softmax 完全等价（exact attention），数值上同样稳定。</li>
+    </ul>
+    <div class="formula">朴素 attention HBM 访问量：Θ(Nd + N²) ；FlashAttention：Θ(N²d² / M)<small>M 为片上 SRAM 大小。当 d ≪ M 时，HBM 访问量减少一个量级；论文证明在 SRAM 大小的常见范围内这是 IO 最优的。</small></div>
+    <p>反向传播通常需要存下完整 attention 矩阵，FlashAttention 的做法是<strong>重计算（recomputation）</strong>：只存 O(N) 的 softmax 归一化统计量，backward 时按同样的分块方式重算——用一点 FLOPs（本就富余）换大量 IO（本就稀缺），再次体现 IO-aware 的价值观。论文还给出 block-sparse 扩展，成为当时最快的近似 attention。</p>
+
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>基准</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td>GPT-2（seq len 1K）训练</td><td><strong>3×</strong> 墙钟加速</td></tr>
+        <tr><td>Long-Range Arena（seq len 1K–4K）</td><td><strong>2.4×</strong> 加速</td></tr>
+        <tr><td>BERT-large（seq len 512）端到端</td><td><strong>15%</strong> 加速（超当时 MLPerf 1.1 训练速度纪录）</td></tr>
+        <tr><td>质量（更长上下文带来的）</td><td>GPT-2 perplexity 改善 <strong>0.7</strong>；长文档分类提升 <strong>6.4</strong> 个百分点</td></tr>
+        <tr><td>新能力</td><td>首个在 Path-X（16K 上下文，<strong>61.4%</strong>）与 Path-256（64K，<strong>63.1%</strong>）上超越随机水平的 Transformer</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>FlashAttention 如今是所有主流训练 / 推理框架的默认 attention 实现，"不做 FlashAttention 的 Transformer"几乎已经不存在。谱系：FlashAttention-2（2023）减少非矩阵乘 FLOP、改进并行划分与 occupancy，再提速约 2×；FlashAttention-3（2024）利用 Hopper 的 TMA / 异步拷贝与 FP8，在 H100 上达到 75% 理论峰值利用率，并基于 Stanford 的 ThunderKittens 开发。但讲师强调的重点在方法论：它虽以 "attention" 命名，真正的贡献是<strong>内存层级感知的算法设计</strong>——把 IO 复杂度当一等公民来分析，这正是 CS336 想让你内化的思维方式，也是 Assignment 2 写 fused kernel 时的评价标准。</p>
+    <div class="note"><span class="tag">易混淆点</span>FlashAttention 是 <strong>exact</strong> attention：输出与朴素实现在数学上完全相同（浮点舍入误差除外），质量零损失。它常被误归入"近似 / 稀疏 attention"一脉——恰恰相反，它的对照组正是那些牺牲了质量却拿不到墙钟加速的近似方法。</div>
+  </div>
+
+  <h2 id="sec-parallelism">5 · Parallelism：当一台 GPU 不够（1024 张怎么办）</h2>
+
+  <h3>5.1 问题设定与不变的原则</h3>
+  <p>1024 张 B200 的聚合峰值 ≈ 2.3×10¹⁸ FLOP/s，但 GPU 之间的数据搬运比单机内 HBM → SM 更慢、更贵（§2.5 的带宽阶梯）。幸运的是原则不变：<strong>最小化跨 GPU 数据搬运</strong>。设计并行方案就是回答三个问题：切什么、每步通信多少、通信走哪条链路。</p>
+
+  <h3>5.2 Collective 通信原语：分布式训练的词汇表</h3>
+  <table class="kv">
+    <thead><tr><th>原语</th><th>语义</th><th>典型用途</th></tr></thead>
+    <tbody>
+      <tr><td>broadcast</td><td>一份数据发给所有 rank</td><td>参数初始值、配置下发</td></tr>
+      <tr><td>gather / all-gather</td><td>收集各方分片 / 所有人拿到全量</td><td>TP 收集激活；ZeRO-3 前向时取回参数分片</td></tr>
+      <tr><td>reduce / all-reduce</td><td>求和归并 / 归并后人人有份</td><td><strong>DDP 的梯度同步就是 all-reduce</strong></td></tr>
+      <tr><td>reduce-scatter</td><td>归并后只保留自己那份分片</td><td>all-reduce 的高效实现单元</td></tr>
+      <tr><td>all-to-all</td><td>人人向人人发送分片</td><td>MoE expert routing、sequence parallel 的转置</td></tr>
+    </tbody>
+  </table>
+  <p>工程要点：<strong>all-reduce 可分解为 reduce-scatter + all-gather</strong>，ring-based 实现可将通信量摊到带宽最优；PyTorch DDP / FSDP、DeepSpeed、Megatron 等框架底层都是这套原语的组合。NCCL 就是它们的 GPU 实现。</p>
+
+  <h3>5.3 先算内存账：14 bytes / param</h3>
+  <p>GPU 显存装不下整个训练状态，先算账（bf16 + Adam 混合精度训练）：</p>
+  <div class="formula">每参数 ≈ 2B（bf16 权重）+ 4B（fp32 master 权重）+ 4B（Adam 一阶动量）+ 4B（Adam 二阶动量）= 14 bytes<small>70B 模型 ≈ 70×10⁹ × 14 B ≈ 0.98 TB——还不算激活。单卡 192 GB 的 B200 显然装不下，必须切分（shard）。</small></div>
+  <p>可切分的对象有四类：parameters、activations、gradients、optimizer states（讲师在 step 235 逐一列出）。四种对象 × 不同切分方式，得到五种并行。</p>
+
+  <h3>5.4 五种并行逐一拆解</h3>
+
+  <h4>① Data Parallelism（DP）——切数据</h4>
+  <p>每卡持有完整模型副本，数据分片、各算各的梯度，step 末尾 all-reduce 梯度取平均。通信量 = 每 step 一份完整梯度（可与反向计算重叠）。实现最简单（PyTorch DDP），是几乎所有训练的底座。缺陷：内存 = 完整训练状态，装不下大模型。<strong>ZeRO</strong>（见 §6 卡片）在 DP 内部做切分——注意 ZeRO 不是第六种并行，而是 DP 的内存优化。</p>
+
+  <h4>② Tensor Parallelism（TP）——切层内矩阵</h4>
+  <p>把单层内部的矩阵乘按列 / 行切开（Megatron-LM 方案，见 §6 卡片）：MLP 的第一个 Linear 按列切、第二个按行切，attention 按 head 天然切分。每卡只算一块，forward / backward 每层各需 all-reduce 同步激活 / 梯度。<strong>通信频繁 → 只能放在单机 NVLink 域内</strong>（TP=8 即一台 DGX 的全部 GPU）。</p>
+
+  <h4>③ Pipeline Parallelism（PP）——切层</h4>
+  <p>按层切：各卡持有连续若干层（一个 stage），像流水线一样传递层间激活（GPipe，Google 2018，<a href="https://arxiv.org/abs/1811.06965">arXiv:1811.06965</a>）。通信量极小（只传相邻 stage 的激活）→ <strong>适合跨机</strong>。代价是流水线气泡（bubble，比例约 (p−1)/m，m 为 micro-batch 数），用 micro-batching、交错调度（interleaved 1F1B）压小。</p>
+
+  <h4>④ Sequence Parallelism（SP）——切序列</h4>
+  <p>沿序列维切分。长序列下激活内存爆炸（attention 之外的 LayerNorm / Dropout 区域激活与序列长成正比），SP 把这些区域的激活切到多卡；attention 部分可配合 ring attention 类方案。工业界已常规把 SP 组合进 TP（Megatron-SP），用 all-gather / reduce-scatter 在 TP 域内转置。</p>
+
+  <h4>⑤ Expert Parallelism（EP）——切专家</h4>
+  <p>MoE 模型把不同 expert 放到不同卡，token 经 router 用 <strong>all-to-all</strong> 送去对应卡计算、再 all-to-all 送回来。<strong>只适用于 MoE</strong>。代表数字：讲师批注引用的 MegaScale（ByteDance，<a href="https://arxiv.org/abs/2402.15627">arXiv:2402.15627</a>）在 12,288 GPU 上训练 175B 模型、MFU 55.2%，组合 data + tensor + pipeline + sequence 四种并行；DeepSeek-V3 则以 EP 为主 + DualPipe 调度把 all-to-all 通信藏进计算。</p>
+
+  <div class="warn"><span class="tag">易混淆点</span>记忆锚点：TP 切"层内矩阵"、PP 切"层"、DP 切"数据"、SP 切"序列"、EP 切"专家"。通信频率排序大致为 TP &gt; SP ≳ EP &gt; DP ≈ PP，因此 TP / SP 靠 NVLink 放在单机内，DP / PP / EP 可以跨机。<strong>选择并行组合 = 把通信频率与带宽阶梯对齐。</strong></div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=231">step 231</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=232">step 232</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=233">step 233</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=234">step 234</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=235">step 235</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=236">step 236</a></div>
+
+  <h2 id="sec-parallelism-cards">6 · 论文卡片：Megatron-LM 与 ZeRO</h2>
+
+  <div class="paper-card" id="paper-megatron">
+    <h3>Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism</h3>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · Mohammad Shoeybi, Mostofa Patwary, Raul Puri, Patrick LeGresley, Jared Casper, Bryan Catanzaro · 2019 · <a href="https://arxiv.org/abs/1909.08053">arXiv:1909.08053</a></div>
+    <div class="tldr">一句话定位：tensor parallelism 的奠基工程——只对 Transformer 层内矩阵做列 / 行切分，插入几个 all-reduce 就能在原生 PyTorch 里训练 8.3B 模型，无需新编译器。</div>
+    <h4>背景与动机</h4>
+    <p>2019 年，单卡显存已装不下 SOTA 语言模型。既有方案（GPipe 式 pipeline、Mesh-TensorFlow）要么引入气泡、要么需要新编译框架。Megatron 的问题意识是：<strong>能不能只在层内做切分，让模型并行对用户近乎透明？</strong></p>
+    <h4>核心方法</h4>
+    <p>对 MLP：第一个 Linear 按<strong>列</strong>切（每卡算一半输出特征，GeLU 逐元素无需通信），第二个 Linear 按<strong>行</strong>切（每卡算部分和，一次 all-reduce 归并）——两层 MLP 只需一次 all-reduce。对 attention：按 head 天然切分（每卡若干个头），输出投影按行切，同样一次 all-reduce。每个 Transformer 层 forward 两次、backward 两次 all-reduce，通信量与激活大小成正比。Embedding / 输出层按词表维切分。全部用原生 PyTorch 插入通信算子实现，与 pipeline parallelism 正交互补。</p>
+    <h4>关键数字与结果</h4>
+    <p>512 GPU 上训练 <strong>8.3B</strong> 参数模型，全应用 sustain <strong>15.1 PFLOPS</strong>，相对强单卡基线（39 TFLOPS，峰值 30%）达到 <strong>76% scaling efficiency</strong>；8.3B GPT-2 式模型在 WikiText103 上 perplexity <strong>10.8</strong>（此前 SOTA 15.8）、LAMBADA 准确率 <strong>66.5%</strong>（此前 63.2%）；3.9B BERT 式模型 RACE <strong>90.9%</strong>。论文还发现 BERT 类模型中 LayerNorm 的位置对规模化的稳定性至关重要。</p>
+    <h4>影响与传承</h4>
+    <p>直接续作 <a href="https://arxiv.org/abs/2104.04473">Megatron-LM 2（2021）</a> 把 TP 与 PP、DP 组合成"PTD-P"，在 <strong>3072 GPU</strong> 上训练 <strong>1T 参数</strong>模型、MFU <strong>52%</strong>（讲师在 references 批注中的数字），并给出"TP 放单机内、PP 跨机、DP 兜底"的组合范式——这套范式至今是所有大模型训练的事实标准。Megatron-Core / NeMo 延续其血脉，DeepSpeed、FSDP 与之互补。</p>
+  </div>
+
+  <div class="paper-card" id="paper-zero">
+    <h3>ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</h3>
+    <div class="paper-meta"><span class="org">Microsoft</span> · Samyam Rajbhandari, Jeff Rasley, Olatunji Ruwase, Yuxiong He · 2019 · <a href="https://arxiv.org/abs/1910.02054">arXiv:1910.02054</a></div>
+    <div class="tldr">一句话定位：DP 的每卡完整副本是巨大的内存浪费——把 optimizer states、gradients、parameters 逐级切到 DP 各卡、用时再 all-gather 取回，内存降近一个量级而通信量基本不涨。</div>
+    <h4>背景与动机</h4>
+    <p>DP 的每份副本都存完整的 optimizer states / gradients / parameters（§5.3 的 14 bytes/param 账），而 MP（模型并行）显存效率高但通信频繁、且超出单机后扩展性差。ZeRO 问：DP 的内存冗余能否在<strong>不显著增加通信</strong>的前提下消除？</p>
+    <h4>核心方法</h4>
+    <p>三个阶段逐级切分（shard）：ZeRO-1 只切 optimizer states（通信量与 DP 相同）；ZeRO-2 再切 gradients（梯度归并改用 reduce-scatter）；ZeRO-3 再切 parameters（forward / backward 时按需 all-gather 取回、用完即弃）。讲师批注给出的能力数字：<strong>可在 400 GPU 上训练 100B 参数模型</strong>。</p>
+    <h4>影响与传承</h4>
+    <p>ZeRO 随 DeepSpeed 发布，成为大模型训练的内存标准件；PyTorch 的 FSDP 基本是 ZeRO-3 思想的官方实现。再次强调：ZeRO 不是独立于 DP 的第六种并行，而是<strong>DP 内部的内存优化</strong>——它与 TP / PP 正交，可任意叠加（如 Megatron + ZeRO-1 的经典组合）。</p>
+  </div>
+
+  <h2 id="sec-inference">7 · Inference：prefill 与 decode 的两相世界</h2>
+
+  <h3>7.1 为什么推理要单独讲</h3>
+  <p>推理（给定 prompt 生成 token）是模型价值的出口，也是 RL、test-time compute、evaluation 的共同底座（讲师 step 239 原话）。它与训练共享全部数学，但<strong>负载特征完全不同</strong>：训练是大批量、可并行、吞吐导向；推理是自回归、逐 token、延迟敏感，因此需要一套独立的系统优化。</p>
+
+  <h3>7.2 两阶段与不对称的瓶颈（定量论证）</h3>
+  <p><code>prefill-decode.png</code> 展示了同一个 KV cache 贯穿的两阶段：</p>
+  <ul>
+    <li><strong>Prefill</strong>：prompt 的全部 L 个 token 已知，可并行处理——本质就是一次前向训练。FLOPs ≈ 2NL，权重搬运量与 L 无关，AI 随 L 线性增长（L=2048 时 AI ≈ 2048 ≫ 281）→ <strong>compute-bound</strong>，SM 打满；</li>
+    <li><strong>Decode</strong>：自回归，一次只生成一个 token。每步要把全部权重（70B bf16 → 140 GB）从 HBM 读一遍，而每步 FLOPs 只有 2N ≈ 1.4×10¹¹，AI ≈ 1 FLOP/byte ≪ 281 → <strong>memory-bound</strong>，被 §2.2 的 17.5 ms/token 上限支配（约 57 token/s）；</li>
+    <li><strong>关键推论</strong>：decode 的权重读取与 batch size 无关——增大 batch 能把同一次权重读取摊到多个请求上，提高有效 AI。这正是服务端"吞吐 vs 延迟"权衡与 continuous batching 的物理基础。</li>
+  </ul>
+
+  <h3>7.3 加速方法的三条路线</h3>
+  <ol>
+    <li><strong>让模型更便宜</strong>：model pruning（剪掉不重要的权重 / 结构）、quantization（FP8 / INT4，含 KV cache 量化——同时缓解显存与带宽）、distillation（大模型教小模型）；</li>
+    <li><strong>Speculative decoding</strong>（§8 深读）：便宜的小 draft model 一次猜 γ 个 token，大模型并行打分，修正拒绝采样保证输出分布不变（exact decoding）；</li>
+    <li><strong>Systems 优化</strong>：fused kernels（融合 QKV 投影、RoPE、采样等 memory-bound 小算子）、<strong>continuous batching</strong>（Orca，OSDI 2022 的 iteration-level scheduling：每个 decode step 动态组 batch，请求来了就插入、生成完就退出，消除整批等待）、以及 vLLM 的 PagedAttention（§9 深读）。</li>
+  </ol>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=237">step 237</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=238">step 238</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=239">step 239</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=240">step 240</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=241">step 241</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=242">step 242</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=243">step 243</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=244">step 244</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=245">step 245</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=246">step 246</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=247">step 247</a></div>
+
+  <h2 id="card-speculative">8 · 论文深读：Speculative Decoding</h2>
+
+  <div class="paper-card" id="paper-speculative">
+    <h3>Fast Inference from Transformers via Speculative Decoding</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Yaniv Leviathan, Matan Kalman, Yossi Matias · 2022 · <a href="https://arxiv.org/abs/2211.17192">arXiv:2211.17192</a></div>
+    <div class="tldr">一句话定位：用小 draft 模型串行猜 γ 个 token、大模型一次并行验证，配合修正拒绝采样保证输出分布与大模型完全一致——把 memory-bound 的串行 decode 变成"一次权重读取验证多个 token"，T5-XXL 上 2–3× 加速且逐字相同。</div>
+
+    <h4>背景与动机</h4>
+    <p>自回归解码生成 K 个 token 需要 K 次串行前向，每次前向都被"读全部权重"的内存带宽钉死（§7.2）。论文的两个关键观察：(1) 困难的语言建模任务里<strong>常含容易子任务</strong>——很多 token（常见搭配、格式化文本）用一个便宜得多的近似模型就能猜对；(2) decode 是 memory-bound 的，<strong>同一次权重读取下并行算 γ+1 个位置的 logits，边际成本几乎为零</strong>——GPU 在等内存，不如让它多算点。这与 CPU 的 speculative execution 同名同思想：先猜、再验证、错了回滚。</p>
+
+    <h4>核心方法</h4>
+    <ol>
+      <li><strong>起草（draft）</strong>：小模型 Mq 自回归生成 γ 个候选 token（γ 典型取 3–5）；</li>
+      <li><strong>并行打分（verify）</strong>：大模型 Mp 对前缀 + γ 个候选做一次前向，并行得到 γ+1 个位置的条件分布——成本约等于一次 decode step；</li>
+      <li><strong>修正接受</strong>：从左到右逐位置判断：以 min(1, p(x)/q(x)) 的概率接受 draft token x；一旦拒绝，从修正分布 norm(max(0, p − q)) 重采样一个 token，并丢弃其后全部 draft；若 γ 个全被接受，再白赚一个从 Mp 采样第 γ+1 位的 token。</li>
+    </ol>
+    <p><strong>exact 性的证明直觉</strong>：这套接受 / 重采样规则正是经典的拒绝采样（rejection sampling）。对任意 token 值 x，它最终被输出的概率 = q(x)·min(1, p/q)（被起草且接受）+ [1 − Σ 接受概率]·修正分布中 x 的质量 = min(p, q) + (p − q)⁺ = p(x)。每个位置输出的边际分布恰好是 Mp 的条件分布，因此整条序列的联合分布与大模型自回归采样<strong>完全一致</strong>——不是近似、不是蒸馏，是 exact decoding。</p>
+
+    <h4>关键数字与结果</h4>
+    <p>在 <strong>T5-XXL</strong> 上（以 T5-small 作 draft），相对标准 T5X 实现取得 <strong>2–3×</strong> 墙钟加速，<strong>输出完全相同（identical outputs）</strong>。加速比取决于 draft 的接受率（两个分布越接近、任务越"容易"，接受越多）与 draft 的成本占比；论文分析了接受率 α 与加速比的关系，并指出无需任何重训或架构改动、可即插即用于现成模型。</p>
+
+    <h4>影响与传承</h4>
+    <p>与 Chen et al. 的 speculative sampling（DeepMind，同期）相互独立、思想相同，现已成为推理引擎标准功能。后续方向：自起草（self-speculative，用大模型自身的浅层 / 早退分支当 draft）、EAGLE / Medusa 式多头起草、以及 DeepSeek-V3 的 MTP（multi-token prediction）——可视为把 draft 能力<strong>内化进模型训练目标</strong>的变体。对 RL rollout 与 agent 场景，speculative decoding 的意义更大：rollout 吞吐常常就是训练吞吐。</p>
+    <div class="note"><span class="tag">易混淆点</span>Speculative decoding <strong>不改变任何输出概率</strong>，它省的是"串行次数"而不是"计算正确性"。它也与蒸馏不同：小模型只负责"提议"，最终分布由大模型把关，draft 再差也只影响速度、不影响质量。</div>
+  </div>
+
+  <h2 id="card-vllm">9 · 论文深读：vLLM / PagedAttention</h2>
+
+  <div class="paper-card" id="paper-vllm">
+    <h3>Efficient Memory Management for Large Language Model Serving with PagedAttention</h3>
+    <div class="paper-meta"><span class="org">UC Berkeley 等</span> · Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, Ion Stoica · 2023 · <a href="https://arxiv.org/abs/2309.06180">arXiv:2309.06180</a></div>
+    <div class="tldr">一句话定位：把操作系统虚拟内存 / 分页的思想搬进 KV cache 管理——按 block 分配、按需换页、写时复制共享，把显存浪费降到接近零，在同等延迟下把吞吐提升 2–4×，催生了今天事实标准的推理引擎 vLLM。</div>
+
+    <h4>背景与动机</h4>
+    <p>高吞吐 serving 的核心是把足够多的请求 batch 在一起（§7.2：batch 摊薄 decode 的权重读取）。但 batch size 被 KV cache 显存卡死：每个请求的 KV cache 巨大且随生成<strong>动态伸缩</strong>。既有系统按"最大可能长度"为每个请求预留连续显存，造成两类浪费——<strong>内部碎片</strong>（预留了用不到）与<strong>外部碎片</strong>（长度不一的预留块之间塞不下新请求），实测显存浪费可达 60%–80%。显存被碎片吃掉，batch 就大不了，吞吐就上不去。</p>
+
+    <h4>核心方法</h4>
+    <p><strong>PagedAttention</strong>：把每个序列的 KV cache 切成固定大小的 block（如每块 16 个 token），像 OS 的页一样<strong>非连续存放</strong>；每个请求维护一张 block table（类比页表），attention kernel 按 block table 间接寻址。于是：</p>
+    <ul>
+      <li>显存按需、按块分配——内部碎片只剩最后一个 block 的零头，外部碎片消失（任何空闲块都能用），<strong>浪费接近零</strong>；</li>
+      <li>block 可以跨请求<strong>共享</strong>：同一 prompt 的多个采样（parallel sampling）、beam search 的公共前缀，以写时复制（copy-on-write）共享物理块——复杂解码算法的显存开销大幅下降；</li>
+      <li>配合 vLLM 的调度器（继承 Orca 的 continuous batching / iteration-level scheduling），显存省下来全部转化为更大的 running batch，直接转成吞吐。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <p>在相同延迟水平下，vLLM 相对当时 SOTA 系统（FasterTransformer、Orca）把流行 LLM 的吞吐提升 <strong>2–4×</strong>；序列越长、模型越大、解码算法越复杂（parallel sampling / beam search），优势越明显。代码开源。</p>
+
+    <h4>影响与传承</h4>
+    <p>vLLM 成为开源 LLM serving 的事实标准，PagedAttention 思想被 TensorRT-LLM、SGLang 等广泛吸收；"LLM 推理系统 ≈ 操作系统"的类比（虚拟内存、调度、交换）也由此成为系统设计语汇。它与本模块主线的呼应堪称完美：<strong>decode 的瓶颈是内存（这次是显存容量而非带宽），于是优化目标是让同样多的显存装下更多请求的 KV cache</strong>——又是一例"minimize data movement / waste"的胜利。</p>
+    <div class="note"><span class="tag">易混淆点</span>PagedAttention <strong>不是</strong>一种新的 attention 数学（输出与标准实现完全一致），而是 KV cache 的<strong>内存管理方案</strong> + 对应的 kernel 间接寻址。它与 FlashAttention 正交：一个管"KV 存在哪"，一个管"少搬多少数据"，生产系统里两者通常同时启用。</div>
+  </div>
+
+  <h2 id="sec-assignment">10 · Assignment 2 映射表与推荐书</h2>
+
+  <h3>10.1 Assignment 2（systems）：把上面的道理变成手活</h3>
+  <p><a href="https://github.com/stanford-cs336/assignment2-systems">assignment2-systems</a>（附 <a href="https://github.com/stanford-cs336/assignment2-systems/blob/spring2025/cs336_spring2025_assignment2_systems.pdf">Spring 2025 PDF</a>）的四项任务与本模块逐条对应：</p>
+  <table class="kv">
+    <thead><tr><th>作业任务</th><th>对应知识点</th><th>检验的能力</th></tr></thead>
+    <tbody>
+      <tr><td>Triton 实现 <strong>fused RMSNorm</strong> kernel</td><td>§3.2 融合、§3.4 Triton</td><td>写出读写次数最少、无冗余 HBM 往返的 kernel（RMSNorm 原论文：Zhang &amp; Sennrich 2019，<a href="https://arxiv.org/abs/1910.07467">arXiv:1910.07467</a>）</td></tr>
+      <tr><td>实现 <strong>distributed data parallel</strong> 训练</td><td>§5.2 all-reduce、§5.4 DP</td><td>理解梯度同步的语义与通信开销，复刻 DDP 核心</td></tr>
+      <tr><td>实现 <strong>optimizer state sharding</strong></td><td>§5.3 内存账、§6 ZeRO</td><td>把 14 bytes/param 的账算明白，把 optimizer states 切到多卡</td></tr>
+      <tr><td><strong>Benchmark 与 profile</strong></td><td>§2.3 roofline、§2.4 nsight</td><td>用"核算 → 预测 → 实测"闭环验证你的 kernel / 并行实现真的变快了</td></tr>
+    </tbody>
+  </table>
+  <p>四件事合起来就是一份"系统工程师的入职测验"：写 kernel → 做多机 → 切内存 → 拿数据说话。建议按本模块的讲解顺序复习。</p>
+
+  <h3>10.2 推荐书：How to Scale Your Model（JAX scaling book）</h3>
+  <p>Google 出品的开源书 <a href="https://jax-ml.github.io/scaling-book/">How to Scale Your Model</a> 被推荐为概念框架读物。讲师提醒：它站在 <strong>TPU / JAX</strong> 视角（pod、ICI / DCN、GShard / Pathways 式术语），硬件名词与 NVIDIA 不同，但 <strong>roofline、内存账、并行策略分层这些高层概念完全通用</strong>——读它是为了建立"scaling 系统"的心智模型，而不是学某个平台的 API。适合作为 Assignment 2 的伴读，把讲义里散落的概念串成体系。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=248">step 248</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=249">step 249</a>（GitHub / PDF 链接）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=250">step 250</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=251">step 251</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=252">step 252</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=253">step 253</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=254">step 254</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=255">step 255</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=256">step 256</a></div>
+
+  <h2 id="sec-quiz">11 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>用 6ND 计算：训练一个 13B 参数模型、消耗 2T tokens，需要多少 FLOPs？若在单张 B200 上以 40% MFU 训练，大约需要多少天？</summary>
+      <div class="answer"><span class="tag">参考答案</span>C = 6 × 13×10⁹ × 2×10¹² ≈ 1.56×10²³ FLOPs。单卡有效吞吐 = 2.25×10¹⁵ × 0.4 = 9×10¹⁴ FLOP/s，时间 ≈ 1.56×10²³ ÷ 9×10¹⁴ ≈ 1.73×10⁸ 秒 ≈ <strong>2000 天</strong>——这正说明为什么必须并行（1024 卡约 2 天）。</div>
+    </details>
+    <details>
+      <summary>为什么说 decode 是 memory-bound 而 prefill 是 compute-bound？请用 arithmetic intensity 和 B200 的 ridge point（≈281 FLOP/byte）各给一个定量论证。</summary>
+      <div class="answer"><span class="tag">参考答案</span>Decode 每生成 1 token 需读全部权重：70B bf16 模型搬运 140 GB、只做 2N FLOPs，AI ≈ 1 FLOP/byte ≪ 281 → 带宽打满、SM 空转（理论上限 140 GB ÷ 8 TB/s = 17.5 ms/token）。Prefill 并行处理 L 个 token：FLOPs = 2NL、权重搬运量与 L 无关，AI 随 L 线性增长（L=2048 时 AI ≈ 2048 ≫ 281）→ SM 打满，compute-bound。推论：增大 batch 可摊薄 decode 的权重读取，这是 continuous batching 的物理基础。</div>
+    </details>
+    <details>
+      <summary>简述 tensor parallelism 与 pipeline parallelism 分别"切"模型的哪个维度，各自的主要通信原语与频率如何，因此分别适合部署在什么互联层级上？</summary>
+      <div class="answer"><span class="tag">参考答案</span>TP 切<strong>层内矩阵</strong>（column / row parallel linear），每层 forward / backward 各需 all-reduce，通信频繁、量随激活大小线性增长 → 只能放单机 NVLink 域内（如 DGX 内 TP=8）。PP 切<strong>层</strong>（每卡连续若干层），只传相邻 stage 的层间激活，通信量小、与层数无关 → 适合跨机；代价是流水线气泡（≈(p−1)/m），用 micro-batching / 交错调度缓解。</div>
+    </details>
+    <details>
+      <summary>Speculative decoding 用小模型起草、大模型并行打分，为什么能做到与直接用大模型采样完全一致的输出分布？这一性质为什么重要？</summary>
+      <div class="answer"><span class="tag">参考答案</span>大模型对 draft 提出的 γ 个候选并行打分后，执行修正拒绝采样：每个位置以 min(1, p_target/p_draft) 的概率接受；拒绝时从修正分布 norm(max(0, p−q)) 重采样并丢弃后续。逐位置可证：输出 x 的总概率 = min(p,q) + (p−q)⁺ = p(x)，故接受序列的联合分布与 target 模型自回归采样逐 token 相同——exact decoding。重要性：加速<strong>不损失任何质量与校准</strong>，无需重训或改模型，可即插即用；draft 的优劣只影响速度、不影响正确性。</div>
+    </details>
+    <details>
+      <summary>一台 DGX B200 内有 8 张 GPU，单机 NVLink 带宽远高于跨机网络。若要用 64 台 DGX（512 GPU）训练一个单机装不下的模型，你会如何组合五种并行？依据是什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>一种标准组合：单机内 <strong>TP=8</strong>（+SP 分摊长序列激活），跨机用 <strong>DP × PP</strong>（如 DP=8、PP=8，按显存与气泡权衡调整）；显存仍不足时叠加 <strong>ZeRO-1/2</strong> 切 optimizer states / gradients。依据：通信频繁的 TP/SP 绑在高带宽的 NVLink 域内，DP 的 all-reduce 与 PP 的激活传递通信稀疏、可跨机；若模型为 MoE 再叠加 EP 并用 all-to-all（需高带宽域，可配合 DualPipe 式调度隐藏通信）。核心原则即"把通信频率与带宽阶梯对齐"。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_06b.html"><span class="dir">← 上一模块</span>6b · 训练要素与作业一</a>
+    <a class="next" href="module_08.html"><span class="dir">下一模块 →</span>8 · 缩放定律与数据</a>
+  </div>
+</div></main>
+</body></html>

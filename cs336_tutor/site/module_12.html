@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 12 · BPE 完全剖析 · CS336 L1 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L1</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 为什么</div>
+    <a href="module_01.html">1 · 课程理念与动机</a>
+    <div class="nav-group">第二部分 · 语言模型七十年</div>
+    <a href="module_02.html">2 · 史前史与神经化零件</a>
+    <a href="module_03.html">3 · 基础模型与规模化</a>
+    <a href="module_04a.html">4a · GPT-3 复刻三杰</a>
+    <a href="module_04b.html">4b · 开放权重家族</a>
+    <a href="module_04c.html">4c · 完全开源与 LM 定义</a>
+    <div class="nav-group">第三部分 · 这门课怎么上</div>
+    <a href="module_05.html">5 · 可执行讲座与课程组织</a>
+    <a href="module_06a.html">6a · 分词概念与架构改良</a>
+    <a href="module_06b.html">6b · 训练要素与作业一</a>
+    <a href="module_07.html">7 · 系统：榨干硬件</a>
+    <a href="module_08.html">8 · 缩放定律与数据</a>
+    <a href="module_09.html">9 · 对齐：PPO / DPO / GRPO</a>
+    <div class="nav-group">第四部分 · 分词单元</div>
+    <a href="module_10.html">10 · 什么是分词</a>
+    <a href="module_11.html">11 · 字符 / 字节 / 词</a>
+    <a href="module_12.html" class="active">12 · BPE 完全剖析</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 1</div>
+</aside>
+<main><div class="content">
+
+<div class="kicker">MODULE 12 · 第四部分 · 分词单元</div>
+<h1>BPE 完全剖析</h1>
+<p class="lede">Byte Pair Encoding 是当今每一个大语言模型处理文本的第一道工序，却出生在 1994 年一篇讲磁盘压缩的 C 语言杂志文章里。本模块先还原它的三次人生——Gage 的压缩工具、Sennrich 的 NMT 子词切分、GPT-2 的字节级行业标准——再把讲座中 <code>train_bpe</code> 在 <code>'the cat in the hat'</code> 上的三轮 merge 用 trace 实测值逐行走完，最后落到 Assignment 1 的四项工程扩展。读完你应当能手算任何一步 BPE 训练与编码，并说清楚两个 dict 各自为何不可或缺。</p>
+
+<div class="page-toc">
+<div class="toc-title">本页内容</div>
+<ol>
+  <li><a href="#position">定位：byte-level 与 word-level 之间的第三条路</a></li>
+  <li><a href="#history">历史脉络：一个压缩算法的三次人生</a></li>
+  <li><a href="#idea">核心思想：在原始文本上"训练"词表</a></li>
+  <li><a href="#params">BPETokenizerParams：两个 dict 定乾坤</a></li>
+  <li><a href="#merge-fn">merge 函数：贪心、从左到右、不重叠</a></li>
+  <li><a href="#train-walk">train_bpe 完整走查（'the cat in the hat', num_merges=3）</a></li>
+  <li><a href="#encode">encode 的朴素实现与 'the quick brown fox' 走查</a></li>
+  <li><a href="#decode">decode 与 round-trip 保证</a></li>
+  <li><a href="#ratio">compression ratio：从 1.0 到 1.5</a></li>
+  <li><a href="#assignment">Assignment 1 的四项扩展</a></li>
+  <li><a href="#quiz">自测题</a></li>
+</ol>
+</div>
+
+<h2 id="position">定位：byte-level 与 word-level 之间的"第三条路"</h2>
+
+<p>在 BPE 出场之前，讲座已经用三个朴素 tokenizer 把舞台搭好了——它们各自的实测 compression ratio 在 trace 中都实时展示过：</p>
+
+<table class="kv">
+<thead><tr><th>Tokenizer</th><th>compression ratio（bytes/token）</th><th>词表</th><th>致命伤</th></tr></thead>
+<tbody>
+<tr><td>word-based</td><td><strong>5.5</strong>（step 453）</td><td>开放：等于训练数据中 distinct chunks 的数量，可爆炸</td><td>稀有词学不到、词表不固定、新词落成 UNK、污染 perplexity</td></tr>
+<tr><td>character-level</td><td>1.538（step 418）</td><td>小</td><td>序列太长</td></tr>
+<tr><td>byte-level</td><td><strong>1.0</strong>（step 438，恒等于 1）</td><td>256，封闭</td><td>序列最长，模型容量被浪费在逐字节拼写上</td></tr>
+</tbody>
+</table>
+
+<p>BPE 要走的正是这两者之间的窄缝：<strong>词表固定且封闭</strong>（像 byte-level，基础词表就是全部 256 个字节，因此任何 UTF-8 字符串都能编码、永不出现 UNK），同时 <strong>compression ratio 显著大于 1</strong>（随 merge 预算增长，逼近 word-level 的压缩效率）。GPT-2 论文里有一句精确的定位，值得背下来：</p>
+
+<div class="insight"><span class="tag">论文原话</span>"Byte Pair Encoding (BPE) is a practical middle ground between character and word level language modeling which effectively interpolates between word level inputs for frequent symbol sequences and character level inputs for infrequent symbol sequences." —— 高频序列享受词级待遇，低频序列退化为字节级拼接，插值由数据自动完成。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=461">step 461</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=438">step 438</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=453">step 453</a></div>
+
+<h2 id="history">历史脉络：一个压缩算法的三次人生</h2>
+
+<div class="paper-card" id="gage1994">
+<h3>A New Algorithm for Data Compression（BPE 原始论文）</h3>
+<div class="paper-meta"><span class="org">C Users Journal</span> · Philip Gage · 1994 · <a href="http://www.pennelynn.com/Documents/CUJ/HTML/94HTML/19940045.HTM">原文 HTML 版</a></div>
+<div class="tldr">BPE 的诞生之作：为"stretch disk space and speed up data transfers"而设计的块压缩算法，机制与今天的 BPE 完全一致。</div>
+
+<h4>背景与动机</h4>
+<p>1994 年的语境是磁盘空间昂贵、传输带宽有限。Gage 要解决的问题纯粹是数据压缩：找一个通用算法，压缩率接近当时主流的 LZW，但解压端要更小、更快，能塞进资源受限的环境。BPE 不是 NLP 社区的原创——它被引入 NLP 要等到 22 年后的 Sennrich 等人。</p>
+
+<h4>核心方法</h4>
+<p>算法骨架与课程版逐行对应：反复找出数据中最频繁出现的相邻字节对，用一个"原始数据中未使用的字节"替换它的<strong>所有实例</strong>，并把替换规则随数据块写出；直到没有高频 pair 或没有空闲字节可用为止。几个原文细节值得注意：</p>
+<ul>
+<li><strong>指数级适应模式（exponential adaptation）</strong>——这是 BPE 的精髓。原文："The BPE algorithm adapts exponentially to patterns, since both bytes in a pair can represent previously defined pair codes." Gage 的例子：对 <code>ABABCABCD</code>，先合并 <code>AB→X</code> 得 <code>XXCXCD</code>，再合并 <code>XC→Y</code> 得 <code>XYYD</code>。单个 merge 的两边本身可以是之前 merge 的产物，所以模式识别是指数级的：<strong>1024 个相同字节只需 10 次 pair 替换就能压成一个符号</strong>（2¹⁰ = 1024）。我们 trace 里第三轮合并 <code>(257, 32)</code>——左边 257 正是第二轮 merge 的产物——就是这种嵌套的实例。</li>
+<li><strong>工程化取舍</strong>：原文是 block-based 的（<code>BLOCKSIZE 5000</code>），并设阈值 <code>THRESHOLD 3</code>——出现次数低于 3 的 pair 不值得合并（合并规则本身要占用输出空间）。pair counts 用<strong>哈希表增量维护</strong>，而不是每轮全量重数。课程版 <code>train_bpe</code> 把这些都简化为"每轮从头重数一遍"（<code>count_adjacent_pairs</code>），教学上更清晰、复杂度上更差——这正是 Assignment 1 让你优化速度的历史伏笔：Gage 三十年前就知道正确答案了。</li>
+</ul>
+
+<h4>关键数字与结果</h4>
+<p>压缩率接近 LZW，但<strong>解压例程只需约 550 字节内存</strong>即可实现，且有一个漂亮的保证——"<strong>compression never increases the data size</strong>"：最坏情况也只是原样透传加少量头部开销，永远不会越压越大。映射到课程版：merge 序列的每次操作都使长度不减——输出长度 ≤ 输入长度。</p>
+
+<h4>影响与传承</h4>
+<p>这篇文章在压缩社区之外几乎沉寂了二十年，直到 Sennrich 等人发现"最高频相邻对反复合并"恰好是构造子词词表的天然算法。今天每一个 LLM 的词表，都是 Gage 这套机制的直系后代。讲座在 step 463 给出的 <code>[article]</code> 链接正是此原文。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=462">step 462</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=463">step 463</a></div>
+</div>
+
+<div class="paper-card" id="sennrich2016">
+<h3>Neural Machine Translation of Rare Words with Subword Units</h3>
+<div class="paper-meta"><span class="org">University of Edinburgh</span> · Rico Sennrich, Barry Haddow, Alexandra Birch · 2016（ACL）· <a href="https://arxiv.org/abs/1508.07909">arXiv:1508.07909</a></div>
+<div class="tldr">把 BPE 从压缩算法改造为分词器的论文：用子词单元让 NMT 模型获得 open-vocabulary 翻译能力。</div>
+
+<h4>背景与动机</h4>
+<p>2015 年的神经机器翻译（NMT）模型用<strong>固定词表</strong>运作，但翻译本质上是 open-vocabulary 问题：任何语言的任何专名、新词都可能在测试时出现。此前的主流方案对 OOV（out-of-vocabulary）词回退到词典（back-off dictionary）——笨重、脆弱、效果差。注意讲座特意点出的时间线：此时 NLP 主流（包括此前的 NMT 论文）都用 <strong>word-based tokenization</strong>（trace step 465："Previously, papers had been using word-based tokenization."）。</p>
+
+<h4>核心方法</h4>
+<p>论文的洞见是：很多词类可以用比"词"更小的单位翻译——</p>
+<ul>
+<li><strong>专名</strong>（names）：通过 character copying / transliteration（音译逐字符搬运）；</li>
+<li><strong>复合词</strong>（compounds）：通过 compositional translation，如德语 <code>Fremdsprachenunterricht</code> = foreign + language + instruction；</li>
+<li><strong>同源词 / 借词</strong>（cognates and loanwords）：通过 phonological and morphological transformations。</li>
+</ul>
+<p>据此，作者比较了 simple character n-gram 模型与<strong>基于 BPE 压缩算法的 segmentation</strong>，最终选定 BPE：在带词频统计的语料上、于<strong>词内部</strong>做字符级 BPE（pair 计数按词频加权），高频子词串合并成新单位。与课程玩具版的差异在于：课程版直接对单条字符串的原始字节做<strong>无加权</strong>计数——思想相同，粒度不同。</p>
+
+<h4>关键数字与结果</h4>
+<p>在 <strong>WMT 15</strong> 英德（English→German）、英俄（English→Russian）翻译任务上，子词模型比 back-off dictionary 基线分别提升 <strong>+1.1</strong> 和 <strong>+1.3 BLEU</strong>。论文 arXiv v1 提交于 <strong>2015-08-31</strong>（故 trace 链接标注 "[Sennrich+ 2015]"），正式发表于 ACL 2016，通常按后者引用。</p>
+
+<h4>影响与传承</h4>
+<p>这篇论文开创了 subword tokenization 这一整个子领域（后续 SentencePiece、WordPiece 的广泛使用都与此同源），并直接给了 GPT 系列分词方案的灵感。它确立的思想——"词表应当从语料统计中构造，高频整词、低频拆子词"——正是 GPT-2 那句 "practical middle ground" 的前身。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=464">step 464</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=465">step 465</a></div>
+</div>
+
+<div class="paper-card" id="gpt2">
+<h3>Language Models are Unsupervised Multitask Learners（GPT-2）</h3>
+<div class="paper-meta"><span class="org">OpenAI</span> · Alec Radford, Jeffrey Wu, Rewon Child, David Luan, Dario Amodei, Ilya Sutskever · 2019 · <a href="https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf">OpenAI 官方 PDF</a></div>
+<div class="tldr">1.5B 参数的 GPT-2 技术报告（references.py 批注：pioneered stage release）；对我们而言，它做了两个改动让 BPE 成为此后所有大模型的默认分词方案。</div>
+
+<h4>背景与动机</h4>
+<p>到 2019 年，BPE 已是 NMT 标配，但实现上有个隐患：多数 BPE 操作在 Unicode code points 上，基础词表要装下全部 Unicode（超过 130,000 个符号）——比常用 BPE 词表（32k–64k）还大，词表预算被基元本身吃光。GPT-2 需要一个既封闭又紧凑的基础词表。</p>
+
+<h4>核心方法</h4>
+<ul>
+<li><strong>byte-level BPE</strong>：把 BPE 的基元从 Unicode code point 降到 byte，<strong>基础词表只需 256</strong>，任何 UTF-8 字符串天然可编码。最终词表 <strong>50,257 = 256（字节基元）+ 50,000（merge 产物）+ 1（special token <code>&lt;|endoftext|&gt;</code>，id 50256）</strong>——论文原话："The vocabulary is expanded to 50,257."</li>
+<li><strong>pre-tokenization 正则</strong>：直接在字节序列上跑 BPE 会产生次优 merge——论文举的例子是 <code>dog</code> 会因 <code>dog.</code>、<code>dog!</code>、<code>dog?</code> 等上下文变体被反复碎片化，造成 "sub-optimal allocation of limited vocabulary slots and model capacity"（浪费有限的词表槽位与模型容量）。因此 GPT-2 先用正则按字符类别切块，<strong>阻止 BPE 跨类别合并</strong>（例外：空格可以并入词首，显著提升压缩率）。其经典形态是：<code>'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+</code>。这条正则就是 Assignment 1 第三项扩展的对象。</li>
+</ul>
+
+<h4>关键数字与结果</h4>
+<p>模型 1.5B 参数，训练数据为自建的 WebText（约 40GB 文本）。一个精彩的旁证数字：因为词表封闭、不存在 UNK，GPT-2 的整个训练语料里 <code>&lt;UNK&gt;</code> 总共只出现 <strong>26 次</strong>——这在 word-level 时代是不可想象的。</p>
+
+<h4>影响与传承</h4>
+<p>"byte-level BPE + pre-tokenization 正则"从此成为 GPT 系、Llama 系以及 tiktoken/tokenizers 等生产库的标准配方。references.py 另注：GPT-2 pioneered stage release（分阶段放出权重）——这在分词之外，是模型发布史上的另一笔。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=466">step 466</a></div>
+</div>
+
+<div class="insight"><span class="tag">课外延伸</span>本讲 tokenization 单元开头（step 361）注明：<em>This unit was inspired by Andrej Karpathy's video on tokenization</em>——即 <em>Let's build the GPT Tokenizer</em>。那支视频同样从 byte-level 出发手写 BPE（minbpe），与本讲路线完全一致；课后以它为伴学材料，能巩固本模块的每一处细节。一句话总结这条脉络：Gage 把 BPE 当压缩工具；Sennrich 把它改造成"给开放词表问题定界"的分词器；GPT-2 把它降到字节级并加上 pre-tokenization，从此成为 LLM 标配。而 <strong>merge 的数量，就是把 Gage 的"压缩预算"翻译成"词表预算"</strong>——<code>num_merges</code> 就是这个预算旋钮。</div>
+
+<h2 id="idea">核心思想：在原始文本上"训练"一个词表</h2>
+
+<p>讲座用三句话给出 BPE 的纲领（trace step 467–469）：</p>
+
+<ol>
+<li><strong>Train the tokenizer on raw text</strong> —— 词表不是人手设计的，而是从数据中统计出来的。这是与此前 character / byte / word tokenizer 的本质区别：那些是<strong>指定</strong>（prescribe），BPE 是<strong>学习</strong>（learn）。但注意："训练" tokenizer 与训练模型是两回事——没有梯度、没有参数更新，只是一轮轮贪心计数，给定 tie-breaking 规则后结果完全确定。</li>
+<li><strong>Intuition: common sequences of bytes are represented by a single token, rare sequences are represented by many tokens.</strong> —— 常见字节序列（如 <code>the␣</code>）值得一个专属 token；罕见序列就拆成多个基础 token 拼出来。词表预算自动流向数据分布的高频区。</li>
+<li><strong>Sketch: start with each byte as a token, and successively merge the most common pair of adjacent tokens.</strong> —— 初始词表 = 全部 256 个字节（封闭！任何字符串都能表示）；之后每轮把当前序列里出现次数最多的相邻 pair 合并成一个新 token，重复 <code>num_merges</code> 次。</li>
+</ol>
+
+<div class="formula">counts = count_adjacent_pairs(indices)&nbsp;&nbsp;→&nbsp;&nbsp;pair = argmax counts&nbsp;&nbsp;→&nbsp;&nbsp;new_index = 256 + i<br>merges[pair] = new_index；&nbsp;&nbsp;vocab[new_index] = vocab[a] + vocab[b]&nbsp;&nbsp;→&nbsp;&nbsp;indices = merge(indices, pair, new_index)<small>训练算法一图流：每轮"重数 → argmax → 登记 → 全序列替换"，重复 num_merges 次。把 merge 理解成"压缩预算的花销"：每花一笔，词表多一个 token，训练文本的 token 序列短一点。</small></div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=467">step 467</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=468">step 468</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=469">step 469</a></div>
+
+<h2 id="params">BPETokenizerParams：两个 dict 定乾坤</h2>
+
+<p><code>train_bpe</code> 的全部产出是一个 frozen dataclass，源码注释称之为 "All you need to specify a BPETokenizer"：</p>
+
+<p><code>@dataclass(frozen=True)<br>class BPETokenizerParams:<br>&nbsp;&nbsp;&nbsp;&nbsp;vocab: dict[int, bytes]&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# index → bytes<br>&nbsp;&nbsp;&nbsp;&nbsp;merges: dict[tuple[int, int], int]&nbsp;&nbsp;# (index1, index2) → new_index</code></p>
+
+<p>两个 dict 的分工是理解整套系统的钥匙：</p>
+
+<table class="kv">
+<thead><tr><th></th><th>vocab（index → bytes）</th><th>merges（(i, j) → new_index）</th></tr></thead>
+<tbody>
+<tr><td>服务哪一侧</td><td><strong>解码侧</strong>：decode 只需对每个 index 查 vocab 拿到 bytes 再拼接</td><td><strong>编码侧</strong>：encode 只需按 merges 依次合并字节序列</td></tr>
+<tr><td>对方是否必需</td><td>decode <strong>完全不需要</strong> merges</td><td>encode 不需要 vocab 的内容（只需要 pair 与优先级）</td></tr>
+<tr><td>如何被训练耦合</td><td colspan="2">每轮训练同时写两边：<code>vocab[new_index] = vocab[pair[0]] + vocab[pair[1]]</code>（新 token 的字节内容 = 两个旧 token 字节的拼接），<code>merges[pair] = new_index</code></td></tr>
+</tbody>
+</table>
+
+<div class="note"><span class="tag">关键性质</span><code>merges</code> 的 key 是无序的 pair，value 是新 index；但 <strong>Python dict 保持插入序</strong>，而 <code>train_bpe</code> 按轮次插入，所以 <code>merges.items()</code> 的迭代序 = 训练轮次序 = <strong>merge 优先级序</strong>。这一点是 <code>encode</code> 正确性的基石（见后文）。<code>frozen=True</code> 则强调参数对象不可变、可哈希，可作为整体安全传递。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=508">step 508</a></div>
+
+<h2 id="merge-fn">merge 函数：贪心、从左到右、不重叠</h2>
+
+<p>整个 BPE 的"物理定律"浓缩在这个 12 行函数里（源码第 527–538 行）：</p>
+
+<p><code>def merge(indices, pair, new_index):<br>&nbsp;&nbsp;&nbsp;&nbsp;new_indices = []<br>&nbsp;&nbsp;&nbsp;&nbsp;i = 0<br>&nbsp;&nbsp;&nbsp;&nbsp;while i &lt; len(indices):<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;if i + 1 &lt; len(indices) and indices[i] == pair[0] and indices[i + 1] == pair[1]:<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;new_indices.append(new_index)<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;i += 2&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# 命中后跳过两个位置<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;else:<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;new_indices.append(indices[i])<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;i += 1<br>&nbsp;&nbsp;&nbsp;&nbsp;return new_indices</code></p>
+
+<p>三个必须记住的语义要点：</p>
+
+<ol>
+<li><strong>替换所有实例</strong>：一次调用把序列中 <code>pair</code> 的<strong>每一次出现</strong>都替换掉（与 Gage 原文 "replacing all instances of the pair" 一致），而不是只替换第一个。</li>
+<li><strong>贪心从左到右、不重叠</strong>：指针 <code>i</code> 从左往右扫，命中即合并并 <code>i += 2</code>；没命中就 <code>i += 1</code>。因此对序列 <code>[a, a, a]</code> 合并 <code>(a, a)</code>，结果是 <code>[new_index, a]</code> 而非 <code>[new_index, new_index]</code>——第二个 <code>a</code> 已被跳过，不能再与后面的 <code>a</code> 配对。不存在"最优重叠匹配"。</li>
+<li><strong>本轮不产生新的可合并相邻</strong>：替换产生的新相邻关系（如 <code>(new_index, indices[i+2])</code>）不在本次调用内继续处理，要留给训练循环的下一轮重新计数。这正是 <code>train_bpe</code> 每轮开头都重跑 <code>count_adjacent_pairs</code> 的原因。</li>
+</ol>
+
+<div class="insight"><span class="tag">另一视角</span>merge 是<strong>纯函数</strong>（返回新列表、不改输入），且输出长度 ≤ 输入长度——<strong>永不增加序列长度</strong>。这就是 Gage 那句 "compression never increases the data size" 在 token 序列上的对应物。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=521">step 521</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=560">step 560</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=593">step 593</a>（encode 过程中进入 merge 内部的逐行执行）</div>
+<h2 id="train-walk">train_bpe 完整走查：'the cat in the hat', num_merges=3</h2>
+
+<p>这是本模块的核心。下面每一个数字都来自 trace 的实时 <code>@inspect</code> 展示，请打开对应 step 逐步回放核对。</p>
+
+<h3>初始化（step 471–479）</h3>
+
+<ul>
+<li><code>string = 'the cat in the hat'</code>（step 471），<code>num_merges = 3</code>（step 473）。</li>
+<li><code>indices = list(map(int, string.encode('utf-8')))</code>（step 475）：18 个字节，全部 ASCII，所以 index 恰好等于 code point：<br><code>[116, 104, 101, 32, 99, 97, 116, 32, 105, 110, 32, 116, 104, 101, 32, 104, 97, 116]</code><br>即 <code>t h e ␣ c a t ␣ i n ␣ t h e ␣ h a t</code>。</li>
+<li><code>merges = {}</code>；<code>vocab = {x: bytes([x]) for x in range(256)}</code>（step 476–479）——基础词表 256 个字节元，0–255 永远让位给原始字节。</li>
+</ul>
+
+<h3>第 1 轮：th（step 480–486）</h3>
+
+<p><code>counts = count_adjacent_pairs(indices)</code>（step 481，内部用 <code>zip(indices, indices[1:])</code> 滑窗计数）。trace 实测的<strong>完整</strong>计数表：</p>
+
+<table class="kv">
+<thead><tr><th>pair</th><th>bytes</th><th>count</th><th>pair</th><th>bytes</th><th>count</th></tr></thead>
+<tbody>
+<tr><td>(116, 104)</td><td><code>th</code></td><td><strong>2</strong></td><td>(110, 32)</td><td><code>n␣</code></td><td>1</td></tr>
+<tr><td>(104, 101)</td><td><code>he</code></td><td><strong>2</strong></td><td>(32, 99)</td><td><code>␣c</code></td><td>1</td></tr>
+<tr><td>(101, 32)</td><td><code>e␣</code></td><td><strong>2</strong></td><td>(32, 105)</td><td><code>␣i</code></td><td>1</td></tr>
+<tr><td>(97, 116)</td><td><code>at</code></td><td><strong>2</strong></td><td>(32, 116)</td><td><code>␣t</code></td><td>1</td></tr>
+<tr><td>(99, 97)</td><td><code>ca</code></td><td>1</td><td>(32, 104)</td><td><code>␣h</code></td><td>1</td></tr>
+<tr><td>(105, 110)</td><td><code>in</code></td><td>1</td><td>(104, 97)</td><td><code>ha</code></td><td>1</td></tr>
+<tr><td>(116, 32)</td><td><code>t␣</code></td><td>1</td><td></td><td></td><td></td></tr>
+</tbody>
+</table>
+
+<p><strong>并列（tie）出现了</strong>：<code>th / he / e␣ / at</code> 四个 pair 的 count 都是 2。<code>pair = max(counts, key=counts.get)</code>（step 482）在并列时保留<strong>迭代序中第一个</strong>最大值，而 dict 迭代序 = <code>count_adjacent_pairs</code> 从左到右扫描的插入序，所以选中 <strong>(116, 104) = <code>th</code></strong>。</p>
+
+<ul>
+<li><code>new_index = 256 + i = 256</code>（step 483）——<strong>新 index 与内容无关</strong>，永远从 256 起按轮次编号。</li>
+<li><code>merges = {(116, 104): 256}</code>（step 484）；<code>vocab[256] = b't' + b'h' = b'th'</code>（step 485）。</li>
+<li><code>indices = merge(...)</code>（step 486）：两个 <code>th</code> 全部合并，18 → 16 tokens：<br><code>[256, 101, 32, 99, 97, 116, 32, 105, 110, 32, 256, 101, 32, 104, 97, 116]</code></li>
+</ul>
+
+<h3>第 2 轮：the（step 487–493）</h3>
+
+<p>重新计数（step 488）：<code>(256, 101) = 2</code>（两个 <code>the</code>）、<code>(101, 32) = 2</code>、<code>(97, 116) = 2</code> 三方并列，按插入序选 <strong>(256, 101) = <code>the</code></strong>（step 489）。注意左边 256 正是<strong>上轮 merge 的产物</strong>——Gage 所说 "exponential adaptation" 的直接体现：merge 的输入可以是之前 merge 的输出。</p>
+
+<ul>
+<li><code>new_index = 257</code>；<code>merges = {(116,104): 256, (256,101): 257}</code>；<code>vocab[257] = vocab[256] + vocab[101] = b'th' + b'e' = b'the'</code>（step 490–492）。</li>
+<li>merge 后（step 493），16 → 14 tokens：<br><code>[257, 32, 99, 97, 116, 32, 105, 110, 32, 257, 32, 104, 97, 116]</code></li>
+</ul>
+
+<h3>第 3 轮：the␣（含尾随空格！）（step 494–500）</h3>
+
+<p>重新计数（step 495）：<code>(257, 32) = 2</code>（两个 <code>the␣</code>）与 <code>(97, 116) = 2</code>（两个 <code>at</code>，分别在 <code>cat</code> 和 <code>hat</code> 里）并列，按插入序选 <strong>(257, 32) = <code>the␣</code></strong>（step 496）。</p>
+
+<ul>
+<li><code>new_index = 258</code>；<code>vocab[258] = b'the' + b' ' = b'the '</code>（step 497–499）——新 token 带着一个尾随空格，这就是真实词表里大量 token 含空白的原因。</li>
+<li>merge 后（step 500），14 → <strong>12 tokens</strong>：<br><code>[258, 99, 97, 116, 32, 105, 110, 32, 258, 104, 97, 116]</code></li>
+</ul>
+
+<div class="note"><span class="tag">易混淆点</span>三轮过后 <code>hat</code> 仍是裸字节 <code>[104, 97, 116]</code>：<code>(97, 116)</code> 在前两轮的并列中都"输了硬币"（插入序排在 <code>th</code> 与 <code>(256,101)</code> 之后），第三轮又排在 <code>(257,32)</code> 之后。这就是 <strong>tie-breaking 规则实际影响词表构成</strong>的证据——换一个扫描方向或容器，3 merges 后的词表就会不同。BPE 在此意义上不是完全"与实现无关"的算法。</div>
+
+<h3>收尾：compression ratio 与返回值（step 501–508）</h3>
+
+<p><code>get_compression_ratio(string, indices)</code>（step 503–507）：<code>num_bytes = 18</code>（step 504）、<code>num_tokens = 12</code>（step 505），得 <strong>1.5</strong>（step 507）。随后返回 <code>BPETokenizerParams(vocab, merges)</code>（step 508）——两个 dict，编码侧与解码侧的全部信息。</p>
+
+<h3>追算第 4 轮：如果 num_merges=4 会发生什么</h3>
+
+<p>trace 只跑到 3 轮，但按规则可以精确推出第 4 轮。对 step 500 的序列重新计数：</p>
+
+<table class="kv">
+<thead><tr><th>pair</th><th>bytes</th><th>count</th><th>备注</th></tr></thead>
+<tbody>
+<tr><td>(258, 99)</td><td><code>the␣c</code></td><td>1</td><td></td></tr>
+<tr><td>(99, 97)</td><td><code>ca</code></td><td>1</td><td></td></tr>
+<tr><td><strong>(97, 116)</strong></td><td><code>at</code></td><td><strong>2</strong></td><td><code>cat</code> 与 <code>hat</code> 中各一次——三轮陪跑后终于成为唯一最大值</td></tr>
+<tr><td>(116, 32)</td><td><code>t␣</code></td><td>1</td><td></td></tr>
+<tr><td>(32, 105) / (105, 110) / (110, 32)</td><td><code>␣i / in / n␣</code></td><td>1</td><td></td></tr>
+<tr><td>(32, 258) / (258, 104) / (104, 97)</td><td></td><td>1</td><td></td></tr>
+</tbody>
+</table>
+
+<p>所以第 4 轮合并 <strong>(97, 116) → 259</strong>，<code>vocab[259] = b'a' + b't' = b'at'</code>，indices 变为 <code>[258, 99, 259, 32, 105, 110, 32, 258, 104, 259]</code>（11 tokens），compression ratio = 18/11 ≈ <strong>1.636</strong>。这演示了一个重要现象：merge 会<strong>释放被压住的高频 pair</strong>——<code>(257,32)</code> 被合并消失后，与它并列的 <code>(97,116)</code> 立即浮上水面。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=470">step 470</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=475">step 475</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=481">step 481</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=486">step 486</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=488">step 488</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=493">step 493</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=495">step 495</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=500">step 500</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=507">step 507</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=508">step 508</a></div>
+
+<h2 id="encode">encode 的朴素实现：正确但"very slow"</h2>
+
+<p><code>BPETokenizer.encode</code> 的结构分两层：先把字符串<strong>字节化</strong>（回到 256 基元），再<strong>按 merges 的 dict 序逐个全局应用 merge</strong>。源码里明晃晃写着注释 "Note: this is a very slow implementation"：</p>
+
+<p><code>def encode(self, string: str) -&gt; list[int]:<br>&nbsp;&nbsp;&nbsp;&nbsp;indices = list(map(int, string.encode("utf-8")))&nbsp;&nbsp;# 先 UTF-8 字节化<br>&nbsp;&nbsp;&nbsp;&nbsp;# Note: this is a very slow implementation<br>&nbsp;&nbsp;&nbsp;&nbsp;for pair, new_index in self.params.merges.items():&nbsp;&nbsp;# 按训练顺序逐个应用<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;indices = merge(indices, pair, new_index)<br>&nbsp;&nbsp;&nbsp;&nbsp;return indices</code></p>
+
+<h3>为什么这样是对的：dict 序 = 优先级</h3>
+
+<p>BPE 编码的标准定义是"反复在当前序列中找到<strong>优先级最高</strong>的可合并 pair 并合并，直到没有为止"。而 <code>merges</code> 按训练序排列意味着：第 k 轮的 merge 比第 k+1 轮优先级高；先把第 1 轮的 pair 在整个序列上全部替换完，再处理第 2 轮……这恰好等价于每次都在剩余可能性里选最高优先级。如果顺序打乱，结果可能不同：例如先做 <code>(256,101)→257</code> 时序列里还没有 256，这个 merge 就是空操作；之后的 <code>(116,104)→256</code> 永远不会被回头补上 <code>the</code>。<strong>优先级信息不在 vocab 里，只在 merges 的插入序里。</strong></p>
+
+<h3>走查实际值：encode('the quick brown fox')（step 513–599）</h3>
+
+<table class="kv">
+<thead><tr><th>阶段</th><th>step</th><th>indices</th><th>长度</th></tr></thead>
+<tbody>
+<tr><td>UTF-8 字节化</td><td>516</td><td><code>[116, 104, 101, 32, 113, 117, 105, 99, 107, 32, 98, 114, 111, 119, 110, 32, 102, 111, 120]</code></td><td>19</td></tr>
+<tr><td>merge #1 (116,104)→256</td><td>517–518</td><td>句首 <code>th</code> 变为 256</td><td>18</td></tr>
+<tr><td>merge #2 (256,101)→257</td><td>519–520（merge 内部逐行展示 521–593）</td><td><code>[256, 101, 32, …] → [257, 32, …]</code></td><td>17</td></tr>
+<tr><td>merge #3 (257,32)→258</td><td>595–596</td><td><code>the␣</code> 合并</td><td>16</td></tr>
+<tr><td><strong>最终结果</strong></td><td>599</td><td><code>[258, 113, 117, 105, 99, 107, 32, 98, 114, 111, 119, 110, 32, 102, 111, 120]</code></td><td><strong>16</strong></td></tr>
+</tbody>
+</table>
+
+<p>观察：只有句首的 <code>the␣</code> 享受到了词表红利（258）；<code>quick</code>、<code>brown</code>、<code>fox</code> 里没有出现训练文本的高频 pair（<code>q</code> 后面永远不跟 <code>h</code>），全部保持裸字节。这正体现了核心思想——<strong>词表只为训练分布中的常见序列服务</strong>，罕见序列退回逐字节表示。这就是 GPT-2 所谓 "interpolates between word level inputs for frequent symbol sequences and character level inputs for infrequent symbol sequences" 的微观实例。</p>
+
+<div class="warn"><span class="tag">性能警示</span>设序列长 n、merge 总数 m（GPT-2 是 50,000）。每次 <code>merge</code> 调用是 O(n) 的全扫描，循环 m 次 → <strong>O(n·m)</strong>；而实际文本里绝大多数 merge 根本不出现（本例 19 字节扫 3 轮尚可，真实场景是几万轮白扫）。这就是 Assignment 1 第一项扩展要治的病。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=510">step 510</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=513">step 513</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=516">step 516</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=517">step 517</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=519">step 519</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=595">step 595</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=599">step 599</a></div>
+
+<h2 id="decode">decode 与 round-trip 保证</h2>
+
+<p><code>decode</code> 只有三步：index → bytes（查 <code>vocab</code>）→ 拼接 → UTF-8 解码：</p>
+
+<p><code>def decode(self, indices: list[int]) -&gt; str:<br>&nbsp;&nbsp;&nbsp;&nbsp;bytes_list = list(map(self.params.vocab.get, indices))<br>&nbsp;&nbsp;&nbsp;&nbsp;string = b"".join(bytes_list).decode("utf-8")<br>&nbsp;&nbsp;&nbsp;&nbsp;return string</code></p>
+
+<p>trace 中 <code>decode</code> 被 <code>@stepover</code> 一步带过（step 600 直接展示结果）：<code>reconstructed_string = 'the quick brown fox'</code>，源码中的 <code>assert string == reconstructed_string</code> 通过。两个要点：</p>
+
+<ul>
+<li><strong>decode 不需要 merges</strong>——这就是"两个 dict 各管一侧"的验证。<code>vocab[new_index]</code> 在训练时已存好完整字节内容，解码只是查表拼接，merge 的历史顺序对解码毫无意义。</li>
+<li><strong>round-trip 必然成功是构造性保证，不是概率事件</strong>：merge 是对字节序列的精确、无损替换，<code>vocab[new] = vocab[a] + vocab[b]</code> 保证新 token 展开回恰好的原始字节，所以 <code>decode(encode(x)) == x</code> 对<strong>任何</strong> UTF-8 字符串成立。这也是 GPT-2 声称"可以给任何 Unicode 字符串赋概率"的根基。</li>
+</ul>
+
+<div class="note"><span class="tag">边界情况</span>若 index 不在 <code>vocab</code> 中，<code>vocab.get</code> 返回 <code>None</code>，<code>b"".join</code> 会抛 <code>TypeError</code>——但完整训练的 byte-level 词表（0–255 全覆盖 + 训练产物）从构造上杜绝了这种情况。这也是"封闭词表"的工程含义：decode 永不失败、永无 UNK。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=599">step 599</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=600">step 600</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=601">step 601</a></div>
+
+<h2 id="ratio">compression ratio：从 1.0 到 1.5</h2>
+
+<p><code>get_compression_ratio</code> 定义为 <strong>每个 token 平均承载多少 UTF-8 字节</strong>：</p>
+
+<div class="formula">compression_ratio = num_bytes / num_tokens<small>训练文本 'the cat in the hat'：18 bytes / 18 tokens = 1.0（byte-level 起点）→ 3 轮 merge 后 18 / 12 = 1.5（step 503–507 实测）</small></div>
+
+<p>三个 merge 把序列压短了 1/3：<code>the␣</code> 从 4 字节变成 1 token，两处共省 6 个字节位。放进整个 tokenization 单元的坐标系（全部是 trace 实测值）：</p>
+
+<table class="kv">
+<thead><tr><th>方案</th><th>compression ratio</th><th>词表</th><th>评价</th></tr></thead>
+<tbody>
+<tr><td>word-based</td><td>5.5（step 453）</td><td>开放，可爆炸</td><td>压缩率最高，但稀有词学不到、UNK 丑陋、污染 perplexity</td></tr>
+<tr><td>character-level</td><td>1.538（step 418）</td><td>小</td><td>封闭但几乎无压缩</td></tr>
+<tr><td>byte-level</td><td>1.0（step 438）</td><td>256，封闭</td><td>封闭，毫无压缩</td></tr>
+<tr><td><strong>BPE（3 merges）</strong></td><td><strong>1.5（step 507）</strong></td><td>256 + 3，封闭</td><td><strong>封闭词表 + 压缩率随预算单调增长</strong></td></tr>
+</tbody>
+</table>
+
+<p><code>num_merges</code> 就是预算旋钮：花得越多 ratio 越高（真实 GPT-2 在英文文本上是 4+ bytes/token 量级），代价是词表变大、embedding / 输出头参数变多、稀有 token 的训练样本变稀。这个 tradeoff 是词表规模设计的核心张力。</p>
+
+<div class="note"><span class="tag">方向感</span>ratio 越大越压缩（每 token 字节多 = 序列短）；若 ratio &lt; 1 说明一个 token 连一个字节都装不下——byte-level BPE 不会出现这种情况，1.0 是它的地板，word-level 的 5.5 是参照系的天花板，BPE 在两者之间按预算插值。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=503">step 503</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=504">step 504</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=505">step 505</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=507">step 507</a></div>
+
+<h2 id="assignment">Assignment 1 的四项扩展：从教学版到生产级</h2>
+
+<p>讲座在结尾（step 602–606）给出明确清单，四项各有靶点：</p>
+
+<h3>1. "encode() currently loops over all merges. Only loop over merges that matter."</h3>
+<p>治 O(n·m) 的白扫描。标准做法（minbpe / tiktoken 的思路）：把 <code>merges</code> 反转成 <code>pair → (new_index, rank)</code> 的 O(1) 查找表；在<strong>当前序列</strong>上每步找出 rank 最高（即训练序最早）的相邻 pair，一次合并其所有出现，直到序列里没有可合并 pair。只碰实际出现的 pair，复杂度降到 O(n·k)（k = 实际命中数）。</p>
+
+<h3>2. "Detect and preserve special tokens (e.g., &lt;|endoftext|&gt;)."</h3>
+<p>朴素 encode 会把 <code>&lt;|endoftext|&gt;</code> 当普通文本字节化——绝不允许。做法：编码前先用 special token 的字面串切分文本，special token 直接映射到专属 id（GPT-2 是 50256），<strong>只在各普通段内部做 BPE</strong>，任何 merge 不得跨越 special token 边界——它是文档边界信号，模型要靠它感知"下一篇文档开始"。</p>
+
+<h3>3. "Use pre-tokenization (e.g., the GPT-2 tokenizer regex)."</h3>
+<p>把 GPT-2 的正则搬进训练与编码两侧：先按"词、数字、标点、空白"切块，BPE 只在块内 merge。动机就是 GPT-2 论文里的 <code>dog</code> / <code>dog!</code> / <code>dog?</code> 碎片化问题：不切块，词表预算会被标点变体白白吃掉；切块后压缩率可控、语义单元干净（回看 GPT-2 卡片）。</p>
+
+<h3>4. "Try to make the implementation as fast as possible."</h3>
+<p>真实 tokenizer 要在数百万文档上训练、每秒处理 MB 级文本。可考虑：pair 计数用<strong>增量哈希表</strong>（Gage 1994 就是这么做的！）而非每轮全量重数、merge 用链表 / 平衡结构避免 O(n) 重建、numba / C 扩展等。这也是本讲特意展示"慢实现"的原因——给你一个正确性基准，性能由你打磨。</p>
+
+<div class="insight"><span class="tag">导师点评</span>四项合起来的目标：让你的 tokenizer 达到能复现 GPT-2 词表（在 WebText 规模语料上）的工程质量——这也是 Assignment 1 评分里 "extensions" 的分值所在。注意第 1、4 项的答案三十年前就写在 Gage 原文里（哈希表增量计数），第 2、3 项的答案写在 GPT-2 论文里——这个作业是在教你读旧文献解决新问题。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=602">step 602</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=603">step 603</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=604">step 604</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=605">step 605</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=606">step 606</a></div>
+
+<h2 id="quiz">自测题</h2>
+
+<div class="quiz">
+<details>
+<summary>Q1 · 若把 num_merges 改为 4，第 4 轮会合并哪个 pair？vocab 新增什么？merge 后 indices 与 compression ratio 各是多少？</summary>
+<div class="answer"><span class="tag">参考答案</span>第 3 轮后 indices = <code>[258, 99, 97, 116, 32, 105, 110, 32, 258, 104, 97, 116]</code>。第 4 轮计数中 <code>(97,116)=2</code>（<code>cat</code> 和 <code>hat</code> 里的 <code>at</code>）是唯一的最大值（此前与它并列的 <code>(257,32)</code> 已被合并消失），所以合并 <code>(97,116)→259</code>，<code>vocab[259] = b'at'</code>。merge 后：<code>[258, 99, 259, 32, 105, 110, 32, 258, 104, 259]</code>（11 tokens），compression ratio = 18/11 ≈ <strong>1.636</strong>。</div>
+</details>
+<details>
+<summary>Q2 · 朴素 encode 的时间复杂度是多少？为什么？Assignment 1 的第一项扩展把它降到什么量级，关键数据结构是什么？</summary>
+<div class="answer"><span class="tag">参考答案</span><strong>O(n·m)</strong>：对长度 n 的字节序列，把 m 个 merge 各全局扫一遍（每次 <code>merge</code> 是 O(n) 全扫描），且绝大多数 merge 在文本中不出现，纯属浪费。改进后 <strong>O(n·k)</strong>（k 为实际命中的 merge 数）：建 <code>pair → (new_index, rank)</code> 反向查找表，每步在当前序列中找 rank 最高的相邻 pair 一次性合并，扫不到就停止。</div>
+</details>
+<details>
+<summary>Q3 · 用本页训练出的 params（merges: (116,104)→256, (256,101)→257, (257,32)→258）手工编码 'cat hat' 和 'thethe'，再解码验证 round-trip。</summary>
+<div class="answer"><span class="tag">参考答案</span><code>'cat hat'</code>：字节化 <code>[99,97,116,32,104,97,116]</code>；三个 merge 按序应用——<code>(116,104)</code> 无出现（<code>t</code> 后面是空格或 <code>␣h</code>，没有 <code>th</code>），<code>(256,101)</code> 无 256，<code>(257,32)</code> 无 257——结果<strong>原封不动</strong>，7 tokens。<code>'thethe'</code>：<code>[116,104,101,116,104,101]</code> →(th→256) <code>[256,101,256,101]</code> →(the→257) <code>[257,257]</code>；<code>(257,32)</code> 无出现。decode：<code>vocab[257]+vocab[257] = b'the'+b'the' = 'thethe'</code> ✓。这验证了两个要点：merge 需要<strong>精确的相邻字节对</strong>，与"语义相近"无关；训练语料决定词表红利给谁。</div>
+</details>
+<details>
+<summary>Q4 · 为什么 decode 完全不需要 merges，只用 vocab 就能工作？反之，encode 能不能只用 vocab、不用 merges？</summary>
+<div class="answer"><span class="tag">参考答案</span>训练时已把每个新 token 的完整字节内容存进 <code>vocab[new_index] = vocab[a] + vocab[b]</code>，解码是纯粹的字节查表拼接，merge 的历史顺序对解码无意义。反过来不行：<code>encode</code> 如果只有 <code>vocab</code>，对一对相邻字节 <code>(x,y)</code> 无法知道"它们该不该合并"以及"先合并谁、后合并谁"——<code>merges</code> 的 key 恰好编码了"哪一对"，其插入序编码了"优先级"，这是把字节流压成 token 序列不可或缺的全部信息。</div>
+</details>
+<details>
+<summary>Q5 · word-level tokenizer 的 compression ratio（5.5）远高于 3-merge BPE（1.5），为什么不直接用 word-level？GPT-2 又为什么要在 byte-level BPE 前加 pre-tokenization 正则？</summary>
+<div class="answer"><span class="tag">参考答案</span>word-level 的三个致命伤（step 456–458）：稀有词 token 出现太少、模型学不到；词表 = 训练数据 distinct chunks 数，不固定、可爆炸；新词只能落成 UNK，既丑陋又污染 perplexity。BPE 用固定预算（256 + num_merges）换来封闭词表与可调压缩率。而 pre-tokenization 正则解决的是 byte-level BPE 的次生问题：直接在字节流上 merge，标点 / 空白上下文会把 <code>dog</code>、<code>dog.</code>、<code>dog!</code> 撕成碎片，浪费词表槽位（GPT-2 论文原话 "sub-optimal allocation of limited vocabulary slots and model capacity"）；先按字符类别切块再 merge，压缩率与词表质量兼得。</div>
+</details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_11.html"><span class="dir">← 上一模块</span>11 · 字符 / 字节 / 词</a>
+  <a class="next" href="index.html"><span class="dir">下一模块 →</span>回到总览</a>
+</div>
+
+</div></main>
+</body></html>

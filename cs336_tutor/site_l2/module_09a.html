@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 9a · 梯度累积与激活重计算 · CS336 L2 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L2</a><span>资源核算深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 动机与核算思维</div>
+    <a href="module_01.html">1 · 餐巾纸估算与核算思维</a>
+    <div class="nav-group">第二部分 · 显存账与数值精度</div>
+    <a href="module_02.html">2 · 张量底层与权重解剖</a>
+    <a href="module_03a.html">3a · 浮点基石：FP32/FP16/BF16</a>
+    <a href="module_03b.html">3b · 混合精度、FP8/NVFP4 与 GPU</a>
+    <div class="nav-group">第三部分 · 算力账与 Roofline</div>
+    <a href="module_04.html">4 · Einops 命名张量代数</a>
+    <a href="module_05.html">5 · FLOPs、GPU 规格与 MFU</a>
+    <a href="module_06.html">6 · 算术强度与 Roofline 模型</a>
+    <div class="nav-group">第四部分 · 反向传播与训练循环</div>
+    <a href="module_07.html">7 · 深度网络、反向 AD 与 6ND</a>
+    <a href="module_08a.html">8a · 优化器、四账合一与训练循环</a>
+    <a href="module_08b.html">8b · Transformer 算账全攻略</a>
+    <div class="nav-group">第五部分 · 显存优化与总复盘</div>
+    <a href="module_09a.html" class="active">9a · 梯度累积与激活重计算</a>
+    <a href="module_09b.html">9b · 全讲总复盘与集群实战</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 2<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 9a · 第五部分 · 显存优化与总复盘</div>
+  <h1>梯度累积与激活重计算：驯服动态激活显存的两大核心武器</h1>
+  <p class="lede">在模块 7 的反向模式自动微分推导中，我们发现了训练期显存危机的精确数学源头：为了算出权重梯度 <code>W_l.grad</code> \(= H_{l-1}^\top G_l\)，系统不得不将前向传播经过全部 \(L\) 层时生成的中间激活留驻在 HBM 显存中，直至反向传播折返消耗。而在模块 8b 对 Transformer 的精确盘点中，这笔与批大小 \(B\) 呈线性关系、与序列长度 \(S\) 呈平方关系的动态激活账，在长上下文或大批量训练中迅速反超静态参数与优化器状态，成为压垮单卡显存的头号杀手。本模块沿 H100 执行轨迹 <code>steps 907–948</code>，系统剖析 <code>gradient_accumulation()</code> 与 <code>activation_checkpointing()</code> 两项最核心的显存优化技术：前者沿批大小轴（\(B\)）做无损的“时间切分”，后者沿网络深度轴（\(L\)）与层内算子结构做“以算换存”。我们还将深入两篇奠基论文（Chen et al. 2016 与 Megatron-LM Korthikanti et al. 2022），亲手推导出经典的 \(34 b s h + 5 a s^2 b\) 激活显存公式，并对 H100 轨迹中“开启重计算后峰值显存反增 786,432 字节”的反直觉现场做一次彻底的法医级破案。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-crisis">问题界定：激活显存沿 \(B \cdot S \cdot L\) 三个维度的膨胀机制</a></li>
+      <li><a href="#sec-grad-accum">武器一 · 梯度累积：临界批大小、DDP 通信掩蔽与等价性边界</a></li>
+      <li><a href="#sec-trace-errata">H100 Trace 实录与源码勘误：step 914 与 step 920 的隐藏笔误</a></li>
+      <li><a href="#sec-ckpt-theory">武器二 · 激活重计算：\(O(\sqrt{L})\) 最优切分定理与均值不等式证明</a></li>
+      <li><a href="#card-chen">论文深读卡片一 · Chen et al. (2016)：亚线性显存与 PyTorch 重计算底层</a></li>
+      <li><a href="#card-korthikanti">论文深读卡片二 · Korthikanti et al. (2022/2023)：\(34 b s h + 5 a s^2 b\) 与选择性重计算</a></li>
+      <li><a href="#sec-forensic">法医级破案：为何 H100 Trace 中重计算显存反增 786,432 字节</a></li>
+      <li><a href="#sec-decision">工业界决策矩阵：梯度累积、选择性重计算与全量重计算的组合法则</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-crisis">1 · 问题界定：激活显存沿 \(B \cdot S \cdot L\) 三个维度的膨胀机制</h2>
+
+  <p>回顾模块 8a 确立的四笔显存总账：参数、梯度与优化器状态三项合称<strong>静态显存</strong>，由模型参数量 \(N\) 唯一锁定（如混合精度 AdamW 下为 \(12N\) 至 \(16N\) 字节），一旦架构确定，在单卡维度上无法在不改变优化器或引入跨卡切分（ZeRO / FSDP）的前提下压缩。相比之下，第四笔账——<strong>前向激活显存（Activation Memory）</strong>——是一笔由运行配置驱动的动态账，其量级直接受三个超参数乘积支配：批大小 \(B\)、序列长度 \(S\) 与网络深度 \(L\)。</p>
+
+  <p>对于一个简化的 \(L\) 层、宽度 \(D\) 的 BF16 稠密网络，单层输入激活体积为 \(2 B D\) 字节，全网保存所有层的激活总量即为 \(2 B D L\)。在真实的 Transformer 中，每一层内部还须额外缓存 QKV 投影输入、Softmax 概率矩阵、残差与 FFN 中间态等十余份张量，且注意力分数矩阵的面积随序列长度呈 \(O(S^2)\) 爆炸。当工程师希望采用现代大模型标配的大全局批大小（如 2M–16M tokens）与长上下文（如 8K–128K tokens）以保障训练收敛质量时，静态权重往往只占几十 GB，激活张量却能轻而易举突破数百 GB 乃至数 TB。</p>
+
+  <p>既然单卡模型深度 \(L\) 与隐藏宽度 \(D\) 是既定目标，面对 \(O(B S L)\) 与 \(O(B S^2 L)\) 的激活膨胀，系统工程师在单卡层面握有两把正交的手术刀：<strong>梯度累积（Gradient Accumulation）</strong>精准切分 \(B\) 轴，用串行时间换取线性显存缩减，且几乎不增加任何浮点计算量；<strong>激活重计算（Activation Checkpointing）</strong>精准压缩 \(L\) 轴与层内注意力中间态，主动丢弃部分前向缓存并在反向传播时按需重新计算，以可控的额外计算开销换取跨越量级的显存释放。</p>
+
+  <h2 id="sec-grad-accum">2 · 梯度累积：临界批大小、DDP 通信掩蔽与等价性边界</h2>
+
+  <p>讲座在 <code>gradient_accumulation()</code> 开篇给出了一对最基本的矛盾（<code>steps 909–910</code>）：一方面，<strong>大批大小能够显著降低随机梯度的方差、稳定大规模预训练的收敛轨迹</strong>，并在分布式数据并行中提升吞吐；另一方面，激活显存随批大小线性攀升，直接把全球批大小 \(B\) 塞进一次前向传播往往立即触发 OOM。OpenAI 的 McCandlish et al. (2018) 在《An Empirical Model of Large-Batch Training》中将这一现象定量刻画为<strong>临界批大小（Critical Batch Size，\(B_{\text{crit}}\)）</strong>：当批大小低于 \(B_{\text{crit}}\)（等于梯度的“噪声尺度” \(B_{\text{noise}}\)）时，增大批大小带来的梯度信噪比提升几乎线性等价于等比例减少优化步数，是纯粹的效率收益；只有超过 \(B_{\text{crit}}\) 后，继续加大批大小才会遭遇边际收益递减。对于十亿到千亿参数规模的语言模型，预训练中后期的临界批大小通常落在数百万 tokens 的量级——远超单张 H100 一次前向能够容纳的上限。</p>
+
+  <p>梯度累积的解法简洁而优雅（<code>steps 915–918</code>），其底层基石正是我们在模块 7 强调过的 PyTorch Autograd 第一条运行语义——<strong>连续调用 <code>loss.backward()</code> 时，叶子参数的 <code>.grad</code> 张量默认执行累加（<code>+=</code>）而非覆盖</strong>。设目标全局批大小为 \(B\)，单卡单次前向可安全容纳的微批大小为 \(B_{\text{micro}}\)，令累积步数 \(K = B / B_{\text{micro}}\)。我们只需将一整批数据切分为 \(K\) 个微批，在循环内依次执行前向传播与反向传播并累加梯度，但推迟优化器更新与梯度清零，直到第 \(K\) 个微批结束再统一调用一次 <code>optimizer.step()</code> 与 <code>optimizer.zero_grad(set_to_none=True)</code>。</p>
+
+  <pre class="code-block"><code># 工业界规范的梯度累积模板（含 Loss 归一化与 DDP 通信掩蔽）
+from contextlib import nullcontext
+
+K = global_batch_size // (micro_batch_size * world_size)
+optimizer.zero_grad(set_to_none=True)
+
+for micro_step in range(K):
+    x, y = next(dataloader)                             # 形状 (B_micro, S)
+    # 关键优化：在分布式数据并行 (DDP) 下，前 K-1 步屏蔽跨卡 AllReduce 同步
+    sync_ctx = model.no_sync() if (is_ddp and micro_step &lt; K - 1) else nullcontext()
+    with sync_ctx:
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            logits = model(x)
+            loss = F.cross_entropy(logits.view(-1, V), y.view(-1))
+            loss = loss / K                             # 归一化，使累加后的梯度精确等于全批均值
+        loss.backward()                                 # 退出后立刻释放本微批的全部前向激活
+
+# K 个微批完成后，统一做梯度裁剪、参数更新与梯度释放
+torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+optimizer.step()
+optimizer.zero_grad(set_to_none=True)</code></pre>
+
+  <p>上面这段看似只有十余行的标准模板，实际上浓缩了四个极易踩坑的系统细节，值得逐条深究：</p>
+
+  <p><strong>第一，为什么必须在 <code>.backward()</code> 之前写 <code>loss = loss / K</code>，而不是等到 \(K\) 步之后再把梯度除以 \(K\)？</strong>从纯数学看，由于线性算子满足分配律，\(\sum_{k=1}^{K} \nabla(L_k / K)\) 与 \(\frac{1}{K}\sum_{k=1}^{K} \nabla L_k\) 相等。但在工程上，事前除以 \(K\) 具备两项显著优势：首先，若未除以 \(K\)，累加 \(K\) 步后梯度幅值会放大 \(K\) 倍（当 \(K = 64\) 时直接放大 64 倍），在 FP16 下极易溢出 <code>65,504</code> 上限，且若忘记事后缩放会直接扭曲 <code>clip_grad_norm_</code> 裁剪阈值以及 AdamW 中梯度与权重衰减的相对比例；其次，事前缩放只需对一个标量做除法，零显存带宽开销，而事后缩放需要对全部 \(N\) 个参数梯度做一轮遍历除法，白白消耗一趟 HBM 读写。</p>
+
+  <p><strong>第二，激活显存为何能降至 \(1/K\)？</strong>回到模块 7 的第三条 Autograd 语义：PyTorch 的计算图“用完即焚”。每当单个微批的 <code>loss.backward()</code> 执行完毕，该微批前向生成的全部中间激活张量便被立即释放，只留下与批大小无关的 <code>p.grad</code>（大小恒定为 \(2N\) 或 \(4N\) 字节）继续留驻显存。因此第 \(k+1\) 个微批复用的是第 \(k\) 个微批刚刚腾出的同一片 HBM 空间，峰值激活显存严格缩小至原来的 \(1/K\)，而总浮点计算量 \(K \times 6 B_{\text{micro}} N = 6 B N\) <strong>一丝未增</strong>。</p>
+
+  <p><strong>第三，DDP 下的 <code>model.no_sync()</code> 通信掩蔽。</strong>如果在多卡数据并行（DistributedDataParallel）中直接套用梯度累积却忘记加 <code>model.no_sync()</code>，PyTorch 会在<strong>每一个微批的 <code>loss.backward()</code> 钩子中</strong>都触发一次跨机梯度 AllReduce——相当于多跑了 \(K - 1\) 遍完全冗余的集合通信，把本就珍贵的 InfiniBand 带宽浪费掉 \((K - 1) / K\)。通过仅在前 \(K - 1\) 步启用 <code>no_sync()</code>（只做本地梯度累加），到第 \(K\) 步才解除屏蔽执行一次与反向计算重叠的 AllReduce，通信总量精准除以 \(K\)，甚至还获得了比单步同步更高的通信计算比。</p>
+
+  <div class="warn">
+    <span class="tag">易混淆点 · 梯度累积与大 Batch 严格等价的数学前提与“变长填充 Loss 陷阱”</span>
+    梯度的线性可加性要求损失函数能够写为样本间相互独立的加和 \(L = \frac{1}{B}\sum_{i=1}^{B} \ell(x_i)\)。现代 Transformer 广泛采用 <strong>LayerNorm / RMSNorm</strong>，其归一化仅发生在单条样本的单个 token 隐藏维度 \(d\) 内部，不跨样本交互，因此梯度累积在数学上（忽略浮点非结合律引起的微小舍入差）与直接跑大 Batch 严格等价。然而在两类常见场景下，这种等价性会被悄然破坏：
+    <ol>
+      <li><strong>BatchNorm 网络</strong>：BatchNorm 在批维度统计均值与方差，\(B_{\text{micro}} = 8\) 与 \(B = 64\) 算出的归一化统计量与梯度存在本质偏差，必须改用 SyncBatchNorm 或 GroupNorm；</li>
+      <li><strong>指令微调（SFT）中的变长填充偏差（Gradient Accumulation Bug）</strong>：当不同微批包含的有效非 padding token 数 \(T_k\) 不相等时，PyTorch <code>F.cross_entropy(..., reduction="mean")</code> 会各自除以本微批的 \(T_k\)，再除以 \(K\) 取平均——即算成了“平均的平均” \(\frac{1}{K}\sum_k (S_k / T_k)\)，而非全局真实均值 \((\sum_k S_k) / (\sum_k T_k)\)。这会导致短序列微批中每个 token 被赋予过高的梯度权重（2024 年 Unsloth 与 HuggingFace 曾披露该 bug 在多个主流开源框架中潜伏多年）。正确写法是对每个微批改用 <code>reduction="sum"</code>，并统一除以整个累积窗口内的全局有效 token 总数 \(T_{\text{total}}\)。</li>
+    </ol>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 联动模块 6 Roofline：为什么不能把 \(B_{\text{micro}}\) 无限缩小到 1</span>
+    既然梯度累积总 FLOPs 不变，那是不是把 \(B_{\text{micro}}\) 压到 1、把 \(K\) 开到 64 就能白赚 64 倍激活节省且不损速度？绝对不是。回到模块 6 的矩形矩阵乘临界批大小定理：在线性层 <code>(B_micro · S, d) @ (d, d_ff)</code> 中，有效行数 \(M = B_{\text{micro}} \cdot S\) 决定了算术强度 \(\AI \approx M\)（BF16 下）。只要 \(B_{\text{micro}} \cdot S\) 仍大幅高于 H100 的 296 脊点（例如 \(B_{\text{micro}} = 1, S = 2048\) 时 \(M = 2048 \gg 296\)），线性层依然保持 Compute-bound，提速损失极小；但如果在短序列任务（如 \(S = 64\) 或视觉小图任务）中将 \(B_{\text{micro}}\) 缩得过小，使 \(M \lt 296\)，所有线性层都会瞬间滑落到 Roofline 左侧的 HBM 带宽斜坡上，MFU 断崖式下跌，同时 \(K\) 份独立 kernel 启动开销也会同步累积。实战中的黄金准则是：<strong>在单卡显存允许范围内尽量取较大的 \(B_{\text{micro}}\) 以喂饱 Tensor Core 与大带宽突发传输，剩余的全局批大小需求再交由梯度累积与数据并行补齐</strong>。
+  </div>
+
+  <h2 id="sec-trace-errata">3 · H100 Trace 实录与源码勘误：step 914 与 step 920 的隐藏笔误</h2>
+
+  <p>带着清晰的原理，我们翻开 <code>lecture_02.py</code> 第 718–730 行的 <code>gradient_accumulation()</code> 源码，并与实时录制的 H100 轨迹 <code>var/traces/lecture_02.json</code>（<code>steps 909–920</code>）做逐行显微核对。在这里你会捕捉到本讲义发现的第二处“现场录制 trace 与磁盘最新源码分叉”的珍贵勘误：</p>
+
+  <table class="kv">
+    <thead><tr><th>对比维度</th><th>批大小配置（\(D = 1024, L = 16\)，BF16 = 2 B）</th><th>激活显存公式 \(2 B D L\)</th><th>实测字节数 / MiB</th><th>相对基准</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>原始全批（step 914）</strong></td>
+        <td>\(B = 64\)</td>
+        <td>\(2 \times 64 \times 1024 \times 16\)</td>
+        <td><strong><code>2,097,152 B</code>（2.00 MiB）</strong></td>
+        <td><code>1.00×</code>（基准）</td>
+      </tr>
+      <tr>
+        <td><strong>H100 Trace 现场笔误（step 920）</strong></td>
+        <td>嵌入式源码 L729：<code>micro_batch_size = 256</code></td>
+        <td>\(2 \times 256 \times 1024 \times 16\)</td>
+        <td><strong><code>8,388,608 B</code>（8.00 MiB）</strong></td>
+        <td><code>4.00×</code>（反增 4 倍）</td>
+      </tr>
+      <tr>
+        <td><strong>磁盘最新版 <code>lecture_02.py</code> L729</strong></td>
+        <td>已修复为：<code>micro_batch_size = B / 4</code>（即 <code>16</code>）</td>
+        <td>\(2 \times 16 \times 1024 \times 16\)</td>
+        <td><strong><code>524,288 B</code>（0.50 MiB）</strong></td>
+        <td><strong><code>0.25×</code>（降至 1/4）</strong></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>造成这一有趣分叉的原因很容易还原：讲师在 H100 上录制 trace 演示时，心算“切成 4 份”却一时写成了乘以 4 得到的字面量 <code>256</code>，以至于 <code>lecture_02.json</code> 中 step 920 的 env 面板赫然显示 <code>activation_memory = 8,388,608</code>；课后整理讲稿仓库时发现了这处笔误，将磁盘上的 <code>lecture_02.py</code> 第 729 行修正为了 <code>micro_batch_size = B / 4</code>，但未重跑整份 955 步的 H100 trace。能够自己对着 <code>@inspect</code> 数值一眼看出数量级方向反了，正是模块 1 强调的“核算思维”已经内化的最好标志。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=909">step 909</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=910">step 910</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=914">step 914</a>（@inspect activation_memory = 2,097,152）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=916">step 916</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=918">step 918</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=920">step 920</a>（trace 实录 8,388,608，源码已修为 524,288）</div>
+
+  <h2 id="sec-ckpt-theory">4 · 激活重计算：\(O(\sqrt{L})\) 最优切分定理与均值不等式证明</h2>
+
+  <p>即使通过梯度累积把单卡微批压到了极限（\(B_{\text{micro}} = 1\)），在深层长上下文模型中，仅单条序列穿过 \(L = 80\) 或 \(96\) 层所产生的激活显存依然可能轻松突破单卡 80 GB 物理上限——例如我们在模块 8b 看到的，70B 模型在 \(b = 1, s = 8192\) 时，不加优化的完整前向激活高达 <strong>1,770 GiB</strong>。当 \(B\) 轴已经无路可切，就必须动用第二把正交武器：沿着网络深度轴 \(L\) 做<strong>激活重计算（Activation Checkpointing）</strong>（<code>activation_checkpointing()</code>，<code>steps 923–948</code>）。</p>
+
+  <p>讲座在 step 924–925 先建立了一组尖锐对比：<strong>前向推理（Inference）</strong>不需要执行反向传播，算完第 \(l\) 层后，第 \(l - 1\) 层的激活立刻失去价值，显存缓冲区可以直接覆盖复用，因此激活显存是与深度无关的 <strong>\(O(1)\)</strong>；而<strong>反向训练（Training）</strong>由于每层权重梯度 <code>W_l.grad</code> \(= H_{l-1}^\top G_l\) 都要回溯使用前向激活，朴素实现被迫把 \(L\) 层激活全部滞留在 HBM 中，空间复杂度退化为 <strong>\(O(L)\)</strong>。</p>
+
+  <p>激活重计算（在文献与不同框架中亦常称为 <strong>Gradient Checkpointing</strong> 或编译器领域的 <strong>Rematerialization（值重算）</strong>，step 936）的核心哲学可以用一句话概括：<strong>“Philosophy: tradeoff memory for compute”（以算力换显存，step 940）</strong>。在前向传播阶段，我们不再保留所有层的中间激活，而是只把极少数指定“检查点（checkpoints）”处的边界激活存入 HBM，其余中间激活算完即扔；等反向传播一路回退到某一区段时，再从该区段起点的检查点出发，临时重新跑一遍这一小段的前向计算，现场“重建”出缺失的中间激活供反向求梯度使用，用完立刻销毁。</p>
+
+  <figure class="diagram">
+    <svg viewBox="0 0 740 285" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="L=9 深度网络激活重计算的三种策略对比：全保存 O(L)、每根号 L 层保存 O(sqrt(L)) 与不保存 O(1)">
+      <defs>
+        <style>
+          .title { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 12.5px; fill: #2a251d; font-weight: 700; }
+          .sub   { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 11px; fill: #78705d; }
+          .nd    { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; font-weight: 600; }
+          .ann   { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 11px; fill: #1f5a4c; font-weight: 600; }
+          .annw  { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 11px; fill: #a1522c; font-weight: 600; }
+        </style>
+      </defs>
+
+      <!-- Row 1: Store All -->
+      <rect x="14" y="14" width="712" height="72" rx="6" fill="#f7f4ec" stroke="#e5dfd0"/>
+      <text x="28" y="37" class="title">① 全部保存（无重计算）</text>
+      <text x="28" y="55" class="sub">显存 O(L) = 9 份激活</text>
+      <text x="28" y="71" class="sub">算力 6ND（零重算）</text>
+      <g transform="translate(230, 32)">
+        <line x1="20" y1="18" x2="460" y2="18" stroke="#c8bfa9" stroke-width="1.6"/>
+        <circle cx="20"  cy="18" r="14" fill="#1f5a4c"/><text x="20"  y="22" class="nd" fill="#fff" text-anchor="middle">h1</text>
+        <circle cx="75"  cy="18" r="14" fill="#1f5a4c"/><text x="75"  y="22" class="nd" fill="#fff" text-anchor="middle">h2</text>
+        <circle cx="130" cy="18" r="14" fill="#1f5a4c"/><text x="130" y="22" class="nd" fill="#fff" text-anchor="middle">h3</text>
+        <circle cx="185" cy="18" r="14" fill="#1f5a4c"/><text x="185" y="22" class="nd" fill="#fff" text-anchor="middle">h4</text>
+        <circle cx="240" cy="18" r="14" fill="#1f5a4c"/><text x="240" y="22" class="nd" fill="#fff" text-anchor="middle">h5</text>
+        <circle cx="295" cy="18" r="14" fill="#1f5a4c"/><text x="295" y="22" class="nd" fill="#fff" text-anchor="middle">h6</text>
+        <circle cx="350" cy="18" r="14" fill="#1f5a4c"/><text x="350" y="22" class="nd" fill="#fff" text-anchor="middle">h7</text>
+        <circle cx="405" cy="18" r="14" fill="#1f5a4c"/><text x="405" y="22" class="nd" fill="#fff" text-anchor="middle">h8</text>
+        <circle cx="460" cy="18" r="14" fill="#1f5a4c"/><text x="460" y="22" class="nd" fill="#fff" text-anchor="middle">h9</text>
+      </g>
+
+      <!-- Row 2: Store Every sqrt(L) -->
+      <rect x="14" y="100" width="712" height="84" rx="6" fill="#edf4f1" stroke="#b5d3c7" stroke-width="1.2"/>
+      <text x="28" y="124" class="title" style="fill:#1f5a4c">② 每 √L = 3 层存检查点（推荐）</text>
+      <text x="28" y="142" class="sub">显存 O(√L)：3 持久化 + 3 段内暂存</text>
+      <text x="28" y="158" class="sub">算力 8ND（+33% = 多 1 遍前向）</text>
+      <g transform="translate(230, 115)">
+        <line x1="20" y1="18" x2="460" y2="18" stroke="#9ec4b6" stroke-width="1.6"/>
+        <circle cx="20"  cy="18" r="14" fill="#fff" stroke="#78705d" stroke-dasharray="3,2"/><text x="20"  y="22" class="nd" fill="#78705d" text-anchor="middle">h1</text>
+        <circle cx="75"  cy="18" r="14" fill="#fff" stroke="#78705d" stroke-dasharray="3,2"/><text x="75"  y="22" class="nd" fill="#78705d" text-anchor="middle">h2</text>
+        <circle cx="130" cy="18" r="14" fill="#1f5a4c" stroke="#9c7a2a" stroke-width="2.2"/><text x="130" y="22" class="nd" fill="#fff" text-anchor="middle">h3</text>
+        <circle cx="185" cy="18" r="14" fill="#fff" stroke="#78705d" stroke-dasharray="3,2"/><text x="185" y="22" class="nd" fill="#78705d" text-anchor="middle">h4</text>
+        <circle cx="240" cy="18" r="14" fill="#fff" stroke="#78705d" stroke-dasharray="3,2"/><text x="240" y="22" class="nd" fill="#78705d" text-anchor="middle">h5</text>
+        <circle cx="295" cy="18" r="14" fill="#1f5a4c" stroke="#9c7a2a" stroke-width="2.2"/><text x="295" y="22" class="nd" fill="#fff" text-anchor="middle">h6</text>
+        <circle cx="350" cy="18" r="14" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="3,2"/><text x="350" y="22" class="nd" fill="#a1522c" text-anchor="middle">h7</text>
+        <circle cx="405" cy="18" r="14" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="3,2"/><text x="405" y="22" class="nd" fill="#a1522c" text-anchor="middle">h8</text>
+        <circle cx="460" cy="18" r="14" fill="#1f5a4c" stroke="#9c7a2a" stroke-width="2.2"/><text x="460" y="22" class="nd" fill="#fff" text-anchor="middle">h9</text>
+        <path d="M 304 33 Q 350 47 398 34" fill="none" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="3,2"/>
+        <text x="462" y="55" class="annw" text-anchor="end">反向到此段时，仅从 h6 重算 h7→h8（段内暂存 √L）</text>
+      </g>
+
+      <!-- Row 3: Store None -->
+      <rect x="14" y="198" width="712" height="72" rx="6" fill="#fbf4ed" stroke="#e8cfb8"/>
+      <text x="28" y="221" class="title" style="fill:#a1522c">③ 全部不存（仅留输入 x）</text>
+      <text x="28" y="239" class="sub">显存 O(1)（极端省存）</text>
+      <text x="28" y="255" class="sub">算力 O(L²)（深度一大彻底崩盘）</text>
+      <g transform="translate(230, 216)">
+        <line x1="20" y1="18" x2="460" y2="18" stroke="#dfb99a" stroke-width="1.4" stroke-dasharray="4,3"/>
+        <circle cx="20"  cy="18" r="14" fill="#fff" stroke="#a1522c" stroke-dasharray="3,2"/><text x="20"  y="22" class="nd" fill="#a1522c" text-anchor="middle">h1</text>
+        <circle cx="75"  cy="18" r="14" fill="#fff" stroke="#a1522c" stroke-dasharray="3,2"/><text x="75"  y="22" class="nd" fill="#a1522c" text-anchor="middle">h2</text>
+        <circle cx="130" cy="18" r="14" fill="#fff" stroke="#a1522c" stroke-dasharray="3,2"/><text x="130" y="22" class="nd" fill="#a1522c" text-anchor="middle">h3</text>
+        <circle cx="185" cy="18" r="14" fill="#fff" stroke="#a1522c" stroke-dasharray="3,2"/><text x="185" y="22" class="nd" fill="#a1522c" text-anchor="middle">h4</text>
+        <circle cx="240" cy="18" r="14" fill="#fff" stroke="#a1522c" stroke-dasharray="3,2"/><text x="240" y="22" class="nd" fill="#a1522c" text-anchor="middle">h5</text>
+        <circle cx="295" cy="18" r="14" fill="#fff" stroke="#a1522c" stroke-dasharray="3,2"/><text x="295" y="22" class="nd" fill="#a1522c" text-anchor="middle">h6</text>
+        <circle cx="350" cy="18" r="14" fill="#fff" stroke="#a1522c" stroke-dasharray="3,2"/><text x="350" y="22" class="nd" fill="#a1522c" text-anchor="middle">h7</text>
+        <circle cx="405" cy="18" r="14" fill="#fff" stroke="#a1522c" stroke-dasharray="3,2"/><text x="405" y="22" class="nd" fill="#a1522c" text-anchor="middle">h8</text>
+        <circle cx="460" cy="18" r="14" fill="#fff" stroke="#a1522c" stroke-dasharray="3,2"/><text x="460" y="22" class="nd" fill="#a1522c" text-anchor="middle">h9</text>
+      </g>
+    </svg>
+    <figcaption>图 9-1 · 以 \(L = 9\) 层网络为例对比三种检查点策略（对应 <code>lecture_02.py</code> 第 766–773 行注释）。实心深绿圆为常驻检查点，虚线圆为前向丢弃、反向按需重算的节点；方案 ② 以恰好 1 遍额外前向算力（\(6ND \to 8ND\)），将峰值激活从 \(L\) 压缩至 \(2\sqrt{L}\)。</figcaption>
+  </figure>
+
+  <h3>严格数学证明：为什么每隔 \(\sqrt{L}\) 层保存一次是均衡最优？</h3>
+
+  <p>设网络共有 \(L\) 层，每层激活占用相同体积（记为 1 单位）。现在我们将网络等分为 \(L / k\) 个连续区段，每个区段包含 \(k\) 层，前向传播仅在每个区段的边界保存 1 份检查点激活。我们来同时计算这套方案的<strong>峰值激活显存</strong>与<strong>额外前向算力</strong>：</p>
+
+  <div class="formula">
+    \[
+      \begin{aligned}
+        \text{峰值激活显存：}\; M(k) &= \text{持久化检查点数} + \text{当前反向区段内临时重建数} = \frac{L}{k} + k \\[4pt]
+        \text{由均值不等式（AM–GM）：}\; M(k) &= \frac{L}{k} + k \ge 2\sqrt{\frac{L}{k} \cdot k} = 2\sqrt{L}, \qquad \text{当且仅当 } k^* = \sqrt{L}\text{ 取等号} \\[4pt]
+        \text{额外重计算开销：}\; \text{累计重算} &= \frac{L}{k}(k - 1) \lt L\text{ 层} = 1\text{ 遍前向（}+2ND\text{）}
+      \end{aligned}
+    \]
+    <small>于是硬件总执行算力从 \(6ND\) 升至 \(2ND\text{（前向）} + 2ND\text{（重算）} + 4ND\text{（反向）} =\) <strong>\(8ND\)</strong>，增幅恒定被封顶在 <strong>+33.3%</strong>，而与深度 \(L\) 无关；反观若全部不存（策略 ③），反向求第 \(l\) 层梯度必须从第 1 层一路重算到第 \(l\) 层，总重算层数为 \(1 + 2 + \dots + (L - 1) = L(L - 1)/2 = O(L^2)\)——对 96 层的 GPT-3 意味着多跑 4,560 层（47.5 遍额外前向），完全不可承受。</small>
+  </div>
+
+  <p>请注意这里与模块 5 的精妙呼应：当你开启全量激活重计算时，GPU 硬件实际执行了 \(8ND\) 次浮点运算（即 HFU 的分子），而模型真实前进一步所需的最少理论运算依然只是 \(6ND\)（即 MFU 的分子）。因此，开启全量重计算后，即使硬件本身满载运转（\(\HFU = 60\%\)），你汇报的 <strong>MFU 上限也会自动打七五折</strong>（\((6/8) \times 60\% = 45\%\)）。这也是为什么模块 5 强调在比较不同团队的 MFU 时，必须同时确认对方是否开启了激活重计算。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=924">step 924</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=925">step 925</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=936">step 936</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=938">step 938</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=940">step 940</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=945">step 945</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=946">step 946</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=947">step 947</a></div>
+
+  <h2 id="card-chen">5 · 论文深读卡片一 · Chen et al. (2016)：亚线性显存与 PyTorch 重计算底层</h2>
+
+  <div class="paper-card">
+    <h3>Training Deep Nets with Sublinear Memory Cost</h3>
+    <div class="paper-meta"><span class="org">University of Washington / CMU</span> · Tianqi Chen, Bing Xu, Chiyuan Zhang, Carlos Guestrin · 2016 · <a href="https://arxiv.org/abs/1604.06174">arXiv:1604.06174</a></div>
+    <div class="tldr">将自动微分界的检查点思想正式引入现代深度学习框架的奠基之作：不仅证明了一般计算图都能以约 30% 的额外算力把激活显存压缩至 \(O(\sqrt{n})\)，还给出了处理分支残差图与循环神经网络的自动静态图切分算法，成为 PyTorch <code>torch.utils.checkpoint</code> 与 JAX <code>jax.remat</code> 的直接蓝本。</div>
+
+    <h4>背景与动机</h4>
+    <p>2016 年 ResNet 刚刚问世，研究者渴望把卷积网络推向数百乃至上千层、把 LSTM 推向数千时间步，但当时旗舰显卡（NVIDIA K40 / Titan X）仅有 12 GB 显存，反向传播的 \(O(n)\) 激活缓冲区成为训练超深模型的硬天花板。虽然早在 1992 年 Griewank 就在科学计算自动微分领域提出了二项式最优调度算法 <em>Revolve</em>（可将显存压至 \(O(\log n)\)，代价为 \(O(n \log n)\) 算力），但在具备残差跳跃连接、异构张量尺寸的现代深度学习计算图上，缺乏一套简洁实用的工程化算法与框架级内存规划器。</p>
+
+    <h4>核心方法：静态生命周期分析 + 贪心区段切分 + 递归对数界</h4>
+    <p>论文提出了两层互补的内存优化机制：首先是在不重算的前提下做<strong>编译期活跃度分析（Liveness Analysis）与内存槽复用</strong>（为无数据依赖的算子执行原地覆写 in-place 或共享缓冲区，仅此一项即可削减 20%–50% 峰值显存）；其次是面向任意有向无环图（DAG）的<strong>贪心子图检查点切分算法</strong>——顺着拓扑序累计每段内待抛弃激活的内存体积，一旦累计量跨过设定的显存预算阈值 \(B \approx \sqrt{M_{\text{total}}}\)，便插入一个检查点并清空计数器。论文同时指出，对每个 \(\sqrt{n}\) 区段内部递归套用同样策略，可将显存进一步压缩至 \(O(\log n)\)（但重算次数随之升至 \(O(\log n)\) 遍前向），而在深度学习实践中单层 \(O(\sqrt{n})\) 已经位于性价比最甜美的拐点。</p>
+
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>实验模型与任务</th><th>标准训练峰值显存</th><th>开启 \(O(\sqrt{n})\) 检查点后</th><th>显存削减幅度</th><th>端到端训练时间开销</th></tr></thead>
+      <tbody>
+        <tr><td><strong>1,000 层 ResNet</strong>（ImageNet, batch=32）</td><td>约 <strong>48 GB</strong>（单卡彻底 OOM）</td><td><strong>7.0 GB</strong>（单张 Titan X 跑通）</td><td><strong>−85.4%（约 7×）</strong></td><td>约 +28%–35%</td></tr>
+        <tr><td><strong>1,000 步深层 LSTM</strong>（序列建模）</td><td>约 <strong>16+ GB</strong>（严重 OOM）</td><td><strong>1.5 GB</strong>（支持 10× 更长序列）</td><td><strong>−90% 以上</strong></td><td>约 +25%–32%</td></tr>
+        <tr><td><strong>Inception-BN / VGG</strong>（常规深度）</td><td>基准 1.0×</td><td>0.25×–0.35×</td><td>约 −70%</td><td>约 +20%–30%</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>论文作者陈天奇将这套机制率先落地于 MXNet，随后几乎所有现代框架都将其纳入标准库：PyTorch 的 <code>torch.utils.checkpoint.checkpoint</code> / <code>checkpoint_sequential</code>、JAX 的 <code>jax.checkpoint</code>（<code>jax.remat</code>）、TensorFlow 的 <code>tf.recompute_grad</code> 以及 DeepSpeed 的 Activation Checkpointing。更重要的是，它在学术界打开了“计算图自动重物化（Automated Rematerialization）”的研究分支（如 Checkmate、PyTorch 2.x 的 <code>torch.compile</code> 联合图 Partitioner）。</p>
+
+    <div class="note">
+      <span class="tag">易混淆点 · PyTorch 重计算的两个关键工程陷阱（<code>use_reentrant</code> 与 RNG 随机数）</span>
+      现代 PyTorch（2.0+）调用 <code>torch.utils.checkpoint.checkpoint(fn, x, use_reentrant=False)</code> 时有两个不可忽视的底层细节：
+      <ol>
+        <li><strong>务必显式设置 <code>use_reentrant=False</code></strong>：讲座源码第 786 行未传该参数时，早期 PyTorch 默认走旧版 <code>use_reentrant=True</code>（通过 <code>autograd.Function</code> 钩子重入触发反向），若输入张量 <code>x</code> 恰巧 <code>requires_grad=False</code>（如第一层紧接 Embedding 查表后），旧版会静默丢掉整段被包裹权重的梯度，且在 DDP 与多输出分支下频繁报错；新版 <code>use_reentrant=False</code> 通过 <code>saved_tensors_hooks</code> 在图级原生拦截激活张量，彻底修复了上述缺陷。</li>
+        <li><strong>Dropout 随机数状态一致（<code>preserve_rng_state=True</code>）</strong>：如果被重计算的模块里含有 <code>nn.Dropout</code>，前向跑一次生成的随机掩码必须与反向重算时生成的掩码<strong>逐比特完全一致</strong>，否则反向传播求的是另一个子网络的导数。PyTorch 默认会在进入检查点前对 CPU 与 CUDA 的 PRNG 种子做一份极轻量快照，反向重算前原地恢复，从而确保随机算子的数学严格一致性。</li>
+      </ol>
+    </div>
+  </div>
+
+  <h2 id="card-korthikanti">6 · 论文深读卡片二 · Korthikanti et al. (2022/2023)：\(34 b s h + 5 a s^2 b\) 与选择性重计算</h2>
+
+  <p>Chen et al. (2016) 把每个层块视作均质的黑盒，给出了通用的“全量层块重计算（Full Activation Checkpointing）”，代价是整整 +33.3% 的额外算力。但在大模型时代，如果一张 1,024 卡 H100 集群要跑 144 天，白白烧掉 33% 的算力就意味着多烧掉近 50 天的百万美元级电费与租卡费。NVIDIA Megatron-LM 团队在 2022 年的一篇里程碑论文中提出了一个直击要害的问题：<strong>Transformer 一层里的十几个中间激活张量，真的是“性价比均等”的吗？</strong>答案是否定的——某些张量占据了七八成的显存，重算它们却几乎不花 FLOPs。</p>
+
+  <div class="paper-card">
+    <h3>Reducing Activation Recomputation in Large Transformer Models</h3>
+    <div class="paper-meta"><span class="org">NVIDIA Megatron-LM</span> · Vijay Korthikanti, Jared Casper, Sangkug Lym, Lawrence McAfee, Michael Andersch, Mohammad Shoeybi, Bryan Catanzaro · MLSys 2023 · <a href="https://arxiv.org/abs/2205.05198">arXiv:2205.05198</a></div>
+    <div class="tldr">大模型训练系统最具实操价值的经典论文之一：逐字节精确推导出标准 Transformer 单层激活公式 \(34 b s h + 5 a s^2 b\)，并由此发明<strong>选择性激活重计算（Selective Activation Recomputation）</strong>与<strong>序列并行（Sequence Parallelism）</strong>——仅丢弃并重算低算力、高显存的注意力核心激活，以不足 10% 的算力代价换回约 70% 的激活显存削减，将千亿至万亿模型训练吞吐提升约 30%。</div>
+
+    <h4>背景与动机</h4>
+    <p>在 2021–2022 年训练 GPT-3 175B 与 Megatron-Turing NLG 530B 时，团队发现即使已经开启 8 路张量并行（TP=8），单卡激活显存仍然严重爆表，被迫全局启用全量激活重计算，导致 25%–33% 的宝贵 Tensor Core 算力被浪费在重复执行大矩阵乘上。工程师需要一套精细到单张张量的会计账，来判断“究竟哪些激活值得存、哪些激活值得扔”。</p>
+
+    <h4>核心推导：逐字节拆解 \(34 b s h + 5 a s^2 b\)（BF16 = 2 字节，Dropout 掩码 = 1 字节）</h4>
+    <p>记微批大小为 \(b\)、序列长度为 \(s\)、隐藏维度为 \(h\)、注意力头数为 \(a\)，考虑标准 \(h \to 4h \to h\) 的 GeLU MLP 与多头自注意力层（单卡 \(\text{TP} = 1\)）：</p>
+    <table class="kv">
+      <thead><tr><th>子模块</th><th>前向须为反向保存的具体张量</th><th>单层字节数</th><th>小计</th></tr></thead>
+      <tbody>
+        <tr>
+          <td rowspan="6"><strong>Self-Attention</strong></td>
+          <td>Q、K、V 线性投影的共享输入 \(X\)（<code>(b, s, h)</code>，BF16）</td>
+          <td>\(2 b s h\)</td>
+          <td rowspan="6"><strong>\(11 b s h\)<br>\(+ 5 a s^2 b\)</strong></td>
+        </tr>
+        <tr>
+          <td>\(Q K^\top\) 矩阵乘的两个输入 \(Q\) 与 \(K\)（各 \(2 b s h\)）</td>
+          <td>\(4 b s h\)</td>
+        </tr>
+        <tr>
+          <td>Softmax 输出（供 Softmax 反向求导，<code>(b, a, s, s)</code>，BF16）</td>
+          <td>\(2 a s^2 b\)</td>
+        </tr>
+        <tr>
+          <td>Attention Dropout 随机掩码（<code>(b, a, s, s)</code>，1 B/elem）</td>
+          <td>\(1 a s^2 b\)</td>
+        </tr>
+        <tr>
+          <td>\(P V\) 矩阵乘的两个输入：Dropout 后权重 \(P\)（\(2 a s^2 b\)）与 \(V\)（\(2 b s h\)）</td>
+          <td>\(2 a s^2 b + 2 b s h\)</td>
+        </tr>
+        <tr>
+          <td>输出投影 <code>W_o</code> 输入（\(2 b s h\)）+ 残差前 Dropout 掩码（\(1 b s h\)）</td>
+          <td>\(3 b s h\)</td>
+        </tr>
+        <tr>
+          <td rowspan="3"><strong>MLP（\(4h\) 宽）</strong></td>
+          <td>升维线性层 <code>W_up</code> 输入（\(2 b s h\)）+ 残差前 Dropout 掩码（\(1 b s h\)）</td>
+          <td>\(3 b s h\)</td>
+          <td rowspan="3"><strong>\(19 b s h\)</strong></td>
+        </tr>
+        <tr>
+          <td>GeLU 激活函数输入（宽 \(4h\)，BF16）</td>
+          <td>\(8 b s h\)</td>
+        </tr>
+        <tr>
+          <td>降维线性层 <code>W_down</code> 输入（宽 \(4h\)，BF16）</td>
+          <td>\(8 b s h\)</td>
+        </tr>
+        <tr>
+          <td><strong>2 × LayerNorm</strong></td>
+          <td>Pre-Attn 与 Pre-MLP 两个归一化层的输入（各 \(2 b s h\)）</td>
+          <td>\(4 b s h\)</td>
+          <td><strong>\(4 b s h\)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>单层总计</strong></td>
+          <td>\((11 + 19 + 4) b s h + (2 + 1 + 2) a s^2 b\)</td>
+          <td colspan="2"><strong>\(34 b s h + 5 a s^2 b\)</strong>（全网再乘层数 \(L\)）</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h4>核心洞见：高“显存/算力比”张量的精准清除</h4>
+    <p>把真实大模型尺寸代入上式（以下均为 Python 精确验算结果），一条触目惊心的不对称立刻浮现：</p>
+    <ul>
+      <li><strong>7B 模型（\(b=1, s=4096, h=4096, a=32, L=32\)）</strong>：线性项 \(34 b s h L = 17.00\text{ GiB}\)（17.5%），注意力二次项 \(5 a s^2 b L =\) <strong>80.00 GiB（82.5%）</strong>，单序列合计 <strong>97.00 GiB</strong>；若 \(b = 4\) 则增至 388 GiB；</li>
+      <li><strong>GPT-3 175B（\(b=1, s=2048, h=12288, a=96, L=96\)）</strong>：线性项 <code>76.50 GiB</code>（29.8%），注意力二次项 <strong>180.00 GiB（70.2%）</strong>，合计 <strong>256.50 GiB</strong>；</li>
+      <li><strong>70B 长上下文（\(b=1, s=8192, h=8192, a=64, L=80\)）</strong>：线性项 <code>170.00 GiB</code>（9.6%），注意力二次项 <strong>1,600.00 GiB（90.4%）</strong>，合计 <strong>1,770.00 GiB</strong>。</li>
+    </ul>
+    <p>然而，对照模块 7 与 8b 的 FLOPs 账单，占据 70%–90% 激活显存的 \(5 a s^2 b\) 部分（\(Q K^\top\)、Softmax、Dropout、\(P V\)）在 \(s = 2\text{K–}4\text{K}\) 时仅占全层计算量的 <strong>不到 10%</strong>。因此论文提出<strong>选择性激活重计算</strong>：保留所有高算力线性投影的输入激活（不重算 QKV/O 与 MLP 大矩阵乘），<strong>只丢弃并在反向时重算注意力核心的 \(5 a s^2 b\) 区块</strong>；同时配以<strong>序列并行（Sequence Parallelism）</strong>将原本在张量并行各卡上重复保存的 LayerNorm 与 Dropout 激活沿序列维 \(s\) 切分，使剩余的 \(34 b s h\) 也完整除以 \(\text{TP}\) 路数。</p>
+
+    <h4>关键数字与结果</h4>
+    <p>在 NVIDIA A100 集群上实测 GPT-3 175B、530B 与 1T 参数模型：相比全量激活重计算，选择性重计算结合序列并行以仅 <strong>2.7%–9%</strong> 的额外算力开销消除了约 <strong>70%</strong> 的激活显存占用，端到端训练速度提升 <strong>29%–32%</strong>，并将 175B / 530B / 1T 模型的训练硬件利用率推升至 <strong>51%–56% MFU</strong>。</p>
+
+    <h4>影响与传承</h4>
+    <p>该论文提出的“按显存/算力比（Memory-to-Compute Ratio）排序决定重算对象”的原则，已经成为所有现代训练框架（Megatron-Core、PyTorch <code>torch.compile</code> 自动化 SAC / Selective Activation Checkpointing）的默认标准。更有趣的是，不久后诞生的 <strong>FlashAttention</strong>（Dao et al. 2022，Lecture 6 核心内容）进一步将这一思想做进了片上 SRAM 融合内核：它在前向压根就不把 <code>(s, s)</code> 注意力矩阵写回 HBM，反向直接在片上按块重算注意力得分——本质上就是硬件融合版、零 HBM 读写的选择性重计算。</p>
+
+    <div class="note">
+      <span class="tag">易混淆点 · 现代 LLaMA（RMSNorm + SwiGLU + FlashAttention + 无 Dropout）下的公式修正</span>
+      阅读 Korthikanti 公式时切忌生搬硬套旧系数：现代预训练模型通常不再使用 Dropout（直接省去 \(1 a s^2 b + 2 b s h\)），并用 FlashAttention 彻底消除了整个 \(5 a s^2 b\) 项（只保存 \(O(b a s)\) 的 logsumexp 统计量）；但与此同时，SwiGLU 有两条 \(d_{\text{ff}} \approx 8h/3\) 的并行分支与逐元素门控乘，其 MLP 内部保存的线性输入略有变化（约为 \(2 b s h + 3 \times 2 b s (8h/3) = 18 b s h\)，与原 \(19 b s h\) 十分接近）。因此在使用 FlashAttention 的现代模型上，单层激活的经验估算可稳妥简化为 <strong>约 \(30\text{–}34\, b s h\) 字节</strong>，摆脱了 \(s^2\) 灾难。
+    </div>
+  </div>
+
+  <h2 id="sec-forensic">7 · 法医级破案：为何 H100 Trace 中重计算显存反增 786,432 字节</h2>
+
+  <p>读完两篇顶会论文的理论奇迹后，我们把目光拉回 <code>lecture_02.py</code> 第 733–788 行的 <code>activation_checkpointing()</code> 现场代码，检查 H100 实际跑出来的两项 <code>@inspect</code> 指标——结果往往让第一位细心核对数据的读者大跌眼镜：</p>
+
+  <pre class="code-block"><code>B, D, L = 64, 1024, 16
+x = torch.randn(B, D, device=cuda_if_available(), requires_grad=True)   # FP32: 64*1024*4 = 256 KiB
+activation_memory = 2 * B * D * L                                       # @inspect -&gt; 2,097,152 (step 932)
+
+model = DeepNetwork(dim=D, num_layers=L).to(cuda_if_available())
+memory = get_max_memory_usage(lambda: model(x).sum().backward())
+# H100 trace step 934: memory              = 202,114,048 B (192.75 MiB)
+
+model = DeepNetworkCheckpointed(dim=D, num_layers=L).to(cuda_if_available())
+checkpointed_memory = get_max_memory_usage(lambda: model(x).sum().backward())
+# H100 trace step 942: checkpointed_memory = 202,900,480 B (193.50 MiB)
+# 差值 = +786,432 字节 = +768 KiB = 精确等于 3 × 256 KiB</code></pre>
+
+  <p>说好的“用算力换显存”，为什么在真实 H100 上开了 <code>torch.utils.checkpoint.checkpoint</code> 之后，峰值显存不但一字节没省，反而精准地<strong>多出了 <code>786,432</code> 字节（恰好是单层激活 <code>256 KiB</code> 的 3 倍）</strong>？不要跳过这个“异常”，用我们在模块 2、3b、7、9a 积累的系统知识做一次三层法医解剖，你会对 PyTorch 重计算底层有脱胎换骨的理解：</p>
+
+  <ol>
+    <li><strong>第一层真相：静态底噪淹没了 4 MiB 的激活本体（尺度失配）。</strong>先算清这 <code>192.75 MiB</code> 里都装着什么：默认 dtype 是 <strong>FP32（4 字节）</strong>（尽管第 744 行公式按 BF16 的 2 字节印出了 2 MiB，但实际张量全是 FP32）。单层激活 \(64 \times 1024 \times 4 = 262{,}144\text{ B} = 256\text{ KiB}\)，16 层全存也总共只有 <strong><code>4.00 MiB</code></strong>；而模型 16 层 FP32 权重本身占 \(16 \times 1024^2 \times 4 = 64.00\text{ MiB}\)，反向梯度再占 <code>64.00 MiB</code>，光是静态参数与梯度就已经 <code>128.00 MiB</code>，再叠加前面模块留在 CUDA Caching Allocator 里尚未释放的全局变量约 <code>60 MiB</code>，激活本身在总水位里只占 2%。</li>
+    <li><strong>第二层真相：切分粒度退化——<code>DeepNetworkCheckpointed</code> 每 1 层就打一个检查点。</strong>仔细查看第 784–786 行源码：
+      <code>for layer in self.layers: x = torch.utils.checkpoint.checkpoint(layer, x)</code>。
+      它把<strong>每一个单层 <code>Block</code></strong> 单独包进了 <code>checkpoint()</code>。这意味着 16 层的每个输入边界 \(x, h_1, h_2, \dots, h_{15}\) 全部作为检查点被持久保存了下来——检查点数量依然是 <strong>\(L = 16\)（\(O(L)\)）</strong>，压根没有按理论上的 \(\sqrt{L} = 4\) 分成 4 个大段。</li>
+    <li><strong>第三层真相（决定性一击）：单个 <code>Block</code> 内部压根没有可丢弃的中间激活。</strong>回顾 <code>Block.forward</code>：它只包含两行 <code>z = x @ W</code> 与 <code>h = F.relu(z)</code>。线性层的反向传播需要输入 <code>x</code>——它已经被当作本层检查点存下了；而 PyTorch 的 <code>relu_backward</code> 在底层实现中是直接利用<strong>输出 \(h \gt 0\)</strong> 来判断导数掩码的（不需要额外保存 pre-ReLU 的 <code>z</code>），而 <code>h</code> 恰好就是下一层 <code>Block</code> 的检查点输入。换句话说，对单个 <code>Linear + ReLU</code> 做 checkpoint，被丢弃的层内激活体积为 <strong>0 字节</strong>。不仅 0 字节可省，反而当反向传播重跑 <code>layer(x)</code> 时，必须同时在线分配重算临时输出 <code>z_tmp</code>（256 KiB）、<code>h_tmp</code>（256 KiB）以及额外的反向梯度缓冲区（256 KiB），正好叠高出 <strong>\(3 \times 256\text{ KiB} = 786{,}432\text{ B}\)</strong> 的瞬时峰值。</li>
+  </ol>
+
+  <p>那么，怎样写才能让 <code>DeepNetwork</code> 在真实 H100 上真正兑现 \(O(\sqrt{L})\) 的显存削减？只需把 \(L = 16\) 层按 \(k = \sqrt{16} = 4\) 层合并为 4 个区段，对<strong>每个 4 层子块</strong>调用一次 checkpoint（或直接使用 <code>torch.utils.checkpoint.checkpoint_sequential</code>）：</p>
+
+  <pre class="code-block"><code>class DeepNetworkChunkedCheckpoint(nn.Module):
+    """按 k = sqrt(L) 分段重计算：每段 4 层只保存段首 1 个边界检查点"""
+    def __init__(self, dim: int, num_layers: int, chunk_size: int = 4):
+        super().__init__()
+        self.layers = nn.ModuleList([Block(dim) for _ in range(num_layers)])
+        self.chunk_size = chunk_size
+
+    def _run_chunk(self, start: int, end: int, x: torch.Tensor) -&gt; torch.Tensor:
+        for i in range(start, end):
+            x = self.layers[i](x)
+        return x
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        for s in range(0, len(self.layers), self.chunk_size):
+            # 仅保存 16 / 4 = 4 个段首输入，段内 3 层中间激活全部丢弃并在反向重建
+            x = torch.utils.checkpoint.checkpoint(
+                self._run_chunk, s, min(s + self.chunk_size, len(self.layers)), x,
+                use_reentrant=False,
+            )
+        return x</code></pre>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 为什么在真实 Transformer 中，即便“每 1 层打一个检查点”依然能大幅削减 85%+ 激活显存</span>
+    看到这里你可能会顺手追问：既然对 <code>Block</code> 每 1 层打检查点 0 收益，为什么 HuggingFace <code>model.gradient_checkpointing_enable()</code> 和 Megatron 的默认全量重计算恰恰就是<strong>每 1 个 TransformerLayer 打一个检查点</strong>，而且效果立竿见影？秘密就藏在 Korthikanti 公式里：1 个 Transformer 层的输入边界张量只有区区 <strong>\(2 b s h\)</strong>，但该层<strong>内部</strong>塞满了 \(34 b s h + 5 a s^2 b\) 的庞大中间激活（在 7B \(s=4096\) 下，层边界只占 \(2 b s h = 0.031\text{ GiB/层}\)，而层内中间态高达 <code>3.03 GiB/层</code>，内外相差近 <strong>100 倍</strong>）。因此对真实的 Transformer 层而言，哪怕只把检查点打在每一层门口，层内 99% 的中间激活就被一扫而空，显存立即骤降一个数量级；只有在超深（如 \(L \gt 100\)）或极端长序列场景下，才有必要再把多个 Transformer 层合并成 \(\sqrt{L}\) 段。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=932">step 932</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=934">step 934</a>（@inspect memory = 202,114,048）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=942">step 942</a>（@inspect checkpointed_memory = 202,900,480）</div>
+
+  <h2 id="sec-decision">8 · 工业界决策矩阵：梯度累积、选择性重计算与全量重计算的组合法则</h2>
+
+  <p>在真实的大模型训练调优中，梯度累积与激活重计算绝非“二选一”的互斥选项，而是按严格优先级层层递进的组合拳。下表总结了三种激活显存优化策略在五个工程维度上的完整权衡，也是下一模块做端到端集群规划的直接决策依据：</p>
+
+  <table class="kv">
+    <thead><tr><th>优化策略</th><th>压缩维度</th><th>激活显存降幅</th><th>额外计算量</th><th>Roofline 与通信影响</th><th>实战启用优先级</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>梯度累积</strong><br>（Gradient Accumulation）</td>
+        <td>批大小轴 \(B \to B / K\)</td>
+        <td>线性降至 \(1 / K\)</td>
+        <td><strong>0%</strong>（仍为 \(6ND\)）</td>
+        <td>配合 <code>no_sync()</code> 通信量降为 \(1 / K\)；须防 \(B_{\text{micro}} \cdot S\) 跌破脊点</td>
+        <td><strong>第 1 顺位</strong>（只要全局 batch 大于单卡容量即启用）</td>
+      </tr>
+      <tr>
+        <td><strong>选择性激活重计算 + FlashAttention</strong></td>
+        <td>层内高“存/算比”算子（\(5 a s^2 b\)）</td>
+        <td>约 <strong>−70% 至 −90%</strong></td>
+        <td><strong>+2% 至 +10%</strong></td>
+        <td>大幅削减 HBM 读写，整体吞吐常不降反升（MFU 净增）</td>
+        <td><strong>第 1 顺位标配</strong>（几乎零负面代价，现代训练默认全开）</td>
+      </tr>
+      <tr>
+        <td><strong>全量层块重计算</strong><br>（Full / \(\sqrt{L}\) Checkpointing）</td>
+        <td>层内全部 + 深度轴 \(L \to \sqrt{L}\)</td>
+        <td>约 <strong>−90% 至 −98%</strong></td>
+        <td><strong>+33.3%</strong>（\(6ND \to 8ND\)）</td>
+        <td>允许塞入更大 \(B_{\text{micro}}\) 或更长 \(S\)；汇报 MFU 上限降为 \(0.75\times\HFU\)</td>
+        <td><strong>第 2 顺位</strong>（仅当微批已压至 \(b = 1\) 且开启 FlashAttn 仍 OOM 时启用）</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <span class="tag">工程直觉 · 为什么有时候“主动多花 33% 算力做重计算”反而让训练更快？</span>
+    听上去似乎矛盾：既然全量重计算多做了 33% 的浮点计算，难道端到端吞吐不一定会变慢吗？未必。设想不开启重计算时，单卡显存被激活塞满，被迫只能跑 \(B_{\text{micro}} = 1\)（或在多机并行中被迫开启跨机通信开销高昂的张量并行/模型切分），导致 GPU 的 MFU 只有 28%；开启重计算腾出数十 GB 显存后，单卡可以轻松跑 \(B_{\text{micro}} = 8\) 且无需跨机切分，硬件实际利用率（HFU）跃升至 60%，折算有效 MFU 为 \(60\% \times (6/8) = 45\%\)——<strong>实际墙钟速度反而比不重算快了 60%</strong>。这正是“以廉价算力换取稀缺显存与高并发度”的系统思维精髓。
+  </div>
+
+  <h2 id="sec-recap">9 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula left no-mathjax">
+    <strong>动态激活危机</strong>：反向传播 <code>W.grad = H_inᵀ @ G_out</code> 锁死前向激活，使显存沿 <code>B · S · L</code> 与 <code>B · S² · L</code> 膨胀<br>
+    &nbsp;&nbsp;├─ <strong>切分 B 轴 · 梯度累积</strong>：借 Autograd 梯度累加，<code>loss / K</code> + DDP <code>no_sync()</code> → 激活降至 <code>1/K</code>，算力 <code>+0%</code><br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 边界：RMSNorm/LayerNorm 严格等价，BatchNorm 与变长 SFT 需特判；<code>B_micro · S</code> 须守住 Roofline 脊点<br>
+    &nbsp;&nbsp;├─ <strong>压缩 L 轴 · 激活重计算</strong>：均值不等式证 <code>M(k) = L/k + k ≥ 2√L</code>（<code>k* = √L</code>），额外算力封顶 <code>+33.3%</code>（<code>6ND → 8ND</code>）<br>
+    &nbsp;&nbsp;├─ <strong>精准打击 · Korthikanti 公式</strong>：单层 <code>34·b·s·h + 5·a·s²·b</code>；选择性重计算 / FlashAttention 清除占 70%–90% 的 <code>5as²b</code>，算力代价 <code>&lt;10%</code><br>
+    &nbsp;&nbsp;└─ <strong>H100 现场破案</strong>：① step 920 <code>8.39 MB</code> 系 <code>micro_batch_size=256</code> 笔误；② step 942 反增 <code>786,432 B</code> 系单层 <code>Linear+ReLU</code> 无内部中间态叠加 <code>3×256 KiB</code> 重算暂存
+  </div>
+
+  <h2 id="sec-quiz">10 · 自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 设你使用 8 张 GPU 进行 DDP 数据并行训练，目标全局批大小为 <code>256</code> 条序列，但单卡显存最多容纳 <code>micro_batch_size = 4</code>。请问：（1）需要设置多大的梯度累积步数 <code>K</code>？（2）如果忘记在梯度累积循环中使用 <code>model.no_sync()</code>，跨卡梯度 AllReduce 的总通信字节数会多出多少倍？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）单步跨 8 张卡并行处理的微批总数为 \(8 \times 4 = 32\) 条序列，因此需要梯度累积步数 \(K = 256 \div 32 =\) <strong>8 步</strong>。<br>（2）正确使用 <code>no_sync()</code> 时，前 7 个微步仅在本地累加梯度，仅第 8 步触发 1 次 AllReduce；若忘记加 <code>no_sync()</code>，8 个微步每步都会触发一次全量梯度 AllReduce，通信总字节数变为正确写法的 <strong>8 倍</strong>（浪费了 \(7/8 = 87.5\%\) 的跨卡通信带宽）。</div>
+    </details>
+    <details>
+      <summary>Q2 · 某 SFT 训练批次被拆成 \(K = 2\) 个微批：微批 1 含 100 个有效（非 padding）token，各 token 的交叉熵损失总和为 <code>200</code>；微批 2 含 900 个有效 token，损失总和为 <code>900</code>。请分别计算：（a）正确的全局平均损失；（b）直接写 <code>loss = F.cross_entropy(..., reduction="mean") / 2</code> 再求和得到的“错误平均损失”，并解释其危害。</summary>
+      <div class="answer"><span class="tag">参考答案</span>（a）<strong>正确全局平均损失</strong> \(=\) 总损失 \(\div\) 总有效 token 数 \(= (200 + 900) \div (100 + 900) =\) <strong>\(1.10\)</strong>。<br>（b）<strong>错误写法</strong>：微批 1 均值 \(200 / 100 = 2.0\)，微批 2 均值 \(900 / 900 = 1.0\)；除以 2 相加得 \((2.0 + 1.0) / 2 =\) <strong>\(1.50\)</strong>，偏差高达 36%。危害在于：微批 1 中的每个 token 获得了 \(1 / (2 \times 100) = 0.005\) 的梯度权重，而微批 2 中的每个 token 权重只有 \(1 / (2 \times 900) = 0.000556\)——短序列微批中单 token 梯度被人为放大了 <strong>9 倍</strong>，严重扭曲优化方向。</div>
+    </details>
+    <details>
+      <summary>Q3 · 考虑一个 \(L = 100\) 层的深度网络（每层单步前向计算量为 \(F\)，每层激活占用显存 \(M\)）。请比较以下三种激活重计算策略的（1）峰值激活显存（含段内暂存）与（2）单次反向传播过程中的额外前向重算工作量：策略 A 每 \(k = 10\) 层存一个检查点；策略 B 每 \(k = 25\) 层存一个检查点；策略 C 不存任何中间检查点。</summary>
+      <div class="answer"><span class="tag">参考答案</span>使用公式 \(\text{峰值显存} = (L/k + k) M\) 与 \(\text{单段重算层数} = k - 1\)（共 \(L/k\) 段，若不计段末层）：<br>• <strong>策略 A（\(k = 10 = \sqrt{100}\)，最优平衡点）</strong>：峰值显存 \(= (10 + 10)M =\) <strong>\(20M\)</strong>（相比全存 \(100M\) 压缩 5×）；重算量 \(= 10 \times 9F =\) <strong>\(90F\)</strong>（不到 1 遍前向）。<br>• <strong>策略 B（\(k = 25\)）</strong>：峰值显存 \(= (4 + 25)M =\) <strong>\(29M\)</strong>（段内暂存反超检查点，反而比 A 更耗显存）；重算量 \(= 4 \times 24F =\) <strong>\(96F\)</strong>。<br>• <strong>策略 C（不存任何检查点）</strong>：峰值显存 \(=\) <strong>\(O(1)\)</strong>（仅 1–2\(M\)）；但每次求第 \(l\) 层梯度都需从头重算 \(l - 1\) 层，总重算量 \(= (100 \times 99 / 2)F =\) <strong>\(4{,}950F\)</strong>（多跑 49.5 遍前向，彻底不可用）。</div>
+    </details>
+    <details>
+      <summary>Q4 · 利用 Korthikanti 公式 \(34 b s h + 5 a s^2 b\)，计算一个 <strong>13B 标准 Transformer</strong>（\(L = 40, h = 5120, a = 40\)）在 \(b = 2, s = 4096\)、BF16 精度下：（1）完全不重计算时的总激活显存（GiB）及注意力二次项占比；（2）启用选择性重计算（或 FlashAttention）清除 \(5 a s^2 b\) 项后，剩余激活显存降至多少 GiB？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<strong>线性项</strong>：\(34 \times 2 \times 4096 \times 5120 \times 40 = 57{,}042{,}534{,}400\text{ B} =\) <strong>\(53.13\text{ GiB}\)</strong>；<br><strong>注意力二次项</strong>：\(5 \times 40 \times 4096^2 \times 2 \times 40 = 268{,}435{,}456{,}000\text{ B} =\) <strong>\(250.00\text{ GiB}\)</strong>；<br>总激活显存 \(= 53.13 + 250.00 =\) <strong>\(303.13\text{ GiB}\)</strong>，其中注意力二次项独占 \(250 / 303.13 =\) <strong>82.5%</strong>。<br>（2）启用选择性重计算或 FlashAttention 消除 \(5 a s^2 b\) 后，剩余激活骤降至 <strong>\(53.13\text{ GiB}\)</strong>（单靠这一项不足 10% 算力代价的优化，就释放了整整 250 GiB 显存）。</div>
+    </details>
+    <details>
+      <summary>Q5 · 如果把 <code>lecture_02.py</code> 第 743 行的 <code>DeepNetworkCheckpointed</code> 里的每个 <code>Block</code>，从原来的 <code>Linear + ReLU</code> 替换成一个完整的 <code>TransformerBlock</code>（含 Pre-RMSNorm、MHA、SwiGLU FFN），依然保留每 1 层调用一次 <code>checkpoint(layer, x, use_reentrant=False)</code> 的写法，H100 实测的 <code>checkpointed_memory</code> 还会比 <code>memory</code> 大吗？请从层内与层边界激活体积对比的角度给出定量解释。</summary>
+      <div class="answer"><span class="tag">参考答案</span>不会再变大，反而会<strong>大幅下降</strong>。原 <code>Block</code> 反增 786 KiB 是因为其层内几乎没有额外中间激活（<code>Linear + ReLU</code> 只需复用层边界的输入输出），导致 0 省存却平添重算暂存；而一个完整的 <code>TransformerBlock</code>，层边界输入仅占 \(2 b s h\)，层内中间激活却高达 \(34 b s h + 5 a s^2 b\)（约为边界的 20–100 倍）。因此对每一层单独打检查点后，\(L = 16\) 层中除正在反向重算的那 1 层外，其余 15 层的海量层内中间激活全部被释放，仅保留 16 份极薄的 \(2 b s h\) 边界张量，峰值激活显存立刻锐减 85%–95%。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_08b.html"><span class="dir">← 上一模块</span>8b · Transformer 算账全攻略</a>
+    <a class="next" href="module_09b.html"><span class="dir">下一模块 →</span>9b · 全讲总复盘与集群实战</a>
+  </div>
+
+</div></main>
+</body>
+</html>

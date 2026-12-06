@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3a · 浮点基石：FP32 / FP16 / BF16 · CS336 L2 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L2</a><span>资源核算深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 动机与核算思维</div>
+    <a href="module_01.html">1 · 餐巾纸估算与核算思维</a>
+    <div class="nav-group">第二部分 · 显存账与数值精度</div>
+    <a href="module_02.html">2 · 张量底层与权重解剖</a>
+    <a href="module_03a.html" class="active">3a · 浮点基石：FP32/FP16/BF16</a>
+    <a href="module_03b.html">3b · 混合精度、FP8/NVFP4 与 GPU</a>
+    <div class="nav-group">第三部分 · 算力账与 Roofline</div>
+    <a href="module_04.html">4 · Einops 命名张量代数</a>
+    <a href="module_05.html">5 · FLOPs、GPU 规格与 MFU</a>
+    <a href="module_06.html">6 · 算术强度与 Roofline 模型</a>
+    <div class="nav-group">第四部分 · 反向传播与训练循环</div>
+    <a href="module_07.html">7 · 深度网络、反向 AD 与 6ND</a>
+    <a href="module_08a.html">8a · 优化器、四账合一与训练循环</a>
+    <a href="module_08b.html">8b · Transformer 算账全攻略</a>
+    <div class="nav-group">第五部分 · 显存优化与总复盘</div>
+    <a href="module_09a.html">9a · 梯度累积与激活重计算</a>
+    <a href="module_09b.html">9b · 全讲总复盘与集群实战</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 2<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 3A · 第二部分 · 显存账与数值精度</div>
+  <h1>浮点基石：从 IEEE 754 编码到 FP32 / FP16 / BF16 的设计权衡</h1>
+  <p class="lede">在模块 2 末尾我们算清了一笔现实账：单是存储 GPT-3 175B 的 FP32 权重本身就需要 650.4 GiB，已经超出整台 8×H100 80GB 服务器的总显存。要压缩显存、同时撬动 GPU 上十倍以上的 Tensor Core 算力，唯一的入口就是改变内存公式 <code>numel() × element_size()</code> 中的第二个乘子——浮点数的数据类型。但低精度并不是简单的“砍掉一半位数”那么轻松。本模块回到计算机算术的第一性原理，完整拆解 IEEE 754 的比特编码、正规数与次正规数、舍入法则，逐比特手算验证 <code>1e-8</code> 为何在 FP16 中瞬间归零下溢而在 BF16 中完好存活，并从硬件乘法器硅片面积的角度讲透 Google Brain 设计 BFloat16 背后的工程经济学。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-sloppy">科学计算 vs 深度学习：为什么我们可以“粗糙得多”</a></li>
+      <li><a href="#sec-ieee754">IEEE 754 浮点原理：指数、尾数、次正规数与舍入规则</a></li>
+      <li><a href="#card-ieee">规范卡片 · IEEE 754-2008 与 FP32 / TF32 / FP16 / BF16 对照</a></li>
+      <li><a href="#sec-fp16">FP16 剖析：省一半显存，为何在 <code>1e-8</code> 处发生致命下溢</a></li>
+      <li><a href="#sec-bf16">BF16 剖析：<code>1e-8</code> 逐比特手算与分辨率边界验证</a></li>
+      <li><a href="#card-bf16">论文深读卡片 · A Study of BFLOAT16 for Deep Learning Training（2019）</a></li>
+      <li><a href="#sec-silicon">硬件经济学：为什么 BF16 在硅片面积上甚至比 FP16 更便宜</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-sloppy">1 · 科学计算 vs 深度学习：为什么我们可以“粗糙得多”</h2>
+
+  <p><code>tensors_memory()</code>（<code>steps 55–93</code>）从一句朴素的陈述开始：“Elements of tensors are generally floating point numbers.” 而在 PyTorch 中，默认创建的浮点张量都是 <strong>FP32（float32，单精度浮点数，32 bits = 4 bytes）</strong>。讲师在展示完 Wikipedia 的 FP32 比特布局图后，紧接着点出了一条划分两个计算时代的分野（<code>steps 61–63</code>）：<em>“Traditionally, in scientific computing, fp32 is the baseline; you could use double precision (fp64) in some cases. In deep learning, you can be a lot sloppier.”</em></p>
+
+  <p>为什么同样是大规模数值线性代数，航天轨道仿真、气象流体方程或量子化学计算往往必须使用 64 位双精度（FP64，约 15–17 位十进制有效数字），甚至 FP32 都嫌粗糙，而大语言模型却敢一路降到 16 位、8 位乃至 4 位？背后有三条深刻的数学与统计原因：</p>
+
+  <p><strong>第一，误差的传播性质截然不同。</strong>在偏微分方程的时间步进积分或病态线性方程组求解（如计算高条件数矩阵的逆）中，微小的局部舍入误差会沿着成千上万个确定性时间步指数放大，最终导致数值解发散或违背物理守恒律。而在神经网络训练中，优化过程本身运行在<strong>带噪声的随机梯度下降（SGD / Adam）</strong>之上——小批量采样带来的蒙特卡洛梯度噪声通常远大于 16 位浮点数的舍入误差，网络在优化过程中天然学会了对微小扰动保持鲁棒。</p>
+
+  <p><strong>第二，深度网络的目标函数并不追求某个解析解的 15 位小数精确值。</strong>语言模型训练最小化的是大规模语料上的统计交叉熵期望，且现代 Transformer 内部遍布 LayerNorm / RMSNorm 归一化层和残差连接，能够把逐层的数值尺度持续拉回健康区间，阻断舍入误差的无限累积。</p>
+
+  <p><strong>第三，硬件成本与精度呈超线性关系。</strong>降低比特宽带来的红利不只是显存占用等比例下降，它同时成比例削减 HBM 带宽搬运量，并使芯片上乘加单元的物理硅片面积与功耗以接近平方的速度缩小（详见第 7 节）。正是这种“算法端极其宽容、硬件端红利巨大”的不对称性，驱动了过去十年从 FP32 → FP16 → BF16 → FP8 → NVFP4 的持续低精度革命。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · “粗糙”是有选择性的，而非全面放弃精度</span>
+    切勿把 “you can be a lot sloppier” 曲解为“所有地方随便截断都行”。深度学习对<strong>分辨细微小数位（resolution / precision）</strong>非常宽容，却对<strong>跨越多个数量级而不溢出、不下溢（dynamic range）</strong>高度敏感，对<strong>跨越数万步微小增量的长期累加（optimizer accumulation）</strong>也高度敏感。理解这一对矛盾，你就掌握了从 FP16 失败、BF16 崛起，到混合精度训练与 FP8 双格式演化的全部底层线索。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=56">step 56</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=57">step 57</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=58">step 58</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=59">step 59</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=60">step 60</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=61">step 61</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=62">step 62</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=63">step 63</a></div>
+
+  <h2 id="sec-ieee754">2 · IEEE 754 浮点原理：指数、尾数、次正规数与舍入规则</h2>
+
+  <p>要想彻底吃透 FP32、FP16、BF16 乃至模块 3b 的 FP8 和 NVFP4，不能只背“动态范围大、分辨率低”这类定性标签，必须把 <strong>IEEE 754 浮点解码方程</strong>刻进肌肉记忆。任意一种总位宽为 \(1 + E + M\) 比特的二进制浮点数，由三段拼接而成：最高 <strong>1 位符号位 \(s\)</strong>（0 表示正，1 表示负）、中间 <strong>\(E\) 位无符号整数指数位 \(e\)</strong>（取值 \(0 \dots 2^E - 1\)，配套偏置常数 \(\mathrm{bias} = 2^{E-1} - 1\)）、以及最低 <strong>\(M\) 位尾数位（mantissa / significand）\(m\)</strong>（取值 \(0 \dots 2^M - 1\)）。</p>
+
+  <p>根据指数位 \(e\) 是否落入全 0 或全 1 的边界，IEEE 754 将所有比特组合严谨划分为三类数值语义：</p>
+
+  <div class="formula">
+    \[\begin{aligned}
+    \text{正规数（Normal，} 1 \le e \le 2^E - 2\text{）：}\;& \mathrm{value} = (-1)^s \times 2^{e - \mathrm{bias}} \times \left(1 + \frac{m}{2^M}\right) \\
+    \text{次正规数（Subnormal，} e = 0,\, m \neq 0\text{）：}\;& \mathrm{value} = (-1)^s \times 2^{1 - \mathrm{bias}} \times \left(0 + \frac{m}{2^M}\right) \\
+    \text{特殊值：}\;& e = 0, m = 0 \to \pm 0;\quad e = 2^E - 1, m = 0 \to \pm\infty;\quad e = 2^E - 1, m \neq 0 \to \mathrm{NaN}
+    \end{aligned}\]
+    <small>关键机制：正规数的有效数字首位隐含一个不占物理比特的前导 <code>1</code>（称为 hidden bit），白赚 1 比特精度；次正规数取消前导 <code>1</code> 并把指数固定在最小正规指数 \(1 - \mathrm{bias}\)，用以填补最小正规数与 \(0\) 之间的空白。</small>
+  </div>
+
+  <p>这个编码结构直接决定了浮点数的两项核心物理特性，也解释了几乎所有深度学习数值稳定性的现象：</p>
+
+  <p><strong>第一，动态范围由 \(E\) 以双重指数方式支配。</strong>指数 \(e - \mathrm{bias}\) 决定了小数点可以向左或向右“浮动”多少位。每多给指数位分配 1 个比特，最大可表示数量级不是翻 2 倍，而是<strong>近似平方</strong>——例如 FP16 的 5 位指数上限约 \(2^{16} \approx 6.55 \times 10^4\)，而 FP32/BF16 的 8 位指数上限高达 \(2^{128} \approx 3.40 \times 10^{38}\)，两者跨越了超过 33 个十进制数量级。</p>
+
+  <p><strong>第二，分辨率（相对精度）由 \(M\) 决定，且绝对间隔随数值大小同比伸缩。</strong>在任意一个 2 的幂次区间 \([2^k, 2^{k+1})\) 内，这 \(2^M\) 个可表示数均匀排布，相邻两个可表示浮点数之间的绝对步长称为 <strong>1 ULP（Unit in the Last Place）</strong>，等于 \(2^{k - M}\)。由此得出两个极有用的定量指标：其一，任意正规数在向最近浮点数舍入时，最大相对误差不超过半个 ULP 除以最小值，即 \(\varepsilon_{\mathrm{round}} = 0.5 \times 2^{-M} = 2^{-M-1}\)；其二，<strong>数值越大，相邻两数之间的绝对空隙 \(\ULP\) 就越大</strong>——这就是后面“大权重吞噬小梯度更新（swamping）”的直接数学根源。</p>
+
+  <p><strong>第三，次正规数（Subnormals）与银行家舍入（Round-to-Nearest-Even）。</strong>为什么 IEEE 754 不把 \(e = 0\) 全部当成 0，而大费周章设计次正规数？设想两个非常接近、略高于最小正规数的不同数 \(x \neq y\)，如果没有次正规数填补 \((0, 2^{1-\mathrm{bias}})\) 区间，\(x - y\) 就会直接下溢成 \(0\)，打破算术基本公理 “\(x - y = 0 \iff x = y\)”。次正规数实现了<strong>渐进下溢（gradual underflow）</strong>，让最小可表示正数进一步向下延伸 \(M\) 个 2 的幂次（至 \(2^{1 - \mathrm{bias} - M}\)）。至于舍入规则，IEEE 754 默认采用 <strong>Round-to-Nearest-Even（向最近偶数舍入）</strong>：当待舍入的实数恰好落在两个相邻可表示数的正中点时，总是舍入到尾数最低位为 <code>0</code>（偶数）的那一侧，从而在百万次重复累加中保证正向舍入与负向舍入概率各占一半，消除系统性偏置。</p>
+
+  <h2 id="card-ieee">3 · 规范卡片 · IEEE 754-2008 与 FP32 / TF32 / FP16 / BF16 对照</h2>
+
+  <div class="paper-card">
+    <h3>IEEE Standard for Floating-Point Arithmetic (IEEE 754-2008 / 2019) 与深度学习衍生格式</h3>
+    <div class="paper-meta"><span class="org">IEEE Standards Association</span> · William Kahan 等主导奠基 · 1985 / 2008 / 2019 · <a href="https://en.wikipedia.org/wiki/Single-precision_floating-point_format">FP32 Wiki</a> · <a href="https://en.wikipedia.org/wiki/Half-precision_floating-point_format">FP16 Wiki</a> · <a href="https://en.wikipedia.org/wiki/Bfloat16_floating-point_format">BF16 Wiki</a></div>
+    <div class="tldr">现代计算世界的数值地基：通过“1 位符号 + E 位偏置指数 + M 位隐含前导 1 尾数”的统一框架，在有限比特内平衡动态范围与分辨率；深度学习则沿此框架裁剪出 TF32 与 BF16 等专用格式。</div>
+
+    <h4>背景与动机</h4>
+    <p>在 1985 年 IEEE 754 标准统一之前，各家计算机厂商（IBM、DEC、Cray）各有各的浮点编码与舍入规则，同一份科学计算代码换一台机器算出的结果就可能完全不同。由 UC Berkeley 教授 William Kahan（1989 年图灵奖得主）领衔制定的 IEEE 754 不仅统一了二进制浮点表示，还系统引入了次正规数、无偏偶数舍入与 <code>Inf / NaN</code> 异常传播语义。2008 年修订版正式纳入了 16 位半精度格式 <code>binary16</code>（即 FP16），最初服务于图形渲染与存储压缩，但并未预见到十年后深度学习反向传播对超宽动态范围的极端渴求。</p>
+
+    <h4>核心参数全维度对照表</h4>
+    <table class="kv">
+      <thead><tr><th>格式</th><th>位宽 (S+E+M)</th><th>Bias</th><th>最大正规数</th><th>最小正正规数</th><th>最小正次正规数</th><th>1.0 处 ULP（\(2^{-M}\)）</th><th>约十进制有效位</th></tr></thead>
+      <tbody>
+        <tr><td><strong>FP64</strong></td><td>64 (1+11+52)</td><td>1023</td><td>\(1.80 \times 10^{308}\)</td><td>\(2.23 \times 10^{-308}\)</td><td>\(4.94 \times 10^{-324}\)</td><td>\(2.22 \times 10^{-16}\)</td><td>~15.9 位</td></tr>
+        <tr><td><strong>FP32</strong></td><td>32 (1+8+23)</td><td>127</td><td>\(3.40 \times 10^{38}\)</td><td>\(1.18 \times 10^{-38}\)</td><td>\(1.40 \times 10^{-45}\)</td><td>\(1.19 \times 10^{-7}\)</td><td>~7.2 位</td></tr>
+        <tr><td><strong>TF32</strong>（仅计算）</td><td>19 (1+8+10)</td><td>127</td><td>\(3.40 \times 10^{38}\)</td><td>\(1.18 \times 10^{-38}\)</td><td>\(1.15 \times 10^{-41}\)</td><td>\(9.77 \times 10^{-4}\)</td><td>~3.3 位</td></tr>
+        <tr><td><strong>FP16</strong></td><td>16 (1+5+10)</td><td>15</td><td><strong>65,504</strong></td><td>\(6.10 \times 10^{-5}\)</td><td>\(5.96 \times 10^{-8}\)</td><td>\(9.77 \times 10^{-4}\)</td><td>~3.3 位</td></tr>
+        <tr><td><strong>BF16</strong></td><td>16 (1+8+7)</td><td>127</td><td>\(3.39 \times 10^{38}\)</td><td>\(1.18 \times 10^{-38}\)</td><td>\(9.18 \times 10^{-41}\)</td><td>\(7.81 \times 10^{-3}\)</td><td>~2.4 位</td></tr>
+      </tbody>
+    </table>
+
+    <h4>关键观察：TF32 是什么</h4>
+    <p>上表中额外列出的 <strong>TF32（TensorFloat-32）</strong>是 NVIDIA 自 Ampere（A100）起引入的内部矩阵乘计算模式：它<strong>不是一种内存存储格式</strong>，张量在 HBM 中依然按 32 位 FP32 存放，但在进入 Tensor Core 做乘法前，硬件自动把 23 位尾数截断为与 FP16 相同的 10 位尾数，同时保留 FP32 完整的 8 位指数（1 + 8 + 10 = 19 位），累加器仍为完整 FP32。这样既不增加编程负担、不牺牲动态范围，又能把 FP32 矩阵乘吞吐在 H100 上从 67.5 TFLOP/s 推高至 494.7 TFLOP/s。</p>
+
+    <h4>影响与传承</h4>
+    <p>这张参数表构成了整个系统单元的数值坐标：读懂每一列公式的推导，意味着以后面对任何新芯片推出的新格式（如 FP8 E4M3/E5M2、FP6、NVFP4、MXFP4），你都不需要死背表中的数字，只需看一眼它的 <code>(E, M)</code> 分配和是否有 <code>Inf</code>，三十秒内就能自己推算出它的上下界与精度陷阱。</p>
+
+    <div class="note"><span class="tag">易混淆点</span>表中 BF16 的最大正规数是 \(3.3895 \times 10^{38}\)，略小于 FP32 的 \(3.4028 \times 10^{38}\)。原因很直观：两者共享最大正规指数 \(2^{127}\)，但 FP32 的尾数全 1 是 \(2 - 2^{-23}\)，而 BF16 只有 7 位尾数，全 1 是 \(2 - 2^{-7} = 1.9921875\)，略小约 0.39%。</div>
+  </div>
+
+  <h2 id="sec-fp16">4 · FP16 剖析：省一半显存，为何在 <code>1e-8</code> 处发生致命下溢</h2>
+
+  <p>回到讲座的代码执行轨迹（<code>steps 76–85</code>）。讲师首先引入 IEEE 754 的半精度格式 <strong>FP16（<code>torch.float16</code>，1 + 5 + 10，2 bytes）</strong>，验证它立刻将元素字节数从 4 降到了 2（<code>assert x.element_size() == 2</code>），随手写下了一行看似温和、实则直击 FP16 要害的测试代码：</p>
+
+  <pre class="code-block"><code>x = torch.zeros(4, 8, dtype=torch.float16)     # @inspect x (step 80): shape=[4, 8], dtype=float16
+assert x.element_size() == 2                   # 显存直接减半 (step 81)
+
+x = torch.tensor([1e-8], dtype=torch.float16)  # @inspect x (step 83): tensor([0.], dtype=torch.float16)
+assert x == 0                                  # Underflow! (step 84)</code></pre>
+
+  <p>用上一节刚掌握的 IEEE 754 公式，我们可以精确解释为什么 <code>1e-8</code> 在 FP16 里会被抹成精确的 <code>0.0</code>。FP16 只分配了 <code>E = 5</code> 位指数（<code>bias = 15</code>）和 <code>M = 10</code> 位尾数：</p>
+
+  <ul>
+    <li><strong>上溢天花板过低</strong>：指数全 1（\(e = 31\)）保留给 <code>Inf/NaN</code>，最大正规指数是 \(e = 30\)，对应 \(2^{30 - 15} = 2^{15} = 32{,}768\)，乘以最大尾数 \((2 - 2^{-10})\) 得最大正规数 <strong>65,504</strong>。在 Transformer 中，只要某一层的点积累加、注意力未缩放 logits 或交叉熵中间项略微超过 65,504，就会立刻上溢成 <code>Inf</code>，进而把整批梯度污染成 <code>NaN</code>；</li>
+    <li><strong>下溢地板过高</strong>：最小正正规数是 \(e = 1 \to 2^{1 - 15} = 2^{-14} \approx 6.1035 \times 10^{-5}\)；即便算上次正规数的渐进下溢缓冲，最小正次正规数也只有 \(2^{-14} \times 2^{-10} = 2^{-24} \approx 5.9605 \times 10^{-8}\)。而 \(1 \times 10^{-8}\) 甚至不到最小正次正规数的一半（半阈值 \(2^{-25} \approx 2.98 \times 10^{-8}\)），按照最近舍入规则，它被无情地舍入成了 <strong><code>0.0</code></strong>。</li>
+  </ul>
+
+  <div class="warn">
+    <span class="tag">为什么一次 <code>1e-8</code> 下溢会毁掉深度网络训练</span>
+    在深度神经网络的反向传播中，梯度需要跨越几十层矩阵乘与归一化层逐级回传。工业界对大型语言模型与视觉模型梯度分布的直方图统计表明（详见模块 3b 的 Micikevicius 2017 论文），大量有效梯度的绝对值恰好落在 <strong>\(10^{-5}\) 到 \(10^{-9}\)</strong> 之间——它们虽然很小，但承载着学习长尾词表、精细语义与低层特征的关键方向。一旦用裸 FP16 表示梯度，低于 \(3 \times 10^{-8}\) 的梯度信号全部被砍成精确的零，参数更新陷入局部停滞甚至训练发散。这也正是 V100 时代工程师不得不引入繁琐的 <strong>Dynamic Loss Scaling</strong>（先乘大常数把梯度整体抬进 FP16 安全窗口、反向后再除回）的历史苦衷。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=76">step 76</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=77">step 77</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=78">step 78</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=80">step 80</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=82">step 82</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=83">step 83</a>（@inspect x = [0.0]）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=84">step 84</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=85">step 85</a></div>
+
+  <h2 id="sec-bf16">5 · BF16 剖析：<code>1e-8</code> 逐比特手算与分辨率边界验证</h2>
+
+  <p>既然 FP16 的病根在于“把宝贵的 16 个比特错配给了 10 位尾数，只留了 5 位指数”，那么解决思路几乎呼之欲出：<strong>从尾数里匀出 3 个比特还给指数</strong>，让指数位重新回到与 FP32 完全一致的 8 比特，尾数缩减为 7 比特（<code>1 + 8 + 7</code>）。这就是 Google Brain 在 2018 年为 TPU 架构发明的 <strong>BFloat16（Brain Floating Point，<code>torch.bfloat16</code>）</strong>（<code>steps 86–93</code>）。</p>
+
+  <pre class="code-block"><code>x = torch.tensor([1e-8], dtype=torch.bfloat16)  # @inspect x (step 92): [1.0011717677116394e-08]
+assert x != 0                                   # No underflow! (step 93)</code></pre>
+
+  <p>请停下来看一眼 trace step 92 渲染出的那个长小数：<strong><code>1.0011717677116394e-08</code></strong>。它既没有下溢成 0，也没有精确等于 <code>1.0000000e-08</code>，而是多出了 <code>+0.117%</code> 的尾巴。下面我们像芯片里的硬件编码器一样，<strong>逐比特手算</strong>还原这个精确数字，彻底吃透 BF16 的工作方式：</p>
+
+  <ol>
+    <li><strong>确定指数 \(k\) 与偏置码 \(e\)</strong>：寻找满足 \(2^k \le 10^{-8} \lt 2^{k+1}\) 的整数 \(k\)。因为 \(2^{-27} = 1 / 134{,}217{,}728 \approx 7.4505806 \times 10^{-9}\)，而 \(2^{-26} \approx 1.4901161 \times 10^{-8}\)，所以 \(k = -27\)。加上偏置 \(\mathrm{bias} = 127\)，8 位指数域为 \(e = 127 - 27 = 100\)，二进制写作 <strong><code>01100100</code></strong>；</li>
+    <li><strong>计算连续尾数小数</strong>：将 \(10^{-8}\) 除以 \(2^{-27}\) 得到有效数字 \(1.34217728\)，扣掉隐含的前导 1 后，待编码小数部分为 \(0.34217728\)；</li>
+    <li><strong>量化到 7 位尾数（精度步长 \(1/128\)）</strong>：乘以 \(2^7 = 128\) 得 \(0.34217728 \times 128 = 43.79869184\)，按最近舍入原则取整为 <strong>\(m = 44\)</strong>，7 位二进制写作 <strong><code>0101100</code></strong>；</li>
+    <li><strong>拼出完整 16 比特与还原精确值</strong>：最终 BF16 比特串为 <code>0 | 01100100 | 0101100</code>（十六进制 <code>0x322C</code>）。把这 16 位代入解码公式：\((1 + \frac{44}{128}) \times 2^{-27} = 172 \times 2^{-34} = \frac{172}{17{,}179{,}869{,}184} =\) <strong>\(1.0011717677116394 \times 10^{-8}\)</strong>——与 H100 trace step 92 打印出的 16 位十进制小数逐位吻合。</li>
+  </ol>
+
+  <p>从这个手算过程里还能立刻读出 BF16 的另一项工程红利——<strong>与 FP32 的无痛比特互转</strong>。因为 BF16（<code>1 + 8 + 7</code>）的高 16 位与 FP32（<code>1 + 8 + 23</code>）的高 16 位在比特布局上完全对齐，把一个 BF16 转回 FP32 只需要在低位补 16 个 0 即可，没有任何指数重偏置（re-biasing）或次正规数重整的电路开销；把 FP32 降为 BF16 也只需对低 16 位做简单截断或偶舍入。对比 FP16 与 FP32 之间必须经过复杂的指数移位与溢出检测电路，BF16 在微架构层面显得异常干净。</p>
+
+  <p>讲师在 step 91 同时指出了 BF16 唯一的代价：“The only catch is that the resolution is worse, but this matters less for deep learning.” 为了让这个“分辨率变差”不只是抽象概念，我们再亲手算一个极经典的边界现象：<strong>在 BF16 里计算 <code>256.0 + 1.0</code> 等于多少？</strong>因为 \(256 = 2^8\)，在 \([256, 512)\) 区间内，BF16 相邻两个可表示数之间的步长 \(\ULP = 2^8 \times 2^{-7} = 2.0\)。也就是说，BF16 能表示 <code>256</code> 和 <code>258</code>，却<strong>根本表示不出奇数 <code>257</code></strong>。当计算 <code>256.0 + 1.0 = 257.0</code> 时，它恰好落在 256 与 258 的正中点，按 Round-to-Nearest-Even 规则向尾数末位为偶数的 256 舍入——结果 <code>bf16(256.0 + 1.0) == 256.0</code>。这个简短的算例直接预告了下一个模块的核心难题：如果直接用纯 BF16 做权重累加更新，微小的梯度步长就会像这里的 <code>+1.0</code> 一样被大权重彻底吞噬。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=86">step 86</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=87">step 87</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=88">step 88</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=89">step 89</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=90">step 90</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=91">step 91</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=92">step 92</a>（@inspect x = 1.0011717677116394e-08）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=93">step 93</a></div>
+
+  <h2 id="card-bf16">6 · 论文深读卡片 · BFloat16 深度学习训练系统实证</h2>
+
+  <div class="paper-card">
+    <h3>A Study of BFLOAT16 for Deep Learning Training</h3>
+    <div class="paper-meta"><span class="org">Intel AI Lab / Google Brain 生态验证</span> · Dhiraj Kalamkar, Dheevatsa Mudigere, Naveen Mellempudi, Dipankar Das, Kunal Banerjee, Sasikanth Avancha, Dharma Teja Vooturi, Nataraj Jammalamadaka, Jianyu Huang, Hector Yuen, Jiyan Yang, Jongsoo Park, Alexander Heinecke, Evangelos Georganas, Sudarshan Srinivasan, Abhisek Kundu, Misha Smelyanskiy, Bharat Kaul, Pradeep Dubey · 2019 · <a href="https://arxiv.org/abs/1905.12322">arXiv:1905.12322</a></div>
+    <div class="tldr">第一篇跨视觉、语音、翻译与语言建模全面系统验证 BF16 训练的基准论文：证明在无需调整任何超参数、无需 FP16 必需的 Loss Scaling 前提下，BF16 混合精度在所有主流网络上均可与 FP32 基线持平。</div>
+
+    <h4>背景与动机</h4>
+    <p>Google Brain 在 TPU v2/v3 上率先部署了 BFloat16，但直到 2019 年，整个硬件与深度学习社区仍存在广泛疑虑：仅仅 7 位尾数（不到 3 位十进制有效数字，最大单步相对舍入误差达 0.39%）真的足以支撑深度残差网络、Transformer、GAN 和工业级推荐模型的端到端收敛吗？会不会在某些对数值精度敏感的任务上出现隐蔽的精度衰退？这篇论文把当时最具代表性的七大类深度学习工作负载全部拉到同一套受控实验平台上，给出了系统性的实证回答。</p>
+
+    <h4>核心方法</h4>
+    <p>论文采用了一套清晰且后来成为行业模板的 <strong>BF16-FP32 混合精度协议</strong>：全部张量计算核心（卷积与 GEMM 矩阵乘）的输入和输出采用 BF16 存储，但在硬件点积内部使用 <strong>FP32 FMA 累加器</strong>（BF16 输入 × BF16 输入 + FP32 累加 → 转回 BF16 输出）；对于权重更新、批归一化统计量累加以及优化器动量状态，保持在 FP32 主副本上执行。至关重要的是，作者在全部实验中<strong>刻意不启用任何 Loss Scaling，也完全不重调 FP32 基线的学习率或超参数</strong>，以检验 BF16 作为 FP32“即插即用替代品（drop-in replacement）”的真实能力。</p>
+
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>模型与任务基准</th><th>FP32 基线结果</th><th>BF16 混合精度（无 Loss Scaling）</th><th>结论</th></tr></thead>
+      <tbody>
+        <tr><td>ResNet-50（ImageNet Top-1）</td><td>76.46%</td><td><strong>76.40%</strong>（多次运行方差内持平）</td><td>与 FP32 无统计显著差异</td></tr>
+        <tr><td>GNMT / Transformer（WMT 英德 BLEU）</td><td>27.5 BLEU</td><td><strong>27.5 BLEU</strong></td><td>零超参修改完全对齐</td></tr>
+        <tr><td>BERT-Large 预训练（SQuAD v1.1 F1）</td><td>90.9 F1</td><td><strong>90.9 F1</strong></td><td>深层自注意力稳定收敛</td></tr>
+        <tr><td>DeepSpeech 2（语音识别 WER）</td><td>10.2%</td><td><strong>10.1%</strong></td><td>此前 FP16 极易发散的任务亦稳定</td></tr>
+        <tr><td>推荐系统 DLRM / GAN（FID）</td><td>匹配基线</td><td>完全匹配且收敛轨迹重合</td><td>泛化至非视觉/非文本架构</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>这篇实证研究彻底打消了芯片厂商与模型团队的顾虑。次年（2020 年），NVIDIA 在 Ampere 架构（A100）中正式加入原生 BF16 Tensor Core，Intel Xeon 与 AMD Instinct MI 系列亦全面跟进。自 2022 年的 PaLM 与 LLaMA 起，BF16 彻底取代 FP16 成为几乎所有大规模语言模型预训练的默认 16 位格式，而无需 Loss Scaling 的特性大幅降低了千卡、万卡训练中处理 <code>Inf/NaN</code> 跳步的系统复杂度。</p>
+
+    <div class="note"><span class="tag">易混淆点</span>注意论文强调的一个常被漏读的前提：BF16 训练之所以能零损失匹配 FP32，离不开硬件内部的 <strong>FP32 累加器</strong>（例如把 4096 个 BF16 乘积累加起来时，如果在 BF16 里直接累加就会迅速发生严重舍入偏置，必须先在 FP32 寄存器里把 4096 项加完再截回 BF16）。同时，论文也验证了权重更新主副本仍需 FP32（或采用随机舍入），这自然衔接到了下一模块的主题。</div>
+  </div>
+
+  <h2 id="sec-silicon">7 · 硬件经济学：为什么 BF16 在硅片面积上甚至比 FP16 更便宜</h2>
+
+  <p>从软件视角看，FP16 和 BF16 都是 16 比特、每元素 2 字节，似乎两者在硬件成本上应该完全一样。但如果你翻开芯片微架构教科书，会发现一个令人赞叹的事实：<strong>在同等工艺节点下，BF16 乘法单元所占的硅片面积和功耗竟然明显小于同为 16 位的 FP16</strong>。</p>
+
+  <p>原因藏在浮点乘法器的物理电路结构里。把两个浮点数 \((-1)^{s_1} \cdot 2^{e_1} \cdot m_1\) 和 \((-1)^{s_2} \cdot 2^{e_2} \cdot m_2\) 相乘时，硬件并行执行三件独立的事情：符号位做 1 位异或（几乎零面积）；指数位做 \(E\) 位整数加法（面积与 \(E\) 呈<strong>线性</strong>关系，8 位加法器只比 5 位多几个逻辑门）；而真正霸占绝大部分晶体管和功耗的，是两个有效数字（含隐含前导 1，位宽为 \(M + 1\)）之间的<strong>整数乘法阵列</strong>——它的电路面积和翻转功耗与 <strong>\((M + 1)^2\)</strong> 成正比。</p>
+
+  <div class="formula">
+    \[\text{乘法器核心面积} \propto (M + 1)^2 \;\implies\; \text{FP32: } 24^2 = 576 \;\cdot\; \text{FP16: } 11^2 = 121 \;\cdot\; \mathbf{\text{BF16: } 8^2 = 64}\]
+    <small>同样是 16 比特，BF16 的乘法器面积几乎只有 FP16 的一半（64 vs 121），更是只有 FP32 的约 <strong>1/9</strong>（64 vs 576）。</small>
+  </div>
+
+  <p>这个二次方缩放律解释了现代 AI 芯片算力狂飙背后的硅片物理逻辑：芯片的面积上限受光罩尺寸（reticle limit，约 858 mm²）与散热功耗（TDP 700–1000W）死死卡住。把 24×24 的 FP32 乘法器换成 8×8 的 BF16 乘法器（乃至下一模块 4×4 的 FP8 乘法器），架构师就能在同一平方毫米的硅片上塞进多得多的乘加阵列，同时把每焦耳能量能完成的 FLOPs 提升一个量级。这也顺带解释了为什么模块 5 里 H100 的 BF16 峰值（989.5 TFLOP/s）会是 FP32 峰值（67.5 TFLOP/s）的 <strong>14.7 倍</strong>——它们走的根本就是不同规模的硅片电路。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 一条贯通芯片与算法的统一视角</span>
+    把本模块学到的两条线索合在一起看，你会对“软硬件协同设计（hardware-software co-design）”有第一次真正具象的体会：算法侧发现神经网络“需要宽动态范围、容忍粗尾数”，硬件侧发现“宽指数是线性廉价的，短尾数是平方级省面积省电的”。BF16 恰好踩在了算法需求与物理电路成本的最优交点上——后面的 FP8 与 NVFP4 无非是沿着这条同一条定律继续向更低尾数位推进。
+  </div>
+
+  <h2 id="sec-recap">8 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula left no-mathjax">
+    <strong>显存瓶颈驱动</strong>：GPT-3 FP32 权重即占 650 GiB → 必须压缩 <code>element_size()</code>（浮点低精度）<br>
+    &nbsp;&nbsp;├─ <strong>算法容忍度</strong>：不同于科学计算（误差指数放大），随机梯度训练容忍粗糙尾数，但极度依赖宽动态范围<br>
+    &nbsp;&nbsp;├─ <strong>IEEE 754 通用定律</strong>：<code>(−1)ˢ · 2^(e−bias) · (1 + m/2ᴹ)</code>；<code>E</code> 管动态范围（双指数），<code>M</code> 管分辨率（ULP），次正规数实现渐进下溢<br>
+    &nbsp;&nbsp;├─ <strong>FP16 (1+5+10) 折戟</strong>：最大仅 65,504，最小次正规 <code>5.96e-8</code> → <code>1e-8</code> 在 step 83 直接下溢为 0，迫使早期依赖 Loss Scaling<br>
+    &nbsp;&nbsp;├─ <strong>BF16 (1+8+7) 胜出</strong>：对齐 FP32 高 16 位，保留完整动态范围（step 92 实测 <code>1.00117e-8</code>），且乘法器面积 <code>8² = 64</code> 仅 FP16 一半、FP32 的 1/9<br>
+    &nbsp;&nbsp;└─ <strong>遗留隐患转入模块 3b</strong>：7 位尾数下 <code>bf16(256 + 1) == 256</code> → 纯 BF16 无法无损累加微小权重更新，引出混合精度训练
+  </div>
+
+  <h2 id="sec-quiz">9 · 自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 请使用 IEEE 754 解码公式，手工推导出 FP16（1+5+10，<code>bias=15</code>）的三个精确数值边界：（1）最大正规数；（2）最小正正规数；（3）最小正次正规数，并据此解释为何 <code>torch.tensor([1e-8], dtype=torch.float16)</code> 等于 <code>0.0</code> 而 <code>torch.tensor([4e-8], dtype=torch.float16)</code> 不等于 <code>0.0</code>。</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）最大正规数：\(e = 30\)（31 留给 Inf/NaN），\(m = 1023 \to (1 + \frac{1023}{1024}) \times 2^{30-15} = (2 - 2^{-10}) \times 2^{15} = 65{,}536 - 32 =\) <strong>65,504</strong>。<br>（2）最小正正规数：\(e = 1, m = 0 \to 1.0 \times 2^{1-15} = 2^{-14} \approx\) <strong>\(6.1035 \times 10^{-5}\)</strong>。<br>（3）最小正次正规数：\(e = 0, m = 1 \to \frac{1}{1024} \times 2^{-14} = 2^{-24} \approx\) <strong>\(5.9605 \times 10^{-8}\)</strong>。<br>半阈值位于 \(2^{-25} \approx 2.9802 \times 10^{-8}\)：因为 \(10^{-8} \lt 2.98 \times 10^{-8}\)，向最近值舍入归 0；而 \(4 \times 10^{-8} \gt 2.98 \times 10^{-8}\)，会向上舍入至最小正次正规数 \(5.9605 \times 10^{-8}\)（非零）。</div>
+    </details>
+    <details>
+      <summary>Q2 · 请仿照正文对 <code>1e-8</code> 的逐比特手算流程，手工计算十进制数 <code>10.3</code> 在 BF16（1+8+7，<code>bias=127</code>）下的精确编码值与相对误差。</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）确定指数区间：\(2^3 = 8 \le 10.3 \lt 16 = 2^4\)，故指数 \(k = 3\)，偏置码 \(e = 127 + 3 = 130\)（<code>10000010</code>）。<br>（2）有效数字：\(10.3 / 8 = 1.2875\)，小数部分 \(0.2875\)。<br>（3）量化到 7 位尾数：\(0.2875 \times 128 = 36.8\)，舍入到最近整数 <strong>\(m = 37\)</strong>（<code>0100101</code>）。<br>（4）还原精确值：\((1 + \frac{37}{128}) \times 8 = 8 + \frac{37}{16} =\) <strong>10.3125</strong>。相对误差 \(= (10.3125 - 10.3) / 10.3 \approx\) <strong>+0.121%</strong>（落在 BF16 最大相对舍入误差 \(0.5 \times 2^{-7} = 0.39\%\) 以内）。</div>
+    </details>
+    <details>
+      <summary>Q3 · 在 BF16 中，最大的连续无间隔整数范围是多少（即从哪个整数开始，BF16 连 <code>+1</code> 都无法再精确表示）？在 FP16 和 FP32 中这个阈值又分别是多少？</summary>
+      <div class="answer"><span class="tag">参考答案</span>只要相邻可表示数的步长 \(\ULP = 2^{k - M} \le 1\)（即 \(k \le M\)），所有整数都能精确表示；一旦越过 \(2^{M+1}\)，进入 \([2^{M+1}, 2^{M+2})\) 区间，\(\ULP\) 变为 2，奇数立刻丢失。<br>• <strong>BF16（\(M = 7\)）</strong>：\(2^8 =\) <strong>256</strong>（所以 257 是第一个不可表示的正整数，\(\mathrm{bf16}(256 + 1) = 256\)）；<br>• <strong>FP16（\(M = 10\)）</strong>：\(2^{11} =\) <strong>2,048</strong>（2,049 不可表示）；<br>• <strong>FP32（\(M = 23\)）</strong>：\(2^{24} =\) <strong>16,777,216</strong>（这就是为何在 PyTorch 中不要用 FP32 存超过 1677 万的全局步数计数器或大 token 计数，必须用 <code>int64</code>）。</div>
+    </details>
+    <details>
+      <summary>Q4 · 如果把两个长度为 <code>D = 4096</code>、所有元素全为 <code>1.0</code> 的向量在“纯 BF16 且无 FP32 累加器”的假想硬件上逐项相加做点积（从 <code>acc = 0</code> 循环加 <code>1.0</code> 共 4096 次），最终得到的点积结果会是多少？这说明了什么硬件设计铁律？</summary>
+      <div class="answer"><span class="tag">参考答案</span>结果会永远卡死在 <strong><code>256.0</code></strong>（离真实值 <code>4096.0</code> 差了 16 倍）。因为从 <code>acc = 0</code> 累加到 <code>256.0</code> 都没问题，但第 257 次执行 <code>bf16(256.0 + 1.0)</code> 时，根据上一题的结论，<code>+1.0</code> 恰好落入 256 与 258 的正中点并向偶数 256 舍入，结果仍为 <code>256.0</code>，之后剩下的 3,839 次加法全部停滞。这正是为何 NVIDIA Tensor Core 与 Google TPU 在做 BF16/FP16/FP8 矩阵乘时，<strong>硬件内部累加器必须使用 FP32</strong> 的铁律。</div>
+    </details>
+    <details>
+      <summary>Q5 · 为什么 NVIDIA 的 TF32（TensorFloat-32）能大幅加速 FP32 矩阵乘，却不能减少哪怕 1 字节的模型权重显存占用？</summary>
+      <div class="answer"><span class="tag">参考答案</span>因为 TF32 是一种<strong>计算模式（compute mode）</strong>而非内存存储格式：权重、激活与输出在 HBM 中依然按完整的 4 字节 <code>torch.float32</code> 存储，仅在数据被送入 Tensor Core 执行乘加的瞬间，硬件将 23 位尾数截断为 10 位以走高速 Tensor Core 乘法阵列。因此它能显著提高 compute-bound 矩阵乘的算力吞吐（在 H100 上从 67.5 TFLOP/s 升至 494.7 TFLOP/s），但不省显存也不省 HBM 带宽——想要同时省一半显存与带宽，必须把存储 dtype 显式改为 <code>torch.bfloat16</code>。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_02.html"><span class="dir">← 上一模块</span>2 · 张量底层与权重解剖</a>
+    <a class="next" href="module_03b.html"><span class="dir">下一模块 →</span>3b · 混合精度、FP8/NVFP4 与 GPU</a>
+  </div>
+
+</div></main>
+</body>
+</html>

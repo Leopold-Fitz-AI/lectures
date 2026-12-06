@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · 算术强度与 Roofline 模型 · CS336 L2 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L2</a><span>资源核算深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 动机与核算思维</div>
+    <a href="module_01.html">1 · 餐巾纸估算与核算思维</a>
+    <div class="nav-group">第二部分 · 显存账与数值精度</div>
+    <a href="module_02.html">2 · 张量底层与权重解剖</a>
+    <a href="module_03a.html">3a · 浮点基石：FP32/FP16/BF16</a>
+    <a href="module_03b.html">3b · 混合精度、FP8/NVFP4 与 GPU</a>
+    <div class="nav-group">第三部分 · 算力账与 Roofline</div>
+    <a href="module_04.html">4 · Einops 命名张量代数</a>
+    <a href="module_05.html">5 · FLOPs、GPU 规格与 MFU</a>
+    <a href="module_06.html" class="active">6 · 算术强度与 Roofline 模型</a>
+    <div class="nav-group">第四部分 · 反向传播与训练循环</div>
+    <a href="module_07.html">7 · 深度网络、反向 AD 与 6ND</a>
+    <a href="module_08a.html">8a · 优化器、四账合一与训练循环</a>
+    <a href="module_08b.html">8b · Transformer 算账全攻略</a>
+    <div class="nav-group">第五部分 · 显存优化与总复盘</div>
+    <a href="module_09a.html">9a · 梯度累积与激活重计算</a>
+    <a href="module_09b.html">9b · 全讲总复盘与集群实战</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 2<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 6 · 第三部分 · 算力账与 Roofline</div>
+  <h1>算术强度与 Roofline 模型：五级算子显微剖析与瓶颈诊断</h1>
+  <p class="lede">模块 5 末尾抛出了贯穿整个大模型系统工程的核心之问：既然单块大矩阵乘能在 H100 上跑出 79.1% 的高 MFU，为什么端到端训练和推理中，大量时间却白白流失、硬件利用率常常跌到一半甚至个位数？答案在于芯片物理架构上的一道结构性剪刀差——计算单元的吞吐增速远远甩开了显存带宽的增速。在 H100 上，BF16 算力高达 <code>989.5 TFLOP/s</code>，而 HBM3 显存带宽只有 <code>3.35 TB/s</code>，两者之比约为 <strong>295.4 FLOP/byte</strong>。本模块沿着 <code>arithmetic_intensity()</code>（<code>steps 258–366</code>）对 ReLU、GeLU、向量内积、矩阵向量乘、矩阵矩阵乘五级算子逐一立节深剖，推导一般矩形矩阵的临界批大小定理，并用双屋顶对数 Roofline 图与两篇经典文献卡片，将单卡内存屋顶一路延展至多卡通信屋顶。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-physics">物理模型：三步执行、完美重叠假设与硬件脊点</a></li>
+      <li><a href="#sec-relu">阶梯一 · ReLU：搬运比计算慢一千倍的逐元素算子</a></li>
+      <li><a href="#sec-gelu">阶梯二 · GeLU：复杂 20 倍为何依然不比 ReLU 慢</a></li>
+      <li><a href="#sec-dot">阶梯三 · 向量内积（Dot Product）：归约算子的带宽天花板</a></li>
+      <li><a href="#sec-matvec">阶梯四 · 矩阵向量乘（MatVec）：自回归 Decode 推理的物理原型</a></li>
+      <li><a href="#sec-matmul">阶梯五 · 矩阵矩阵乘（MatMul）：表面积与体积的数据复用奇迹</a></li>
+      <li><a href="#sec-general">进阶泛化：矩形矩阵临界 Batch Size 与精度漂移</a></li>
+      <li><a href="#sec-roofline">Roofline 双对数图解与 MFU 上界闭环</a></li>
+      <li><a href="#card-roofline">文献双卡片 · Williams et al. (2009) &amp; JAX Scaling Book</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-physics">1 · 物理模型：三步执行、完美重叠假设与硬件脊点</h2>
+
+  <p><code>arithmetic_intensity()</code>（<code>steps 258–270</code>）先用一张极简示意框图（<code>images/compute-memory.png</code>）剥离掉了 GPU 内部复杂的缓存、线程束与寄存器调度，只留下最底层的第一性物理抽象：任何一项运行在加速器上的计算，都必须先后经历三个不可省略的环节——<strong>(1) 将输入张量从 HBM 显存搬入加速器计算单元；(2) 在计算单元内执行浮点运算；(3) 将输出张量从计算单元写回 HBM 显存</strong>。</p>
+
+  <p>由此，一次算子执行所需的时间由两项硬件常数共同制约（定义于仓库 <code>facts.py</code>，在 step 269–270 通过 <code>assert</code> 锁定）：H100 的 BF16 稠密峰值算力 <code>h100_flop_per_sec</code> \(= 1979 \times 10^{12} / 2 = 989.5 \times 10^{12}\text{ FLOP/s}\)，以及 H100 的 HBM3 内存带宽 <code>h100_bytes_per_sec</code> \(= 3.35 \times 10^{12}\text{ bytes/s}\)。记某次计算总共需要搬运 \(\Bytes\) 字节（读入 + 写出）并执行 \(\FLOPs\) 次浮点运算，则通信耗时与计算耗时分别为 \(T_{\text{comm}} = \Bytes / B_{\text{hw}}\) 与 \(T_{\text{comp}} = \FLOPs / F_{\text{hw}}\)。</p>
+
+  <p>讲师在 step 280 做了一个乐观的理想假设：假设硬件流水线能够将“数据搬运”与“浮点计算”完美异步重叠（perfect overlap），那么算子的理论最短墙钟耗时取二者的较大值（\(T_{\text{total}} = \max(T_{\text{comm}}, T_{\text{comp}})\)，step 281）。若 \(T_{\text{comm}} \gt T_{\text{comp}}\)，计算单元在大部分时间里坐等数据抵达，称该负载为 <strong>Memory-bound（访存受限）</strong>；若 \(T_{\text{comp}} \gt T_{\text{comm}}\)，搬运完全隐藏在计算背后，算力单元满载运转，称该负载为 <strong>Compute-bound（计算受限）</strong>。</p>
+
+  <p>将不等式 \(\FLOPs / F_{\text{hw}} \gt \Bytes / B_{\text{hw}}\) 两边移项整理，便剥离了具体张量规模，得到了两项无量纲（或单位为 FLOP/byte）的核心强度指标（<code>steps 286–294</code>）：</p>
+
+  <div class="formula">
+    \[
+      \begin{aligned}
+        \text{Accelerator Intensity（硬件脊点 / Ridge Point）} &= \frac{F_{\text{hw}}}{B_{\text{hw}}} = \frac{989.5 \times 10^{12}}{3.35 \times 10^{12}} \approx 295.37\text{ FLOP/byte} \\[6pt]
+        \text{Arithmetic Intensity（工作负载算术强度 }\AI\text{）} &= \frac{\FLOPs}{\Bytes}
+      \end{aligned}
+    \]
+    <small>等价判据：\(\AI \lt 295.37 \iff \text{Memory-bound}\)；\(\AI \gt 295.37 \iff \text{Compute-bound}\)。在 H100 上，每从显存搬来 1 个字节的数据，平均至少要完成 296 次 BF16 浮点运算，才配得上这颗芯片的算力供给。</small>
+  </div>
+
+  <div class="note">
+    <span class="tag">易混淆点 · 为什么完美重叠假设依然给出有效下界</span>
+    现实中的 GPU 并不总是能做到 100% 完美重叠（尤其当核函数极小或未用异步预取时，实际耗时接近 \(T_{\text{comm}} + T_{\text{comp}}\)，最坏不超过 \(2 \max(T_{\text{comm}}, T_{\text{comp}})\)）。但对于判别主瓶颈而言，\(\max(T_{\text{comm}}, T_{\text{comp}})\) 给出了硬件不可逾越的物理下界——如果连理想重叠下都已经深度 memory-bound，现实中只会更受带宽限制。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=259">step 259</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=260">step 260</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=267">step 267</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=269">step 269</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=270">step 270</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=288">step 288</a>（@inspect h100_accelerator_intensity = 295.37）</div>
+
+  <h2 id="sec-relu">2 · 阶梯一 · ReLU：搬运比计算慢一千倍的逐元素算子</h2>
+
+  <p>建立起脊点标尺后，讲座构造了五级计算复杂度递增的 BF16（每元素 2 bytes）算子，逐个测量它们的算术强度。第一级是最简单的逐元素激活函数 <strong>ReLU</strong>（<code>arithmetic_intensity_relu()</code>，<code>steps 271–297</code>）：</p>
+
+  <pre class="code-block"><code>n = 1024 * 1024                                            # 1,048,576 个元素 (step 273)
+x = torch.ones(n, dtype=torch.bfloat16, device="cuda:0")
+y = torch.relu(x)                                          # 逐元素 max(0, x_i)
+
+bytes = (2 * n) + (2 * n)                                  # 读 x (2 MiB) + 写 y (2 MiB) = 4n = 4 MiB
+flops = n                                                  # n 次与 0 的比较
+communication_time = bytes / h100_bytes_per_sec            # @inspect -&gt; 1.2520e-06 s (1.252 μs, step 278)
+computation_time   = flops / h100_flop_per_sec             # @inspect -&gt; 1.0597e-09 s (1.060 ns, step 279)
+arithmetic_intensity = flops / bytes                       # @inspect -&gt; 0.25 FLOP/byte (step 290)</code></pre>
+
+  <p>把 step 278 和 step 279 的两个时间并排摆放，视觉冲击力远胜过任何文字说教：搬运这 4 MiB 数据需要 <strong><code>1,252 纳秒</code>（1.252 μs）</strong>，而 H100 执行完这 105 万次比较只需要 <strong><code>1.06 纳秒</code></strong>——<strong>内存搬运耗时是算术计算耗时的 1,181 倍</strong>。算术强度仅为 \(n / (4n) = 0.25\text{ FLOP/byte}\)，不到硬件脊点 <code>295.37</code> 的千分之一。换言之，独立执行一次 ReLU 内核时，芯片上超过 99.9% 的计算电路都处于彻底空闲等待状态。所有类似的逐元素算子——残差加法 \(x + y\)、dropout 掩码、标量乘法、逐元素门控相乘——全部落在这同一片 \(\AI \approx 0.25\text{–}0.5\) 的深谷里。</p>
+
+  <div class="note">
+    <span class="tag">工程补充 · 理论带宽 3.35 TB/s 与实测有效带宽的落差</span>
+    如同计算峰值会因功耗降频落到 79% 左右，H100 标称的 <code>3.35 TB/s</code> 同样是全芯片内存控制器完美合并访存（Coalesced Memory Access）下的理论物理上限。在真实 STREAM Copy/Triad 或 PyTorch 逐元素算子实测中，大张量连续读写通常能跑出约 <strong><code>2.7–2.95 TB/s</code>（标称值的 80%–88%）</strong>；一旦张量因模块 2 讲过的非连续 stride 导致跨步随机访存，单次 128 字节缓存行加载的大部分字节被浪费，有效带宽甚至可能骤降至 1 TB/s 以下。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=272">step 272</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=278">step 278</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=279">step 279</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=281">step 281</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=290">step 290</a>（@inspect arithmetic_intensity = 0.25）</div>
+
+  <h2 id="sec-gelu">3 · 阶梯二 · GeLU：复杂 20 倍为何依然不比 ReLU 慢</h2>
+
+  <p>既然 ReLU 算得太少导致 \(\AI = 0.25\)，讲师在 step 296 顺势追问：“Can we increase arithmetic intensity?” 第二级算子把激活函数换成 Transformer 常用的复杂平滑非线性 <strong>GeLU</strong>（<code>arithmetic_intensity_gelu()</code>，<code>steps 298–311</code>）：</p>
+
+  <div class="formula">
+    \[
+      \GELU(x) \approx 0.5\, x \left(1 + \tanh\!\left(\sqrt{\frac{2}{\pi}}\left(x + 0.044715\, x^3\right)\right)\right)
+    \]
+    <small>计算一个元素的 GeLU 涉及立方 \(x^3\)、多项式乘加以及超越函数 \(\tanh\)（底层通常由约 10–15 次乘加的多项式或有理分式逼近实现），因此讲师近似计为每元素 \(\approx 20\text{ FLOPs}\)，是 ReLU 的 20 倍。</small>
+  </div>
+
+  <p>但仔细看它的 HBM 搬运量：输入依然是长度 \(n\) 的 BF16 向量 \(x\)（\(2n\) 字节），输出依然是长度 \(n\) 的 BF16 向量 \(y\)（\(2n\) 字节），所有中间多项式项全部驻留在片上寄存器里算完即扔，所以总搬运字节数<strong>依然严格等于 \(4n\)</strong>。于是 \(\AI = 20n / 4n = 5.0\text{ FLOP/byte}\)（step 305）。</p>
+
+  <p>虽然 <code>5.0</code> 比 ReLU 的 <code>0.25</code> 整整提高了 20 倍，但它放在 H100 的 <code>295.37</code> 脊点面前依然微不足道（不到脊点的 1.7%）：计算耗时从 1.06 ns 涨到 21.2 ns，仍远低于 1,252 ns 的搬运耗时，因此 \(\max(1252\text{ ns}, 21.2\text{ ns}) = 1252\text{ ns}\)。由此得出讲师在 step 310 强调的一条颠覆经典直觉的结论：<strong>“In other words, ReLU is not faster than GeLU (when doing things in an isolated way).”</strong></p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 留意括号里那句严谨限定：“when doing things in an isolated way”</span>
+    为什么讲师特意加上“孤立执行时”这一限定？有两个原因：第一，如果把激活函数用 <strong>Operator Fusion（算子融合）</strong>直接焊进前一个矩阵乘法的尾声（不写回 HBM），那么激活函数本身的 HBM 搬运变为 0，此时 GeLU 多出来的特殊函数单元（SFU，吞吐低于普通 Tensor Core）指令开销就有可能轻微显露；第二，在反向传播的显存账里，ReLU 反向只需保存 1-bit 正负掩码，而 GeLU/SiLU 反向需要保存完整 16-bit 前向输入，二者在激活显存上仍有细微差别。养成注意前提条件的习惯，才不会把系统规律用错场合。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=299">step 299</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=305">step 305</a>（@inspect arithmetic_intensity = 5.0）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=308">step 308</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=310">step 310</a></div>
+
+  <h2 id="sec-dot">4 · 阶梯三 · 向量内积（Dot Product）：归约算子的带宽天花板</h2>
+
+  <p>既然逐元素算子因为“每个输入元素只用一次”而无法拉高算术强度，我们转向线性代数的基础构件——<strong>两个长度 \(n = 1024 \times 1024\) 的 BF16 向量做内积 <code>y = x @ w</code></strong>（<code>arithmetic_intensity_dot_product()</code>，<code>steps 312–324</code>）：</p>
+
+  <ul>
+    <li><strong>搬运字节数</strong>：读入 \(x\)（\(2n\) 字节）+ 读入 \(w\)（\(2n\) 字节）+ 写出 1 个标量结果 \(y\)（2 字节）\(= 4n + 2\) 字节；</li>
+    <li><strong>计算量</strong>：\(n\) 次逐元素乘法 + \(n - 1\) 次加法归约 \(= 2n - 1\) FLOPs；</li>
+    <li><strong>算术强度</strong>：\((2n - 1) / (4n + 2) \approx\) <strong>\(0.50\text{ FLOP/byte}\)</strong>（trace step 320 精确值 <code>0.49999952</code>）。</li>
+  </ul>
+
+  <p>尽管写出体积从 \(2n\) 骤缩到了区区 2 字节，但因为读入变成了两个独立向量（共 \(4n\)），且每个输入元素被读进芯片后依然只参与 <strong>1 次乘法和 1 次加法</strong>便被抛弃——没有任何跨元素的数据复用——向量内积稳稳停留在 \(\AI \approx 0.5\) 的深度 memory-bound 区域。同理，Transformer 中像 RMSNorm / LayerNorm 求平方和、Softmax 求行归一化因子这类全向量归约算子，孤立运行时都受限于这一带宽天花板，必须靠融合 kernel 把多趟归约合并到片上 SRAM 内完成。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=313">step 313</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=320">step 320</a>（@inspect arithmetic_intensity = 0.50）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=323">step 323</a></div>
+
+  <h2 id="sec-matvec">5 · 阶梯四 · 矩阵向量乘（MatVec）：自回归 Decode 推理的物理原型</h2>
+
+  <p>继续沿线性代数维度向上迈一步：把向量 \(w\) 扩成 \(n \times n\) 矩阵（\(n = 1024\)），计算<strong>矩阵-向量乘 <code>y = x @ W</code></strong>（<code>(n,) @ (n, n) -&gt; (n,)</code>，<code>arithmetic_intensity_matrix_vector_product()</code>，<code>steps 325–337</code>）。此时输入向量 \(x\) 的每个元素会被重复使用 \(n\) 次（与 \(W\) 的每一列相乘），似乎有了数据复用——但账一算下来结果却令人清醒：</p>
+
+  <div class="formula">
+    \[
+      \begin{aligned}
+        \Bytes &= 2n\text{（读 }x\text{）} + 2n^2\text{（读 }W\text{）} + 2n\text{（写 }y\text{）} = 2n^2 + 4n, \qquad \FLOPs = n(2n - 1) \\[4pt]
+        \AI &= \frac{n(2n - 1)}{2n^2 + 4n} \approx \frac{2n^2}{2n^2} = 1.0\text{ FLOP/byte} \quad\text{（step 333 实测 }0.99756\text{）}
+      \end{aligned}
+    \]
+    <small>虽然向量 \(x\) 被复用了 \(n\) 次，但真正占去 99.8% 搬运量的是整个 \(n \times n\) 权重矩阵 \(W\)——而 \(W\) 中的每一个权重元素，从 HBM 搬进来只跟 \(x\) 乘加了 <strong>1 次</strong>就彻底用完了。</small>
+  </div>
+
+  <p>请务必在这里停顿十秒钟，因为这个看似普通的 \(\AI \approx 1.0\) 背后，藏着整个大语言模型推理系统（Lecture 10 的核心基础）的最高物理约束（<code>step 352</code>）：<strong>自回归解码（Decode）阶段在单请求（batch = 1）时，每生成一个新 token，本质上就是把单个隐藏向量 <code>(1, d)</code> 依次乘以全网所有权重矩阵 \(W\)——它完完全全就是一次矩阵向量乘（MatVec）</strong>。</p>
+
+  <p>拿这个结论直接算一笔现实推理速度账：部署一个 <strong>70B 参数的 BF16 模型</strong>（权重总量 <code>140 GB</code>，暂忽略 KV Cache），就算用 2 张 H100 80GB 并行（聚合 HBM3 带宽 <code>6.7 TB/s</code>），每吐出 1 个 token 都必须把全部 140 GB 权重完整过一遍带宽水管，单 token 理论最短耗时为 \(140\text{ GB} \div 6{,}700\text{ GB/s} = 20.9\text{ 毫秒}\)——无论你的 GPU 算力多么充沛，单请求解码速度的物理硬上限都被死死锁在约 <strong>47.9 tokens/sec</strong>（H100 算力利用率不到 0.35%）。这也一键串起了第一讲模块 7 介绍的全部推理加速技术：<strong>Continuous Batching</strong>（把多个用户的向量拼成矩阵，强行把 MatVec 变回下一节的 MatMul）、<strong>权重量化</strong>（BF16 → FP8 / NVFP4 把 140 GB 砍到 70 GB / 39 GB，直接让解码上限翻 2–3.5 倍）以及 <strong>Speculative Decoding</strong>（趁读一遍权重把草稿模型猜出的 \(\gamma\) 个 token 一次并行验完，把同一次 140 GB 搬运摊给多个 token）。</p>
+
+  <div class="insight">
+    <span class="tag">深入追问 · 为什么长上下文解码时连 Batching 都救不了 KV Cache 瓶颈</span>
+    上述分析假设只搬运权重矩阵 \(W\)：由于所有并发请求共享同一份模型权重 \(W\)，只要把并发请求数 \(B\) 凑大，权重矩阵就能实现 \(B\) 倍复用，从而把线性层推回计算屋顶。然而注意力阶段的 <strong>KV Cache</strong> 却截然不同：每个并发用户拥有各自独立的对话历史，用户 A 的 KV Cache 绝对不能被用户 B 复用。因此，哪怕并发 <code>batch = 256</code>，解码阶段的注意力算子 \(q_i K_i^\top\) 依然是对每一条序列各自执行 <code>MatVec</code>（算术强度恒为 \(O(1)\)，约 \(1\text{ FLOP/byte}\)），且读写量随 \(B \times S\) 线性膨胀。这正是现代推理模型普遍采用 <strong>GQA / MQA / DeepSeek MLA（模块 2）</strong>把 KV Cache 体积砍掉 4×–32× 的第一性物理动机。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=326">step 326</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=333">step 333</a>（@inspect arithmetic_intensity = 0.9976）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=336">step 336</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=352">step 352</a></div>
+
+  <h2 id="sec-matmul">6 · 阶梯五 · 矩阵矩阵乘（MatMul）：表面积与体积的数据复用奇迹</h2>
+
+  <p>终于来到第五级——把单条向量 <code>x</code> 扩充为包含 <code>n</code> 条向量的矩阵 <code>X: (n, n)</code>（<code>n = 1024</code>），执行<strong>矩阵-矩阵乘 <code>Y = X @ W</code></strong>（<code>arithmetic_intensity_matmul()</code>，<code>steps 338–354</code>）：</p>
+
+  <div class="formula">
+    \[
+      \begin{aligned}
+        \Bytes &= 2n^2\text{（读 }X\text{）} + 2n^2\text{（读 }W\text{）} + 2n^2\text{（写 }Y\text{）} = 6n^2, \qquad \FLOPs = n^2(2n - 1) \approx 2n^3 \\[4pt]
+        \AI &= \frac{n^2(2n - 1)}{6n^2} \approx \frac{n}{3} = 341.17\text{ FLOP/byte} \gt 295.37 \quad\text{（step 346）}
+      \end{aligned}
+    \]
+    <small>搬运量按矩阵的“表面积” \(O(n^2)\) 增长，计算量按“体积” \(O(n^3)\) 增长——这一次，<strong>\(X\) 和 \(W\) 里的每一个元素从 HBM 搬入片上 SRAM 后都被复用了整整 \(n = 1024\) 次</strong>。</small>
+  </div>
+
+  <p>随着 <code>assert arithmetic_intensity &gt; h100_accelerator_intensity</code> 在 step 348 通过，讲师写下了结论 “Finally, compute-bound.”（step 349）。只有当算子的计算阶次高于访存阶次（即 \(n\) 随问题规模增大能线性推高 \(\AI\)），现代 GPU 上近千 TFLOP/s 的 Tensor Core 才能真正被喂饱。训练 Transformer 时，每一批样本包含 \(B \times S\) 个 token（动辄数千至数万行），乘以 <code>(d, d)</code> 或 <code>(d, d_ff)</code> 的大权重矩阵，天生就是高算术强度的 <code>MatMul</code>——这也是为什么深度神经网络架构在硬件演化史上被强力“自然选择”向密集大矩阵乘收敛的根本原因（硬件彩票理论）。</p>
+
+  <table class="kv">
+    <thead><tr><th>算子阶梯（BF16 = 2 B）</th><th>读写 Bytes</th><th>FLOPs</th><th>trace 实测 AI</th><th>瓶颈类型</th><th>H100 理论 MFU 上限</th></tr></thead>
+    <tbody>
+      <tr><td>1. ReLU（\(n = 2^{20}\)）</td><td>\(4n\)</td><td>\(n\)</td><td><strong><code>0.25</code></strong>（step 290）</td><td>Memory-bound</td><td>0.085%</td></tr>
+      <tr><td>2. GeLU（\(n = 2^{20}\)）</td><td>\(4n\)</td><td>\(20n\)</td><td><strong><code>5.00</code></strong>（step 305）</td><td>Memory-bound</td><td>1.69%</td></tr>
+      <tr><td>3. Dot Product（\(n = 2^{20}\)）</td><td>\(4n + 2\)</td><td>\(2n - 1\)</td><td><strong><code>0.5000</code></strong>（step 320）</td><td>Memory-bound</td><td>0.17%</td></tr>
+      <tr><td>4. MatVec（\(n = 1024\)）</td><td>\(2n^2 + 4n\)</td><td>\(n(2n - 1)\)</td><td><strong><code>0.9976</code></strong>（step 333）</td><td>Memory-bound（Decode）</td><td>0.34%</td></tr>
+      <tr><td><strong>5. MatMul（\(n = 1024\)）</strong></td><td>\(6n^2\)</td><td>\(n^2(2n - 1)\)</td><td><strong><code>341.17</code></strong>（step 346）</td><td><strong>Compute-bound</strong>（Prefill / 训练）</td><td><strong>100%</strong></td></tr>
+    </tbody>
+  </table>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=339">step 339</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=346">step 346</a>（@inspect arithmetic_intensity = 341.17）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=349">step 349</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=351">step 351</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=353">step 353</a></div>
+
+  <h2 id="sec-general">7 · 进阶泛化：矩形矩阵临界 Batch Size 与精度漂移</h2>
+
+  <p>真实 Transformer 里的矩阵乘法几乎都不是方阵，而是批激活矩阵 <code>X: (B, D)</code>（此处 <code>B</code> 代表该次 GEMM 中的有效 token 总数，训练或 Prefill 时为 <code>batch × seq</code>，Decode 时为并发请求数 <code>batch_size</code>）乘以权重矩阵 <code>W: (D, K)</code>。设每元素占 <code>b</code> 字节（FP32 为 4，BF16 为 2，FP8 为 1），则一般矩形矩阵乘的精确算术强度为：</p>
+
+  <div class="formula">
+    \[
+      \AI(B, D, K;\, b) = \frac{2 B D K}{b\,(B D + D K + B K)} = \frac{2}{b} \cdot \frac{1}{\frac{1}{K} + \frac{1}{B} + \frac{1}{D}}
+    \]
+    <small>这条公式优美且威力巨大：分母由三个维度的倒数相加组成，<strong>三个维度中最短的那一条边决定整个算术强度的瓶颈</strong>。</small>
+  </div>
+
+  <p>把大语言模型最典型的尺寸 \(D = 4096,\; K = 14336\)（或 \(D = K = 8192\)）代入上式：在解码推理中，\(D, K \gg B\)，因此 \(1/D\) 与 \(1/K\) 几乎可以忽略，公式退化为一条极其简洁的<strong>临界批大小定理</strong>：</p>
+
+  <ul>
+    <li><strong>BF16（\(b = 2\)）下</strong>：\(2 / b = 1\)，故 <strong>\(\AI \approx B\)</strong>（当 \(B = 1\) 时正好退化回上一节的 MatVec \(\AI \approx 1\)）。欲在 H100 上跨过 <code>295.4</code> 脊点进入 compute-bound，推理服务的并发 batch size 至少须达到 <strong>\(B_{\text{crit}} \approx 296\)</strong>（考虑 \(1/D + 1/K\) 修正项实际略高于 300）；</li>
+    <li><strong>FP8（\(b = 1\)）下</strong>：同一批大小 \(B\) 的算术强度翻倍为 <strong>\(\AI \approx 2B\)</strong>，但与此同时 H100 的 FP8 峰值算力（1,979 TFLOP/s）与硬件脊点（\(1979 / 3.35 = 590.75\)）也同步翻倍——两边同时乘以 2，<strong>临界批大小 \(B_{\text{crit}}\) 依然保持在 \(590.75 / 2 \approx 296\)</strong>。不过在 \(B \lt 296\) 的带宽受限区里，FP8 少搬一半字节，单步延迟直接减半（2× 真实加速）；而在 \(B \gt 296\) 的算力受限区里，FP8 享 2× Tensor Core 峰值，吞吐同样翻倍。</li>
+  </ul>
+
+  <div class="note">
+    <span class="tag">前瞻对比 · 为什么 Blackwell B200 的 NVFP4 让临界批大小几乎不变却令低批量延迟狂降 4×</span>
+    套用同一套定律检视下一代 B200（HBM3e 带宽 <code>8.0 TB/s</code>）：BF16（\(b=2\)，2,250 TF/s）脊点 <code>281</code>，\(B_{\text{crit}} \approx 281\)；FP8（\(b=1\)，4,500 TF/s）脊点 <code>563</code>，但 \(\AI \approx 2B\)，故 \(B_{\text{crit}} \approx 281\)；NVFP4（有效 \(b \approx 0.5625\text{ B/elem}\)，稠密峰值 9,000 TF/s）脊点 <code>1,125</code>，而 \(\AI \approx (2 / 0.5625) B \approx 3.56 B\)，故 \(B_{\text{crit}} \approx 316\)。只要每一代精度减半的同时算力恰好翻倍，跨过屋顶所需的临界并发批大小就基本保持恒定，但无论位于哪一侧，实际吞吐与带宽效率都同步迈上新台阶。
+  </div>
+
+  <p>最后回答讲师在 step 353 留下的伏笔（<em>“Note: arithmetic/accelerator intensity also depends on the precision (bf16 versus fp32).”</em>）。对比 H100 上三种精度对脊点和 \(n = 1024\) 方阵的影响：</p>
+
+  <table class="kv">
+    <thead><tr><th>数据类型（每元素字节）</th><th>H100 峰值算力</th><th>HBM3 带宽</th><th>硬件脊点（FLOP/B）</th><th>\(n = 1024\) 方阵 AI</th><th>相对 BF16 实测速度</th></tr></thead>
+    <tbody>
+      <tr><td><strong>FP32</strong>（\(b = 4\)）</td><td>67.5 TFLOP/s</td><td>3.35 TB/s</td><td><strong>20.15</strong></td><td>\(n / 6 = 170.6\)（Compute-bound）</td><td>慢约 14.7×</td></tr>
+      <tr><td><strong>BF16</strong>（\(b = 2\)）</td><td>989.5 TFLOP/s</td><td>3.35 TB/s</td><td><strong>295.37</strong></td><td>\(n / 3 = 341.2\)（Compute-bound）</td><td>1×（基准）</td></tr>
+      <tr><td><strong>FP8</strong>（\(b = 1\)）</td><td>1,979 TFLOP/s</td><td>3.35 TB/s</td><td><strong>590.75</strong></td><td>\(2n / 3 = 682.3\)（Compute-bound）</td><td>快约 2.0×</td></tr>
+    </tbody>
+  </table>
+
+  <div class="warn">
+    <span class="tag">易混淆点 · “容易 Compute-bound”不代表“跑得快”</span>
+    看上表 FP32 一行：由于 H100 的 FP32 算力天花板极矮（67.5 TF/s），它的硬件脊点低至 <code>20.15</code>——区区 <code>n = 128</code> 的小方阵在 FP32 下就能轻松跑成 Compute-bound 并拿到很高的 MFU。但这绝不是优点，它只是“天花板太矮容易撞顶”的假象。在绝对墙钟时间上，BF16 哪怕只发挥出 30% 的 MFU（297 TF/s），也比 FP32 发挥 100% MFU（67.5 TF/s）快上 4.4 倍。
+  </div>
+
+  <h2 id="sec-roofline">8 · Roofline 双对数图解与 MFU 上界闭环</h2>
+
+  <p>把算术强度放在横轴、硬件可达性能（TFLOP/s）放在纵轴，全部取对数刻度，便画出了标志性的“斜坡 + 平顶”屋顶曲线——<strong>Roofline Plot</strong>（<code>roofline_plots()</code>，<code>steps 355–364</code>）。在双对数坐标下，线性关系 \(P = B_{\text{hw}} \cdot \AI\) 呈现为一条斜率为 1 的直线（带宽屋顶斜坡），与水平直线 \(P = F_{\text{hw}}\)（算力屋顶）相交于折点（kink）——折点的横坐标精确等于硬件脊点 \(F_{\text{hw}} / B_{\text{hw}}\)：</p>
+
+  <figure class="diagram">
+    <svg viewBox="0 0 740 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="NVIDIA H100 Roofline log-log plot for BF16 and FP32 with ReLU, Dot, MatVec, GeLU, and MatMul plotted">
+      <defs>
+        <style>
+          .ax  { stroke: #78705d; stroke-width: 1.2; }
+          .grd { stroke: #e5dfd0; stroke-width: 0.9; stroke-dasharray: 3,3; }
+          .tx  { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 11.5px; fill: #78705d; }
+          .txb { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 12px; fill: #2a251d; font-weight: 600; }
+          .mono { font-family: ui-monospace, Menlo, monospace; font-size: 11px; fill: #2a251d; }
+          .ann { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 11.5px; fill: #1f5a4c; font-weight: 600; }
+          .annw { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 11.5px; fill: #a1522c; font-weight: 600; }
+        </style>
+      </defs>
+      <rect x="80" y="25" width="416.4" height="270" fill="#fbf0e5" opacity="0.38"/>
+      <rect x="496.4" y="25" width="183.6" height="270" fill="#e9f2ee" opacity="0.45"/>
+      <text x="275" y="43" class="annw" text-anchor="middle">← Memory-Bound 区（受限于 HBM 带宽 3.35 TB/s）</text>
+      <text x="588" y="43" class="ann" text-anchor="middle">Compute-Bound 区 →</text>
+
+      <line x1="80"  y1="25" x2="80"  y2="295" class="ax"/>
+      <line x1="200" y1="25" x2="200" y2="295" class="grd"/>
+      <line x1="320" y1="25" x2="320" y2="295" class="grd"/>
+      <line x1="440" y1="25" x2="440" y2="295" class="grd"/>
+      <line x1="560" y1="25" x2="560" y2="295" class="grd"/>
+      <line x1="680" y1="25" x2="680" y2="295" class="grd"/>
+
+      <line x1="80" y1="295" x2="680" y2="295" class="ax"/>
+      <line x1="80" y1="235" x2="680" y2="235" class="grd"/>
+      <line x1="80" y1="175" x2="680" y2="175" class="grd"/>
+      <line x1="80" y1="115" x2="680" y2="115" class="grd"/>
+      <line x1="80" y1="55"  x2="680" y2="55"  class="grd"/>
+
+      <text x="80"  y="313" class="tx" text-anchor="middle">0.1</text>
+      <text x="200" y="313" class="tx" text-anchor="middle">1</text>
+      <text x="320" y="313" class="tx" text-anchor="middle">10</text>
+      <text x="440" y="313" class="tx" text-anchor="middle">100</text>
+      <text x="560" y="313" class="tx" text-anchor="middle">1,000</text>
+      <text x="680" y="313" class="tx" text-anchor="middle">10,000</text>
+      <text x="380" y="338" class="txb" text-anchor="middle">算术强度 Arithmetic Intensity（FLOP / byte，对数坐标）</text>
+
+      <text x="72" y="299" class="tx" text-anchor="end">0.1</text>
+      <text x="72" y="239" class="tx" text-anchor="end">1</text>
+      <text x="72" y="179" class="tx" text-anchor="end">10</text>
+      <text x="72" y="119" class="tx" text-anchor="end">100</text>
+      <text x="72" y="59"  class="tx" text-anchor="end">1,000</text>
+      <text x="22" y="162" class="txb" text-anchor="middle" transform="rotate(-90 22 162)">可达性能（TFLOP/s，对数坐标）</text>
+
+      <line x1="496.4" y1="55.3" x2="496.4" y2="295" stroke="#9c7a2a" stroke-width="1.3" stroke-dasharray="4,3"/>
+
+      <polyline points="80,263.5 356.5,125.2 680,125.2" fill="none" stroke="#605690" stroke-width="2" stroke-dasharray="6,4"/>
+      <text x="674" y="142" class="tx" text-anchor="end" style="fill:#605690;font-weight:600">H100 FP32 屋顶 · 67.5 TF/s（脊点 20.15）</text>
+      <circle cx="356.5" cy="125.2" r="4" fill="#605690"/>
+
+      <polyline points="80,263.5 496.4,55.3 680,55.3" fill="none" stroke="#1f5a4c" stroke-width="3"/>
+      <text x="674" y="73" class="ann" text-anchor="end">H100 BF16 屋顶 · 989.5 TF/s</text>
+
+      <text x="255" y="135" class="tx" transform="rotate(-26.5 255 135)" style="fill:#1f5a4c">斜坡 = HBM 带宽 3.35 TB/s</text>
+
+      <circle cx="127.8" cy="239.6" r="5" fill="#a1522c" stroke="#fff" stroke-width="1.5"/>
+      <line x1="127.8" y1="244.6" x2="127.8" y2="270" stroke="#a1522c" stroke-width="1"/>
+      <text x="127.8" y="283" class="mono" text-anchor="middle" style="fill:#a1522c;font-weight:600">ReLU (0.25)</text>
+
+      <circle cx="163.9" cy="221.6" r="5" fill="#a1522c" stroke="#fff" stroke-width="1.5"/>
+      <line x1="163.9" y1="216.6" x2="145" y2="195" stroke="#a1522c" stroke-width="1"/>
+      <text x="142" y="191" class="mono" text-anchor="end" style="fill:#a1522c;font-weight:600">Dot (0.50)</text>
+
+      <circle cx="200.0" cy="203.5" r="5" fill="#a1522c" stroke="#fff" stroke-width="1.5"/>
+      <line x1="200.0" y1="208.5" x2="225" y2="242" stroke="#a1522c" stroke-width="1"/>
+      <text x="228" y="253" class="mono" text-anchor="start" style="fill:#a1522c;font-weight:600">MatVec (1.0 · Decode)</text>
+
+      <circle cx="283.9" cy="161.6" r="5" fill="#a1522c" stroke="#fff" stroke-width="1.5"/>
+      <line x1="283.9" y1="166.6" x2="310" y2="198" stroke="#a1522c" stroke-width="1"/>
+      <text x="313" y="206" class="mono" text-anchor="start" style="fill:#a1522c;font-weight:600">GeLU (5.0)</text>
+
+      <circle cx="496.4" cy="55.3" r="5.5" fill="#9c7a2a" stroke="#fff" stroke-width="1.5"/>
+      <text x="488" y="90" class="mono" text-anchor="end" style="fill:#9c7a2a;font-weight:700">H100 BF16 脊点</text>
+      <text x="488" y="107" class="mono" text-anchor="end" style="fill:#9c7a2a;font-weight:700">AI = 295.4</text>
+      <line x1="489" y1="84" x2="494" y2="61" stroke="#9c7a2a" stroke-width="1"/>
+
+      <circle cx="504.0" cy="55.3" r="5.5" fill="#1f5a4c" stroke="#fff" stroke-width="1.5"/>
+      <line x1="508" y1="59" x2="545" y2="95" stroke="#1f5a4c" stroke-width="1.1"/>
+      <text x="548" y="101" class="mono" text-anchor="start" style="fill:#1f5a4c;font-weight:700">MatMul n=1024 (341.2)</text>
+    </svg>
+    <figcaption>图 6-1 · 严格按对数坐标绘制的 NVIDIA H100 Roofline 曲线（BF16 实线 vs FP32 虚线），完整映射 <code>lecture_02.py</code> 五级算子的实测位置。两条曲线共享同一条 HBM 带宽斜坡，区别仅在于平顶高度与折点横坐标。</figcaption>
+  </figure>
+
+  <p>现在将图 6-1 的纵坐标除以硬件平顶高度 \(F_{\text{hw}}\)，便完成了模块 5 与模块 6 之间的理论闭环（<code>steps 362–363</code>）：</p>
+
+  <div class="formula">
+    \[
+      \text{Attainable FLOP/s} = \min\!\big(F_{\text{hw}},\; B_{\text{hw}} \cdot \AI\big) \quad\Longrightarrow\quad \MFU_{\text{upper}} = \min\!\left(1,\; \frac{\AI}{\text{Accelerator Intensity}}\right)
+    \]
+    <small>一个完整 Transformer 训练步是由大量高 \(\AI\) 线性层与大量低 \(\AI\) 逐元素/归一化/注意力内核混合拼成的；凡是落到脊点左侧的算子，即便把 HBM 带宽榨干到 100%，对全局 \(\MFU\) 也是拖累——这从根本上解释了为什么不做算子融合与 FlashAttention 的朴素模型端到端 \(\MFU\) 往往极其低迷。</small>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=356">step 356</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=358">step 358</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=359">step 359</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=361">step 361</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=363">step 363</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=364">step 364</a></div>
+
+  <h2 id="card-roofline">9 · 文献双卡片 · Roofline 源头与现代大模型通信屋顶</h2>
+
+  <div class="paper-card">
+    <h3>Roofline: An Insightful Visual Performance Model for Multicore Architectures</h3>
+    <div class="paper-meta"><span class="org">UC Berkeley</span> · Samuel Williams, Andrew Waterman, David Patterson · Communications of the ACM 2009 · <a href="https://dl.acm.org/doi/10.1145/1498765.1498785">ACM DOI:10.1145/1498765.1498785</a></div>
+    <div class="tldr">计算机体系结构领域的奠基论文：用一张仅依赖“峰值算力”与“内存带宽”两个硬件常数的折线图，为所有并行程序建立了直观的上限诊断框架与逐层“天花板（ceilings）”优化路线图。</div>
+
+    <h4>背景与动机</h4>
+    <p>2000 年代末，多核处理器与异构加速器崛起，性能调优日益脱离程序员直觉：有时花两周优化指令流水线，程序却纹丝不动；有时仅仅改动数据排布，速度便提升三倍。UC Berkeley 团队（含后来 RISC-V 的核心缔造者 Waterman 与图灵奖得主 Patterson）希望提出一种“既足够简洁、让工程师拿纸笔就能画出来，又足够准确、能直接指明下一步优化方向”的绑定性能模型（bound-and-bottleneck model）。</p>
+
+    <h4>核心方法：不仅有外屋顶，还有“内部性能天花板（Ceilings）”</h4>
+    <p>除了众所周知的外屋顶 \(\min(\text{Peak FLOP/s},\; \text{Bandwidth} \times \AI)\) 之外，原论文一项极富工程指导价值的贡献是在屋顶下方画出多条平行的<strong>次级天花板（ceilings）</strong>——例如算力侧自下而上依次为“未启用 SIMD/Tensor Core”“未做指令级并行（ILP）”“乘加不平衡”；带宽侧依次为“非合并访存（uncoalesced）”“缺少硬件软件预取”。当把一个实测内核画成图上的一个点 \((\AI,\, \text{actual FLOP/s})\) 时，工程师可以立刻做出三选一的精准诊断：</p>
+    <ul>
+      <li><strong>点紧贴带宽斜坡</strong>：继续删减浮点指令毫无意义，唯一的出路是通过<strong>算子融合（fusion）、分块（tiling）或增大批大小</strong>把点向<strong>右</strong>推高 <code>AI</code>；</li>
+      <li><strong>点紧贴算力平顶</strong>：当前精度下硬件已经饱和，想继续提速只能降精度（如 BF16 → FP8）或换算法减少总 FLOPs；</li>
+      <li><strong>点悬在屋顶与某条次级天花板下方</strong>：存在工程实现缺陷（如未对齐内存合并、occupancy 过低、忘开 Tensor Core），应先向上打破次级天花板。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <p>论文在 Intel Xeon、AMD Opteron、IBM Cell 与 Sun UltraSPARC 四类架构上对稀疏矩阵向量乘（SpMV）、Lattice-Boltzmann 流体仿真与 3D Stencil 等典型内核建立 Roofline 诊断，成功识别并指导工程师将实际吞吐推进至对应屋顶的 70%–90%。</p>
+
+    <h4>影响与传承</h4>
+    <p>Roofline 如今已直接内置于 NVIDIA Nsight Compute（<code>ncu</code>）性能剖析器的首页报告中（每次 profile 一个 CUDA / Triton 内核都会自动标出该 kernel 在 H100 Roofline 上的坐标点），成为 Lecture 6 与 Assignment 2 调优 kernel 的必备仪表盘。</p>
+  </div>
+
+  <div class="paper-card">
+    <h3>How to Scale Your Model: A Systems View of LLMs — All About Rooflines</h3>
+    <div class="paper-meta"><span class="org">Google DeepMind</span> · Jacob Austin, Sholto Douglas, Roy Frostig, Anselm Levskaya, Charlie Chen, Sharad Vikram, Federico Lebron, Peter Choy, Vinay Ramasesh, Albert Webson, Reiner Pope · 2025 · <a href="https://jax-ml.github.io/scaling-book/roofline/">JAX Scaling Book · Roofline 章节</a></div>
+    <div class="tldr">讲座 step 358 与 step 364 直接引用的现代大模型系统指南：把单芯片 HBM Roofline 完整推广为涵盖片上内存、卡间互联（NVLink / ICI）与跨机网络的多层级通信屋顶模型。</div>
+
+    <h4>背景与动机</h4>
+    <p>单芯片 Roofline 只能回答“单张卡内是不是卡在 HBM 带宽上”；但训练千亿参数模型往往横跨数千张 GPU/TPU，此时真正的瓶颈常常不再是芯片内的 HBM，而是卡间集合通信（all-reduce / all-gather / all-to-all）。本书将 Roofline 的第一性原理无损平移到了分布式通信领域。</p>
+
+    <h4>核心方法：多卡通信脊点（Communication Ridge Point）</h4>
+    <p>只需把单卡公式中的“HBM 带宽”替换为“跨卡互联带宽 \(W_{\text{net}}\)”，把“HBM 搬运字节”替换为“跨卡通信字节”，立刻得到分布式系统的通信脊点 \(F_{\text{hw}} / W_{\text{net}}\)：</p>
+    <div class="formula">
+      \[
+        \begin{aligned}
+          \text{H100 机内 NVLink 通信脊点} &\approx \frac{989.5\text{ TF/s}}{450\text{ GB/s（单向有效）}} \approx 2{,}200\text{ FLOP/byte} \\[6pt]
+          \text{跨机 InfiniBand (400 Gb/s}\approx 50\text{ GB/s) 通信脊点} &\approx \frac{989.5\text{ TF/s}}{50\text{ GB/s}} \approx 19{,}790\text{ FLOP/byte}
+        \end{aligned}
+      \]
+      <small>为了把跨卡通信时间完全藏进本卡矩阵乘计算中（保持 compute-bound），单机内张量并行（TP）要求本地算力与通信量之比超过 \(\approx 2{,}200\text{ FLOP/byte}\)（因此 TP 通常上限为 8），而跨机数据并行（DP）要求全局单卡 batch 足够大以跨过 \(\approx 20{,}000\text{ FLOP/byte}\) 门槛。</small>
+    </div>
+
+    <h4>关键数字与结果：单卡与多卡通信脊点速览</h4>
+    <table class="kv">
+      <thead><tr><th>通信层级（以 H100 / TPU v5p 为例）</th><th>典型单向有效带宽</th><th>BF16 通信脊点（FLOP/byte）</th><th>掩蔽通信的最小局部计算尺度</th></tr></thead>
+      <tbody>
+        <tr><td>片内 HBM3 ↔ SRAM</td><td class="num">3,350 GB/s</td><td class="num"><strong>295</strong></td><td>单卡微批 token 数 \(B \cdot S \gtrsim 296\)</td></tr>
+        <tr><td>机内 NVLink 4（8 卡全互联）</td><td class="num">450 GB/s（双向 900 GB/s）</td><td class="num"><strong>2,200</strong></td><td>张量并行度 \(\text{TP} \le 8\)，模型宽 \(d \ge 4096\)</td></tr>
+        <tr><td>跨机 InfiniBand NDR（400 Gb/s）</td><td class="num">50 GB/s</td><td class="num"><strong>19,790</strong></td><td>数据并行单卡微批需 \(B_{\text{dp}} \cdot S \gtrsim 13{,}200\) tokens（以 \(6N\) 计算对比 \(4N\) 梯度环通信）</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>这本在线专著把原本零散的并行经验规则（为什么 TP=8 放单机、为什么 DP/PP 可以跨机、为什么解码并发 batch 需要大于 296）全部统一进同一套 Roofline 算术之中，是连接 Lecture 2（单机资源核算）与 Lecture 7（分布式并行）的最佳伴读教材。</p>
+
+    <div class="note"><span class="tag">易混淆点 · 双向带宽（Bidirectional）vs 单向带宽（Unidirectional）</span>硬件厂商手册宣传的“NVLink 900 GB/s”或“NVLink 5 1.8 TB/s”几乎全部指<strong>双向聚合带宽</strong>（同时发 450 GB/s + 收 450 GB/s）。在推导 Ring All-Reduce 等集合通信耗时时，单向链路带宽 \(W_{\text{uni}} = 450\text{ GB/s}\) 才是决定发送时间的关键分母，千万不要直接代入 900 GB/s 导致通信延迟被低估一倍。</div>
+  </div>
+
+  <h2 id="sec-recap">10 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula left no-mathjax">
+    <strong>硬件物理底色</strong>：H100 BF16 <code>989.5 TF/s</code> ÷ HBM3 <code>3.35 TB/s</code> = 脊点 <strong><code>295.37 FLOP/byte</code></strong><br>
+    &nbsp;&nbsp;├─ <strong>带宽受限梯队（<code>AI &lt; 295.4</code>）</strong>：<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ ReLU (<code>0.25</code>，搬运比计算慢 1,181×) · GeLU (<code>5.0</code>，孤立运行不比 ReLU 慢)<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ Dot (<code>0.50</code>) · MatVec (<code>0.998 ≈ 1.0</code>，<strong>单请求自回归 Decode 推理的物理原型</strong>)<br>
+    &nbsp;&nbsp;├─ <strong>算力受限突破（<code>AI &gt; 295.4</code>）</strong>：MatMul (<code>n=1024 → 341.2</code>，<code>O(n³)/O(n²)</code> 复用)；矩形乘 <code>AI ≈ B</code>（BF16 推理临界 batch ≈ 296）<br>
+    &nbsp;&nbsp;└─ <strong>统一闭环与延展</strong>：<code>MFU_upper = min(1, AI / Ridge)</code>；同套 Roofline 法则平移至 NVLink/IB 即可推导多卡并行通信上限
+  </div>
+
+  <h2 id="sec-quiz">11 · 自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 假设在 PyTorch Eager 模式下依次执行三个独立逐元素 BF16 算子（向量长度均为 <code>n</code>）：① <code>a = x + bias</code>（1 FLOP/元素）；② <code>b = F.gelu(a)</code>（20 FLOPs/元素）；③ <code>c = b * scale</code>（1 FLOP/元素）。请分别计算（1）未融合三个独立 kernel 与（2）用 Triton 融合成单个 kernel（仅读 <code>x, bias, scale</code> 写 <code>c</code>，设 <code>bias, scale</code> 为标量可忽略）的 HBM 总搬运字节数、算术强度与理论加速比。</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<strong>未融合</strong>：三个 kernel 分别读写 \(4n\) 字节（Kernel 1 读 <code>x</code> 写 <code>a</code>；Kernel 2 读 <code>a</code> 写 <code>b</code>；Kernel 3 读 <code>b</code> 写 <code>c</code>），总搬运 \(=\) <strong>\(12n\) 字节</strong>，总算力 \(= 22n\) FLOPs，平均 \(\AI = 22/12 = 1.83\text{ FLOP/byte}\)（全在带宽斜坡上）。<br>（2）<strong>融合后</strong>：单 kernel 仅从 HBM 读 <code>x</code>（\(2n\)）并在片上寄存器连续完成加法、GeLU 与乘法后写回 <code>c</code>（\(2n\)），总搬运骤降为 <strong>\(4n\) 字节</strong>，总算力仍为 \(22n\) FLOPs，\(\AI = 22/4 = 5.5\text{ FLOP/byte}\)（依然 memory-bound）。因为两种方案均受限于 HBM 带宽，耗时严格正比于搬运字节数：\(12n \div 4n =\) <strong>\(3.0\times\) 理论墙钟加速</strong>——这就是 Operator Fusion 的物理本质。</div>
+    </details>
+    <details>
+      <summary>Q2 · 在 H100 上以 BF16 执行标准方阵乘 <code>(n, n) @ (n, n)</code>，求跨越硬件脊点成为 Compute-bound 所需的最小边长 \(n\)；如果换成 B200（BF16 稠密 <code>2,250 TFLOP/s</code>，HBM3e 带宽 <code>8.0 TB/s</code>），这个最小边长 \(n\) 会变大还是变小？请精确算出数值。</summary>
+      <div class="answer"><span class="tag">参考答案</span>BF16 方阵乘的算术强度 \(\AI = n^2(2n - 1) / (6n^2) \approx n / 3\)。<br>• <strong>H100</strong>：脊点 \(= 989.5 / 3.35 = 295.37\)，令 \(n / 3 \ge 295.37\) 得 <strong>\(n \ge 887\)</strong>；<br>• <strong>B200</strong>：脊点 \(= 2250 / 8.0 = 281.25\)（因为 B200 带宽提升 2.39× 略快于算力提升 2.27×，脊点反而略微降低），令 \(n / 3 \ge 281.25\) 得 <strong>\(n \ge 844\)</strong>，最小边长变小了。</div>
+    </details>
+    <details>
+      <summary>Q3 · 某服务用 4 张 H100 80GB（采用 TP=4 张量并行，聚合 HBM 带宽 \(4 \times 3.35 = 13.4\text{ TB/s}\)）部署一个 70B 参数模型的 <strong>FP8 推理</strong>（每参数 1 byte，权重总量 70 GB；暂不计 KV Cache 与 TP 通信延迟）。请问（1）当并发请求 <code>batch = 1</code> 时，理论最高生成速度是多少 tokens/s？（2）要使该 4 卡系统的线性层跨过 FP8 算力脊点（590.75 FLOP/B）进入 compute-bound，并发 <code>batch</code> 至少需要达到多少？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<code>batch = 1</code> 时每步必须读取全部 70 GB 权重，单 token 理论最短时间 \(= 70\text{ GB} \div 13{,}400\text{ GB/s} \approx 5.22\text{ ms}\)，理论最高解码速度 \(\approx\) <strong>\(191.4\text{ tokens/s}\)</strong>。<br>（2）在 FP8（\(b = 1\)）下，对于瘦长矩阵乘 <code>(B, D) @ (D, K)</code>（\(D, K \gg B\)），算术强度 \(\AI \approx (2 / 1) \cdot B = 2B\)。令 \(2B \ge 590.75\)，解得临界并发批大小 <strong>\(B \ge 296\)</strong>（计入 TP=4 切分后局部矩阵维变窄的 \(1/D + 1/K\) 修正项，实际约为 ~320–340）。</div>
+    </details>
+    <details>
+      <summary>Q4 · 已知 FlashAttention 把长度为 \(S\)、单头维度为 \(d\) 的注意力计算 HBM 访问量从朴素的 \(\Theta(S \cdot d + S^2)\) 降到了 \(\Theta(S^2 d^2 / M)\)（其中 \(M\) 为片上 Shared SRAM 容量）。请用 Roofline 的语言解释：FlashAttention 究竟改变了哪一项（FLOPs 还是 Bytes），它是如何移动 Roofline 图上的坐标点来获得 3× 加速的？</summary>
+      <div class="answer"><span class="tag">参考答案</span>FlashAttention 是精确注意力，它的总 <strong>FLOPs 与朴素实现完全相同</strong>（反向重计算甚至略微增加了 FLOPs）；它彻底改变的是分母 <strong>Bytes（HBM 读写量）</strong>——通过 tiling + online softmax 避免把庞大的 \(S \times S\) 分数与概率矩阵写回再读出 HBM，使 HBM 访问量骤降数倍。在 Roofline 图上，这相当于把原本卡在左侧带宽斜坡上的注意力算子<strong>大幅向右平移</strong>，抬高了其算术强度 \(\AI\) 从而跃升至更高的可达性能位置（甚至跨入 compute-bound 屋顶）。</div>
+    </details>
+    <details>
+      <summary>Q5 · 结合 JAX Scaling Book 的多卡通信 Roofline 概念，假设你在两台节点之间通过单向有效带宽 <code>50 GB/s</code> 的 InfiniBand 网络执行一次张量并行（TP）的 all-reduce 通信，每层前向需跨机同步形状为 <code>(B·S, d)</code> 的 BF16 激活张量，同时本卡只负责 \(1/8\) 的线性层计算。为什么说“跨机跑 TP 通常会导致严重的通信受限”，而数据并行（DP）却可以轻松跨机扩展？</summary>
+      <div class="answer"><span class="tag">参考答案</span>TP 在<strong>每一层的每一次前向与反向</strong>都要对激活张量执行两次 all-reduce，通信量随 \(B \cdot S \cdot L\) 增长，且与本层线性计算量 \(\propto B \cdot S \cdot d^2 / \text{TP}\) 之比（通信算术强度）是一个与 batch size 无关的常数 \(\propto d / \text{TP}\)（约几百至一千 FLOP/byte）——在 50 GB/s 跨机网络高达 \(\approx 19{,}800\text{ FLOP/byte}\) 的通信脊点面前远远不足，导致 GPU 90% 以上时间空等网络。而 DP <strong>整个训练步只在反向末尾同步一次梯度</strong>，通信量只取决于参数量 \(N\)、与 \(B \cdot S\) 无关，因此只要增大每卡处理的有效 token 数（如借助梯度累积），就能线性抬高通信算术强度，轻松跨过 19,800 的跨机脊点。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_05.html"><span class="dir">← 上一模块</span>5 · FLOPs、GPU 规格与 MFU</a>
+    <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · 深度网络、反向 AD 与 6ND</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 1 · 餐巾纸估算与核算思维 · CS336 L2 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L2</a><span>资源核算深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 动机与核算思维</div>
+    <a href="module_01.html" class="active">1 · 餐巾纸估算与核算思维</a>
+    <div class="nav-group">第二部分 · 显存账与数值精度</div>
+    <a href="module_02.html">2 · 张量底层与权重解剖</a>
+    <a href="module_03a.html">3a · 浮点基石：FP32/FP16/BF16</a>
+    <a href="module_03b.html">3b · 混合精度、FP8/NVFP4 与 GPU</a>
+    <div class="nav-group">第三部分 · 算力账与 Roofline</div>
+    <a href="module_04.html">4 · Einops 命名张量代数</a>
+    <a href="module_05.html">5 · FLOPs、GPU 规格与 MFU</a>
+    <a href="module_06.html">6 · 算术强度与 Roofline 模型</a>
+    <div class="nav-group">第四部分 · 反向传播与训练循环</div>
+    <a href="module_07.html">7 · 深度网络、反向 AD 与 6ND</a>
+    <a href="module_08a.html">8a · 优化器、四账合一与训练循环</a>
+    <a href="module_08b.html">8b · Transformer 算账全攻略</a>
+    <div class="nav-group">第五部分 · 显存优化与总复盘</div>
+    <a href="module_09a.html">9a · 梯度累积与激活重计算</a>
+    <a href="module_09b.html">9b · 全讲总复盘与集群实战</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 2<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 1 · 第一部分 · 动机与核算思维</div>
+  <h1>餐巾纸估算与核算思维：在敲下运行键之前先把账算清</h1>
+  <p class="lede">第一讲以一行操作性公式收束了整门课的立意：\(\text{accuracy} = \text{efficiency} \times \text{resources}\)——给定算力、显存与数据预算，尽可能造出最好的模型。但“优化效率”有一个不可绕过的前置步骤：在动手写任何 kernel、选任何并行策略、甚至提交第一条训练命令之前，你必须能用几行算术估算出一次计算究竟要耗掉多少 FLOPs、占据多少字节显存、大概要跑多少天。本模块顺着开场公告与 Marin \(10^{23}\) FLOPs 实测验证切入，完整拆解讲座给出的两道“餐巾纸估算”（back-of-the-envelope calculation），统一 Lecture 1 与 Lecture 2 在静态显存口径上的细微差异，并用三分法锚定整场第二讲的知识定位。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-opening">课程承接：从“为什么造模型”到“先算清资源账”</a></li>
+      <li><a href="#card-marin">实证卡片 · Marin \(10^{23}\) FLOPs 公开训练与预测验证</a></li>
+      <li><a href="#sec-q1">餐巾纸估算一：1024 张 H100 训练 70B × 15T 需要多少天</a></li>
+      <li><a href="#sec-sensitivity">敏感度分析与 Llama 3 真实集群对照</a></li>
+      <li><a href="#sec-q2">餐巾纸估算二：8 张 H100 用 AdamW 最多能训多大的模型</a></li>
+      <li><a href="#sec-bytes-reconcile">跨讲义口径辨析：12 / 14 / 16 / 20 bytes per parameter</a></li>
+      <li><a href="#sec-three">本讲知识三分法：Mechanics / Mindset / Intuitions</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-opening">1 · 课程承接：从“为什么造模型”到“先算清资源账”</h2>
+
+  <p>讲座开场的四条课程公告（<code>steps 2–6</code>）看似只是日常事务——加入 CS336 Slack、用斯坦福邮箱注册 Modal 云端 GPU 平台、阅读 AI Policy Guide 与 Cluster Guide——其实已经暗含了这门课的工程前提。传统的机器学习课程只需要一台笔记本或者免费 Colab 就能跑完所有实验；但在 CS336 里，每一份作业都绑定在真实的算力配额和共享 GPU 集群上运行。你提交的一次脚本如果因为 batch size 设得过大而在第 1 步直接 OOM，或者因为没有估算总 FLOPs 而把一个原本要跑三天的任务塞进 45 分钟的评测窗口，浪费的就是实打实的机时。</p>
+
+  <p>在展示完 Marin 的最新实验动态后，讲师用五句极其紧凑的文字（<code>steps 9–13</code>）把 Lecture 1 和 Lecture 2 焊接到同一条逻辑主线上。第一讲覆盖了课程全景（overview）与分词（tokenization），回答的是“为什么要撕开抽象栈”以及“文本如何变成整数序列”。第二讲的主题则是 <strong>resource accounting（资源核算）</strong>，它属于课程三大支柱中 systems 部分的起点。</p>
+
+  <p>讲师在这里重新唤起了第一讲反复强调的核心问题：“what's the best model one can train given fixed resources (compute, memory)? In other words: maximize (computational) efficiency.” 接着落下一句全讲的总纲——<strong>“Prerequisite: understand the resources (compute, memory) for a given computation.”</strong> 理解某项计算的资源消耗，是最大化效率的必要前提。一个看不懂账本的工程师无法判断自己究竟是在优化占耗时 70% 的瓶颈，还是在死磕只占耗时 0.5% 的边角代码。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 为什么资源核算被放在第二讲而不是第六讲</span>
+    注意课程排布的用意：真正深入 GPU 硬件微架构、Triton kernel 编写与多机分布式并行的内容要到 Lecture 6 和 Lecture 7 才展开，但讲师刻意把 <strong>resource accounting</strong> 提前到 Lecture 2，放在架构、优化器与数据之前。原因很务实——从 Assignment 1 开始，你就需要从零实现 Transformer 并估算它的参数量、显存占用与矩阵乘 FLOPs。如果没有建立起“见到一个张量先算字节数、见到一个矩阵乘先算 <code>2BDK</code>”的反射弧，后面读任何一篇架构论文（GQA、MLA、MoE、SwiGLU）时，你看到的只是结构框图，看不到它们各自省了什么、又付出了什么代价。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=2">step 2</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=4">step 4</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=6">step 6</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=9">step 9</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=10">step 10</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=11">step 11</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=12">step 12</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=13">step 13</a></div>
+
+  <h2 id="card-marin">2 · 实证卡片 · Marin \(10^{23}\) FLOPs 公开训练与预测验证</h2>
+
+  <p>在切入正文之前，讲师先分享了一则刚发生的新闻（<code>steps 7–8</code>）：斯坦福主导的开源大模型项目 <strong>Marin</strong> 刚刚完成了 <code>1e23 FLOPs</code> 量级的训练，并且最终的评测曲线准确命中了事前发布的缩放预测（matched forecasts）。在 Lecture 1 模块 4c 中我们曾介绍过 Marin 作为“完全开源（open source）”代表项目的定位；这里它以一块活生生的算力工程案例再次登场。</p>
+
+  <div class="paper-card">
+    <h3>Marin 1e23 FLOPs Run &amp; Scaling Forecast Verification</h3>
+    <div class="paper-meta"><span class="org">Stanford / Marin Open Lab</span> · William Barr Held, Percy Liang 等 · 2026 · <a href="https://x.com/WilliamBarrHeld/status/2039373983632814318">原始发布贴</a> · 历史复盘 <a href="https://marin.readthedocs.io/en/latest/reports/marin-8b-retro/">Marin 8B Retro</a> / <a href="https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/">Marin 32B Retro</a></div>
+    <div class="tldr">开源社区在大规模预训练上验证“事前可预测性”的标杆案例：在投入 \(10^{23}\) FLOPs（约为 GPT-3 总训练算力的三分之一）之前公开立下缩放预测曲线，训练完成后实测指标与预测精准重合。</div>
+
+    <h4>背景与动机</h4>
+    <p>在第一讲的 GPT-4 技术报告中，OpenAI 曾写道他们用不超过 1/1000 算力的小模型准确预测了 GPT-4 的部分最终表现。但由于闭源报告既不公布小模型数据点、也不公开拟合方程，学术界长期只能将信将疑。Marin 项目从创立之初就秉持“研究过程全透明”的理念——不仅开源最终权重与数据集，还把 GitHub Issue 上的每一次实验讨论、失败的调参记录、学习率崩溃与架构回滚全部公开。此次 <code>1e23 FLOPs</code> 训练之所以被拿来作为第二讲的开场白，正是因为团队在开训前公开发布了基于小规模缩放实验外推的预期曲线，使“可预测的基础设施”第一次在公开视野下接受了检验。</p>
+
+    <h4>核心方法与资源核算角色</h4>
+    <p>要让一次 <code>1e23 FLOPs</code> 的训练精准命中预测，仅仅会拟合幂律曲线是不够的，它要求整条工程链路做到精确的<strong>算力与显存会计</strong>。首先，必须精确统计非 embedding 参数与活跃 FLOPs，确保小模型采样点与目标大模型的计算口径完全对齐；其次，必须提前算出在既定集群规模与预期 MFU 下，<code>1e23 FLOPs</code> 需要多少机时、需要多少训练 token（Chinchilla 或过训练配比）以及梯度累积和并行拓扑如何设置才能在不 OOM 的前提下维持稳定吞吐。任何一环的核算失误，都会把昂贵的算力预算变成无法对比的脏数据点。</p>
+
+    <h4>关键数字与历史量级坐标</h4>
+    <table class="kv">
+      <thead><tr><th>训练任务</th><th>总训练算力（FLOPs）</th><th>相对 Marin 1e23</th><th>粗略资源感受</th></tr></thead>
+      <tbody>
+        <tr><td>8 × H100 满载两周（100% 理论峰值）</td><td>\(9.58 \times 10^{21}\)</td><td>约 0.1×</td><td>单台顶配 8 卡机连跑两周（50% MFU 仅 \(4.8 \times 10^{21}\)）</td></tr>
+        <tr><td><strong>Marin 本次公开实验（2026）</strong></td><td><strong>\(1.0 \times 10^{23}\)</strong></td><td><strong>1×（基准）</strong></td><td>1024 × H100 在 50% MFU 下约需 <strong>2.3 天</strong></td></tr>
+        <tr><td>GPT-3 175B（2020）</td><td>\(3.14 \times 10^{23}\)</td><td>约 3.1×</td><td>当年在约千卡 V100 上耗时数周</td></tr>
+        <tr><td>70B × 15T tokens（下文算例）</td><td>\(6.30 \times 10^{24}\)</td><td>63×</td><td>1024 × H100 在 50% MFU 下约需 <strong>143.9 天</strong></td></tr>
+        <tr><td>GPT-4（2023，坊间估算）</td><td>\(\approx 2.0 \times 10^{25}\)</td><td>约 200×</td><td>万卡级集群数月量级</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>把 Marin 的实测放在第二讲开头，讲师想传递的潜台词非常清楚：今天的大模型研发已经脱离了“凭感觉搭一个网络、放上去盲跑看看运气”的手工作坊阶段，进入了一个像土木工程或芯片设计一样<strong>先核算预算与边界、再施工验证</strong>的学科阶段。资源核算正是这门学科的通用语言。</p>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=7">step 7</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=8">step 8</a></div>
+
+  <h2 id="sec-q1">3 · 餐巾纸估算一：1024 张 H100 训练 70B × 15T 需要多少天</h2>
+
+  <p>讲师没有从枯燥的定义表开始，而是立刻调用 <code>motivating_questions()</code>（<code>steps 14–29</code>），把两道一线基础设施工程师在立项评审会上几乎每周都要回答的问题抛上屏幕。第一道题考察<strong>时间与算力账</strong>：<em>“How long would it take to train a 70B parameter model on 15T tokens on 1024 H100s?”</em> 注意这组数字并非随意编造——70B 参数量搭配 15T 训练 tokens，恰好对应 Meta Llama 3 70B 的真实预训练规模。</p>
+
+  <pre class="code-block"><code>total_flops = 6 * 70e9 * 15e12                              # @inspect total_flops  -&gt; 6.3e+24
+h100_flop_per_sec = 1979e12 / 2                             # 989.5 TFLOP/s (BF16 dense)
+mfu = 0.5                                                   # Model FLOPs Utilization = 50%
+flops_per_day = h100_flop_per_sec * mfu * 1024 * 60 * 60 * 24  # @inspect flops_per_day -&gt; 4.37723136e+22
+days = total_flops / flops_per_day                          # @inspect days         -&gt; 143.92659381842682</code></pre>
+
+  <p>短短五行 Python 代码，实际上把整场 Lecture 2 的五根核心支柱全部提前预演了一遍。为了让你真正理解而不是死记这五行代码，我们把每一个因子拆开来看清它的物理出处与隐含假设：</p>
+
+  <p><strong>第一，分子 \(\mathrm{total\_flops} = 6 \times (70 \times 10^9) \times (15 \times 10^{12}) = 6.3 \times 10^{24}\)。</strong>这里用到了全领域最核心的一阶近似公式 \(C \approx 6 \cdot N \cdot D\)，其中 \(N\) 是模型参数量（\(70 \times 10^9\)），\(D\) 是训练消费的总 token 数（\(15 \times 10^{12}\)）。系数 6 并不是经验拟合出来的常数，而是有严密代数来源的：每处理一个 token、每经过一个权重参数，前向矩阵乘做 1 次乘法和 1 次加法共 2 次 FLOPs；反向传播必须既计算对输入的梯度（把误差传回上一层）又计算对权重的梯度（用来更新本层参数），需要做两遍同等规模的矩阵乘共 4 次 FLOPs，前向加反向恰好为 \(2 + 4 = 6\)。这一证明将在模块 7 逐行落地，它在长上下文 Transformer 下的修正项将在模块 8b 详细定量计算。</p>
+
+  <p><strong>第二，单卡算力 \(\mathrm{h100\_flop\_per\_sec} = 1979 \times 10^{12} / 2 = 9.895 \times 10^{14}\text{ FLOP/s}\)。</strong>为什么代码不直接写 <code>989.5e12</code>，而刻意写成 <code>1979e12 / 2</code>？这是讲师在教你读硬件数据手册时的第一条排雷习惯。打开 NVIDIA H100 官方规格表，BF16/FP16 Tensor Core 栏印着醒目的 <code>1,979 TFLOP/s</code>，但旁边附有一行小字脚注：<em>with sparsity</em>（开启 2:4 结构化稀疏，要求每 4 个相邻权重中恰好有 2 个为零）。常规稠密大模型训练并不采用 2:4 稀疏，因此真实的单卡稠密算力天花板必须严格除以 2，即 <strong>989.5 TFLOP/s</strong>（约 1 PFLOP/s）。</p>
+
+  <p><strong>第三，硬件利用率 <code>mfu = 0.5</code>。</strong>即使把千张 H100 连在一起满负荷运行，实际产出的有效模型算力也不可能等于纸面峰值 \(1024 \times 989.5\text{ TFLOP/s}\)。数据在 HBM 与计算单元之间的搬运（memory-bound 算子，如 RMSNorm、激活函数、Softmax）、跨机跨卡的梯度同步与流水线气泡、检查点保存与硬件故障恢复，都会不断吃掉理论算力。<strong>MFU（Model FLOPs Utilization）</strong>度量的是“实际达成的有效模型 FLOP/s ÷ 硬件理论峰值 FLOP/s”。工业界大规模集群训练的 MFU 通常落在 35%–55% 之间，因此餐巾纸估算中取 <code>mfu = 0.5</code> 是一个偏乐观但合理的基准锚点。</p>
+
+  <p><strong>第四，集群日吞吐 \(\mathrm{flops\_per\_day} = 4.3772 \times 10^{22}\text{ FLOPs/day}\) 与最终天数 143.93 天。</strong>把单卡有效吞吐 \(989.5 \times 10^{12} \times 0.5 \approx 494.75\text{ TFLOP/s}\) 乘以 1024 张卡，再乘以一天的秒数 86,400，得到千卡 H100 集群每天能交付的有效计算量约为 \(4.38 \times 10^{22}\text{ FLOPs}\)。总工作量 \(6.3 \times 10^{24}\) 除以日产出 \(4.3772 \times 10^{22}\)，结果为 <strong>143.93 天</strong>——将近五个月。</p>
+
+  <div class="note">
+    <span class="tag">值得记住的两个心算锚点</span>
+    做大模型资源规划时，有两个极顺手的数字值得直接刻进脑海：其一，<strong>单张 H100（BF16 稠密）的峰值约等于 \(10^{15}\text{ FLOP/s}\)（1 PFLOP/s）</strong>，一天 \(8.64 \times 10^4\) 秒，50% MFU 下单卡每天约产 <strong>\(4.3 \times 10^{19}\text{ FLOPs}\)</strong>；其二，<strong>1024 张 H100（50% MFU）每天约产 \(4.4 \times 10^{22}\text{ FLOPs}\)</strong>——大约 2.3 天完成一次 \(10^{23}\)（Marin 级），7 天完成一次 \(3.14 \times 10^{23}\)（GPT-3 级），而 \(6.3 \times 10^{24}\) 需要将近五个月。有了这把尺子，以后看到任何论文报出模型规模与卡数，十秒内就能心算出合理周期。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=14">step 14</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=16">step 16</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=17">step 17</a>（@inspect total_flops = 6.3e+24）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=18">step 18</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=19">step 19</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=20">step 20</a>（@inspect flops_per_day = 4.377e+22）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=21">step 21</a>（@inspect days = 143.93）</div>
+
+  <h2 id="sec-sensitivity">4 · 敏感度分析与 Llama 3 真实集群对照</h2>
+
+  <p>餐巾纸估算真正的价值，不在于记住 <code>143.93</code> 这个孤立数字，而在于看清它对各个变量的<strong>线性敏感度</strong>。时间公式是一个纯乘除关系：\(\text{days} = \frac{6 \cdot N \cdot D}{N_{\mathrm{gpu}} \cdot F_{\mathrm{peak}} \cdot \MFU \cdot 86400}\)。任何一项硬件或软件效率的变化，都会按精确比例放大或缩小整个项目周期与资金成本。下表展示了同一项 <code>70B × 15T</code>（\(6.3 \times 10^{24}\text{ FLOPs}\)）任务在不同芯片世代、不同集群规模与不同 MFU 下的精确耗时对照：</p>
+
+  <table class="kv">
+    <thead><tr><th>GPU 型号（BF16 稠密峰值）</th><th>集群卡数</th><th>假设 MFU</th><th>所需天数</th><th>工程解读</th></tr></thead>
+    <tbody>
+      <tr><td>A100 80GB（312 TFLOP/s）</td><td>1,024 卡</td><td>50%</td><td><strong>456.5 天</strong></td><td>超过一年零三个月，在商业与科研节奏下几乎不可行</td></tr>
+      <tr><td>H100 80GB（989.5 TFLOP/s）</td><td>1,024 卡</td><td><strong>35%</strong></td><td><strong>205.6 天</strong></td><td>系统优化不佳（MFU 少 15 个百分点），多耗整整 <strong>61.7 天</strong></td></tr>
+      <tr><td><strong>H100 80GB（989.5 TFLOP/s）</strong></td><td><strong>1,024 卡</strong></td><td><strong>50%</strong></td><td><strong>143.9 天</strong></td><td><strong>本讲 trace step 21 基准算例</strong></td></tr>
+      <tr><td>H100 80GB（989.5 TFLOP/s）</td><td>1,024 卡</td><td><strong>60%</strong></td><td><strong>119.9 天</strong></td><td>如果靠 FP8/算子融合将等效 MFU 推高，立省 24 天机时</td></tr>
+      <tr><td>H100 80GB（989.5 TFLOP/s）</td><td>16,384 卡</td><td>50%</td><td><strong>9.0 天</strong></td><td>规模放大 16×（理想线性扩展），五个月压进两周以内</td></tr>
+      <tr><td>B200 180GB（2,250 TFLOP/s）</td><td>1,024 卡</td><td>50%</td><td><strong>63.3 天</strong></td><td>单卡算力为 H100 的 2.27×，千卡周期压至约两个月</td></tr>
+      <tr><td>B200 180GB（2,250 TFLOP/s）</td><td>16,384 卡</td><td>50%</td><td><strong>4.0 天</strong></td><td>前沿集群迭代 70B 级模型已进入“以天计”的时代</td></tr>
+    </tbody>
+  </table>
+
+  <p>拿这套餐巾纸算术去校验真实的前沿技术报告，你会发现它的精度高得惊人。以 Meta 发布的 <strong>Llama 3 405B</strong>（arXiv:2407.21783）为例：模型 <code>405B</code> 参数，在 <code>15.6T</code> tokens 上预训练，按 \(6ND\) 计算总算力为 \(6 \times (405 \times 10^9) \times (15.6 \times 10^{12}) = 3.79 \times 10^{25}\text{ FLOPs}\)（报告官方给出的数字正是 \(3.8 \times 10^{25}\text{ FLOPs}\)）。Meta 动用了 16,384 张 H100，在万卡规模下实测 MFU 为 38%–43%（按 40% 中值代入）：日有效产出为 \(16384 \times 989.5 \times 10^{12} \times 0.40 \times 86400 = 5.60 \times 10^{23}\text{ FLOPs/day}\)，算得纯计算天数约为 <strong>67.7 天</strong>（Meta 论文披露实际有效训练时长约 54 天，含后期短阶段 FP8 与略高阶段 MFU，加上故障重启总历时约两个月）。短短两行乘法，就能把耗资数千万美元的前沿工程框定在误差 20% 以内。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · MFU 的经济账就是第一讲效率公式的具象化</span>
+    回头看上表里 H100 1024 卡 <code>MFU = 35%</code>（205.6 天）与 <code>MFU = 50%</code>（143.9 天）的对照：两者相差 <strong>61.7 天 × 1024 卡 × 24 小时 ≈ 151.6 万 GPU 小时</strong>。即便按相对保守的每 GPU 小时 $2 租用/折旧成本估算，仅仅 15 个百分点的系统利用率差距，对应的真金白银就超过 <strong>300 万美元</strong>。第一讲说“efficiency is way more important at larger scales (can't afford to be wasteful)”，在这张表上变成了可精确货币化的工程事实。
+  </div>
+
+  <h2 id="sec-q2">5 · 餐巾纸估算二：8 张 H100 用 AdamW 最多能训多大的模型</h2>
+
+  <p>算完时间，讲师立刻转向第二类核心资源——<strong>显存容量（Memory）</strong>（<code>steps 22–28</code>）。问题设在一台最为常见的单机多卡节点上：一台标准的 NVIDIA DGX H100 服务器装配 <strong>8 张 H100 80GB</strong>（聚合显存约 640 GB）。如果我们用主流的 AdamW 优化器训练一个语言模型，单凭这 8 张卡，最多能装下多大参数量的模型？</p>
+
+  <pre class="code-block"><code>h100_bytes = 80e9                                        # @inspect h100_bytes          -&gt; 80000000000.0
+bytes_per_parameter = 2 + 2 + (4 + 4)                    # params (2), grads (2), opt (4+4) -&gt; 12
+num_parameters = (h100_bytes * 8) / bytes_per_parameter  # @inspect num_parameters      -&gt; 53333333333.333336</code></pre>
+
+  <p>这一步的核心在于把 <code>bytes_per_parameter = 2 + 2 + (4 + 4) = 12</code> 拆清楚。在推理（inference）时，模型只需要把 BF16 权重放进显存，每个参数只占 <strong>2 字节</strong>（640 GB 理论上可以塞下 320B 的权重）。但到了<strong>训练（training）</strong>阶段，为了计算梯度并让 AdamW 稳定更新参数，每一个参数背后都必须配套维护四份张量（这里先按讲师的简化混合精度口径，完整细节见模块 3b 与模块 8a）：</p>
+
+  <ul>
+    <li><strong>参数本身（Parameters，2 bytes）</strong>：采用 BF16 存储，用于前向与反向的高速 Tensor Core 矩阵乘法；</li>
+    <li><strong>梯度（Gradients，2 bytes）</strong>：反向传播为每个参数算出同形状的导数 <code>p.grad</code>，同样以 BF16 存储；</li>
+    <li><strong>AdamW 一阶矩 <code>m</code>（4 bytes）</strong>：记录梯度的指数移动平均（动量），跨越数万步持续累加，因此必须使用 FP32 维持数值稳定；</li>
+    <li><strong>AdamW 二阶矩 <code>v</code>（4 bytes）</strong>：记录梯度平方的指数移动平均，数值常常极小（如 \(10^{-10}\) 量级），同样必须使用 FP32 防止下溢或严重舍入失真。</li>
+  </ul>
+
+  <p>四项相加得到每参数 <strong>12 字节</strong>。用 8 张卡总计 \(640 \times 10^9\text{ bytes}\) 除以 12，立刻算出 <strong>53.33B 参数</strong>（\(5.333 \times 10^{10}\)）。请注意一个极为反直觉的比例：在这 12 字节里，真正属于模型参数本身的只有区区 2 字节（占比 1/6），而<strong>优化器状态 <code>m + v</code> 独占了 8 字节（占比高达 2/3）</strong>——是模型权重本身的四倍。这也提前解释了为什么在分布式训练（ZeRO Stage 1）和低内存优化器研究（Adafactor、8-bit Adam）中，研究者总是第一个向优化器状态开刀。</p>
+
+  <p>讲师在算出 <code>53.33B</code> 后紧接着补上了一条至关重要的免责声明（<code>step 26</code>）：<em>“Caveat: activations are not accounted for (depends on batch size and sequence length), so this is an upper bound.”</em> 上面这 12 字节全部属于<strong>静态显存</strong>——只要模型参数量 <code>N</code> 定下来，哪怕 batch size 只有 1，这部分显存就一字节也不能少。而训练过程中反向传播还必须缓存每一层的前向<strong>激活值（activations）</strong>，这部分动态显存随 batch size <code>B</code>、序列长度 <code>S</code> 和层数 <code>L</code> 增长。因此 <code>53.33B</code> 只是理论天花板；留出激活、临时缓冲区和 CUDA 上下文开销之后，实际单机 8×H100 不靠 CPU 卸载（offloading）能够流畅训练的模型规模往往要再打相当大的折扣。</p>
+
+  <div class="note">
+    <span class="tag">工程直觉 · 为什么餐巾纸估算永远先算“静态上界”，再叠加“动态账”</span>
+    在真实集群立项时，先用 <code>12–16 B/param</code> 算出静态显存上界是一种极高信噪比的快速排错法：如果静态显存本身就已经超过集群总 HBM（例如试图用单机 8×H100 的 640 GB 不卸载训练 70B 参数模型，静态下限即需 840–1,120 GB），那么无论怎样调小微批大小、开启梯度累积或全量激活重计算，都不可能在纯 GPU 显存内跑通，必须直接更改并行方案或增加节点数；只有当静态显存稳妥落在物理显存的 50%–70% 以内，才值得继续精细盘算动态激活预算。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=22">step 22</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=23">step 23</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=24">step 24</a>（@inspect bytes_per_parameter = 12）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=25">step 25</a>（@inspect num_parameters = 5.33e10）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=26">step 26</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=27">step 27</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=28">step 28</a></div>
+
+  <h2 id="sec-bytes-reconcile">6 · 跨讲义口径辨析：12 / 14 / 16 / 20 bytes per parameter</h2>
+
+  <p>细心的读者在对照 Lecture 1 与 Lecture 2 时，可能会发现一处“数字打架”：在 Lecture 1 模块 7（系统概览，第 5.3 节）计算静态显存时，给出的数字是 <strong>14 bytes/param</strong>；到了 Lecture 2 的 <code>motivating_questions()</code>，给出的数字是 <strong>12 bytes/param</strong>；而你翻看 Microsoft ZeRO 原论文、NVIDIA Megatron-LM 或 DeepSpeed 文档时，最常见的数字又是 <strong>16 bytes/param</strong> 乃至 <strong>18–20 bytes/param</strong>。到底哪一个是对的？</p>
+
+  <p>答案是：<strong>它们全是对的，区别仅在于不同实现是否维护独立的 FP32 主权重（master weights）以及梯度以何种精度累加。</strong>把这四套业界常见口径摆在同一张表里，今后读任何系统论文你都不会再被混用口径绕晕：</p>
+
+  <table class="kv">
+    <thead><tr><th>口径</th><th>精确构成（每参数字节数）</th><th>对应框架 / 文献场景</th><th>8×H100 (640GB) 静态上界</th></tr></thead>
+    <tbody>
+      <tr><td><strong>12 B/param</strong></td><td><code>2</code> (BF16 权重) + <code>2</code> (BF16 梯度) + <code>4+4</code> (FP32 <code>m, v</code>)</td><td><strong>本讲 Lecture 2 简化教学口径</strong>；或采用纯 BF16 权重 + 随机舍入（stochastic rounding）的省内存配方</td><td><strong>53.3B</strong></td></tr>
+      <tr><td><strong>14 B/param</strong></td><td><code>2</code> (BF16 权重) + <code>4</code> (FP32 主权重) + <code>4+4</code> (FP32 <code>m, v</code>)</td><td><strong>Lecture 1 模块 7 口径</strong>（侧重持久化常驻状态，假设梯度在步末清零/与主权重交错复用，未单列 2B 梯度）</td><td><strong>45.7B</strong></td></tr>
+      <tr><td><strong>16 B/param</strong></td><td><code>2</code> (BF16 权重) + <code>2</code> (BF16 梯度) + <code>4</code> (FP32 主权重) + <code>4+4</code> (FP32 <code>m, v</code>)</td><td><strong>Micikevicius 2017 / ZeRO 经典混合精度标准口径</strong>：前向/反向用 BF16，优化器在 FP32 主权重上做无损累加更新</td><td><strong>40.0B</strong></td></tr>
+      <tr><td><strong>18–20 B/param</strong></td><td><code>2</code> (BF16 权重) + <code>4</code> (FP32 梯度累加) + <code>4</code> (FP32 主权重) + <code>4+4</code> (FP32 <code>m, v</code>)（若全模型以 FP32 存储再额外 cast BF16 则达 18–20B）</td><td><strong>Megatron-LM / 大规模分布式高稳口径</strong>：跨多微批次梯度累积与 all-reduce 全部使用 FP32 梯度缓冲防累加误差</td><td><strong>32.0B–35.6B</strong></td></tr>
+    </tbody>
+  </table>
+
+  <div class="warn">
+    <span class="tag">易混淆点 · 餐巾纸估算中的 GB 与 GiB 以及框架底噪</span>
+    源码第 80 行写的是 <code>h100_bytes = 80e9</code>（十进制 80 GB），但 H100 80GB 的真实物理 HBM 容量其实是 <strong>80 GiB</strong>（\(80 \times 2^{30} \approx 85.9 \times 10^9\text{ bytes}\)），扣掉 ECC 校验与 PyTorch CUDA 上下文/cuBLAS 工作区占用（通常 1–2 GiB），单卡实际可分配显存约 78–79 GiB。在估算“最多能训多大”时，把 <code>80e9</code> 配合 <code>12</code> 或 <code>16</code> 当作一阶量级标尺完全够用；真正部署训练脚本前，再按模块 8b 与模块 9a 的精细公式逐项扣减激活与框架碎片。
+  </div>
+
+  <h2 id="sec-three">7 · 本讲知识三分法：Mechanics / Mindset / Intuitions</h2>
+
+  <p>算完两道开胃菜后，讲师在 <code>steps 30–33</code> 再次搬出了第一讲建立的知识三分框架，明确界定你在 Lecture 2 里应当分别用什么方式吸收三类知识：</p>
+
+  <table class="kv">
+    <thead><tr><th>知识类别</th><th>本讲原话（steps 31–33）</th><th>核心内涵</th><th>与第一讲的对比</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Mechanics（机制）</strong></td><td><code>straightforward (PyTorch semantics)</code></td><td>张量的 rank / dtype / device、Einops 三原语、<code>autograd</code> 与 <code>Optimizer</code> 接口、<code>checkpoint()</code> API 等基础语义。</td><td>与 L1 相同：规则确定、毫无歧义、写一遍代码即可完全掌握。</td></tr>
+      <tr><td><strong>Mindset（思维习惯）</strong></td><td><code>resource accounting (remember to do it)</code></td><td><strong>养成“时刻记得算账”的职业本能</strong>——不要凭感觉拍脑袋选 batch size、dtype 或卡数，凡事落笔先算字节与 FLOPs。</td><td>是 L1 “squeezing the most out of hardware” 思维的第一道具体落点。</td></tr>
+      <tr><td><strong>Intuitions（直觉）</strong></td><td><code>get a sense of how resources are spent, no ML magic today</code></td><td>建立资源流向的物理图景：大矩阵乘受限于算力、逐元素与解码受限于带宽、反向是前向两倍、优化器比权重更占显存。</td><td><strong>与 L1 有本质不同</strong>：L1 的模型配方直觉（如 SwiGLU）靠经验试错且不保证跨规模迁移；L2 的系统直觉植根于线性代数与硬件物理，跨规模、跨芯片世代长期有效。</td></tr>
+    </tbody>
+  </table>
+
+  <p>留意讲师在最后一句附带的那句调侃——<strong>“no ML magic today”</strong>。在语言模型研究中，数据配比、激活函数选型、微调对齐往往带有强烈的经验色彩，甚至如 Noam Shazeer 在 SwiGLU 论文中那样只能归因于“divine benevolence”。但资源核算完全相反：今天没有任何玄学，每一个数字、每一次瓶颈转换都有确定性的公式与硬件实测相对应。把这门“没有魔法的手艺”打牢，是你在后续学习 Triton kernel、并行训练与缩放定律时能够一眼看穿本质的底气。</p>
+
+  <div class="note">
+    <span class="tag">易混淆点 · 餐巾纸估算追求的不是四位有效数字</span>
+    初学者做 resource accounting 时常陷入两种极端：要么完全不算、直接开跑撞 OOM；要么过早纠结“LayerNorm 的偏置项占了几个字节”“因果掩码到底算不算那 0.5 系数”，反而丢掉了全局判断。正确的节奏是两步走：先用本模块的 <strong>napkin math（<code>6ND</code> 与 <code>12–16 bytes/param</code>）</strong> 在 30 秒内定下数量级与可行性，确认方案方向没问题后，再按模块 8b 的细项表对瓶颈组件做精细核算。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=30">step 30</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=31">step 31</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=32">step 32</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=33">step 33</a></div>
+
+  <h2 id="sec-recap">8 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula left no-mathjax">
+    <strong>第一讲总目标</strong>：固定预算下最大化效率（<code>accuracy = efficiency × resources</code>）<br>
+    &nbsp;&nbsp;└─ <strong>现实印证</strong>：Marin <code>10²³ FLOPs</code> 公开训练命中缩放预测 → 大规模训练是可事前精确预算的工程<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;└─ <strong>第二讲先决条件</strong>：先算清给定计算的 Compute（FLOPs）与 Memory（bytes）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ <strong>算力账示范</strong>：70B × 15T → <code>6ND = 6.3×10²⁴</code> ÷ (1024 × 989.5T × 0.5 × 86400) ≈ <strong>143.9 天</strong>（MFU 降 15% 多花 61.7 天）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ <strong>显存账示范</strong>：8 × 80GB ÷ 12 B/param = <strong>53.3B 上界</strong>（计入 FP32 主权重 16 B/param 则降至 40.0B，均未扣动态激活）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ <strong>本讲收获定位</strong>：Mechanics（PyTorch 语义）+ Mindset（时刻算账）+ Intuitions（零玄学、跨规模可迁移的资源直觉）
+  </div>
+
+  <h2 id="sec-quiz">9 · 自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 在计算 H100 训练时间时，源码将峰值算力写为 <code>1979e12 / 2</code>。请解释为何必须除以 2，并估算如果某团队误将 <code>1979e12</code> 直接代入 70B × 15T 的预算评估，会对项目排期与采购预算造成多大偏差？</summary>
+      <div class="answer"><span class="tag">参考答案</span>NVIDIA H100 数据表上的 <code>1,979 TFLOP/s</code> 是启用 <strong>2:4 结构化稀疏</strong>（每 4 个权重至少 2 个为零，由 Tensor Core 硬件跳过零值）时的理论峰值；常规稠密 LLM 预训练未启用 2:4 稀疏，真实峰值仅为一半即 <strong>989.5 TFLOP/s</strong>。如果误用 1979 TFLOP/s，估算天数会从 143.9 天直接缩水为 72.0 天——实际开跑后排期将直接延期一倍，或者被迫临时追加一倍的集群采购/租赁预算。</div>
+    </details>
+    <details>
+      <summary>Q2 · 假设一个团队拥有 256 张 NVIDIA B200（单卡 BF16 稠密峰值 <code>2,250 TFLOP/s</code>），希望在 <strong>30 天内</strong>完成一个 32B 稠密模型的预训练（预计可达 MFU = 45%）。按 <code>6ND</code> 估算，这 30 天最多能喂给模型多少 trillion tokens？是否达到 Chinchilla 20× 配比（640B tokens）？</summary>
+      <div class="answer"><span class="tag">参考答案</span>30 天总有效算力预算 \(= 256 \times 2250 \times 10^{12} \times 0.45 \times (30 \times 86400) = 6.718 \times 10^{23}\text{ FLOPs}\)。由 \(6 N D = C\) 解得最大 token 数 \(D = \frac{6.718 \times 10^{23}}{6 \times 32 \times 10^9} \approx\) <strong>\(3.50 \times 10^{12}\) tokens（3.50T tokens）</strong>。这相当于参数量的约 \(109\times\)，远超 Chinchilla 算力最优配比（\(20 \times 32\text{B} = 0.64\text{T}\)），非常适合像 Qwen / Llama 一样进行充分过训练以降低后续推理成本。</div>
+    </details>
+    <details>
+      <summary>Q3 · 请解释为什么 Lecture 1 模块 7 给出 <code>14 bytes/param</code>、Lecture 2 给出 <code>12 bytes/param</code>、而 DeepSpeed ZeRO 论文常写 <code>16 bytes/param</code>？在 8 张 H100（按 <code>80e9 B</code>/卡计）上，若采用 16 bytes/param 口径且为激活与框架余量预留 30% 显存，最多能训练多大参数量的模型？</summary>
+      <div class="answer"><span class="tag">参考答案</span>三者差异在于混合精度训练中是否计入独立的 <strong>FP32 主权重（4 B）</strong>与 <strong>BF16 梯度（2 B）</strong>：\(12\text{ B} = 2(\text{BF16 权重}) + 2(\text{BF16 梯度}) + 8(\text{FP32 Adam }m, v)\)（本讲教学简化，或配合随机舍入）；\(14\text{ B} = 2(\text{BF16 权重}) + 4(\text{FP32 主权重}) + 8(m, v)\)（L1 侧重持久化状态）；\(16\text{ B} = 2(\text{BF16 权重}) + 2(\text{BF16 梯度}) + 4(\text{FP32 主权重}) + 8(m, v)\)（最完整的标准混合精度静态账）。在 8×H100 上预留 30% 余量后，可用静态显存 \(= 640\text{ GB} \times 0.70 = 448\text{ GB}\)，按 <code>16 B/param</code> 计算可得 \(448\times 10^9 \div 16 =\) <strong>28B 参数</strong>——不到裸上界 53.3B 的一半。</div>
+    </details>
+    <details>
+      <summary>Q4 · 如果把优化器从 AdamW 换为带一阶动量的 SGD-Momentum（FP32 动量占 4 B/param），其他设置与 Lecture 2 <code>motivating_questions()</code> 相同（不计主权重），每参数静态字节数变为多少？8 张 H100 的静态参数上界会提升多少？</summary>
+      <div class="answer"><span class="tag">参考答案</span>每参数静态字节数从 \(2 + 2 + (4 + 4) = 12\text{ B}\) 降为 \(2 + 2 + 4 =\) <strong>8 bytes/param</strong>（省去了 4 字节的二阶矩 \(v\)）。8×H100 的静态参数上界从 <code>53.33B</code> 提升至 \(640\times 10^9 \div 8 =\) <strong>80.0B</strong>（提升了 \(1.5\times\)）。顺带一提，这也是 Muon 优化器（仅维护一阶动量，没有二阶矩 \(v\)）在显存效率上相较 AdamW 附带的一大工程优势。</div>
+    </details>
+    <details>
+      <summary>Q5 · 为什么讲师在本讲开篇同时强调了 Marin \(10^{23}\) FLOPs 的缩放预测匹配，又在后面强调“no ML magic today”？二者在课程方法论上是什么关系？</summary>
+      <div class="answer"><span class="tag">参考答案</span>缩放定律（scaling laws）把模型能力与投入算力 \(C\) 挂钩，使大规模训练从盲试变成可预测的科学；而“no ML magic today”所代表的资源核算，则是把抽象的预算 \(C\) 和显存上限翻译成具体的卡数、天数、精度与 batch size 的确定性桥梁。前者回答“投入多少算力能得到多好的模型”，后者回答“如何用最少的硬件与时间兑现这些算力”——两者合在一起，才构成 \(\text{accuracy} = \text{efficiency} \times \text{resources}\) 的完整闭环。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="index.html"><span class="dir">← 上一页</span>⌂ 总览与学习路线</a>
+    <a class="next" href="module_02.html"><span class="dir">下一模块 →</span>2 · 张量底层与权重解剖</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · Einops 命名张量代数 · CS336 L2 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L2</a><span>资源核算深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 动机与核算思维</div>
+    <a href="module_01.html">1 · 餐巾纸估算与核算思维</a>
+    <div class="nav-group">第二部分 · 显存账与数值精度</div>
+    <a href="module_02.html">2 · 张量底层与权重解剖</a>
+    <a href="module_03a.html">3a · 浮点基石：FP32/FP16/BF16</a>
+    <a href="module_03b.html">3b · 混合精度、FP8/NVFP4 与 GPU</a>
+    <div class="nav-group">第三部分 · 算力账与 Roofline</div>
+    <a href="module_04.html" class="active">4 · Einops 命名张量代数</a>
+    <a href="module_05.html">5 · FLOPs、GPU 规格与 MFU</a>
+    <a href="module_06.html">6 · 算术强度与 Roofline 模型</a>
+    <div class="nav-group">第四部分 · 反向传播与训练循环</div>
+    <a href="module_07.html">7 · 深度网络、反向 AD 与 6ND</a>
+    <a href="module_08a.html">8a · 优化器、四账合一与训练循环</a>
+    <a href="module_08b.html">8b · Transformer 算账全攻略</a>
+    <div class="nav-group">第五部分 · 显存优化与总复盘</div>
+    <a href="module_09a.html">9a · 梯度累积与激活重计算</a>
+    <a href="module_09b.html">9b · 全讲总复盘与集群实战</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 2<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 4 · 第三部分 · 算力账与 Roofline</div>
+  <h1>Einops 命名张量代数：把维度契约与算力账本写进代码</h1>
+  <p class="lede">在正式进入算力核算（FLOPs 与 Roofline）之前，讲师先花了一整个单元（<code>tensor_einops()</code>，<code>steps 135–181</code>）统一全课程的张量表达语言——<strong>Einops</strong>。表面上看，它似乎只是一套让 PyTorch 代码更好看的工具库；但站在资源核算与基础研究的视角审视，命名张量代数解决了两个更深层的问题：其一，它根除了传统数字索引下极难察觉的“静默轴错位”隐患；其二，它把每个张量算子的自由维度与缩并维度直接暴露在源码字面上，使开发者扫一眼公式就能心算出该行代码的 FLOPs 与访存行为。本模块逐行走查讲座中的三组原语，深入剖析多张量缩并路径优化与底层内存连续性边界，并整理出一份可直接用于 Assignment 1 的现代 Transformer 模式库。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-motivation">动机：传统 PyTorch 代码中的“数字索引盲区”</a></li>
+      <li><a href="#card-einops">论文与规范卡片 · Einops（ICLR 2022 Oral）与爱因斯坦求和约定</a></li>
+      <li><a href="#sec-einsum">原语一 · <code>einsum</code>：广义矩阵乘的索引账本与广播机制</a></li>
+      <li><a href="#sec-reduce">原语二 · <code>reduce</code>：单张量语义规约与维度保留</a></li>
+      <li><a href="#sec-rearrange">原语三 · <code>rearrange</code>：复合维度拆分、合并与内存连续性边界</a></li>
+      <li><a href="#sec-path">工程进阶：多张量缩并顺序（Contraction Path）如何改变几个数量级 FLOPs</a></li>
+      <li><a href="#sec-mha">Assignment 1 模式库：MHA、GQA、SwiGLU、RMSNorm 与 RoPE</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-motivation">1 · 动机：传统 PyTorch 代码中的“数字索引盲区”</h2>
+
+  <p><code>einops_motivation()</code>（<code>steps 137–143</code>）用一段仅三行的传统 PyTorch 写法展示了绝大多数深度学习工程师都曾栽过跟头的日常场景：</p>
+
+  <pre class="code-block"><code>x = torch.ones(2, 2, 3)      # batch seq hidden  @inspect x (step 140)
+y = torch.ones(2, 2, 3)      # batch seq hidden  @inspect y (step 141)
+z = x @ y.transpose(-2, -1)  # batch seq seq     @inspect z -&gt; shape [2, 2, 2], 全为 3.0 (step 142)</code></pre>
+
+  <p>讲师在 step 143 给出了一句极克制但直击要害的评价：<em>“Easy to mess up the dimensions (what is -2, -1?)...”</em> 传统基于数字下标的张量操作（<code>transpose(-2, -1)</code>、<code>permute(0, 2, 1, 3)</code>、<code>view(B, S, -1)</code>、<code>sum(dim=1)</code>）存在三项系统性缺陷：</p>
+
+  <p><strong>第一，维度语义游离于代码之外。</strong>上例中，如果没有行尾那三条脆弱的注释（<code># batch seq hidden</code>），阅读者仅凭 <code>-2, -1</code> 根本无从得知被转置的是“序列与隐藏维”还是“头数与序列维”。在大型模型仓库里，代码不断重构，但注释往往滞后，数字索引便迅速演变为只靠作者记忆维系的隐性契约。</p>
+
+  <p><strong>第二，对称维度引发“静默错误”（Silent Bugs）。</strong>注意上面故意构造的形状 <code>(2, 2, 3)</code>——第 0 维（batch = 2）与第 1 维（seq = 2）恰好长度相等。在真实训练里，batch size、头数 <code>H</code>、序列长 <code>S</code> 或 <code>d_head</code> 经常偶合地取相同的 2 的幂（例如 <code>B = 32, H = 32</code>，或自注意力中的 <code>S_q = S_k = 1024</code>）。一旦写错转置轴或把 <code>softmax(dim=-2)</code> 误写成 <code>dim=-1</code>，PyTorch 的形状检查<strong>完全不会抛出异常</strong>，前向能顺利算出标量 loss，反向能照常更新参数，模型却会悄无声息地学成一团乱麻。在所有软件缺陷中，这类不崩溃、只悄悄劣化效果的静默错误代价最高。</p>
+
+  <p><strong>第三，广播规则掩盖阶数失配。</strong>PyTorch 沿用 NumPy 的隐式右对齐广播（implicit broadcasting）：当 3D 张量与 2D 张量相乘或相加时，框架会自动在左侧补 1 扩展。如果在某次重构中意外少降了一维或漏写了 <code>unsqueeze</code>，例如本该逐样本相乘的缩放因子 <code>scale: (B,)</code> 不慎与 <code>(S, B)</code> 矩阵相遇，代码仍会按错误的末尾维度广播并通过运行，直到数小时后查看评测指标才发现异常。反观 trace 中 <code>steps 140–142</code> 的具体数值：<code>x</code> 与 <code>y</code> 都是全 <code>1.0</code> 的 <code>(2, 2, 3)</code> 张量，沿末维长度 3 求点积得到全 <code>3.0</code> 的 <code>(2, 2, 2)</code> 结果。倘若某位开发者误把 <code>transpose(-2, -1)</code> 写成 <code>transpose(0, 1)</code> 或在矩阵乘法前多做了一次错误转置，在 <code>batch == seq == 2</code> 的对称维度下输出形状依然是合法张量，静默缺陷就这样埋进了代码库。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 为什么命名维度也是资源核算工具</span>
+    将维度名称显式写入算子表达式，带来一个容易被忽略的副产品：<strong>代码本身变成了一张 FLOPs 账单</strong>。面对 <code>x @ y.transpose(-2, -1)</code>，你必须先翻回前文查清 <code>x</code> 和 <code>y</code> 的 shape 才能算它的计算量；而面对 <code>einsum(x, y, "batch heads seq1 d, batch heads seq2 d -&gt; batch heads seq1 seq2")</code>，等式左侧所有不重复维度的乘积再乘以 2——\(2 \cdot B \cdot H \cdot S_1 \cdot S_2 \cdot d\)——直接写在纸面上，几乎不可能漏算维度。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=136">step 136</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=137">step 137</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=140">step 140</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=141">step 141</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=142">step 142</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=143">step 143</a></div>
+
+  <h2 id="card-einops">2 · 论文与规范卡片 · Einops 与爱因斯坦求和约定</h2>
+
+  <div class="paper-card">
+    <h3>Einops: Clear and Reliable Tensor Manipulations with Einstein-like Notation</h3>
+    <div class="paper-meta"><span class="org">ICLR 2022 Oral</span> · Alex Rogozhnikov · 2022 · <a href="https://openreview.net/forum?id=oapKSVM2bcj">OpenReview 原文</a> · <a href="https://einops.rocks/1-einops-basics/">Einops 官方教程</a></div>
+    <div class="tldr">将 1916 年爱因斯坦求和约定的声明式思想推广为通用深度学习张量代数：以带语义名称的轴表达式取代十余种互不统一的底层形变 API，同时实现跨框架一致、代码即文档与严格的运行时形状校验。</div>
+
+    <h4>背景与动机</h4>
+    <p>1916 年，阿尔伯特·爱因斯坦在广义相对论论文《The Foundation of the General Theory of Relativity》中提出求和约定：张量表达式中重复出现的指标自动表示沿该指标求和，借此省去层层嵌套的 \(\Sigma\) 符号。一个世纪后，深度学习框架却重新陷入了符号混乱——在 PyTorch、NumPy、JAX 与 TensorFlow 中，完成张量的轴重排、展平、切分、池化与广播，分散在 <code>reshape / view / permute / transpose / swapaxes / squeeze / unsqueeze / flatten / unflatten / repeat / tile / stack / cat / sum / mean</code> 等十余个参数顺序各异的接口里，且全依赖无语义的整数轴号。Rogozhnikov 的出发点极其清晰：把所有“只改结构与规约、不改算术定义”的张量变换统一进极少数声明式原语。</p>
+
+    <h4>核心方法</h4>
+    <p>Einops 引入了一套极简的领域特定语言（DSL），通过箭头 <code>-&gt;</code> 分隔输入模式与输出模式：</p>
+    <ul>
+      <li><strong>多字符语义轴名</strong>：用空格分隔的可读名称（如 <code>batch heads seq d_head</code>）替代 <code>torch.einsum</code> 中只能用单字母的 <code>bhsd</code>，彻底消除字母撞车；</li>
+      <li><strong>圆括号表示维度组合（composition / decomposition）</strong>：如 <code>(heads d_head)</code> 表示将两个逻辑轴按行优先展平为一个物理轴，反向即可拆开；</li>
+      <li><strong>省略号 <code>...</code> 表示任意数量的批/前导轴</strong>：让同一行代码无需修改即可兼容 2D、3D 与 4D 输入；</li>
+      <li><strong>统一四大原语</strong>：<code>rearrange</code>（保持元素总数不变的轴重排/拆分/合并）、<code>reduce</code>（重排并沿消失轴聚合）、<code>repeat</code>（显式轴复制扩展）以及后续引入的 <code>einsum</code>（带命名轴的广义多张量乘加缩并）。</li>
+    </ul>
+
+    <h4>关键数字与工程开销</h4>
+    <table class="kv">
+      <thead><tr><th>特性维度</th><th>设计表现与结果</th></tr></thead>
+      <tbody>
+        <tr><td>跨框架覆盖</td><td>同一套表达式无修改支持 PyTorch、JAX、NumPy、TensorFlow、Paddle、MLX 等主流张量库</td></tr>
+        <tr><td>解析与运行开销</td><td>模式字符串经 LRU 缓存编译为对应框架的原生操作序列（<code>view / permute / sum / einsum</code>），<strong>零自定义算子损耗</strong>，在 <code>torch.compile</code> 下可完全消除 Python 调度开销</td></tr>
+        <tr><td>错误拦截率</td><td>在作者收集的开源视觉/NLP 代码重构案例中，多处隐蔽的轴号错配与广播错误在改写为 Einops 后立刻暴露为显式形状异常</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>Einops 论文获评 ICLR 2022 Oral，现已成为现代大模型研究代码库（包括 CS336 课程讲义与官方作业、TransformerLens、Lucidrains 系列实现以及众多前沿论文开源仓库）的事实标准写法。更重要的是，它把“检查维度契约”从靠人眼盯注释变成了运行时自动执行的断言。</p>
+
+    <div class="note"><span class="tag">易混淆点 · <code>einops.einsum</code> 与 <code>torch.einsum</code> 的语法差异</span>两者虽然名字相同，但有两个极易写反的细节：① <strong>参数顺序相反</strong>——<code>torch.einsum("bsh,bth-&gt;bst", x, y)</code> 把模式串写在第一个参数，而 <code>einops.einsum(x, y, "b s h, b t h -&gt; b s t")</code> 把张量写在前面、模式串写在最后；② <strong>词法分隔符不同</strong>——<code>torch.einsum</code> 每个字母代表一个维度（不允许空格），<code>einops.einsum</code> 必须用<strong>空格</strong>分隔多字符维度名（写 <code>"seq1hidden"</code> 会被当成单个维度名）。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=145">step 145</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=146">step 146</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=147">step 147</a></div>
+
+  <h2 id="sec-einsum">3 · 原语一 · <code>einsum</code>：广义矩阵乘的索引账本与广播机制</h2>
+
+  <p>讲师在 <code>einops_einsum()</code> 开篇给出了一句极为精炼的定义（<code>step 150</code>）：<em>“Einsum is generalized matrix multiplication with good bookkeeping.”</em> 所谓“带好账本的广义矩阵乘”，本质上只需掌握两条规则就能无障碍阅读和编写任意阶张量的乘加表达式：</p>
+
+  <ol>
+    <li><strong>自由指标（输出模式中出现的维度）</strong>：直接决定输出张量的形状与轴顺序；若某个名称同时出现在多个输入和输出中（例如 <code>batch</code>），表示按该维度逐片对齐并行执行（批维度）；</li>
+    <li><strong>缩并指标（只在左侧输入出现、右侧输出消失的维度）</strong>：沿着该维度把对应元素相乘并<strong>求总和</strong>（<code>step 160</code>：“Dimensions that are not named in the output are summed over.”）。</li>
+  </ol>
+
+  <p>我们沿着 trace <code>steps 151–161</code> 逐行跟踪讲师构造的三个递增算例：</p>
+
+  <pre class="code-block"><code># 算例 1：标准 2D 矩阵乘 (steps 151-154)
+x = torch.ones(3, 4)   # seq1 hidden   @inspect x (step 151)
+y = torch.ones(4, 3)   # hidden seq2   @inspect y (step 152)
+z = x @ y                                                          # shape [3, 3], 全 4.0 (step 153)
+z = einsum(x, y, "seq1 hidden, hidden seq2 -&gt; seq1 seq2")          # 完全等价，hidden 求和消去 (step 154)
+
+# 算例 2：3D 批量内积——自注意力 Q @ K^T 的直接雏形 (steps 156-159)
+x = torch.ones(2, 3, 4)  # batch seq1 hidden   @inspect x (step 156)
+y = torch.ones(2, 3, 4)  # batch seq2 hidden   @inspect y (step 157)
+z = x @ y.transpose(-2, -1)                                        # shape [2, 3, 3], 全 4.0 (step 158)
+z = einsum(x, y, "batch seq1 hidden, batch seq2 hidden -&gt; batch seq1 seq2")  # 无需手工转置 (step 159)
+
+# 算例 3：省略号 `...` 实现任意前导维度泛化 (step 161)
+z = einsum(x, y, "... seq1 hidden, ... seq2 hidden -&gt; ... seq1 seq2")        # shape [2, 3, 3], 全 4.0</code></pre>
+
+  <p>仔细对比算例 2 中新旧两种写法的语义差异：在传统写法 <code>x @ y.transpose(-2, -1)</code> 里，程序员必须先在脑海里把 <code>y</code> 的最后两维翻转成 <code>(batch, hidden, seq2)</code> 才能迎合 <code>@</code> 的固定乘法规则；而在 <code>einsum</code> 写法里，你根本不需要关心怎么转置，只需如实陈述事实——“<code>x</code> 的维度是 <code>batch seq1 hidden</code>，<code>y</code> 的维度是 <code>batch seq2 hidden</code>，我希望结果按 <code>batch seq1 seq2</code> 排列”——写成数学求和式就是：</p>
+
+  <div class="formula">
+    \[
+      z[b, i, j] = \sum_{h=0}^{3} x[b, i, h] \cdot y[b, j, h] = 1\cdot 1 + 1\cdot 1 + 1\cdot 1 + 1\cdot 1 = 4.0
+    \]
+    <small>由于 <code>hidden</code> 未出现在箭头右侧，自动沿长度 4 的 <code>hidden</code> 维求内积；<code>batch</code> 在三处同现，按批独立并行；无需手工转置任何输入。</small>
+  </div>
+
+  <p>而算例 3 引入的 <strong>省略号 <code>...</code></strong> 在写通用神经网络模块时尤为关键。例如你实现一个缩放点积注意力函数 <code>scaled_dot_product_attention(Q, K, V)</code>，单测里可能传入无 batch 的 2D 张量 <code>(S, D)</code>，单头测试传入 3D 张量 <code>(B, S, D)</code>，真实多头 Transformer 传入 4D 张量 <code>(B, H, S, D)</code>，甚至在 GQA 或多查询分组场景里传入 5D 张量 <code>(B, H_kv, G, S, D)</code>。使用 <code>"... seq1 hidden, ... seq2 hidden -&gt; ... seq1 seq2"</code>，一行代码自动匹配任意数量的前导批维度，完全不必写冗长的 <code>if x.ndim == 3: ... elif x.ndim == 4: ...</code> 分支。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=149">step 149</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=151">step 151</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=154">step 154</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=158">step 158</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=159">step 159</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=160">step 160</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=161">step 161</a></div>
+
+  <h2 id="sec-reduce">4 · 原语二 · <code>reduce</code>：单张量语义规约与维度保留</h2>
+
+  <p>当计算不涉及两个张量相乘，而只需对单个张量的某些维度执行聚合（如求和 <code>sum</code>、均值 <code>mean</code>、最大值 <code>max</code>、最小值 <code>min</code>、连乘 <code>prod</code>）时，使用 <code>reduce</code>（<code>steps 163–168</code>）：</p>
+
+  <pre class="code-block"><code>x = torch.ones(2, 3, 4)                  # batch seq hidden   @inspect x (step 166)
+y = x.sum(dim=-1)                        # shape [2, 3], 全 4.0 (step 167)
+y = reduce(x, "... hidden -&gt; ...", "sum")  # shape [2, 3], 全 4.0 (step 168)</code></pre>
+
+  <p>与传统的 <code>x.sum(dim=-1, keepdim=True)</code> 相比，<code>reduce</code> 在表达清晰度上有两项明显胜出之处。其一，如果你希望在规约后保留长度为 1 的占位维度以便后续直接广播（典型如 LayerNorm / RMSNorm 中计算均值和方差、Softmax 中减去每行最大值 <code>m</code>），无需记忆 <code>keepdim=True</code> 关键字参数，只需直接在输出模式中写一个字面量 <strong><code>1</code></strong>：<code>reduce(x, "b s d -&gt; b s 1", "mean")</code>，输出形状一眼可见。其二，<code>reduce</code> 可以直接结合圆括号拆分完成分块池化——例如在视觉 Transformer 或音频下采样中，<code>reduce(img, "b c (h 2) (w 2) -&gt; b c h w", "mean")</code> 一行就表达了步长为 2 的 2×2 平均池化，连窗口大小和轴序都清晰无误。</p>
+
+  <div class="note">
+    <span class="tag">易混淆点 · <code>reduce(..., "max")</code> 与 <code>torch.max()</code> 的返回值差异</span>
+    在 PyTorch 里，调用 <code>x.max(dim=-1)</code> 返回的是一个命名二元组 <code>(values, indices)</code>，初学者经常忘记写 <code>.values</code>（或 <code>[0]</code>）而引发类型报错；而 <code>einops.reduce(x, "... d -&gt; ...", "max")</code> 只返回纯粹的张量 <code>values</code>，语义更加统一。如果你同时需要 argmax 索引，则应显式调用 <code>torch.argmax</code> 或 <code>torch.max</code>。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=164">step 164</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=165">step 165</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=166">step 166</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=167">step 167</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=168">step 168</a></div>
+
+  <h2 id="sec-rearrange">5 · 原语三 · <code>rearrange</code>：复合维度拆分、合并与内存连续性边界</h2>
+
+  <p>在 Transformer 架构里，最高频的张量形变莫过于把一个逻辑上代表两个维度的展平轴拆开（例如 <code>d_model = heads × d_head</code>），针对其中一个子维度执行独立变换，再把它们拼回原状。<code>einops_rearrange()</code>（<code>steps 170–179</code>）用一段极具代表性的三步流水线完整演示了这一过程：</p>
+
+  <pre class="code-block"><code>x = torch.ones(3, 8)   # seq total_hidden (其中 8 = 2 heads × 4 hidden1)  @inspect x (step 174)
+w = torch.ones(4, 4)   # hidden1 hidden2                                  @inspect w (step 176)
+
+# 第 1 步：拆开复合维度（必须指定其中一个子轴的长度 heads=2）
+x = rearrange(x, "... (heads hidden1) -&gt; ... heads hidden1", heads=2)     # shape [3, 2, 4], 全 1.0 (step 177)
+
+# 第 2 步：逐头施加共享变换 w（`...` 自动覆盖 seq 与 heads 两维）
+x = einsum(x, w, "... hidden1, hidden1 hidden2 -&gt; ... hidden2")           # shape [3, 2, 4], 全 4.0 (step 178)
+
+# 第 3 步：合并回展平维度（输入已知 heads=2, hidden2=4，无需再传参）
+x = rearrange(x, "... heads hidden2 -&gt; ... (heads hidden2)")              # shape [3, 8], 全 4.0 (step 179)</code></pre>
+
+  <table class="kv">
+    <thead><tr><th>阶段</th><th>trace step</th><th>张量形状</th><th>实测元素值</th><th>底层 PyTorch 内存行为（承接模块 2）</th></tr></thead>
+    <tbody>
+      <tr><td>初始输入</td><td>step 174</td><td><code>(3, 8)</code></td><td>全 <code>1.0</code></td><td>连续 2D 张量，stride = <code>(8, 1)</code></td></tr>
+      <tr><td>拆分多头</td><td>step 177</td><td><code>(3, 2, 4)</code></td><td>全 <code>1.0</code></td><td><strong>\(O(1)\) 零拷贝 view</strong>：仅改 shape 与 stride 为 <code>(8, 4, 1)</code>，不搬运任何 HBM 字节</td></tr>
+      <tr><td>逐头线性变换</td><td>step 178</td><td><code>(3, 2, 4)</code></td><td>全 <code>4.0</code></td><td>对每个 <code>(seq, head)</code> 向量做 <code>(4,) @ (4,4)</code>，每项 \(= 4 \times 1.0 = 4.0\)；产出新输出张量</td></tr>
+      <tr><td>拼回多头</td><td>step 179</td><td><code>(3, 8)</code></td><td>全 <code>4.0</code></td><td><strong>\(O(1)\) 零拷贝 view</strong>：轴序未发生跨位交换，stride 还原为 <code>(8, 1)</code></td></tr>
+    </tbody>
+  </table>
+
+  <p>这里有一个必须把模块 2 的 <code>Storage / Stride</code> 知识串联进来的系统要点：<strong>并不是所有 <code>rearrange</code> 都是零拷贝的</strong>。判断一条 <code>rearrange</code> 语句在 GPU 上是否触发昂贵的 HBM 全量拷贝（memory-bound），有一条极好用的黄金判据：</p>
+
+  <ul>
+    <li><strong>纯拆分、纯合并、或纯轴换位（不紧跟跨轴合并）</strong>：例如 <code>b s (h d) -&gt; b s h d</code>、<code>b s h d -&gt; b h s d</code>，底层分别对应 <code>view</code> 与 <code>permute</code>，均为 <strong>\(O(1)\) 元数据视图，不拷贝任何物理字节</strong>；</li>
+    <li><strong>先跨轴换位、再立刻合并</strong>：最典型的例子是注意力算完后把 <code>(B, H, S, D)</code> 拼回 \((B, S, H \cdot D)\)——<code>rearrange(out, "b h s d -&gt; b s (h d)")</code>。因为物理内存里 <code>h</code> 与 <code>d</code> 之间隔着一整维 <code>s</code>，无法通过简单修改 stride 把非相邻的两维拼成一个连续轴；Einops 底层会自动生成 <code>out.permute(0, 2, 1, 3).reshape(B, S, H * D)</code>，其中 <code>reshape</code> 遇到非连续张量时会<strong>隐式调用 <code>.contiguous()</code> 分配一份新显存并把整个张量从 HBM 读出再重排写回</strong>。</li>
+  </ul>
+
+  <div class="warn">
+    <span class="tag">系统性能意识 · 看穿 <code>rearrange</code> 背后的隐性 HBM 搬运</span>
+    在多头注意力中，那次 <code>b h s d -&gt; b s (h d)</code> 的内存重排几乎无法避免（除非在自定义 Triton/CUDA kernel 中直接以 <code>(B, S, H, D)</code> 布局输出，如 FlashAttention 的做法）。但在编写自己的网络层或做作业二性能剖析时，要警惕不要在循环内部反复写无意义的“换位合并再拆开”。每一次非连续 <code>reshape</code> 都等价于一次 \(\AI = 0\text{ FLOP/byte}\) 的纯内存搬运。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=170">step 170</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=174">step 174</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=176">step 176</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=177">step 177</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=178">step 178</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=179">step 179</a></div>
+
+  <h2 id="sec-path">6 · 工程进阶：多张量缩并顺序（Contraction Path）如何改变几个数量级 FLOPs</h2>
+
+  <p><code>einsum</code> 不只支持两个张量相乘，它允许在一次调用中把三个、四个甚至更多张量写在同一条公式里。但当你把三个及以上张量塞进同一个 <code>einsum</code> 时，有一个在资源核算中极其关键的事实：<strong>矩阵乘法的结合律在数学结果上成立，但不同的加括号顺序（缩并路径），其 FLOPs 和中间显存可以相差几个数量级</strong>。</p>
+
+  <p>来看一个 Transformer 中真实存在的经典例子——线性注意力（Linear Attention）或低秩投影链 \(Q (K^\top V)\) vs \((Q K^\top) V\)。设三个张量形状为 <code>Q: (S, d)</code>、<code>K: (S, d)</code>、<code>V: (S, d)</code>，其中长序列 \(S = 16{,}384\)、特征维 \(d = 64\)。如果写出单行三张量缩并 <code>einsum(Q, K, V, "sq d, sk d, sk dv -&gt; sq dv")</code>：</p>
+
+  <div class="formula">
+    \[
+      \begin{aligned}
+        \text{路径 A}\; (Q K^\top) V &:\; 2 S^2 d + 2 S^2 d = 4 S^2 d \approx 68.7\text{ GFLOPs} \quad\text{（先造 }S\times S\text{ 矩阵，物化 }512\text{ MB）} \\
+        \text{路径 B}\; Q (K^\top V) &:\; 2 S d^2 + 2 S d^2 = 4 S d^2 \approx 0.27\text{ GFLOPs} \quad\text{（先造 }d\times d\text{ 矩阵，仅占 }8\text{ KB）}
+      \end{aligned}
+    \]
+    <small>数学结果完全等价（无 softmax 掩码时），但路径 B 的计算量只有路径 A 的 <strong>\(1 / 256\)</strong>，中间显存缩小超过 <strong>65,000 倍</strong>。</small>
+  </div>
+
+  <p>底层机制上，<code>einops.einsum</code> 在将多张量表达式转交给 <code>torch.einsum</code> 时，默认会启用类似 <code>opt_einsum</code> 的动态规划路径优化器自动挑选 FLOPs 最小的成对缩并顺序（而非按从左到右的朴素顺序蛮算）。不过在生产级代码和作业实现中，作为一名有资源核算意识的工程师，<strong>对三个以上的张量最好依然拆成显式的两步二元 <code>einsum</code></strong>——这样不仅把每一步的中间张量形状和 FLOPs 牢牢掌握在自己手里，也避免了路径优化器在运行时引入的额外调度不确定性。更重要的是，最优缩并顺序并非静态不变，而是强烈取决于运行时的张量长宽比与部署阶段。</p>
+
+  <p>大模型微调中最经典的例子便是 <strong>LoRA（Low-Rank Adaptation，Hu et al., 2021）</strong>的前向计算 \(y = x W_0 + x A B\)，其中输入激活 <code>x: (T, d)</code>（\(T = B \cdot S\)），低秩适配矩阵 <code>A: (d, r)</code>、<code>B: (r, d)</code>，典型秩 \(r = 16\) 远小于隐藏维 \(d = 4096\)。在<strong>训练阶段</strong>（\(T = 8{,}192\)），如果写成先左结合 \((x A) B\)，计算量为 \(2 T d r + 2 T r d = 4 T d r \approx 2.15\text{ GFLOPs}\)；而如果愚蠢地先算 \(A B\) 再乘 \(x\)，仅 \(x (A B)\) 就要耗掉 \(2 T d^2 \approx 274.9\text{ GFLOPs}\)，平白浪费 128 倍算力。但在<strong>部署推理阶段</strong>，当权重固定不再更新时，工程师恰恰会反向选择先离线合并 \(W_{\text{merged}} = W_0 + A B\)——因为合并是一次性静态操作，上线后每个推理请求只需做一次 \(x W_{\text{merged}}\)，彻底省去低秩分支的额外 kernel 启动与访存开销。</p>
+
+  <div class="note">
+    <span class="tag">工程直觉 · 一眼判断三张量缩并 <code>(M, K) @ (K, R) @ (R, N)</code> 怎么加括号</span>
+    只需记住一条极其省心的面积收缩法则：<strong>优先把使“中间矩阵元素数”更小、且能尽早把最长维度压扁的那一对相邻矩阵先乘掉</strong>。当中间秩 \(R \ll M, K, N\) 时（如 LoRA 训练、瓶颈投影、或线性注意力 \(K^\top V\)），如果从两端向窄口 \(R\) 靠拢，算力正比于窄口 \(R\)；如果越过窄口先把两个大维度乘在一起，则会瞬间生成一张巨型稠密矩阵，同时击穿算力预算与激活显存上限。
+  </div>
+
+  <h2 id="sec-mha">7 · Assignment 1 模式库：MHA、GQA、SwiGLU、RMSNorm 与 RoPE</h2>
+
+  <p>CS336 作业一要求从零实现完整的现代 Decoder-only Transformer（采用 Pre-RMSNorm、RoPE 旋转位置编码、SwiGLU 激活以及多头/分组查询注意力）。下面把整套核心张量变换写成一份干净、可直接对照验算 FLOPs 的 Einops 模式参考库：</p>
+
+  <pre class="code-block"><code># 1. RMSNorm（使用 reduce 保留末维 1，自动广播）
+rms  = torch.sqrt(reduce(x.pow(2), "... d -&gt; ... 1", "mean") + eps)
+x_norm = (x / rms) * gamma
+
+# 2. SwiGLU FFN（三个权重矩阵 W_gate, W_up: (d, d_ff), W_down: (d_ff, d)）
+gate = einsum(x_norm, W_gate, "... d, d d_ff -&gt; ... d_ff")       # FLOPs = 2 * T * d * d_ff
+up   = einsum(x_norm, W_up,   "... d, d d_ff -&gt; ... d_ff")       # FLOPs = 2 * T * d * d_ff
+ffn  = einsum(F.silu(gate) * up, W_down, "... d_ff, d_ff d -&gt; ... d")  # FLOPs = 2 * T * d * d_ff
+
+# 3. 标准 Multi-Head Self-Attention (MHA)
+q = rearrange(einsum(x_norm, W_q, "b s d, d hd -&gt; b s hd"), "b s (h d) -&gt; b h s d", h=H)
+k = rearrange(einsum(x_norm, W_k, "b s d, d hd -&gt; b s hd"), "b s (h d) -&gt; b h s d", h=H)
+v = rearrange(einsum(x_norm, W_v, "b s d, d hd -&gt; b s hd"), "b s (h d) -&gt; b h s d", h=H)
+scores = einsum(q, k, "... sq d, ... sk d -&gt; ... sq sk") / math.sqrt(d_head)
+attn   = torch.softmax(scores.masked_fill(causal_mask, float("-inf")), dim=-1)
+out    = rearrange(einsum(attn, v, "... sq sk, ... sk d -&gt; ... sq d"), "b h s d -&gt; b s (h d)")
+out    = einsum(out, W_o, "b s hd, hd d -&gt; b s d")
+
+# 4. Grouped-Query Attention (GQA：H_q = H_kv * G，完全无需 repeat 复制 KV 显存)
+q_g = rearrange(q, "b (h_kv g) s d -&gt; b h_kv g s d", h_kv=H_kv)  # 把查询头拆成 (KV组数 × 组内头数)
+scores_g = einsum(q_g, k, "b h_kv g sq d, b h_kv sk d -&gt; b h_kv g sq sk")
+out_g    = einsum(attn_g, v, "b h_kv g sq sk, b h_kv sk d -&gt; b h_kv g sq d")
+out_g    = rearrange(out_g, "b h_kv g s d -&gt; b s (h_kv g d)")
+
+# 5. RoPE 旋转位置编码（将 d_head 拆成相邻偶/奇成对分量）
+x_pair = rearrange(q, "... (half two) -&gt; ... half two", two=2)   # shape (..., d_head//2, 2)</code></pre>
+
+  <p>把上面五段代码并排放在一起，还可以顺手读出两项极其重要的架构与算力洞察。第一，对比第 3 段的 MHA 与第 4 段的 GQA：在 GQA 中，虽然 <code>W_k</code> 与 <code>W_v</code> 的投影矩阵列数缩小了 \(G = H_q / H_{kv}\) 倍（例如 Llama-3 8B 中 \(G = 4\)，K/V 投影参数量与投影 FLOPs 直接降至四分之一，且推理阶段 KV Cache 显存体积同步缩减 4 倍），但仔细观察 <code>scores_g = einsum(q_g, k, "b h_kv g sq d, b h_kv sk d -&gt; b h_kv g sq sk")</code>，左侧所有不重复维度相乘仍为 \(B \cdot (H_{kv} \cdot G) \cdot S_q \cdot S_k \cdot d = B \cdot H_q \cdot S_q \cdot S_k \cdot d\)——也就是说，<strong>GQA 缩减了 K/V 投影参数与 KV Cache，但自注意力核心 \(Q K^\top\) 与 \(\Attn \cdot V\) 的 FLOPs 总量与标准 MHA 完全相同</strong>，这正是从命名表达式一眼读出算力账的绝佳范例。</p>
+
+  <p>第二，观察第 5 段的 RoPE（Rotary Position Embedding，旋转位置编码）拆分：RoPE 的数学本质是将每个查询或键向量 \(d_{\text{head}}\) 按相邻两维配成 \(d_{\text{head}} / 2\) 个二维平面向量 \((x_{2i}, x_{2i+1})\)，并对第 \(m\) 个 token 位置施加角度为 \(m \theta_i\) 的二维旋转矩阵变换 \((x_{2i}\cos(m\theta_i) - x_{2i+1}\sin(m\theta_i),\; x_{2i}\sin(m\theta_i) + x_{2i+1}\cos(m\theta_i))\)。用 <code>rearrange(q, "... (half two) -&gt; ... half two", two=2)</code> 将末维零拷贝拆成偶奇对后，只需取出 <code>x_pair[..., 0]</code> 与 <code>x_pair[..., 1]</code> 即可无歧义地完成旋转，完全不必记忆切片步长 <code>q[..., ::2]</code> 还是前后半段拼接 <code>q[..., :d//2]</code>（两者在数学上正交等价，但权重加载时必须与预训练检查点约定保持一致）。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 看第 4 段 GQA 的 Einops 写法有多优雅</span>
+    许多粗糙的 GQA 实现会先调用 <code>k.repeat_interleave(G, dim=1)</code> 把 KV 张量在显存里硬复制 <code>G</code> 份（例如 Llama-3 8B 中 <code>G = 4</code>）以强行对齐 <code>q</code> 的头数——这平白多花了 <code>G</code> 倍显存和一次 HBM 拷贝。而用 Einops 把 <code>q</code> 零拷贝 <code>rearrange</code> 成 <code>(b, h_kv, g, s, d)</code> 后直接与未复制的 <code>k: (b, h_kv, s, d)</code> 做 <code>einsum</code>，<code>g</code> 维自动广播，代码既直观又省去了整份多余的 KV 内存拷贝。
+  </div>
+
+  <h2 id="sec-recap">8 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula left no-mathjax">
+    <strong>核心痛点</strong>：数字轴索引（<code>-2, -1</code>、<code>permute</code>）脱离语义，在对称维度下极易产生静默错误<br>
+    &nbsp;&nbsp;└─ <strong>Einops 命名张量代数（ICLR 2022）</strong>：把轴契约与维度文档直接写入运行时表达式<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ <code>einsum</code>：输出侧保留为自由维，仅左侧出现则求和缩并；<code>...</code> 通配任意前导批/头维<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ <code>reduce</code>：单张量按命名轴归约，输出写 <code>1</code> 等价 <code>keepdim=True</code>，括号组合实现池化<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ <code>rearrange</code>：括号拆分/合并复合轴；区分零拷贝视图 vs 跨轴换位合并触发的 <code>contiguous()</code> 拷贝<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;└─ <strong>算力意识联动</strong>：命名模式一眼读出 FLOPs；三张量以上缩并顺序可致百倍算力差；GQA/RoPE 均可用零拷贝视图优雅实现
+  </div>
+
+  <h2 id="sec-quiz">9 · 自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 已知张量 <code>X</code> 形状为 <code>(B, S, D_in)</code>，每层有 <code>E</code> 个 MoE 专家权重打包成 3D 张量 <code>W</code> 形状为 <code>(E, D_in, D_out)</code>，路由器输出软权重 <code>G</code> 形状为 <code>(B, S, E)</code>。请先用单行 <code>einops.einsum</code> 写出稠密版 MoE 输出 <code>Y: (B, S, D_out)</code>，再将其拆成两步更省 FLOPs 的二元 <code>einsum</code> 并比较两种缩并路径的计算量（设 \(B \cdot S = 1024,\; E = 8,\; D_{\text{in}} = D_{\text{out}} = 512\)）。</summary>
+      <div class="answer"><span class="tag">参考答案</span>单行表达：<code>einsum(X, W, G, "b s i, e i o, b s e -&gt; b s o")</code>。<br>• <strong>路径 A（先算所有专家输出再加权）</strong>：先 <code>H = einsum(X, W, "b s i, e i o -&gt; b s e o")</code>（\(\FLOPs = 2 \times 1024 \times 8 \times 512 \times 512 = 4.29\text{ GFLOPs}\)），再 <code>Y = einsum(H, G, "b s e o, b s e -&gt; b s o")</code>（\(2 \times 1024 \times 8 \times 512 = 8.4\text{ MFLOPs}\)），总计约 <strong>\(4.30\text{ GFLOPs}\)</strong>，且需物化 <code>(1024, 8, 512)</code> 中间激活。<br>• <strong>路径 B（先按路由权重融合输入或权重）</strong>：先 <code>W_eff = einsum(G, W, "b s e, e i o -&gt; b s i o")</code> 反而要给每个 token 造一张 <code>(512, 512)</code> 巨型矩阵（FLOPs 同样 \(4.29\text{ GFLOPs}\) 且显存 2 GB，显著更差）；因此若 \(E\) 个专家全算，路径 A 反而最优——这也顺便说明了为何真实稀疏 MoE 绝不做全量 <code>einsum</code>，而是先用 <code>top-k</code> 路由按专家分桶（grouped GEMM），只计算被选中的专家。</div>
+    </details>
+    <details>
+      <summary>Q2 · 请解释为什么 <code>rearrange(x, "... (heads hidden1) -&gt; ... heads hidden1", heads=2)</code> 必须传入 <code>heads=2</code>（或 <code>hidden1=4</code>），而紧随其后的合并操作 <code>rearrange(x, "... heads hidden2 -&gt; ... (heads hidden2)")</code> 不需要传入任何维度参数？如果误把 <code>heads=3</code> 传给形状为 <code>(3, 8)</code> 的张量，Einops 会发生什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>拆分一个长度为 8 的轴时，方程 \(\text{heads} \times \text{hidden1} = 8\) 有两个未知数，解不唯一，因此必须由调用者锚定至少一个子轴的长度，Einops 据此唯一反推出另一维长度；合并时两个子轴长度均已知，乘积唯一确定。若对 <code>(3, 8)</code> 传入 <code>heads=3</code>，因为 <code>8</code> 不能被 <code>3</code> 整除，Einops 会立刻抛出清晰的 <code>EinopsError: Shape mismatch</code> 运行时异常，直接阻断静默错误。</div>
+    </details>
+    <details>
+      <summary>Q3 · 设连续张量 <code>x</code> 形状为 <code>(2, 3, 4)</code>，所有元素均为 <code>2.0</code>。请手工算出下面三条 Einops 语句各自的输出形状与精确元素值：① <code>einsum(x, x, "b s d, b s d -&gt; b")</code>；② <code>reduce(x, "b s d -&gt; b 1 d", "mean")</code>；③ <code>einsum(x, x, "b s1 d, b s2 d -&gt; b s1 s2")</code>。</summary>
+      <div class="answer"><span class="tag">参考答案</span>① <code>s</code>（长 3）与 <code>d</code>（长 4）均在输出消失，共沿 \(3 \times 4 = 12\) 个元素求和，每项 \(2.0 \times 2.0 = 4.0\) → 输出形状 <strong><code>(2,)</code></strong>，值为 <strong><code>[48.0, 48.0]</code></strong>。<br>② 沿 <code>s</code> 维求均值并在原位保留长度为 1 的轴 → 输出形状 <strong><code>(2, 1, 4)</code></strong>，所有元素仍为 <strong><code>2.0</code></strong>。<br>③ 沿 <code>d</code>（长 4）求点积，每项 \(2.0 \times 2.0 = 4.0\)，4 项之和为 \(16.0\) → 输出形状 <strong><code>(2, 3, 3)</code></strong>，所有元素为 <strong><code>16.0</code></strong>。</div>
+    </details>
+    <details>
+      <summary>Q4 · 判断下面三行 <code>rearrange</code>（设输入 <code>x</code> 为连续张量，形状 <code>(B, H, S, D)</code>）各自是否会触发 HBM 物理内存拷贝，并说明理由：① <code>rearrange(x, "b h s d -&gt; b s h d")</code>；② <code>rearrange(x, "b h s d -&gt; (b h) s d")</code>；③ <code>rearrange(x, "b h s d -&gt; b s (h d)")</code>。</summary>
+      <div class="answer"><span class="tag">参考答案</span>① <strong>零拷贝视图</strong>：仅交换第 1、2 维的 stride 元数据（<code>permute</code>），未要求内存连续重排。<br>② <strong>零拷贝视图</strong>：<code>b</code> 和 <code>h</code> 在物理内存中本来就紧邻且相对顺序未变，直接修改 shape/stride 即可完成合并（<code>view</code>）。<br>③ <strong>触发全张量 HBM 物理拷贝</strong>：<code>h</code> 与 <code>d</code> 在原张量中不相邻（中间隔着 <code>s</code>），必须先 <code>permute</code> 成非连续张量再隐式执行 <code>.contiguous()</code> 分配新缓冲区并搬运全部字节，才能把 <code>(h d)</code> 压成一个连续轴。</div>
+    </details>
+    <details>
+      <summary>Q5 · 对比传统写法 <code>torch.einsum("bhsd,bhtd-&gt;bhst", q, k)</code> 与 <code>einops.einsum(q, k, "... s_q d, ... s_k d -&gt; ... s_q s_k")</code>。除了可读性之外，在多头注意力扩展到 GQA（5D 张量）或单元测试（无 batch 2D 张量）时，后者展现出哪两项工程优势？</summary>
+      <div class="answer"><span class="tag">参考答案</span>第一，<strong>阶数泛化能力</strong>：<code>...</code> 使同一行表达式无缝适配 2D 单句单测、3D 单头、4D MHA 乃至 5D GQA <code>(b, h_kv, g, s, d)</code>，无需重写或加条件分支；第二，<strong>防维度名歧义</strong>：当网络同时出现 <code>seq_q / seq_k</code>、<code>d_model / d_head / d_ff</code>、<code>h_q / h_kv</code> 等十余种维度时，单字母很快耗尽并极易笔误（如把 <code>h</code> 混淆为 hidden 还是 heads），而多字符命名从源头上消除了这种认知负担。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_03b.html"><span class="dir">← 上一模块</span>3b · 混合精度、FP8/NVFP4 与 GPU</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>5 · FLOPs、GPU 规格与 MFU</a>
+  </div>
+
+</div></main>
+</body>
+</html>

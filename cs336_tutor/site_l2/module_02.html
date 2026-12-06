@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 2 · 张量底层与权重解剖 · CS336 L2 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L2</a><span>资源核算深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 动机与核算思维</div>
+    <a href="module_01.html">1 · 餐巾纸估算与核算思维</a>
+    <div class="nav-group">第二部分 · 显存账与数值精度</div>
+    <a href="module_02.html" class="active">2 · 张量底层与权重解剖</a>
+    <a href="module_03a.html">3a · 浮点基石：FP32/FP16/BF16</a>
+    <a href="module_03b.html">3b · 混合精度、FP8/NVFP4 与 GPU</a>
+    <div class="nav-group">第三部分 · 算力账与 Roofline</div>
+    <a href="module_04.html">4 · Einops 命名张量代数</a>
+    <a href="module_05.html">5 · FLOPs、GPU 规格与 MFU</a>
+    <a href="module_06.html">6 · 算术强度与 Roofline 模型</a>
+    <div class="nav-group">第四部分 · 反向传播与训练循环</div>
+    <a href="module_07.html">7 · 深度网络、反向 AD 与 6ND</a>
+    <a href="module_08a.html">8a · 优化器、四账合一与训练循环</a>
+    <a href="module_08b.html">8b · Transformer 算账全攻略</a>
+    <div class="nav-group">第五部分 · 显存优化与总复盘</div>
+    <a href="module_09a.html">9a · 梯度累积与激活重计算</a>
+    <a href="module_09b.html">9b · 全讲总复盘与集群实战</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 2<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 2 · 第二部分 · 显存账与数值精度</div>
+  <h1>张量底层模型、DeepSeek 权重解剖与 PyTorch 内存机制</h1>
+  <p class="lede">上一模块通过两道餐巾纸估算建立起了对资源账的直觉，现在我们正式切入显存核算的底层结构。在深度学习系统里，无论是输入文本 ID、数百亿参数的权重、反向传播流过的梯度、优化器动量，还是前向滞留的中间激活，全都被统一装进同一种数据结构——<strong>张量（Tensor）</strong>。本模块先梳理这五类张量在一次完整训练步中的显存生命周期，再打开真实的 DeepSeek-V3.2 权重清单看清前沿模型的张量骨架，随后下沉到 PyTorch 内部的 <code>Storage / Stride / Offset</code> 视图模型以辨明“何时零拷贝、何时真实耗显存”，最后用 GPT-3 175B 的单层 FFN 矩阵与全网 96 层拆解把抽象的字节公式落到真实量级上。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-five">五类核心张量与单步训练显存水位线</a></li>
+      <li><a href="#card-deepseek">模型与格式卡片 · DeepSeek-V3.2 与 Safetensors 权重解剖</a></li>
+      <li><a href="#sec-rank">张量的秩（Rank）与 Transformer 标志性的 4D 张量</a></li>
+      <li><a href="#sec-storage">PyTorch 底层内存机制：Storage、Stride、Offset 与 View 零拷贝</a></li>
+      <li><a href="#sec-gpt3">内存基本公式与 GPT-3 175B 全网权重拆解（GB vs GiB 辨析）</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-five">1 · 五类核心张量与单步训练显存水位线</h2>
+
+  <p><code>tensors_basics()</code>（<code>steps 34–54</code>）用一句极为平实的话点破了整个大模型系统的内存本质：<em>“Tensors are the basic building block for storing everything.”</em> 随后列出了训练过程中驻留在显存里的全部五类对象：<strong>data、parameters、gradients、optimizer state、activations</strong>。表面上看这只是一个名词列表，但如果把它们放进一次真实训练步的时间轴里，你会发现它们各自有着截然不同的“出生时间”“死亡时间”与缩放规律。</p>
+
+  <table class="kv">
+    <thead><tr><th>张量类别</th><th>典型形状示例</th><th>常见 dtype</th><th>缩放主导因子</th><th>分配与释放时机</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Data（输入批数据）</strong></td><td><code>(B, S)</code> token 索引</td><td><code>int64 / int32</code></td><td>\(B \cdot S\)（占比极小，常不到总显存 0.1%）</td><td>每步从 DataLoader 拷贝进 GPU，当前步结束释放</td></tr>
+      <tr><td><strong>Parameters（模型参数）</strong></td><td><code>(d_in, d_out)</code> 权重矩阵、<code>(d,)</code> 归一化增益</td><td><code>bf16</code>（及可选 <code>fp32</code> 主副本）</td><td>模型参数量 \(N\)（静态）</td><td>模型初始化时分配，整个训练周期永不释放</td></tr>
+      <tr><td><strong>Activations（前向激活）</strong></td><td><code>(B, S, d)</code>、<code>(B, H, S, D)</code>、<code>(B, H, S, S)</code></td><td><code>bf16</code></td><td><strong>\(B \cdot S \cdot L\)</strong>（未融合注意力含 \(B \cdot H \cdot S^2 \cdot L\)，动态）</td><td>前向逐层不断累积，反向逐层消费并即时释放</td></tr>
+      <tr><td><strong>Gradients（参数梯度）</strong></td><td>与每一个 <code>requires_grad=True</code> 参数严格同形</td><td><code>bf16</code>（或 <code>fp32</code> 累加）</td><td>模型参数量 \(N\)（静态）</td><td>反向传播按逆序逐层生成；调用 <code>zero_grad(set_to_none=True)</code> 后立即释放</td></tr>
+      <tr><td><strong>Optimizer State（优化器状态）</strong></td><td>Adam 的一阶矩 \(m\) 与二阶矩 \(v\)</td><td><strong><code>fp32</code></strong>（防止长程累加漂移）</td><td>模型参数量 \(N\)（Adam 为 \(8N\) 字节，静态）</td><td><strong>首次 <code>optimizer.step()</code> 时懒分配</strong>，此后整个训练周期常驻</td></tr>
+    </tbody>
+  </table>
+
+  <p>把这张表按时间顺序串联起来，就能画出 GPU 显存占用在训练过程中的真实“呼吸曲线”。模型刚加载进 GPU 时，显存里只有 <strong>Parameters</strong>（水位最低）；进入前向传播，随着数据穿过第 1 层到第 \(L\) 层，<strong>Activations</strong> 逐层叠加，显存水位线性爬升，在到达 loss 计算点附近迎来第一轮高峰；紧接着进入反向传播，这是一个微妙的“一退一进”过程——每退过一层，该层的 <strong>Activations</strong> 被消费释放，但同时该层的 <strong>Gradients</strong> 被分配出来；当反向传播回到第 1 层结束时，全部激活已经清空，全部梯度已经就位。接着调用 <code>optimizer.step()</code>：如果是第 0 步，优化器会在此刻突然为全部参数申请高达 \(8N\) 字节的 <strong>Optimizer State</strong>，显存瞬间跃升到全新基线；从第 1 步开始，静态基线固定为 <code>Parameters + Optimizer State</code>，每一步的显存峰值都落在“前向刚结束、即将开始反向（或反向刚起头同时存在顶层梯度与全部下层激活）”的那一刹那。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 为什么同一张卡能推理 70B 却训不动 10B</span>
+    用“五类张量”视角对比训练与推理，差异一目了然。推理（inference）不需要调用 <code>loss.backward()</code> 和 <code>optimizer.step()</code>，因此 <strong>Gradients</strong>（\(2N\)）、<strong>Optimizer State</strong>（\(8N\)）和 <strong>FP32 主权重</strong>（\(4N\)）全部归零；同时前向传播也不必为了给权重求导而留存所有中间层的 <strong>Activations</strong>，算完一层就能立刻丢弃该层激活（唯一新增的是自回归解码时跨步复用的 <strong>KV Cache</strong>）。训练需要为每个参数支付 <code>12–16 bytes</code> 静态显存外加庞大的动态激活，而推理只需 <code>2 bytes/param</code>（BF16）乃至 <code>0.5–1 byte/param</code>（FP4/FP8）外加 KV Cache——这正是训练系统与推理系统显存压力相差一个数量级的根本原因。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=34">step 34</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=35">step 35</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=36">step 36</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=37">step 37</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=38">step 38</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=39">step 39</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=40">step 40</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=41">step 41</a></div>
+
+  <h2 id="card-deepseek">2 · 模型与格式卡片 · DeepSeek-V3.2 与 Safetensors 权重解剖</h2>
+
+  <p>如果只看教学代码里的 <code>torch.zeros(4, 8)</code>，初学者很容易觉得“张量”离真正的前沿大模型隔着一层雾。为此，讲师在 <code>steps 42–43</code> 直接给出了 <strong>DeepSeek-V3.2</strong> 的论文链接与 Hugging Face 上的 <code>model.safetensors.index.json</code> 权重索引页，带你亲眼检视一个六千亿参数级前沿模型在磁盘上究竟由哪些命名张量组成。</p>
+
+  <div class="paper-card">
+    <h3>DeepSeek-V3.2 权重清单 &amp; Safetensors 持久化规范</h3>
+    <div class="paper-meta"><span class="org">DeepSeek &amp; Hugging Face</span> · DeepSeek-AI（2025-12）· <a href="https://arxiv.org/abs/2512.02556">arXiv:2512.02556</a> · <a href="https://huggingface.co/deepseek-ai/DeepSeek-V3.2?show_file_info=model.safetensors.index.json">HF model.safetensors.index.json</a></div>
+    <div class="tldr">打开前沿开源模型的 <code>safetensors</code> 索引清单，宏大的“671B 大语言模型”会立刻还原成数万个命名严谨、形状规整的 1D/2D 浮点张量与分块量化缩放因子——架构论文里的每一个缩写，在这里都有一一对应的物理字节。</div>
+
+    <h4>背景与动机</h4>
+    <p>开源权重模型发展到百亿、数千亿参数后，模型文件不再是单个几百 MB 的 <code>pytorch_model.bin</code>，而是动辄数百 GB、拆成上百个分片（shards，每片约 4–5 GB）的权重集合。早期 PyTorch 沿用 Python 标准的 <code>pickle</code> 序列化格式，存在两项致命工程隐患：其一，<code>pickle</code> 反序列化允许执行任意 Python 字节码，加载来路不明的模型权重等同于运行未知程序；其二，加载时往往需先在 CPU 内存完整反序列化，再拷贝到 GPU，极易引发主机内存峰值翻倍与漫长冷启动。为此 Hugging Face 推出了 <strong>safetensors</strong> 纯二进制张量容器格式，如今已成为几乎所有开放权重模型的发行标准。</p>
+
+    <h4>核心解剖：在 DeepSeek-V3.2 权重清单中能看到哪些张量</h4>
+    <p>DeepSeek-V3.2 延续并升级了 DeepSeek-V3 系列的 MoE + MLA 架构（并在稀疏注意力等长上下文机制上进一步演进）。打开其 <code>model.safetensors.index.json</code>，你会看到整个模型被映射到超过百个分片文件中，里面的每一个键（key）都是一张具体的 PyTorch 张量：</p>
+    <ul>
+      <li><strong>输入嵌入与输出头</strong>：<code>model.embed_tokens.weight</code>（2D 矩阵，形状 <code>(vocab_size, d_model)</code>）与 <code>lm_head.weight</code>（同样为 2D 矩阵），连接离散词表与连续隐藏空间；</li>
+      <li><strong>归一化缩放向量</strong>：每层多处 <code>input_layernorm.weight</code>、<code>post_attention_layernorm.weight</code> 以及 MLA 内部对低秩潜在表示施加的 <code>q_a_layernorm.weight</code>、<code>kv_a_layernorm.weight</code>——它们全是 1D 向量，参数量占比不到万分之一，但数值上极其敏感，通常保留 BF16/FP32 而不做低比特量化；</li>
+      <li><strong>MLA（Multi-head Latent Attention）低秩投影矩阵群</strong>：对应第一讲模块 6a 的 KV 压缩机制，权重不再是普通的 Q/K/V 三个大方阵，而是拆分为压缩投影 <code>kv_a_proj_with_mqa</code>、升维恢复投影 <code>kv_b_proj</code>、查询低秩投影 <code>q_a_proj / q_b_proj</code> 与输出投影 <code>o_proj</code>；</li>
+      <li><strong>MoE 路由器与海量专家 FFN</strong>：每一 MoE 层包含一个极小的 2D 门控路由矩阵 <code>mlp.gate.weight</code>（以及无辅助损失负载均衡用到的 1D 偏置项 <code>e_score_correction_bias</code>，呼应第一讲模块 6b 的 aux-free 机制），紧接着是 1 个常驻共享专家（<code>shared_experts</code>）和 256 个路由专家（<code>experts.0</code> 到 <code>experts.255</code>），每个专家各自携带 SwiGLU 的三个 2D 矩阵（<code>gate_proj</code>、<code>up_proj</code>、<code>down_proj</code>）；</li>
+      <li><strong>细粒度 FP8 块缩放张量（<code>weight_scale_inv</code>）</strong>：几乎每个大权重矩阵旁边都成对挂着一个名为 <code>*.weight_scale_inv</code> 的 FP32 张量——它的维度是原权重矩阵按 \(128 \times 128\) 分块缩小后的尺寸，专门用于记录每个权重子块的反量化缩放因子。这正是模块 3b 要深入展开的 FP8 分块量化技术在真实文件里的物理印记。</li>
+    </ul>
+
+    <h4>Safetensors 的二进制结构与零拷贝加载</h4>
+    <p>单个 <code>.safetensors</code> 文件的磁盘布局极其干净：最开头固定 <strong>8 字节无符号整数 <code>N</code></strong>，声明紧随其后的 JSON 头长度；接着是 <code>N</code> 字节的 UTF-8 JSON 文本，记录每个张量的名称、<code>dtype</code>、<code>shape</code> 以及数据在文件中的精确起止字节偏移 <code>[begin, end]</code>；文件剩余部分全部是紧挨排列的裸张量字节流。借助操作系统的内存映射（<code>mmap</code>），加载器可以在毫秒级内读取 JSON 索引，直接按字节偏移切片把指定分片流式送入目标 GPU（甚至在多卡张量并行加载时只读取本卡负责的那 1/8 切片），全程零 <code>pickle</code> 执行、零多余内存副本。</p>
+
+    <h4>关键数字与工程启示</h4>
+    <table class="kv">
+      <thead><tr><th>特征项</th><th>典型规模（DeepSeek-V3 系架构参照）</th><th>资源核算含义</th></tr></thead>
+      <tbody>
+        <tr><td>总参数 vs 活跃参数</td><td>~671B 总参 / ~37B 每 token 活跃参</td><td><strong>显存账按 671B 算，算力账 \(6ND\) 按 37B 算</strong>——MoE 将存储容量与计算成本解耦</td></tr>
+        <tr><td>FP8 权重总磁盘/显存体积</td><td>约 ~685 GB（每参数约 1 byte + 极少缩放与高精度层）</td><td>相比 BF16 的 ~1.34 TB 直接减半，使单台 8×H100 (640GB) 难以装下但 8×H200 (1.1TB) 或双机可流畅部署</td></tr>
+        <tr><td>单层专家权重矩阵数</td><td>256 路由专家 × 3 矩阵 + 共享专家 = 771 个 2D 矩阵/层</td><td>解释了为何需要 <code>model.safetensors.index.json</code> 管理数万条张量映射</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>学会读懂任意开源模型的 <code>safetensors.index.json</code> 与 <code>config.json</code>，是撕开大模型“黑盒感”最快的一招。无论是新发布的 Qwen、Llama、GLM 还是 DeepSeek，只要点开权重清单，数一下每层有哪些投影矩阵、有没有 <code>weight_scale_inv</code>、词表与输出头是否共享，几分钟内你就能独自推算出它的精确参数量、推理显存底线与单 token 计算量，而不必等待别人的二手解读。</p>
+
+    <div class="note"><span class="tag">易混淆点</span>打开 <code>safetensors</code> 文件看到的只是模型的 <strong>Parameters</strong>（推理期主体），里面完全不包含训练期最占空间的 <strong>Optimizer State</strong> 和 <strong>Activations</strong>。如果你用 <code>safetensors</code> 的文件总大小去估计“需要多少张卡才能微调这个模型”，很容易漏算 6–8 倍的静态与动态显存。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=42">step 42</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=43">step 43</a></div>
+
+  <h2 id="sec-rank">3 · 张量的秩（Rank）与 Transformer 标志性的 4D 张量</h2>
+
+  <p>理解了“显存里有哪些张量”之后，讲师把镜头拉回单个张量的几何属性（<code>steps 44–53</code>）：每一个张量都有一个 <strong>rank（阶/秩）</strong>，即它所包含的维度数目（在 PyTorch 中对应 <code>x.ndim</code> 或 <code>len(x.shape)</code>）。</p>
+
+  <pre class="code-block"><code>x = torch.zeros(4)        # rank 1 tensor (vector)   @inspect x (step 45)
+x = torch.zeros(4, 8)     # rank 2 tensor (matrix)   @inspect x (step 46)
+x = torch.zeros(4, 8, 2)  # rank 3 tensor            @inspect x (step 47)
+
+# In Transformers, we will see tensors of rank 4: (steps 48-53)
+B = 32   # Batch size
+S = 16   # Sequence length
+H = 16   # Number of heads
+D = 64   # Hidden dimension per head
+x = torch.zeros(B, S, H, D)</code></pre>
+
+  <p>在语言模型的代码库中，几乎所有张量的 rank 都落在 0 到 4 之间，每一阶都有相对固定的角色分工：</p>
+
+  <table class="kv">
+    <thead><tr><th>Rank (<code>ndim</code>)</th><th>数学名称</th><th>典型形状</th><th>Transformer 训练中的对应对象</th></tr></thead>
+    <tbody>
+      <tr><td><strong>0</strong></td><td>标量（scalar）</td><td><code>()</code></td><td>单步交叉熵损失 <code>loss</code>、学习率缩放系数</td></tr>
+      <tr><td><strong>1</strong></td><td>向量（vector）</td><td><code>(d_model,)</code></td><td>RMSNorm / LayerNorm 缩放参数 \(\gamma\)、可选偏置项 <code>bias</code></td></tr>
+      <tr><td><strong>2</strong></td><td>矩阵（matrix）</td><td><code>(d_in, d_out)</code> 或 <code>(B, S)</code></td><td>绝大部分线性层权重矩阵（Q/K/V/O、FFN、Embedding、LM Head），以及输入 token ID 批次</td></tr>
+      <tr><td><strong>3</strong></td><td>三阶张量</td><td><code>(B, S, d_model)</code></td><td>穿过残差流（residual stream）的隐藏激活、FFN 中间激活 <code>(B, S, d_ff)</code>、输出 logits <code>(B, S, V)</code></td></tr>
+      <tr><td><strong>4</strong></td><td>四阶张量</td><td><code>(B, S, H, D)</code> 或 <code>(B, H, S, S)</code></td><td><strong>多头注意力拆头后的 Q / K / V 张量</strong>，以及注意力分数矩阵与概率矩阵 <code>(B, H, S, S)</code></td></tr>
+    </tbody>
+  </table>
+
+  <p>为什么多头注意力一定要把 3D 激活 <code>(B, S, d_model)</code> 拆成 4D 张量 <code>(B, S, H, D)</code>（满足 <code>H × D = d_model</code>）？原因在于多头注意力的数学本质：每个头只在一个低维子空间 \(\mathbb{R}^D\) 内独立计算位置之间的相关性，不同头之间在做 \(Q K^\top\) 和 \(\Attn \cdot V\) 时互不干扰。把 <code>H</code> 单独拆成一个显式维度并转置为 <code>(B, H, S, D)</code> 后，GPU 就能把 <code>B × H</code> 个独立的 <code>(S, D) @ (D, S)</code> 矩阵乘法一次性打包成单次批量矩阵乘（batched GEMM）交给数千个核心并行执行，而无需在 Python 层写低效的 <code>for h in range(H):</code> 循环。</p>
+
+  <p>同时，4D 张量也是动态显存开始“露出獠牙”的地方。在源码演示的小维度（<code>B=32, S=16, H=16, D=64</code>）下，<code>x</code> 只有 <code>524,288</code> 个元素，FP32 下仅 2 MiB。但只要把这四个字母换成现代训练的真实尺度——例如 <code>B = 16, S = 4096, H = 32, D = 128</code>（BF16，每元素 2 bytes）：单是 Q 张量本身就占 <code>16 × 4096 × 32 × 128 × 2 = 536.9 MB</code>；而如果显式物化 4D 注意力打分矩阵 <code>(B, H, S, S)</code>，元素数随 \(S^2\) 增长，单层这一个张量就要吃掉 <code>16 × 32 × 4096 × 4096 × 2 = 17.18 GB</code>（16 GiB）。把 32 层的注意力分数全留下来，光这一项就需要 512 GiB 显存——这正是第一讲模块 7 介绍 FlashAttention 不物化 <code>S × S</code> 矩阵的直接物理动机。</p>
+
+  <div class="note">
+    <span class="tag">易混淆点 · 张量的 “Rank” ≠ 线性代数中“矩阵的秩”</span>
+    在 PyTorch、NumPy 和 TensorFlow 文献中，<strong>tensor rank</strong> 几乎总是指张量的维度数量（如矩阵是 rank-2 tensor）；而在讨论 LoRA、MLA（Multi-head Latent Attention）或矩阵奇异值分解时，<strong>low-rank（低秩）</strong>指的则是线性代数意义下矩阵列空间的维度（非零奇异值个数）。阅读论文时要根据上下文立刻区分：前者是数据结构的维度个数，后者是线性变换的自由度。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=44">step 44</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=45">step 45</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=46">step 46</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=47">step 47</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=48">step 48</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=53">step 53</a></div>
+
+  <h2 id="sec-storage">4 · PyTorch 底层内存机制：Storage、Stride、Offset 与 View 零拷贝</h2>
+
+  <p>在写资源核算代码或排查神秘的 OOM 报错时，只记住“一个张量占 <code>numel × element_size</code> 字节”还不够——你必须理解 PyTorch 张量在内存中的真实组织方式。事实上，无论一个张量表面上看起来是 2D、3D 还是 4D，<strong>在计算机的物理内存（CPU DRAM 或 GPU HBM）里，所有内存永远只是一条一维的连续字节数组</strong>。</p>
+
+  <p>PyTorch 把一个张量拆成两个严格分离的部分：底层的 <strong><code>Storage</code>（一维原始数据缓冲区）</strong>，以及顶层的轻量级 <strong>元数据视图（Metadata）</strong>——包含 <code>shape</code>（各维尺寸）、<code>stride</code>（步长：沿每一维前进 1 步在底层一维数组里需要跳过多少个元素）和 <code>storage_offset</code>（起始偏移量）。对于任意一个 <code>(B, S, H, D)</code> 连续四维张量（C-contiguous，行优先），逻辑坐标 <code>(b, s, h, d)</code> 映射到底层一维存储的精确物理下标为：</p>
+
+  <div class="formula">
+    \[\mathrm{physical\_index} = \mathrm{storage\_offset} + b \cdot \mathrm{stride}[0] + s \cdot \mathrm{stride}[1] + h \cdot \mathrm{stride}[2] + d \cdot \mathrm{stride}[3]\]
+    <small>对于连续的 <code>(B=32, S=16, H=16, D=64)</code>，其 stride 从右向左逐级累乘：\((16 \times 16 \times 64,\; 16 \times 64,\; 64,\; 1) = (16384,\; 1024,\; 64,\; 1)\)。</small>
+  </div>
+
+  <p>这个“数据与视图分离”的设计，对显存核算有三条极具威力的工程推论：</p>
+
+  <ol>
+    <li><strong>视图操作（View）消耗 0 字节额外显存</strong>：当你对一个 10 GB 的张量执行 <code>x.transpose(1, 2)</code>、<code>x.permute(0, 2, 1, 3)</code>、<code>x.view(...)</code>、切片 <code>x[:, :10]</code> 或 <code>x.expand(...)</code> 时，PyTorch <strong>完全没有复制底层数据</strong>，它只是新建了一个几十字节的 Python/C++ 元数据头，把 <code>stride</code> 的第 1 项和第 2 项对调，指向<strong>同一块物理 Storage</strong>。例如对 <code>(32, 16, 16, 64)</code> 执行 <code>transpose(1, 2)</code> 后，形状变为 <code>(32, 16, 16, 64)</code>，步长变为 <code>(16384, 64, 1024, 1)</code>，总物理显存占用分毫不增。</li>
+    <li><strong><code>.contiguous()</code> 与 <code>.clone()</code> 会触发整张量物理拷贝</strong>：转置后的张量步长不再从左到右单调递减，变成了<strong>非连续张量（<code>x.is_contiguous() == False</code>）</strong>。如果紧接着要执行一个要求输入连续的操作（例如将 <code>(B, H, S, D)</code> 合并为 <code>(B, S, H·D)</code> 的 <code>view</code> 或某些自定义 CUDA kernel），就必须先调用 <code>.contiguous()</code>——此时 PyTorch 才会真正分配一块全新的物理显存，并启动一次 memory-bound 的 GPU 拷贝 kernel 把元素按新顺序重新排布一遍。</li>
+    <li><strong>切片视图的“显存泄漏陷阱”</strong>：正因为切片 <code>y = big_tensor[0]</code> 共享底层 <code>Storage</code>，如果你把一个 10 GB 的大张量切出一个只有 4 字节的标量元素存进日志列表里，哪怕你 <code>del big_tensor</code>，只要那个 4 字节的小视图还活着，<strong>整块 10 GB 的底层 Storage 就永远无法被垃圾回收释放</strong>。正确的做法是取标量值时写 <code>big_tensor[0].item()</code>，或者保留小切片时显式 <code>.clone()</code> 断开与大存储块的引用。</li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">工程排雷 · <code>expand()</code> 与 <code>repeat()</code> 的显存天壤之别</span>
+    在多头注意力或位置编码广播中，经常需要把形状 <code>(1, S, D)</code> 的张量扩展成 <code>(B, S, D)</code>。使用 <code>x.expand(B, S, D)</code> 会把第 0 维的 <code>stride</code> 设为 <code>0</code>，实现 <strong>0 额外显存占用</strong>（虚拟广播）；而使用 <code>x.repeat(B, 1, 1)</code> 则会真实复制 <code>B</code> 份数据，平白吃掉 <code>B</code> 倍显存与带宽。做显存优化时，凡是不需要原地修改该副本的场景，优先选 <code>expand</code> 而非 <code>repeat</code>。
+  </div>
+
+  <p>这套 <code>Storage + Stride</code> 模型还有一层容易被忽略的系统含义：它解释了为什么同一个逻辑张量，在不同的轴排布下会有截然不同的内存访问局部性。在 GPU 上，一个线程束（warp，32 个相邻线程）读取连续地址时能够把访存请求合并为极少数高效内存事务（coalesced memory access），而跨越很大 stride 的跳步读取会把有效 HBM 带宽压低数倍。在 Transformer 多头注意力里，输入刚过完 QKV 线性层时的自然排布是 <code>(B, S, H, D)</code>——此时同一 token 的不同头紧挨在一起；而在进入矩阵乘 \(Q K^\top\) 之前，我们通常将其转置为 <code>(B, H, S, D)</code>，使同一个头内的不同 token 沿 <code>S</code> 维相邻排列。PyTorch 的 <code>transpose</code> 这一步本身不耗显存，但后续 cuBLAS 批量矩阵乘或 FlashAttention 内核会直接读取它的 stride 元数据，或由框架按需将其重排成连续块，因此在核算系统吞吐时必须把“逻辑视图切换”与“物理字节搬运”严格区分开。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 用 <code>data_ptr()</code> 检验是否真的发生了拷贝</span>
+    在实际调试大模型内存峰值时，不要靠猜测判断某一步张量变换有没有多占一份显存。PyTorch 提供了最直接的验真手段：打印 <code>x.data_ptr()</code>（返回底层显存首地址指针）与 <code>x.is_contiguous()</code>。如果变换前后的 <code>data_ptr()</code> 完全相同，说明只是新建了一个视图元数据，物理显存零增长；如果指针地址发生了改变，说明 PyTorch 已经在 HBM 中分配了一块全新的缓冲区并执行了数据拷贝。配合 <code>torch.cuda.memory_allocated()</code> 差分，任何隐蔽的临时显存膨胀都能在几行代码内定位。
+  </div>
+
+  <p>从系统架构师的视角再往深看一层：<code>Storage + Stride</code> 的视图机制也是现代框架在不增加拷贝的前提下支持高性能矩阵乘法的关键。调用 cuBLAS 的 GEMM 接口计算 \(A B^\top\) 时，硬件本身直接接受转置标记与步长参数（<code>ldA, ldB</code>），根本不需要先在 HBM 中把 <code>B</code> 物理转置成一块新矩阵。但如果你在 <code>transpose</code> 之后强行写了一句 <code>.contiguous()</code>，就会平白多出一次全张量的 HBM 读写开销。养成用 <code>x.is_contiguous()</code> 与 <code>x.data_ptr()</code>（检查两张量是否指向同一物理内存首地址）诊断代码习惯，能帮你省下大量隐性的带宽浪费。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 一条贯穿全课的内存排查口诀</span>
+    在 PyTorch 里遇到“显存比纸面公式多出一大截”时，按以下三步排查往往能立刻定位：第一，查有没有意外保留计算图或切片视图（<code>loss.item()</code> 与 <code>.clone()</code>）；第二，查有没有在热路径上把 <code>expand</code> 误写成 <code>repeat</code>，或频繁调用 <code>.contiguous()</code> 产生瞬时双倍峰值；第三，查 <code>torch.cuda.memory_allocated()</code> 与 <code>torch.cuda.memory_reserved()</code> 的差值，判断是张量本身变大还是分配器缓存碎片（模块 3b 将详细剖析 CUDA Caching Allocator）。
+  </div>
+
+  <h2 id="sec-gpt3">5 · 内存基本公式与 GPT-3 175B 全网权重拆解（GB vs GiB 辨析）</h2>
+
+  <p>有了张量结构与底层视图的铺垫，我们回到 <code>tensors_memory()</code> 开篇给出的核心核算公式（<code>steps 64–75</code>，辅助函数 <code>get_memory_usage()</code> 定义于源码第 791–792 行）。对一个独立连续张量而言，其占用的物理字节数由且仅由两个量决定：<strong>(i) 值的个数（<code>x.numel()</code>）</strong>与 <strong>(ii) 每个值的数据类型字节宽（<code>x.element_size()</code>）</strong>：</p>
+
+  <pre class="code-block"><code>def get_memory_usage(x: torch.Tensor):
+    return x.numel() * x.element_size()
+
+x = torch.zeros(4, 8)                    # @inspect x (step 66): shape=[4, 8], dtype=float32
+assert x.dtype == torch.float32          # PyTorch 默认浮点类型 (step 67)
+assert x.numel() == 4 * 8                # 32 个元素 (step 68)
+assert x.element_size() == 4             # FP32 每元素 4 字节 (step 69)
+assert get_memory_usage(x) == 4 * 8 * 4  # 128 bytes (step 70-73)
+
+# One matrix in the feedforward layer of GPT-3: (steps 74-75)
+assert get_memory_usage(torch.empty(12288 * 4, 12288)) == 2304 * 1024 * 1024  # 2.3 GB</code></pre>
+
+  <p>请停下来仔细审视最后这一行断言，它在教学上极具分量。代码用 <code>torch.empty(12288 * 4, 12288)</code> 构造了 <strong>GPT-3 175B</strong> 模型前馈网络（FFN）中<strong>仅仅一个</strong>升维权重矩阵（<code>d_model = 12,288</code>，标准 4 倍宽度的 FFN 中间维 <code>d_ff = 49,152</code>，默认 FP32，注意这里用 <code>torch.empty</code> 而不填零是为了跳过初始化耗时）。让我们把它的精确字节数算出来：</p>
+
+  <div class="formula">
+    \[\begin{aligned}
+    \mathrm{memory} &= (12{,}288 \times 4) \times 12{,}288 \times 4\text{ bytes} = 603{,}979{,}776 \times 4 = \mathbf{2{,}415{,}919{,}104\text{ bytes}} \\
+    \text{二进制换算：}\;& \div 1024^2 = \mathbf{2{,}304\text{ MiB}} = \mathbf{2.25\text{ GiB}} \qquad\big|\qquad \text{十进制换算：}\; \div 10^9 \approx \mathbf{2.42\text{ GB}}
+    \end{aligned}\]
+    <small>源码行尾注释随手把 <code>2304 MiB</code> 约写成了 <code>2.3 GB</code>。工程上必须分清 \(\text{GiB}\;(2^{30} = 1{,}073{,}741{,}824)\) 与 \(\text{GB}\;(10^9)\) 之间存在 <strong>7.37%</strong> 的差距；到了 TB 与 TiB 级别差距扩大到 <strong>9.95%</strong>。</small>
+  </div>
+
+  <p>既然已经算出 GPT-3 单个 FFN 矩阵的体积，不妨顺势把整个 <strong>GPT-3 175B（96 层、<code>d = 12288</code>、<code>d_ff = 49152</code>、<code>V = 50257</code>、<code>S = 2048</code>，共享词嵌入与输出头）</strong>的全部参数权重做一次完整拆解，亲眼验证一个经典经验法则——<strong>在标准稠密 Transformer 中，FFN 恰好占据约 2/3 参数，Attention 线性投影恰好占据约 1/3 参数</strong>：</p>
+
+  <table class="kv">
+    <thead><tr><th>GPT-3 175B 权重组件</th><th>公式（<code>L=96, d=12288</code>）</th><th>参数量（精确）</th><th>参数占比</th><th>FP32 显存（GiB）</th><th>BF16 显存（GiB）</th></tr></thead>
+    <tbody>
+      <tr><td><strong>全部 FFN 矩阵</strong>（每层升维 + 降维共 2 个）</td><td>\(L \cdot 2 \cdot (4d \cdot d) = 8 L d^2\)</td><td><strong><code>115.96B</code></strong></td><td><strong>66.4%</strong></td><td><code>432.0 GiB</code></td><td><code>216.0 GiB</code></td></tr>
+      <tr><td><strong>全部 Attention 投影</strong>（每层 Q/K/V/O 共 4 个）</td><td>\(L \cdot 4 \cdot d^2 = 4 L d^2\)</td><td><strong><code>57.98B</code></strong></td><td><strong>33.2%</strong></td><td><code>216.0 GiB</code></td><td><code>108.0 GiB</code></td></tr>
+      <tr><td>Token + 位置 Embedding（共享 LM Head）</td><td>\((50257 + 2048) \cdot d\)</td><td><code>0.64B</code></td><td>0.37%</td><td><code>2.4 GiB</code></td><td><code>1.2 GiB</code></td></tr>
+      <tr><td>全部 LayerNorm（每层 2 个 + 末层 1 个，含偏置）</td><td>\((2L + 1) \cdot 2d\)</td><td><code>0.005B</code></td><td>&lt;0.01%</td><td><code>0.02 GiB</code></td><td><code>0.01 GiB</code></td></tr>
+      <tr><td><strong>全模型总计</strong></td><td>\(\approx 12 L d^2 + V d\)</td><td><strong><code>174.59B</code></strong></td><td><strong>100%</strong></td><td><strong><code>650.4 GiB</code></strong></td><td><strong><code>325.2 GiB</code></strong></td></tr>
+    </tbody>
+  </table>
+
+  <p>这张表直接把我们拉回了现实的显存困局：仅仅存储 GPT-3 的 FP32 权重本身（完全不含梯度、优化器与激活），就需要 <strong>650.4 GiB</strong>——哪怕动用一整台 8×H100 80GB 服务器（总显存 640 GiB）都塞不进它的 FP32 权重！要想把大模型塞进 GPU 并跑得飞快，我们必须向公式 <code>numel() × element_size()</code> 的第二个乘子开刀：<strong>压缩每个浮点数所占的字节数</strong>。这正是接下来模块 3a 与模块 3b 的全部主题。</p>
+
+  <div class="note">
+    <span class="tag">易混淆点 · <code>torch.empty()</code> 到底有没有占显存？</span>
+    初学者有时会把 <code>torch.empty</code> 误解为“先占位、不占物理内存”。实际上，<code>torch.empty(49152, 12288)</code> <strong>立刻在内存中申请了完整的 2.25 GiB 空间</strong>，只是跳过了把内存清零的步骤（里面的数值是该地址先前残留的随机垃圾比特，因此在赋值覆盖前绝不可直接参与计算）。真正做到“零物理内存占位”用于检查模型结构与形状的是 <code>device="meta"</code>（PyTorch Meta Tensor）。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=64">step 64</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=65">step 65</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=66">step 66</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=68">step 68</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=69">step 69</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=71">step 71</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=74">step 74</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=75">step 75</a></div>
+
+  <h2 id="sec-recap">6 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula left no-mathjax">
+    <strong>一切皆张量</strong>：训练显存 = <code>Data + Parameters + Gradients + Optimizer State + Activations</code><br>
+    &nbsp;&nbsp;├─ <strong>生命周期差异</strong>：静态三项（<code>∝ N</code>，其中优化器在首次 <code>step()</code> 懒分配）vs 动态激活（<code>∝ B·S·L</code>，前向累积、反向逐层释放）<br>
+    &nbsp;&nbsp;├─ <strong>前沿实景</strong>：DeepSeek-V3.2 的 <code>safetensors.index.json</code> 揭示 671B 总参/37B 活跃参、MLA、MoE 与 <code>weight_scale_inv</code> 块缩放张量<br>
+    &nbsp;&nbsp;├─ <strong>几何与底层</strong>：Transformer 标志性 4D 张量 <code>(B, S, H, D)</code>；PyTorch 以 <code>Storage + Stride + Offset</code> 分离视图与物理内存（view 零拷贝，<code>contiguous()</code> 触发全拷贝）<br>
+    &nbsp;&nbsp;└─ <strong>量级冲击</strong>：<code>numel × element_size</code> → GPT-3 单 FFN 矩阵 FP32 即占 <code>2.25 GiB</code>，全网权重 <code>650.4 GiB</code> → 倒逼下一模块压缩 <code>element_size</code>（浮点低精度）
+  </div>
+
+  <h2 id="sec-quiz">7 · 自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 假设有一个连续的 4D BF16 张量 <code>x</code>，形状为 <code>(B=8, S=2048, H=32, D=128)</code>。请问：（1）<code>x</code> 占用多少 GiB 显存？（2）<code>x.stride()</code> 的四个整数值分别是多少？（3）执行 <code>y = x.transpose(1, 2)</code> 后，<code>y.stride()</code> 变成什么，额外增加了多少显存？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）总元素数 \(= 8 \times 2048 \times 32 \times 128 = 2^3 \times 2^{11} \times 2^5 \times 2^7 = 2^{26}\)。BF16 每元素 2 字节（\(2^1\)），总字节数 \(= 2^{27}\text{ bytes} = 128\text{ MiB} =\) <strong>0.125 GiB</strong>。<br>（2）行优先连续步长从右往左累乘：<code>stride[3] = 1</code>，<code>stride[2] = 128</code>，<code>stride[1] = 32 × 128 = 4096</code>，<code>stride[0] = 2048 × 4096 = 8,388,608</code>，即 <strong><code>(8388608, 4096, 128, 1)</code></strong>。<br>（3）<code>transpose(1, 2)</code> 仅交换第 1 维与第 2 维的元信息，<code>y.stride()</code> 变为 <strong><code>(8388608, 128, 4096, 1)</code></strong>，物理上共享底层 <code>Storage</code>，额外显存占用为 <strong>0 字节</strong>（仅几十字节对象头）。</div>
+    </details>
+    <details>
+      <summary>Q2 · 在训练循环里，某开发者写下 <code>loss_history.append(loss)</code>（其中 <code>loss</code> 是连接着整个计算图的 0D Tensor）而不是 <code>loss_history.append(loss.item())</code>；另一位开发者则写下 <code>samples.append(hidden_states[0, 0, 0])</code> 试图只保存一个标量特征。这两种写法各自会引发什么显存事故？</summary>
+      <div class="answer"><span class="tag">参考答案</span>第一种写法（保存带计算图的 <code>loss</code>）：<code>loss</code> 持有 <code>grad_fn</code> 指针，顺藤摸瓜锁定了整步前向传播的全部中间激活张量，每多跑一步就多积压一整份前向激活图，几步之内必然 OOM；正确写法是 <code>loss.detach().item()</code>。第二种写法（保存大张量的单元素切片视图）：<code>hidden_states[0, 0, 0]</code> 是一个共享底层 <code>Storage</code> 的视图，哪怕只取了 1 个元素，只要它留在列表里，整块完整的 <code>hidden_states</code> 底层缓冲区就无法被回收，同样导致显存随步数持续泄漏；正确写法是 <code>hidden_states[0, 0, 0].detach().clone()</code> 或 <code>.item()</code>。</div>
+    </details>
+    <details>
+      <summary>Q3 · 为什么在 DeepSeek-V3.2 的权重清单里，我们说“显存账按 671B 算，但 \(6ND\) 算力账按 37B 算”？若按 BF16（2 B/param）与 FP8（1 B/param）分别估算其纯推理权重体积（不计 KV Cache），大致各需要多少 GB，至少需要几张 80GB H100？</summary>
+      <div class="answer"><span class="tag">参考答案</span>因为 MoE 架构中所有 256 个专家的权重都必须常驻显存，以便随时接纳路由过来的任意 token（所以静态显存随总参数 671B 缩放）；但对单个 token 而言，路由器只激活极少数专家（共 ~37B 活跃参数），其余 634B 参数不参与该 token 的矩阵乘法（所以计算量随 37B 缩放）。推理纯权重体积：BF16 约 \(671 \times 2 \approx 1{,}342\text{ GB}\)（至少需要 <strong>17 张</strong> 80GB H100，实际常按 3 台 8 卡机即 24 卡部署）；FP8 约 \(671 \times 1 \approx 671\text{ GB}\)（加上缩放因子与高精度层约 ~685 GB，单台 8×H100 的 640 GB 依然略微装不下，需要 2 台 8×H100 或单台 8×H200 141GB = 1,128 GB 部署）。</div>
+    </details>
+    <details>
+      <summary>Q4 · GPT-3 175B 的单层 FFN 升维矩阵 <code>(49152, 12288)</code> 在 FP32 下占 <code>2.25 GiB</code>（<code>2.416 GB</code>）。请验算：如果不共享词嵌入与输出头，单是把 GPT-3 的词表从 50,257 扩大到现代的 200,000（如 GPT-5 <code>o200k_base</code>），输入嵌入 + 输出头在 FP32 下会增加多少 GiB 显存？</summary>
+      <div class="answer"><span class="tag">参考答案</span>原版 GPT-3 共享嵌入层，只有 1 份 \(50{,}257 \times 12{,}288 \approx 0.618\text{B}\) 参数（FP32 约 <code>2.30 GiB</code>）。若词表扩到 200,000 且不共享嵌入与输出头，共有 2 份 \(200{,}000 \times 12{,}288 \times 2 = 4.9152\text{B}\) 参数，FP32 下占 \(4.9152 \times 10^9 \times 4 \div 2^{30} \approx\) <strong>18.31 GiB</strong>，比原来净增约 <strong>16.0 GiB</strong>。这在 175B 超大模型中占比不到 3%，但对于 1B–3B 的小模型，200K 大词表往往会吃掉 20%–35% 的总参数量（模块 8b 将给出精确对比）。</div>
+    </details>
+    <details>
+      <summary>Q5 · 一次标准训练步中，如果不使用 <code>optimizer.zero_grad(set_to_none=True)</code> 而使用旧式的原地置零 <code>set_to_none=False</code>，在下一轮前向传播达到显存峰值时，显存里会同时驻留哪些张量类别？改用 <code>set_to_none=True</code> 能在该峰值时刻省下多少静态显存？</summary>
+      <div class="answer"><span class="tag">参考答案</span>当 <code>set_to_none=False</code> 时，上一步的梯度张量只是被填成全 0，并未释放显存，因此在下一轮前向传播的末尾峰值时刻，显存里会<strong>同时驻留全部五类张量</strong>（Data + Parameters + Optimizer State + 全部 Activations + 上一步留着的全零 Gradients）。改用 <code>set_to_none=True</code> 后，在前向传播期间 <code>p.grad</code> 全为 <code>None</code>，整个前向阶段完全释放了梯度所占的 <strong>\(2N\)（BF16）或 \(4N\)（FP32）</strong> 显存；直到反向传播开始才随层按需分配梯度，与此同时激活又在逐层释放，形成更平缓的显存交错水位。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_01.html"><span class="dir">← 上一模块</span>1 · 餐巾纸估算与核算思维</a>
+    <a class="next" href="module_03a.html"><span class="dir">下一模块 →</span>3a · 浮点基石：FP32/FP16/BF16</a>
+  </div>
+
+</div></main>
+</body>
+</html>

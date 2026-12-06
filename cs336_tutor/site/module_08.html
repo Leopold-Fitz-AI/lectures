@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>模块 8 · 缩放定律与数据 · CS336 L1 深度讲义</title>
 <link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
 </head>
 <body>
 <aside class="sidebar">
@@ -60,7 +62,7 @@
   <h2 id="sec-setup">思想实验：1e25 FLOPs 该怎么花</h2>
   <p>讲师用一个思想实验开场：<strong>假设你有 1e25 FLOPs 的计算预算，该用什么超参数训出一个好模型？</strong>——模型参数量 N 多大？训练 token 数 D 多少？学习率、batch size 设多少？</p>
   <p>先感受一下 1e25 FLOPs 是什么量级。按训练算力的标准近似公式（每个 token 前向传播约 2N FLOPs、反向约 4N FLOPs，讲稿在 systems 一节的 @inspect 也演示过同一公式：70B 参数 × 1T tokens = 4.2e23 FLOPs）：</p>
-  <div class="formula">C ≈ 6 · N · D<small>每 token 前向 ≈ 2N FLOPs，反向 ≈ 4N FLOPs；N 为参数量，D 为训练 token 数（通常按 non-embedding 参数计）</small></div>
+  <div class="formula">\[C \approx 6 \cdot N \cdot D\]<small>每 token 前向 \(\approx 2N\) FLOPs，反向 \(\approx 4N\) FLOPs；\(N\) 为参数量，\(D\) 为训练 token 数（通常按 non-embedding 参数计）</small></div>
   <p>代入 Chinchilla 的数字：70B 参数 × 1.4T tokens ≈ 5.9e23 FLOPs，也就是说 1e25 FLOPs 大约是 Chinchilla 训练量的 <strong>17 倍</strong>——「下一代 frontier 模型」的量级。这种规模的单次训练是数百万美元、数月 GPU 时间的投入，<strong>绝无可能在全尺度上做网格搜索调参</strong>。讲师一句话点破矛盾：「Too expensive to do hyperparameter tuning at full scale!」</p>
   <p>反观小尺度：在 1e18–1e22 FLOPs 上跑一次实验只要几分钟到几小时。GPT-3 一次训练的花费，足够你在小尺度上跑几百上千次实验。Scaling laws 这一整个领域，就是为了弥合「<strong>最优超参随尺度变化，但调参只能在有限尺度上做</strong>」这条鸿沟而存在的。</p>
   <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=260">step 260</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=261">step 261</a></div>
@@ -73,7 +75,7 @@
     <li><strong>在小尺度上采点</strong>：跑一批小规模实验（例如到 1e24 FLOPs），采集 (超参数, FLOPs, loss) 数据点；</li>
     <li><strong>拟合幂律外推</strong>（power-law extrapolation）：用函数拟合 loss 随尺度下降的趋势，预测该 recipe 在目标尺度（1e25）上的 loss。</li>
   </ol>
-  <div class="formula">L(x) = E + A / xᵅ<small>常用拟合形式：x 为尺度变量（FLOPs / N / D），E 是不可约损失（irreducible loss），α 是幂律指数</small></div>
+  <div class="formula">\[L(x) = E + \frac{A}{x^\alpha}\]<small>常用拟合形式：\(x\) 为尺度变量（FLOPs / \(N\) / \(D\)），\(E\) 是不可约损失（irreducible loss），\(\alpha\) 是幂律指数</small></div>
   <p>成功之后你同时获得两件事：<strong>用小实验优化大尺度的 recipe</strong>（在便宜的小尺度上调好再放大），以及<strong>事前预测大尺度 loss</strong>——在真的烧钱训练之前，就知道这次训练大概能到多少 loss。这个预测可以做 go/no-go 决策、资源谈判，甚至<strong>预注册</strong>（preregister）一个目标 loss 等待验证（见下文 Marin 例子）。</p>
   <h4>两句必须记住的「元论断」</h4>
   <div class="warn"><span class="tag">警示</span><strong>「Scaling laws don't happen automatically.」</strong>幂律不是免费掉下来的：你必须精心构造 scaling recipe（一致的架构形状、一致的调参流程、一致的停止准则），幂律拟合才成立、才可外推。随意训几个不同大小、各用各的调参方式的模型再连线，得到的不是 scaling law，是噪声。</div>
@@ -90,7 +92,7 @@
     <h4>背景与动机</h4>
     <p>深度学习中调参本就昂贵，对数十亿参数的网络更是 prohibitive。实践中发现，同一个学习率在不同宽度的网络上表现差异巨大——小模型上调出的最优学习率直接搬到大模型上常常发散或次优。其根源是标准参数化（standard parametrization, SP）下，随着宽度 n 增大，隐藏层激活与梯度更新的相对尺度会漂移，网络在「宽度 → ∞」的极限下退化成不做特征学习的核方法行为。Yang 的 Tensor Programs 系列（I–V）系统研究了无限宽极限下的网络动力学，第五篇把理论落到了工程上。</p>
     <h4>核心方法</h4>
-    <p>muP（Maximal Update Parametrization）的思想：精心调整各层的<strong>初始化方差与学习率随宽度的缩放规则</strong>，使得训练一步中每层激活的变化量在宽度增长时保持 Θ(1) 的稳定尺度——即「maximal update」：每层都以不发散前提下最大的幅度学习特征。在此参数化下，<strong>最优学习率、初始化尺度等超参数在宽度变化时近似不变</strong>，于是得到 muTransfer 范式：</p>
+    <p>muP（Maximal Update Parametrization）的思想：精心调整各层的<strong>初始化方差与学习率随宽度的缩放规则</strong>，使得训练一步中每层激活的变化量在宽度增长时保持 \(\Theta(1)\) 的稳定尺度——即「maximal update」：每层都以不发散前提下最大的幅度学习特征。在此参数化下，<strong>最优学习率、初始化尺度等超参数在宽度变化时近似不变</strong>，于是得到 muTransfer 范式：</p>
     <ol>
       <li>把目标模型按 muP 参数化；</li>
       <li>在一个<strong>小得多的 proxy 模型</strong>上间接调参；</li>
@@ -113,7 +115,7 @@
 
   <h2 id="sec-nd">N vs D 的权衡：Kaplan 与 Chinchilla 两条路线</h2>
   <h4>问题形式化</h4>
-  <p>给定算力预算 C = 6ND，预算固定时 N 和 D 互为消长：模型大一点，能吃的 token 就少一点。<strong>compute-optimal（算力最优）问题</strong>就是：在这条约束下，loss 最低点落在哪个 (N, D) 组合上？这就是讲师在 step 272 抛出的问题：「use a bigger model (N) or train on more tokens (D)?」</p>
+  <p>给定算力预算 \(C = 6ND\)，预算固定时 \(N\) 和 \(D\) 互为消长：模型大一点，能吃的 token 就少一点。<strong>compute-optimal（算力最优）问题</strong>就是：在这条约束下，loss 最低点落在哪个 (N, D) 组合上？这就是讲师在 step 272 抛出的问题：「use a bigger model (N) or train on more tokens (D)?」</p>
 
   <div class="paper-card" id="card-kaplan">
     <h3>Scaling Laws for Neural Language Models（Kaplan et al.）</h3>
@@ -140,12 +142,12 @@
       <tbody>
         <tr><td>Approach 1：固定模型尺寸</td><td>对每个模型尺寸试 4 个学习率、变化训练 token 数</td><td>拟合各条曲线的<strong>下包络</strong>（lower envelope），取每个 FLOPs 截面上的最优点</td></tr>
         <tr><td>Approach 2：IsoFLOP 曲线</td><td>固定 9 个不同的算力预算，每个预算下扫多个模型尺寸，取训练终点 loss</td><td>每条预算一条「等算力曲线」，谷底即该预算的最优 N</td></tr>
-        <tr><td>Approach 3：参数化拟合</td><td>把 1、2 采到的点一起拟合 L(N, D) = E + A/Nᵅ + B/Dᵝ</td><td>直接对 N、D 求偏导找约束最优解（论文 Table 3 一路外推到 10 万亿参数）</td></tr>
+        <tr><td>Approach 3：参数化拟合</td><td>把 1、2 采到的点一起拟合 \(L(N, D) = E + \frac{A}{N^\alpha} + \frac{B}{D^\beta}\)</td><td>直接对 \(N, D\) 求偏导找约束最优解（论文 Table 3 一路外推到 10 万亿参数）</td></tr>
       </tbody>
     </table>
-    <div class="formula">L(N, D) = E + A / Nᵅ + B / Dᵝ<small>Approach 3 的参数化损失曲面：E 为不可约损失，A/Nᵅ 与 B/Dᵝ 分别刻画「模型容量不足」与「数据不足」两项代价</small></div>
+    <div class="formula">\[L(N, D) = E + \frac{A}{N^\alpha} + \frac{B}{D^\beta}\]<small>Approach 3 的参数化损失曲面：\(E\) 为不可约损失，\(A / N^\alpha\) 与 \(B / D^\beta\) 分别刻画「模型容量不足」与「数据不足」两项代价</small></div>
     <h4>IsoFLOP 曲线怎么读</h4>
-    <p>讲稿中的 <code>images/chinchilla-isoflop.png</code>（step 276）就是 Approach 2 的结果图：横轴是参数量 N（对数刻度），纵轴是 loss，每条抛物线对应一个固定的算力预算 C。沿同一条线移动 = 在同一预算下权衡 N 与 D：左端小模型吃很多 token，右端大模型吃很少 token，<strong>谷底</strong>就是该预算的 compute-optimal N。随着 C 增大，谷底<strong>向右平移</strong>——把这些谷底连成线再拟合幂律，就得到「最优 N 随 C 的增长率」与「最优 D 随 C 的增长率」。三种方法一致给出：N 与 D 的增长指数几乎相等（各自约 0.5），即<strong>算力每翻一倍，N 与 D 各约乘以 √2，等比例扩张</strong>（批注原文：「model and data should scale up at same rate」）。</p>
+    <p>讲稿中的 <code>images/chinchilla-isoflop.png</code>（step 276）就是 Approach 2 的结果图：横轴是参数量 \(N\)（对数刻度），纵轴是 loss，每条抛物线对应一个固定的算力预算 \(C\)。沿同一条线移动 = 在同一预算下权衡 \(N\) 与 \(D\)：左端小模型吃很多 token，右端大模型吃很少 token，<strong>谷底</strong>就是该预算的 compute-optimal \(N\)。随着 \(C\) 增大，谷底<strong>向右平移</strong>——把这些谷底连成线再拟合幂律，就得到「最优 \(N\) 随 \(C\) 的增长率」与「最优 \(D\) 随 \(C\) 的增长率」。三种方法一致给出：\(N\) 与 \(D\) 的增长指数几乎相等（各自约 0.5），即<strong>算力每翻一倍，\(N\) 与 \(D\) 各约乘以 \(\sqrt{2}\)，等比例扩张</strong>（批注原文：「model and data should scale up at same rate」）。</p>
     <h4>关键数字与结果</h4>
     <table class="kv">
       <thead><tr><th>项目</th><th>数字</th></tr></thead>
@@ -165,7 +167,7 @@
   </div>
 
   <h2 id="sec-overtrain">过度训练（overtrained）缩放定律：推理成本的 caveat</h2>
-  <p>讲师在 step 278 给的 caveat 直指 Chinchilla 的要害：「this doesn't take into account inference costs (want a smaller model)」。一个模型训练完要被推理天文数字次，<strong>推理成本 ∝ N</strong>；Chinchilla 的 C = 6ND 优化目标里只有训练 loss，完全没算推理这一侧。于是实践者宁愿「过度训练」更小的模型——LLaMA-1 7B 训 1T tokens（D/N ≈ 143，是 Chinchilla 配比的 7 倍；references 批注也点明其目标是「Optimize for fast inference at 7B」）就是这个逻辑的起点。</p>
+  <p>讲师在 step 278 给的 caveat 直指 Chinchilla 的要害：「this doesn't take into account inference costs (want a smaller model)」。一个模型训练完要被推理天文数字次，<strong>推理成本 \(\propto N\)</strong>；Chinchilla 的 \(C = 6ND\) 优化目标里只有训练 loss，完全没算推理这一侧。于是实践者宁愿「过度训练」更小的模型——LLaMA-1 7B 训 1T tokens（\(D/N \approx 143\)，是 Chinchilla 配比的 7 倍；references 批注也点明其目标是「Optimize for fast inference at 7B」）就是这个逻辑的起点。</p>
 
   <div class="paper-card" id="card-overtrain">
     <h3>Scaling Laws and Compute-Optimal Training Beyond Fixed Training Durations（overtrained scaling laws）</h3>
@@ -291,8 +293,8 @@
   <h4>3. Deduplication（去重）</h4>
   <p>两个动机：<strong>省算力</strong>（save compute，重复数据浪费训练 FLOPs）与<strong>防记忆</strong>（avoid memorization——模型对重复内容极易逐字背诵，引发版权与隐私问题，正好呼应 fair use 卡片里的风险）。规模上去重不可能精确比对，靠两种概率型工具：</p>
   <ul>
-    <li><strong>Bloom filter</strong>：位数组 + k 个哈希函数。插入时把 k 个哈希位置置 1，查询时若 k 位全为 1 则判「可能见过」。内存极小（每个元素约几个 bit）、查询 O(k)，允许少量<strong>假阳性</strong>（把新文档误杀）、绝不漏报——「见过即跳过」的去重场景正好容忍这个方向的误差；</li>
-    <li><strong>MinHash / LSH</strong>：把文档表示为 n-gram 集合，MinHash 用多个哈希函数取集合最小哈希值构成签名，签名的重合率即 Jaccard 相似度的无偏估计；配合 LSH 分桶，只需比较落在同一桶里的候选对，把 O(n²) 的两两比较降到近线性。业界普遍报告去重显著降 perplexity。Assignment 4 里你要亲手实现 MinHash。</li>
+    <li><strong>Bloom filter</strong>：位数组 + \(k\) 个哈希函数。插入时把 \(k\) 个哈希位置置 1，查询时若 \(k\) 位全为 1 则判「可能见过」。内存极小（每个元素约几个 bit）、查询 \(O(k)\)，允许少量<strong>假阳性</strong>（把新文档误杀）、绝不漏报——「见过即跳过」的去重场景正好容忍这个方向的误差；</li>
+    <li><strong>MinHash / LSH</strong>：把文档表示为 n-gram 集合，MinHash 用多个哈希函数取集合最小哈希值构成签名，签名的重合率即 Jaccard 相似度的无偏估计；配合 LSH 分桶，只需比较落在同一桶里的候选对，把 \(O(n^2)\) 的两两比较降到近线性。业界普遍报告去重显著降 perplexity。Assignment 4 里你要亲手实现 MinHash。</li>
   </ul>
 
   <h4>4. Data mixing（数据配比）</h4>

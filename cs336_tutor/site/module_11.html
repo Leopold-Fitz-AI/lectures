@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>模块 11 · 字符 / 字节 / 词三种朴素方案 · CS336 L1 深度讲义</title>
 <link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
 </head>
 <body>
 <aside class="sidebar">
@@ -57,19 +59,19 @@
   <table class="kv">
     <thead><tr><th>量</th><th>定义</th><th>为什么重要</th></tr></thead>
     <tbody>
-      <tr><td><strong>vocabulary size</strong>（词表大小）</td><td>token 可以取的不同整数值的个数</td><td>直接决定 input embedding 矩阵与输出 softmax 的尺寸：词表 V、维度 d_model 时，仅输入 embedding 就有 V × d_model 个参数（例如 V=150K、d_model=768 时约 1.15 亿参数）。词表越大，单个 token 承载的文本越多，但每类 token 的训练信号越稀疏。</td></tr>
+      <tr><td><strong>vocabulary size</strong>（词表大小）</td><td>token 可以取的不同整数值的个数</td><td>直接决定 input embedding 矩阵与输出 softmax 的尺寸：词表 \(V\)、维度 \(d_{\mathrm{model}}\) 时，仅输入 embedding 就有 \(V \times d_{\mathrm{model}}\) 个参数（例如 \(V = 150\text{K}, d_{\mathrm{model}} = 768\) 时约 1.15 亿参数）。词表越大，单个 token 承载的文本越多，但每类 token 的训练信号越稀疏。</td></tr>
       <tr><td><strong>compression ratio</strong>（压缩率）</td><td>UTF-8 字节数 ÷ token 数（源码 <code>get_compression_ratio</code>，lecture_01.py 第 567–571 行）</td><td>衡量"平均每个 token 覆盖多少字节"。压缩率越高，同一段文本编出的序列越短；而 Transformer 的 attention 计算量是序列长度的平方，序列变长会直接撞上 context length 的天花板。</td></tr>
     </tbody>
   </table>
-  <div class="formula">compression_ratio(s) = |utf8_bytes(s)| ÷ |tokens(s)|<small>方向别记反：单位是 bytes/token，越大越好——压缩率高 = 序列短 = 同等 context length 能装更多文本。</small></div>
+  <div class="formula">\[\mathrm{compression\_ratio}(s) = \frac{|\mathrm{utf8\_bytes}(s)|}{|\mathrm{tokens}(s)|}\]<small>方向别记反：单位是 bytes/token，越大越好——压缩率高 = 序列短 = 同等 context length 能装更多文本。</small></div>
   <p>评价任何 tokenizer，本质上都是在这两个量之间做权衡。本模块的三种方案各是这种权衡的一种极端：Character 拿中型词表换极低压缩率，Byte 拿极小词表换"零压缩"，Word 拿失控的巨大词表换高压缩率——<strong>没有一方落在好的平衡点上</strong>。这正是 BPE 的动机：从固定的小词表出发，让数据自己把词表"长"到一个可调的大小。</p>
-  <div class="insight"><span class="tag">导师点评</span>请注意这个框架的工程含义：词表大小影响的是模型的<em>参数与计算结构</em>（embedding / softmax），压缩率影响的是模型的<em>有效上下文</em>（attention O(n²) 下的 n）。二者一个管"每个 token 多贵"，一个管"能读多长的文本"，互不替代。后面看到某个方案"词表很小"或"压缩率很高"时，先问另一头付出了什么代价。</div>
+  <div class="insight"><span class="tag">导师点评</span>请注意这个框架的工程含义：词表大小影响的是模型的<em>参数与计算结构</em>（embedding / softmax），压缩率影响的是模型的<em>有效上下文</em>（attention \(O(n^2)\) 下的 \(n\)）。二者一个管"每个 token 多贵"，一个管"能读多长的文本"，互不替代。后面看到某个方案"词表很小"或"压缩率很高"时，先问另一头付出了什么代价。</div>
 
   <h2 id="char">2. CharacterTokenizer：ord / chr 与 "worst of both worlds"</h2>
 
   <h3>2.1 机制：把 Unicode code point 当 token</h3>
   <p>Python 的 <code>str</code> 本质上是一个 Unicode 字符序列，每个字符对应一个整数 <strong>code point</strong>。内置函数 <code>ord()</code> 把字符转成 code point，<code>chr()</code> 做逆变换。讲座源码用四个 assert 把这个映射钉死：</p>
-  <div class="formula">ord("a") = 97 &nbsp;&nbsp;·&nbsp;&nbsp; ord("🌍") = 127757 &nbsp;&nbsp;·&nbsp;&nbsp; chr(97) = "a" &nbsp;&nbsp;·&nbsp;&nbsp; chr(127757) = "🌍"<small>🌍 的 code point 是 U+1F30D（十进制 127757），已经超过 2¹⁶ = 65536，落在 Unicode 的 supplementary plane（辅助平面）——这个细节稍后会在 ByteTokenizer 一节变成"4 字节"的来源。</small></div>
+  <div class="formula formula-code no-mathjax">ord("a") = 97 &nbsp;&nbsp;·&nbsp;&nbsp; ord("🌍") = 127757 &nbsp;&nbsp;·&nbsp;&nbsp; chr(97) = "a" &nbsp;&nbsp;·&nbsp;&nbsp; chr(127757) = "🌍"<small>🌍 的 code point 是 U+1F30D（十进制 127757），已经超过 2¹⁶ = 65536，落在 Unicode 的 supplementary plane（辅助平面）——这个细节稍后会在 ByteTokenizer 一节变成"4 字节"的来源。</small></div>
   <p>于是 <code>CharacterTokenizer</code>（源码第 505–511 行）的全部实现只有两行：<code>encode</code> 是 <code>list(map(ord, string))</code>，<code>decode</code> 是 <code>"".join(map(chr, indices))</code>。它有一个值得记住的优点：encode/decode <strong>完全可逆</strong>，round-trip 无信息损失——任何合法字符串都能编码、都能还原。这一点在后面会成为我们要求任何合格 tokenizer 必须满足的底线。</p>
   <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=401">step 401</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=402">step 402</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=403">step 403</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=406">step 406</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=407">step 407</a></div>
 
@@ -99,7 +101,7 @@
 
   <h3>3.1 机制：UTF-8 编码，一层被忽视的中间表示</h3>
   <p>CharacterTokenizer 的失败根源在于它把"字符"当成了不可分割的原子，而字符与机器实际存储的字节之间还隔着一层编码。最常用的 Unicode 编码是 <strong>UTF-8</strong>：每个 code point 被编码为 1 到 4 个字节，且向下兼容 ASCII——code point &lt; 128 的字符恰好占 1 个字节。源码用两个 assert 给出两端示例：</p>
-  <div class="formula">bytes("a") = b"a"（1 字节） &nbsp;&nbsp;·&nbsp;&nbsp; bytes("🌍") = b"\xf0\x9f\x8c\x8d"（4 字节：240, 159, 140, 141）<small>🌍（U+1F30D）的 code point 超过 U+FFFF，落入 UTF-8 的 4 字节区间；中文字符如「你」（U+4F60）在 BMP 内，占 3 字节（e4 bd a0）。</small></div>
+  <div class="formula formula-code no-mathjax">bytes("a") = b"a"（1 字节） &nbsp;&nbsp;·&nbsp;&nbsp; bytes("🌍") = b"\xf0\x9f\x8c\x8d"（4 字节：240, 159, 140, 141）<small>🌍（U+1F30D）的 code point 超过 U+FFFF，落入 UTF-8 的 4 字节区间；中文字符如「你」（U+4F60）在 BMP 内，占 3 字节（e4 bd a0）。</small></div>
   <p>把 UTF-8 的变长编码规则讲透，对理解后面所有 byte-level 工作都至关重要。它按 code point 的范围分四档：</p>
   <table class="kv">
     <thead><tr><th>code point 范围</th><th>字节数</th><th>字节模式（二进制）</th><th>典型字符</th></tr></thead>
@@ -131,8 +133,8 @@
   <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=429">step 429</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=431">step 431</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=432">step 432</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=433">step 433</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=435">step 435</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=436">step 436</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=438">step 438</a></div>
 
   <h3>3.3 为什么 compression ratio = 1 是致命的</h3>
-  <p>压缩率恒为 1 意味着文本<em>一点也没有被"压缩"</em>：模型看到的序列长度等于字节数。对 Transformer 而言，序列长度 n 的 attention 计算量是 O(n²)——讲师在此明确点出因果链：<strong>context length 之所以受限，正是 attention 平方复杂度的直接后果</strong>。</p>
-  <div class="formula">Attention(Q,K,V) 的计算量 ∝ n² · d &nbsp;&nbsp;⇒&nbsp;&nbsp; 字节级序列长度 ≈ 4× 同文本 subword 序列 &nbsp;&nbsp;⇒&nbsp;&nbsp; attention 成本 ≈ 16×<small>数量级示意：一个 8K context 的 byte-level 模型实际只能"读"约 8K 字节（≈ 8K 个英文字符），比同 context 的 subword 模型短一个数量级。讲师的评价："this is not looking great..."。</small></div>
+  <p>压缩率恒为 1 意味着文本<em>一点也没有被"压缩"</em>：模型看到的序列长度等于字节数。对 Transformer 而言，序列长度 \(n\) 的 attention 计算量是 \(O(n^2)\)——讲师在此明确点出因果链：<strong>context length 之所以受限，正是 attention 平方复杂度的直接后果</strong>。</p>
+  <div class="formula">\[\Attention(Q, K, V)\text{ 的计算量} \propto n^2 \cdot d \;\implies\; \text{字节级序列长度} \approx 4\times \text{subword} \;\implies\; \text{attention 成本} \approx 16\times\]<small>数量级示意：一个 8K context 的 byte-level 模型实际只能"读"约 8K 字节（≈ 8K 个英文字符），比同 context 的 subword 模型短一个数量级。讲师的评价："this is not looking great..."。</small></div>
   <div class="warn"><span class="tag">警示</span>但请把这句话记牢：<strong>byte-level 思想本身并没有死</strong>。词表小、无 UNK、跨语言天然统一、对噪声鲁棒的优点太诱人，后来的 ByT5（2021）、MEGABYTE（2023）、BLT（2024）正是围绕"如何让 byte-level 模型摆脱序列过长"展开的——详见第 6 节论文深读。本模块否定的只是"裸字节直接进标准 Transformer"这个具体配置，不是字节路线。</div>
   <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=440">step 440</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=441">step 441</a></div>
 
@@ -149,7 +151,7 @@
     </tbody>
   </table>
   <p>对 <code>"I'll say supercalifragilisticexpialidocious!"</code>，切出 8 个 chunk（trace step 447 实测）：</p>
-  <div class="formula">['I', "'", 'll', ' ', 'say', ' ', 'supercalifragilisticexpialidocious', '!']<small>所有格缩写 I'll 被拆成 I + ' + ll 三块，两个空格各占一个 token——"词"的边界远比直觉模糊。</small></div>
+  <div class="formula formula-code no-mathjax">['I', "'", 'll', ' ', 'say', ' ', 'supercalifragilisticexpialidocious', '!']<small>所有格缩写 I'll 被拆成 I + ' + ll 三块，两个空格各占一个 token——"词"的边界远比直觉模糊。</small></div>
   <p>这个切分本身就很能说明问题。要成为 <code>Tokenizer</code> 还需一步：把每个 chunk 映射为整数——训练语料中每个首次出现的 chunk 分配新 id，通常额外保留 UNK 等特殊 token。至此词表的定义变成了源码中那句直白的话：<strong>"Number of distinct chunks in the training data"</strong>。</p>
   <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=445">step 445</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=446">step 446</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=447">step 447</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=448">step 448</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=449">step 449</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=450">step 450</a></div>
 
@@ -187,7 +189,7 @@
         <td>256，恒定（step 436）</td>
         <td>1.0，恒等（20 B / 20 tok，step 438；源码有 assert）</td>
         <td>完全可逆，无 UNK</td>
-        <td>序列过长 → attention O(n²) 下迅速撞 context length 上限（step 440–441）</td>
+        <td>序列过长 → attention \(O(n^2)\) 下迅速撞 context length 上限（step 440–441）</td>
       </tr>
       <tr>
         <td><strong>Word</strong><br>（<code>\w+|.</code>）</td>
@@ -241,7 +243,7 @@
     <h4>背景与动机</h4>
     <p>绝大多数预训练语言模型在 word/subword token 序列上运行，而 token-free 模型（直接操作 bytes 或 characters）有三大系统性好处：<strong>任何语言开箱即用</strong>（无需为每种语言训练分词器）、<strong>对噪声鲁棒</strong>（拼写错误、大小写扰动只改动少数字节）、<strong>消灭技术债</strong>（去掉复杂且易错的文本预处理流水线——分词器与模型版本错配是部署事故的常见源头）。代价正是本模块第 3 节算过的账：字节序列显著长于 token 序列，attention 成本随长度平方增长。以往工作为摊薄这一成本引入了各种定制架构；ByT5 的问题是——<em>不改架构行不行？</em></p>
     <h4>核心方法</h4>
-    <p>答案出人意料地朴素：拿标准 T5（encoder-decoder Transformer）做<strong>极小改动</strong>——输入输出改为 UTF-8 字节序列、去掉 SentencePiece 分词、相应调整 masking 策略——然后通过加大 d_model、加深 encoder 来摊薄长序列成本（把参数预算向 encoder 倾斜，因为 decoder 的自回归生成对长序列最敏感）。论文章节式地刻画了参数量、训练 FLOPs、推理速度三个维度上 byte-level 与 token-level 的权衡。</p>
+    <p>答案出人意料地朴素：拿标准 T5（encoder-decoder Transformer）做<strong>极小改动</strong>——输入输出改为 UTF-8 字节序列、去掉 SentencePiece 分词、相应调整 masking 策略——然后通过加大 \(d_{\mathrm{model}}\)、加深 encoder 来摊薄长序列成本（把参数预算向 encoder 倾斜，因为 decoder 的自回归生成对长序列最敏感）。论文章节式地刻画了参数量、训练 FLOPs、推理速度三个维度上 byte-level 与 token-level 的权衡。</p>
     <h4>关键数字与结果</h4>
     <table class="kv">
       <thead><tr><th>维度</th><th>结论</th></tr></thead>
@@ -254,7 +256,7 @@
       </tbody>
     </table>
     <h4>影响与传承</h4>
-    <p>ByT5 是本模块第 3.3 节那句警示的实证："Byte tokenizer 不理想，但不是因为思想错了，而是模型还没跟上。"它把字节路线从"被 O(n²) 判死刑"拉回"工程上可竞争的选项"，并为后续工作定下基调：问题不再是"要不要字节"，而是"<strong>如何消化字节序列的长度</strong>"。MEGABYTE（2023，静态 patch + 局部/全局二级架构）与 BLT（2024，见下）正是沿着这个问题推进。同时 ByT5 也留下清晰的边界：它靠加大模型对冲序列长度，推理成本仍高于 token 方案——这把改进空间精确地留给了动态压缩的路线。</p>
+    <p>ByT5 是本模块第 3.3 节那句警示的实证："Byte tokenizer 不理想，但不是因为思想错了，而是模型还没跟上。"它把字节路线从"被 \(O(n^2)\) 判死刑"拉回"工程上可竞争的选项"，并为后续工作定下基调：问题不再是"要不要字节"，而是"<strong>如何消化字节序列的长度</strong>"。MEGABYTE（2023，静态 patch + 局部/全局二级架构）与 BLT（2024，见下）正是沿着这个问题推进。同时 ByT5 也留下清晰的边界：它靠加大模型对冲序列长度，推理成本仍高于 token 方案——这把改进空间精确地留给了动态压缩的路线。</p>
     <div class="note"><span class="tag">易混淆点</span>ByT5 并没有推翻本模块对 ByteTokenizer 的批评——压缩率 1.0、序列过长的算术仍然成立。它证明的是：在<em>充分大</em>的模型预算与恰当的参数分配下，这个代价值得付、也付得起。"朴素方案失败"与"路线有前途"可以同时为真，这正是读论文时要区分的两个层次。</div>
     <div class="steps-line">佐证本模块观点：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_01.json&step=441">step 441</a>（ByteTokenizer 被判 "not looking great" 的现场）</div>
   </div>
@@ -306,7 +308,7 @@
     </details>
     <details>
       <summary>Q4 · 从 attention 复杂度的角度解释：为什么 ByteTokenizer "vocabulary is nice and small"（256）仍然救不了它？</summary>
-      <div class="answer"><span class="tag">参考答案</span>词表大小影响的是 embedding/softmax 的参数量和每步分类的难度；而 ByteTokenizer 的瓶颈在另一侧——compression ratio 恒为 1 使序列长度 = 字节数。attention 计算量是 O(n²)：相对 subword 方案，字节序列长约 4 倍，attention 成本约 16 倍；在固定 context length 预算下，等效可读文本只有同长度 subword 模型的几分之一。256 的小词表解决的是"每个 token 太贵"的问题，却把"token 太多"的问题推到极致，两头没有一头占优——这正是讲师 "this is not looking great" 的定量含义。ByT5 的回应（加大 d_model、参数向 encoder 倾斜）恰恰说明：救它要靠模型侧改造，不是靠词表。</div>
+      <div class="answer"><span class="tag">参考答案</span>词表大小影响的是 embedding/softmax 的参数量和每步分类的难度；而 ByteTokenizer 的瓶颈在另一侧——compression ratio 恒为 1 使序列长度 = 字节数。attention 计算量是 \(O(n^2)\)：相对 subword 方案，字节序列长约 4 倍，attention 成本约 16 倍；在固定 context length 预算下，等效可读文本只有同长度 subword 模型的几分之一。256 的小词表解决的是"每个 token 太贵"的问题，却把"token 太多"的问题推到极致，两头没有一头占优——这正是讲师 "this is not looking great" 的定量含义。ByT5 的回应（加大 \(d_{\mathrm{model}}\)、参数向 encoder 倾斜）恰恰说明：救它要靠模型侧改造，不是靠词表。</div>
     </details>
     <details>
       <summary>Q5 ·（拓展）BLT 的"动态 patch"思想与本模块结尾讲师对理想分词的两条要求（chunks 应是 variable-length；把更多模型容量分给 interesting chunks）有什么关系？</summary>

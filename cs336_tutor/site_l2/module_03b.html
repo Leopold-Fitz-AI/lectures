@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3b · 混合精度、FP8/NVFP4 与 GPU 内存体系 · CS336 L2 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L2</a><span>资源核算深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 动机与核算思维</div>
+    <a href="module_01.html">1 · 餐巾纸估算与核算思维</a>
+    <div class="nav-group">第二部分 · 显存账与数值精度</div>
+    <a href="module_02.html">2 · 张量底层与权重解剖</a>
+    <a href="module_03a.html">3a · 浮点基石：FP32/FP16/BF16</a>
+    <a href="module_03b.html" class="active">3b · 混合精度、FP8/NVFP4 与 GPU</a>
+    <div class="nav-group">第三部分 · 算力账与 Roofline</div>
+    <a href="module_04.html">4 · Einops 命名张量代数</a>
+    <a href="module_05.html">5 · FLOPs、GPU 规格与 MFU</a>
+    <a href="module_06.html">6 · 算术强度与 Roofline 模型</a>
+    <div class="nav-group">第四部分 · 反向传播与训练循环</div>
+    <a href="module_07.html">7 · 深度网络、反向 AD 与 6ND</a>
+    <a href="module_08a.html">8a · 优化器、四账合一与训练循环</a>
+    <a href="module_08b.html">8b · Transformer 算账全攻略</a>
+    <div class="nav-group">第五部分 · 显存优化与总复盘</div>
+    <a href="module_09a.html">9a · 梯度累积与激活重计算</a>
+    <a href="module_09b.html">9b · 全讲总复盘与集群实战</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 2<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 3B · 第二部分 · 显存账与数值精度</div>
+  <h1>混合精度训练、FP8 / NVFP4 前沿格式与 GPU 存储体系</h1>
+  <p class="lede">在模块 3a 末尾我们亲手算出了一个关键现象：即便 BF16 拥有和 FP32 一样的动态范围，它也无法精确表示 <code>256 + 1</code>。当同样的舍入吞噬效应（swamping）发生在参数更新和优化器动量累加中时，纯 16 位训练就会失去收敛精度甚至崩溃。本模块沿着现代低精度训练的三代工程演进——<strong>混合精度与 PyTorch AMP → FP8（E4M3 / E5M2）→ NVFP4（4-bit 微缩放）</strong>——逐篇精读三份里程碑论文与技术报告，随后沿着 <code>tensors_on_gpus()</code> 切入 GPU 存储金字塔与 PyTorch CUDA 缓存分配器的底层机制，为整篇显存账画上严密句点。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-svg-bits">全景图解：六代浮点格式等比例比特布局</a></li>
+      <li><a href="#sec-mixed">为什么纯 BF16 仍有风险：Swamping 效应与混合精度论文深读</a></li>
+      <li><a href="#sec-amp">PyTorch AMP 自动混合精度：三级算子策略与 step 104 暗坑</a></li>
+      <li><a href="#card-fp8">论文深读卡片 · FP8 Formats for Deep Learning（2022）</a></li>
+      <li><a href="#card-nvfp4">技术报告卡片 · NVFP4 微缩放与 Nemotron 3 Super（2025–2026）</a></li>
+      <li><a href="#sec-gpu">张量上 GPU：存储金字塔、零拷贝构造与 CUDA Caching Allocator</a></li>
+      <li><a href="#sec-recap">精度选型与设备管理一页纸串联</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-svg-bits">1 · 全景图解：六代浮点格式等比例比特布局</h2>
+
+  <p>在逐一拆解混合精度、FP8 与 NVFP4 之前，先把整个深度学习演进史上最具代表性的六种浮点格式置于同一把 32 比特物理标尺下对照观察。从 32 位到 4 位，比特预算缩减至原来的八分之一，工程上的核心转变也清晰可见：<strong>16 位时代还能靠单个标量自身的指数位扛住全局动态范围（BF16），到了 8 位和 4 位时代，单值指数位已缩至 2–5 比特，必须通过额外的张量级或块级缩放因子（scaling factor）来集体分担动态范围</strong>。</p>
+
+  <figure class="diagram">
+    <svg viewBox="0 0 760 318" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="FP32, FP16, BF16, FP8 E4M3, FP8 E5M2, NVFP4 E2M1 bit layouts">
+      <defs>
+        <style>
+          .lbl { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 13px; fill: #2a251d; font-weight: 600; }
+          .sub { font-family: ui-monospace, Menlo, monospace; font-size: 11px; fill: #78705d; }
+          .bt  { font-family: ui-monospace, Menlo, monospace; font-size: 11px; fill: #ffffff; font-weight: 600; text-anchor: middle; }
+          .bt-dark { font-family: ui-monospace, Menlo, monospace; font-size: 11px; fill: #2a251d; font-weight: 600; text-anchor: middle; }
+        </style>
+      </defs>
+      <rect x="130" y="10" width="14" height="14" rx="3" fill="#a1522c"/>
+      <text x="150" y="21" class="sub">Sign 符号位 (S)</text>
+      <rect x="275" y="10" width="14" height="14" rx="3" fill="#1f5a4c"/>
+      <text x="295" y="21" class="sub">Exponent 指数位 (E · 决定动态范围)</text>
+      <rect x="520" y="10" width="14" height="14" rx="3" fill="#9c7a2a"/>
+      <text x="540" y="21" class="sub">Mantissa 尾数位 (M · 决定分辨率)</text>
+
+      <text x="16" y="64" class="lbl">FP32</text>
+      <text x="16" y="79" class="sub">32 bits (4B)</text>
+      <rect x="130" y="45" width="17" height="30" rx="3" fill="#a1522c"/>
+      <text x="138.5" y="64" class="bt">1</text>
+      <rect x="149" y="45" width="136" height="30" rx="3" fill="#1f5a4c"/>
+      <text x="217" y="64" class="bt">Exponent · 8 bits</text>
+      <rect x="287" y="45" width="387" height="30" rx="3" fill="#9c7a2a"/>
+      <text x="480.5" y="64" class="bt">Mantissa · 23 bits (≈7.2 位有效数字)</text>
+      <text x="684" y="64" class="sub">±3.4e38</text>
+
+      <text x="16" y="110" class="lbl">FP16</text>
+      <text x="16" y="125" class="sub">16 bits (2B)</text>
+      <rect x="130" y="91" width="17" height="30" rx="3" fill="#a1522c"/>
+      <text x="138.5" y="110" class="bt">1</text>
+      <rect x="149" y="91" width="85" height="30" rx="3" fill="#1f5a4c"/>
+      <text x="191.5" y="110" class="bt">Exp · 5</text>
+      <rect x="236" y="91" width="170" height="30" rx="3" fill="#9c7a2a"/>
+      <text x="321" y="110" class="bt">Mantissa · 10 bits</text>
+      <text x="418" y="110" class="sub">±65,504（易溢出 / 1e-8 下溢）</text>
+
+      <text x="16" y="156" class="lbl">BF16</text>
+      <text x="16" y="171" class="sub">16 bits (2B)</text>
+      <rect x="130" y="137" width="17" height="30" rx="3" fill="#a1522c"/>
+      <text x="138.5" y="156" class="bt">1</text>
+      <rect x="149" y="137" width="136" height="30" rx="3" fill="#1f5a4c"/>
+      <text x="217" y="156" class="bt">Exponent · 8 bits</text>
+      <rect x="287" y="137" width="119" height="30" rx="3" fill="#9c7a2a"/>
+      <text x="346.5" y="156" class="bt">M · 7 bits</text>
+      <text x="418" y="156" class="sub">±3.4e38（同 FP32 范围，训练主力）</text>
+
+      <text x="16" y="202" class="lbl">FP8 E4M3</text>
+      <text x="16" y="217" class="sub">8 bits (1B)</text>
+      <rect x="130" y="183" width="17" height="30" rx="3" fill="#a1522c"/>
+      <text x="138.5" y="202" class="bt">1</text>
+      <rect x="149" y="183" width="68" height="30" rx="3" fill="#1f5a4c"/>
+      <text x="183" y="202" class="bt">E · 4</text>
+      <rect x="219" y="183" width="51" height="30" rx="3" fill="#9c7a2a"/>
+      <text x="244.5" y="202" class="bt">M·3</text>
+      <text x="284" y="202" class="sub">[-448, 448]（无 Inf · 权重与前向激活）</text>
+
+      <text x="16" y="248" class="lbl">FP8 E5M2</text>
+      <text x="16" y="263" class="sub">8 bits (1B)</text>
+      <rect x="130" y="229" width="17" height="30" rx="3" fill="#a1522c"/>
+      <text x="138.5" y="248" class="bt">1</text>
+      <rect x="149" y="229" width="85" height="30" rx="3" fill="#1f5a4c"/>
+      <text x="191.5" y="248" class="bt">Exp · 5</text>
+      <rect x="236" y="229" width="34" height="30" rx="3" fill="#9c7a2a"/>
+      <text x="253" y="248" class="bt">M2</text>
+      <text x="284" y="248" class="sub">[-57,344, 57,344]（同 FP16 范围 · 反向梯度）</text>
+
+      <text x="16" y="290" class="lbl">NVFP4</text>
+      <text x="16" y="307" class="sub">4 bits (0.5B)</text>
+      <rect x="130" y="275" width="17" height="28" rx="3" fill="#a1522c"/>
+      <text x="138.5" y="293" class="bt">1</text>
+      <rect x="149" y="275" width="34" height="28" rx="3" fill="#1f5a4c"/>
+      <text x="166" y="293" class="bt">E2</text>
+      <rect x="185" y="275" width="17" height="28" rx="3" fill="#9c7a2a"/>
+      <text x="193.5" y="293" class="bt">1</text>
+      <rect x="210" y="277" width="112" height="24" rx="4" fill="#f0edf8" stroke="#605690" stroke-dasharray="3,2"/>
+      <text x="266" y="293" class="bt-dark">+ Block Scale</text>
+      <text x="334" y="293" class="sub">16 个离散值 [-6, 6] × 每 16 元素 FP8 块缩放因子</text>
+    </svg>
+    <figcaption>图 3-1 · 现代深度学习六种核心浮点格式按真实物理位宽等比例绘制。注意 BF16 与 FP32 的高 9 位完全对齐，而 FP8 与 NVFP4 依赖外置缩放因子弥补压缩后的短指数域。</figcaption>
+  </figure>
+
+  <h2 id="sec-mixed">2 · 为什么纯 BF16 仍有风险：Swamping 效应与混合精度论文深读</h2>
+
+  <p>在 <code>steps 94–100</code>，讲师先总结了单精度与半精度各自的尴尬处境：全用 FP32 虽然稳妥，但显存占用翻倍且无法享受高速低精度算力；而全用 FP16 甚至全用 BF16 训练都存在风险，容易引发不稳定或收敛质量下降。为什么拥有完整 8 位指数的 BF16 全程裸跑也会掉点？根源正是数值分析中经典的<strong>大数吃小数（Swamping / Round-off Stagnation）</strong>现象。</p>
+
+  <p>在训练中后期（尤其是 cosine 或 WSD 衰减段的末尾），学习率 \(\eta\) 通常衰减到 \(10^{-5}\) 至 \(10^{-4}\) 量级，AdamW 归一化后的单步更新量 \(|\Delta w| \approx \eta \cdot |\hat{m} / \sqrt{\hat{v}}|\) 往往落在 \(10^{-5} \sim 10^{-4}\) 之间。与此同时，经过几万步训练的典型权重绝对值 \(|w|\) 位于 \(0.05 \sim 1.0\) 之间——假设 \(w = 0.25 = 2^{-2}\)，BF16 在此处相邻两个可表示数的间隔 \(\ULP = 2^{-2} \times 2^{-7} = 2^{-9} \approx 1.95 \times 10^{-3}\)，半个 ULP 约为 \(9.77 \times 10^{-4}\)。当 \(|\Delta w| = 10^{-4} \lt 9.77 \times 10^{-4}\) 时，直接把 \(\Delta w\) 加到 BF16 权重上会被最近偶数舍入彻底抹平：</p>
+
+  <div class="formula">
+    \[\mathrm{bf16}(w - \Delta w) = w \qquad \bigl(\text{当 } |\Delta w| \lt 0.5 \cdot \ULP_{\mathrm{bf16}}(w) \approx 2^{-8} |w| \approx 0.0039\, |w| \text{ 时}\bigr)\]
+    <small>同样的问题在 Adam 二阶矩 \(v_t = 0.999\, v_{t-1} + 0.001\, g_t^2\) 中更加致命：新项的权重系数 \(1 - \beta_2 = 0.001\) 本身就已经小于 BF16 的半 ULP（0.0039），用 BF16 存储 \(v\) 甚至根本吸收不了常规梯度的增量。</small>
+  </div>
+
+  <p>解药不是放弃低精度，而是按算子与张量对精度的真实需求实行<strong>“分层用精”——混合精度训练（Mixed Precision Training）</strong>。讲师在 step 98 指向了该领域的开山论文：</p>
+
+  <div class="paper-card" id="card-mixed-precision">
+    <h3>Mixed Precision Training</h3>
+    <div class="paper-meta"><span class="org">NVIDIA &amp; Baidu Research</span> · Paulius Micikevicius, Sharan Narang, Jonah Alben, Gregory Diamos, Erich Elsen, David Garcia, Boris Ginsburg, Michael Houston, Oleksii Kuchaiev, Ganesh Venkatesh, Hao Wu · ICLR 2018 · <a href="https://arxiv.org/abs/1710.03740">arXiv:1710.03740</a></div>
+    <div class="tldr">确立整个现代低精度训练范式的奠基论文：把计算密集的前向/反向张量降为 16-bit 以释放 Tensor Core 算力并减半激活显存，同时把权重更新主副本、点积累加与优化器状态保留在 FP32 中消除更新吞噬与下溢。</div>
+
+    <h4>背景与动机</h4>
+    <p>2017 年 NVIDIA 发布 Volta 架构（V100），首次在商用 GPU 上引入专用的 FP16 Tensor Core 矩阵运算单元，标称吞吐高达 125 TFLOP/s（同期 FP32 仅 15.7 TFLOP/s）。然而研究者把整个模型简单调用 <code>.half()</code> 转成纯 FP16 后，语音识别、机器翻译、目标检测乃至大批量图像分类几乎全线崩溃。作者没有盲目调参，而是通过绘制各层梯度与权重更新量与权重本身比值（\(|\Delta w / w|\)）的分布直方图，精准定位出两项独立失效机制：其一，<strong>大量梯度落入 FP16 最小次正规数 \(5.96 \times 10^{-8}\) 以下而归零</strong>；其二，<strong>大量参数更新量相对于权重值小于 \(2^{-11}\)，在 FP16 加法中被舍入吞噬</strong>。</p>
+
+    <h4>核心方法（三件套协同机制）</h4>
+    <p>针对上述两个病灶，论文提出一套简洁而完整的三件套协议，此后十年几乎全部工业训练框架都在复用同一骨架：</p>
+    <ol>
+      <li><strong>FP32 主权重副本（FP32 Master Copy of Weights）</strong>：优化器在内存中始终维护一份 FP32 主权重与 FP32 动量状态。每步迭代开始时，将主权重向下转型为 16-bit 副本执行前向与反向传播；反向得到的 16-bit 梯度回传给优化器，在 FP32 精度下完成 \(w_{\mathrm{fp32}} \leftarrow w_{\mathrm{fp32}} - \eta \cdot \mathrm{update}\)，彻底根除更新吞噬（swamping）。由于反向保存的激活显存往往远大于参数显存，多留一份 FP32 主权重换回的精度与速度收益极具性价比；</li>
+      <li><strong>FP32 内部累加的 16-bit 矩阵乘（Tensor Core Accumulation）</strong>：前向/反向线性层和卷积层的输入 <code>A, B</code> 均为 16-bit，但硬件在执行 <code>C = A × B</code> 的乘积累加时采用 FP32 累加器，汇总完毕后再转回 16-bit 写回显存，避免长内积漂移；</li>
+      <li><strong>损失缩放（Loss Scaling，专治 FP16 下溢）</strong>：前向算出标量 <code>loss</code> 后乘以大缩放因子 \(S\)（如 \(2^{12}\) 至 \(2^{16}\)），由链式法则所有反向梯度同步放大 \(S\) 倍，从而整体右移进入 FP16 可精确表示的正规区间；在优化器更新 FP32 主权重之前，再把梯度除以 <code>S</code> 还原。动态版（Dynamic Loss Scaling）会在连续若干步无溢出时倍增 <code>S</code>，一旦检测到 <code>Inf/NaN</code> 则跳过该步更新并将 <code>S</code> 减半。需要指出的是，当底层 16-bit 从 FP16 换为动态范围与 FP32 一致的 <strong>BF16</strong> 后，第三项 Loss Scaling 已不再必需。</li>
+    </ol>
+
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>任务与代表模型</th><th>FP32 基线指标</th><th>混合精度指标</th><th>V100 训练加速</th></tr></thead>
+      <tbody>
+        <tr><td>图像分类（ResNet-50 / Inception-v3）</td><td>Top-1 75.92% / 73.81%</td><td><strong>75.92% / 74.12%</strong></td><td>2× – 3×</td></tr>
+        <tr><td>目标检测（Faster R-CNN / SSD）</td><td>mAP 69.1% / 77.8%</td><td><strong>69.8% / 77.8%</strong></td><td>2× – 3×</td></tr>
+        <tr><td>语音识别（DeepSpeech 2 英文）</td><td>WER 19.37%</td><td><strong>19.03%</strong>（不加 Loss Scaling 直接发散）</td><td>3× – 6×</td></tr>
+        <tr><td>神经机器翻译（seq2seq / Transformer）</td><td>BLEU 25.3</td><td><strong>25.4</strong></td><td>3× – 4×</td></tr>
+        <tr><td>生成对抗网络（DCGAN）</td><td>稳定收敛</td><td>视觉与损失曲线与 FP32 一致</td><td>2× – 3×</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>这篇论文直接催生了 NVIDIA Apex 以及后来的 PyTorch 原生 <code>torch.amp</code>，让混合精度从专家手工技艺变成每个训练脚本的两行标配。关于如何消除那份额外 4 B/param 的 FP32 主权重，近年社区也探索了<strong>随机舍入（Stochastic Rounding）</strong>方案——即不向最近值确定性舍入，而是按距离概率向上或向下随机跳变，使期望更新无偏，从而在纯 BF16 权重上逼近 FP32 主权重效果；但在无硬件原生随机舍入支持的常规训练中，保留 FP32 主权重（或如本讲简化的 FP32 优化器状态）仍是稳定性的黄金保障。</p>
+
+    <div class="note"><span class="tag">易混淆点 · 回扣模块 1 的 12 B vs 16 B 口径</span>讲座 step 99–100 为教学简洁概括为“Use bf16 for parameters, activations, and gradients; Use fp32 for optimizer states”（对应 12 bytes/param）。请记住：在真实使用 PyTorch AMP 时，模型 <code>nn.Parameter</code> 本身往往默认保持 <strong>FP32</strong>（充当主权重），<code>autocast</code> 仅在算子执行瞬间生成临时 BF16 权重副本与 BF16 激活——这恰好对应经典论文的 <strong>FP32 主权重</strong>架构（16 bytes/param）。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=94">step 94</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=95">step 95</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=96">step 96</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=97">step 97</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=98">step 98</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=99">step 99</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=100">step 100</a></div>
+
+  <h2 id="sec-amp">3 · PyTorch AMP 自动混合精度：三级算子策略与 step 104 暗坑</h2>
+
+  <p>手工在几十层网络里逐个插入 <code>.to(torch.bfloat16)</code> 和 <code>.float()</code> 不仅繁琐，而且极易漏掉某个数值敏感算子。PyTorch 官方提供的 <strong>Automatic Mixed Precision（AMP，<code>torch.amp.autocast</code>）</strong>把这套算子级的精度选择自动化了（<code>steps 101–105</code>，<a href="https://pytorch.org/docs/stable/amp.html">PyTorch AMP 文档</a>）。但讲座里仅仅四行的演示代码，却埋藏着初学者最容易误判的真实行为：</p>
+
+  <pre class="code-block"><code>with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+    x = torch.zeros(4, 8)  # @inspect x (step 104) -&gt; shape=[4, 8], dtype=torch.float32</code></pre>
+
+  <p>请务必点开 trace step 104 亲眼核对变量面板：尽管写在了 <code>autocast("cuda", dtype=torch.bfloat16)</code> 上下文内部，新建出来的 <code>x</code> 的数据类型依然是 <strong><code>torch.float32</code></strong>，而不是 <code>bfloat16</code>。这并非 bug，而是理解 PyTorch AMP 运行机制的钥匙——<strong><code>autocast</code> 不是全局默认 dtype 切换器，它是一个挂在 PyTorch 算子分发器（dispatcher）上的按算子类型查表过滤器</strong>。每当上下文内调用一个算子时，AMP 按三级清单决定输入如何转换：</p>
+
+  <table class="kv">
+    <thead><tr><th>AMP 策略档位</th><th>典型算子示例</th><th>行为与背后数值原因</th></tr></thead>
+    <tbody>
+      <tr><td><strong>低精度白名单（Autocast to lower precision）</strong></td><td><code>matmul</code>、<code>linear</code>、<code>bmm</code>、<code>addmm</code>、<code>conv2d</code>、<code>scaled_dot_product_attention</code></td><td>将 FP32 输入自动转为 <code>bf16</code> 进入 Tensor Core 计算，输出也为 <code>bf16</code>。这些算子计算密集且硬件自带 FP32 内部累加器，安全且收益最高。</td></tr>
+      <tr><td><strong>高精度黑名单（Autocast to FP32）</strong></td><td><code>exp</code>、<code>log</code>、<code>pow</code>、<code>softmax</code>、<code>log_softmax</code>、<code>cross_entropy</code>、<code>layer_norm</code>、<code>sum</code>、<code>mean</code></td><td>即便输入已是 <code>bf16</code>，也强制提升至 <code>fp32</code> 再计算。讲师 step 102 的例子非常典型——<code>matmuls, not exp</code>：指数函数放大微小误差，大向量求与归一化极易发生累加漂移。</td></tr>
+      <tr><td><strong>宽类型对齐 / 透传（Promote / Pass-through）</strong></td><td><code>add</code>、<code>mul</code>、<code>cat</code>；以及张量工厂函数 <code>zeros</code>、<code>randn</code></td><td>二元算子混合输入时向最宽类型对齐；张量工厂函数完全不在拦截列表内，保持全局默认 <code>float32</code>（且 <code>autocast("cuda", ...)</code> 只拦截位于 CUDA 设备上的张量算子）。</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <span class="tag">易混淆点 · <code>GradScaler</code> 什么时候需要、什么时候不要用</span>
+    在旧教程里你经常看到 <code>autocast</code> 搭配 <code>torch.amp.GradScaler("cuda")</code> 一起出现。记住精确的分工：<code>GradScaler</code> 实现的是 Micikevicius 2017 的动态 Loss Scaling，它<strong>只在使用 <code>dtype=torch.float16</code> 时需要</strong>（防止 5 位指数梯度下溢）；当你使用 <strong><code>dtype=torch.bfloat16</code></strong> 时，动态范围已经与 FP32 一致，<strong>不需要也不建议开启 <code>GradScaler</code></strong>（省去额外的梯度检查与反缩放 kernel 开销）。另外，反向传播 <code>loss.backward()</code> 应放在 <code>autocast</code> 上下文<strong>之外</strong>——PyTorch 会自动记住前向每个算子的精度上下文并在反向精确复现。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=101">step 101</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=102">step 102</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=103">step 103</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=104">step 104</a>（@inspect x 仍为 float32）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=105">step 105</a></div>
+
+  <h2 id="card-fp8">4 · 论文深读卡片 · FP8 Formats for Deep Learning（2022）</h2>
+
+  <p>从 16 位继续向下腰斩到 <strong>8 位（1 byte）</strong>，带来的硬件红利立竿见影：在 NVIDIA H100 上，FP8 Tensor Core 稠密峰值达到 <strong>1,979 TFLOP/s</strong>，恰好是 BF16（989.5 TFLOP/s）的两倍，同时权重与激活的显存占用及 HBM 搬运量再砍一半。但当每个数只剩区区 8 个比特（总共只能编码 256 种状态）时，单靠一种格式已经无法兼顾前向精度与反向动态范围。2022 年，NVIDIA、Arm 与 Intel 联合发布了面向深度学习的 FP8 国际规范（<code>steps 106–110</code>）：</p>
+
+  <div class="paper-card">
+    <h3>FP8 Formats for Deep Learning</h3>
+    <div class="paper-meta"><span class="org">NVIDIA / Arm / Intel</span> · Paulius Micikevicius, Dusan Stosic, Neil Burgess, Marius Cornea, Pradeep Dubey, Richard Grisenthwaite, Sangwon Ha, Alexander Heinecke, Patrick Judd, John Kamalu, Naveen Mellempudi, Stuart Oberman, Mohammad Shoeybi, Michael Siu, Hao Wu · 2022 · <a href="https://arxiv.org/abs/2209.05433">arXiv:2209.05433</a> · <a href="https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/examples/fp8_primer.html">NVIDIA FP8 Primer</a></div>
+    <div class="tldr">三大芯片巨头联合定标的 8-bit 浮点标准：将 FP8 拆分为分工明确的 E4M3（高分辨率、放弃 Inf 换 448 上限，管权重与前向激活）与 E5M2（高动态范围、对齐 FP16 指数，管反向梯度），配合每张量/分块动态缩放支撑千亿模型零掉点训练。</div>
+
+    <h4>背景与动机</h4>
+    <p>此前学术界尝试过多种互不兼容的 8 位表示（如 INT8 均匀量化、Hybrid FP8 变体），但在大规模 Transformer 训练中，INT8 难以应对激活分布的尖峰异常值（outliers），且各家硬件厂商迫切需要一套既符合 IEEE 754 设计哲学、又能在 Hopper（H100）等新一代芯片上原生落地的统一 8 位浮点标准。作者的核心洞察是：既然前向传播与反向传播中张量的统计分布特征截然不同，就不必强求用一套 <code>(E, M)</code> 分配硬扛全部任务，而应设计一对互补的双格式。</p>
+
+    <h4>核心方法：E4M3 与 E5M2 的分工与动态缩放</h4>
+    <table class="kv">
+      <thead><tr><th>变体</th><th>位宽 (S+E+M)</th><th>Bias</th><th>动态范围</th><th>特殊编码精妙设计</th><th>典型分工</th></tr></thead>
+      <tbody>
+        <tr><td><strong>E4M3</strong></td><td>1 + 4 + 3</td><td>7</td><td><strong>\([-448, 448]\)</strong>（最小正规 \(2^{-6}\)，最小次正规 \(2^{-9}\)）</td><td><strong>不设 <code>Inf</code></strong>：把原本留给无穷大的 \(e = 15\) 行里除 <code>m = 111</code>（NaN）之外的 7 个编码全部释放为正规数，将上限从标准 IEEE 规则的 240 抬高近一倍至 \((1 + \frac{6}{8}) \times 2^8 = 448\)</td><td><strong>前向权重与激活</strong>（分布相对集中，更依赖 3 位尾数保持表达精度）</td></tr>
+        <tr><td><strong>E5M2</strong></td><td>1 + 5 + 2</td><td>15</td><td><strong>\([-57{,}344, 57{,}344]\)</strong>（最小正规 \(2^{-14}\)，最小次正规 \(2^{-16}\)）</td><td>严格遵循 IEEE 754 惯例保留 <code>Inf/NaN</code>，其 5 位指数与 FP16 完全一致，二者硬件转换几乎零成本</td><td><strong>反向激活梯度</strong>（跨越更宽数量级，需要 5 位指数防止小梯度截断）</td></tr>
+      </tbody>
+    </table>
+
+    <p>仅有格式本身还不够：\([-448, 448]\) 相比 BF16 的 \(10^{38}\) 依然极其狭窄，如果直接把未缩放的权重或激活塞进 FP8，大量数值要么超出 448 饱和溢出、要么低于 \(2^{-9} \approx 0.002\) 全部归零。FP8 训练的灵魂在于<strong>动态缩放因子（Per-Tensor / Per-Block Scaling）</strong>：为每个待转 FP8 的张量维护一个 FP32 缩放标量 <code>S</code>，写入前将张量乘以 <code>S</code> 把其最大绝对值（amax）精准对齐到格式上限附近，进 Tensor Core 乘完后再乘回 <code>1/S</code>。为避免每次矩阵乘前额外扫描一遍 HBM 统计当前最大绝对值（那会引入额外 memory-bound 往返），NVIDIA Transformer Engine 提出了 <strong>Delayed Scaling（延迟缩放）</strong>——利用过去若干步的 <code>amax</code> 历史记录预测当前步的缩放因子。</p>
+
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>评测模型与任务</th><th>FP16 / BF16 基线</th><th>FP8（E4M3 前向 + E5M2 反向）</th></tr></thead>
+      <tbody>
+        <tr><td>GPT-3 家族（126M – 175B 预训练）</td><td>验证集困惑度基线</td><td><strong>训练与验证 loss 曲线与 16-bit 几乎完全重合</strong></td></tr>
+        <tr><td>BERT-Large / Transformer-XL / T5</td><td>下游基准精度</td><td>误差在随机种子自然波动范围（&lt;0.1%）内</td></tr>
+        <tr><td>ResNet-50 / ViT-B/16（ImageNet）</td><td>Top-1 基线</td><td>完全匹配基线精度，且无需修改超参数</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>FP8 已成为 H100/B200 时代前沿训练的主流精度。更值得注意的是 2024 年末 <strong>DeepSeek-V3</strong> 对 FP8 配方的重要演进：面对 671B 超大模型的激活异常值，粗粒度的 Per-Tensor Delayed Scaling 往往不够稳定，DeepSeek-V3 改为<strong>细粒度在线分块量化</strong>（激活按 <code>1 × 128</code> token 块、权重按 <code>128 × 128</code> 块各自配独立 FP32 缩放因子），甚至在反向传播中也统一采用纯 E4M3，同时解决 H100 FP8 Tensor Core 内部累加精度只有约 14 位尾数的硬件局限（每累加 4 个内积块即提升到 CUDA Core 用完整 FP32 汇总），以极低成本完成了 14.8T tokens 的无回滚预训练。这种“更小分块 + 独立缩放因子”的路线，直接铺平了迈向 4 比特的道路。</p>
+
+    <div class="note">
+      <span class="tag">易混淆点 · 为什么 FP8 训练并不会自动把静态显存减半</span>
+      很多初学者误以为把模型从 BF16 切换到 FP8 训练，总显存占用就能像权重一样直接腰斩。请对照模块 1 的静态显存账本核验：FP8 仅把前向与反向矩阵乘的权重副本与部分激活压缩至 1 字节/元素；为了抵御 swamping 并稳定累加历史矩统计，<strong>FP32 主权重（4 B）与 AdamW 的 <code>m, v</code>（8 B）依然必须保留在 FP32 中</strong>。因此 FP8 的首要红利在于 <strong>Tensor Core 峰值算力翻倍（H100 上 989.5 → 1,979 TF/s）</strong>以及前向激活与跨卡张量并行通信字节减半，而非静态优化器显存减半。
+    </div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=106">step 106</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=107">step 107</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=108">step 108</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=109">step 109</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=110">step 110</a></div>
+
+  <h2 id="card-nvfp4">5 · 技术报告卡片 · NVFP4 微缩放与 Nemotron 3 Super（2025–2026）</h2>
+
+  <p>随着 NVIDIA Blackwell（B200）芯片登场，硬件把低精度推进到了近乎极限的 <strong>4 bits per value（半字节）</strong>（<code>steps 111–117</code>）。4 个二进制位总共只有 \(2^4 = 16\) 种编码状态——除去 <code>+0.0</code> 和 <code>−0.0</code>，正负半轴各只剩下区区 <strong>7 个离散数值</strong>。如此粗糙的表示竟然能够用于前沿大模型的完整预训练，全赖“微缩放（microscaling）”思想的成熟。</p>
+
+  <div class="paper-card">
+    <h3>NVFP4 4-Bit Microscaling Format &amp; Nemotron 3 Super Technical Report</h3>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · NVFP4 架构团队（2025）&amp; Nemotron 3 Super 研究团队（2026-03）· <a href="https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/">NVFP4 Blog</a> · <a href="https://research.nvidia.com/labs/nemotron/files/NVIDIA-Nemotron-3-Super-Technical-Report.pdf">Nemotron 3 Super PDF</a></div>
+    <div class="tldr">将每个标量压缩至仅 4 比特（E2M1，全值域仅 15 个非重实数 \(\pm\{0, 0.5, 1, 1.5, 2, 3, 4, 6\}\)），通过“每 16 个元素配一个 FP8 E4M3 块缩放因子 + 全局 FP32 张量缩放因子”的两级微缩放，在 Blackwell 上跑通前沿级 4-bit 预训练。</div>
+
+    <h4>背景与动机</h4>
+    <p>在 B200 上，FP4 Tensor Core 理论算力相比 FP8 再翻一倍，显存容量与带宽压力再降一半。此前开放计算项目（OCP）提出了 <strong>MXFP4</strong> 标准：同样使用 4-bit E2M1 数值，但每 <strong>32 个元素</strong>共享一个仅含 8 位纯指数的 <strong>E8M0</strong>（只能取 2 的整数次幂）缩放因子。NVIDIA 在实践中发现，MXFP4 有两大精度短板：其一，32 元素块太大，块内一旦混入离群异常值，另外 31 个元素全受拖累；其二，E8M0 缩放因子只能按 2 倍跳变（没有尾数微调），导致张量最大值平均只能利用到 E2M1 动态范围的 50%–75%，平白浪费了本就极其宝贵的 4 比特编码空间。</p>
+
+    <h4>核心方法：E2M1 完整编码表与两级微缩放</h4>
+    <p>首先亲手解码 NVFP4 的 <strong>E2M1（1 位符号 + 2 位指数 + 1 位尾数，<code>bias = 1</code>，无 Inf/NaN）</strong>全部 16 个状态：</p>
+    <table class="kv">
+      <thead><tr><th>低 3 位 (E2M1)</th><th>IEEE 样式解码（<code>bias = 1</code>，<code>e = 3</code> 仍作正规数）</th><th>正值 (s = 0)</th><th>负值 (s = 1)</th></tr></thead>
+      <tbody>
+        <tr><td><code>00 0</code></td><td>零</td><td><code>+0.0</code></td><td><code>−0.0</code></td></tr>
+        <tr><td><code>00 1</code></td><td>次正规：\(2^{1 - 1} \times (0 + \tfrac{1}{2}) = 1 \times 0.5\)</td><td><code>+0.5</code></td><td><code>−0.5</code></td></tr>
+        <tr><td><code>01 0</code> / <code>01 1</code></td><td>正规 \(e = 1\)：\(2^0 \times \{1.0, 1.5\}\)</td><td><code>+1.0, +1.5</code></td><td><code>−1.0, −1.5</code></td></tr>
+        <tr><td><code>10 0</code> / <code>10 1</code></td><td>正规 \(e = 2\)：\(2^1 \times \{1.0, 1.5\}\)</td><td><code>+2.0, +3.0</code></td><td><code>−2.0, −3.0</code></td></tr>
+        <tr><td><code>11 0</code> / <code>11 1</code></td><td>正规 \(e = 3\)：\(2^2 \times \{1.0, 1.5\}\)</td><td><code>+4.0, +6.0</code></td><td><code>−4.0, −6.0</code></td></tr>
+      </tbody>
+    </table>
+    <p>排成一行正好对应讲师在 step 114 列出的 15 个离散值：<code>−6, −4, −3, −2, −1.5, −1.0, −0.5, 0.0, 0.5, 1.0, 1.5, 2, 3, 4, 6</code>。在此基础上，NVFP4 引入<strong>两级微缩放（Two-Level Microscaling）</strong>弥补 MXFP4 的缺陷：</p>
+    <ul>
+      <li><strong>第一级（微块缩放）</strong>：块长减半为 <strong>16 个连续元素</strong>，共用一个带 3 位尾数的 <strong>FP8 E4M3</strong> 缩放因子——不仅把异常值的波及范围缩减一半，还能把每块最大值精准贴齐到 <code>6.0</code>（充分利用全部 7 个非零档位）。均摊下来，每个元素仅增加 <code>8 / 16 = 0.5 bit</code> 元数据，<strong>等效位宽为 4.5 bits/value</strong>；</li>
+      <li><strong>第二级（张量级缩放）</strong>：整个张量配一个 <strong>FP32 全局缩放因子</strong>，确保所有 FP8 E4M3 块缩放因子自身始终落在 <code>[−448, 448]</code> 安全区间内不发生溢出或下溢。</li>
+    </ul>
+
+    <h4>本质物理限制与 Nemotron 3 Super 预训练实证</h4>
+    <p>讲师在 step 115 一针见血地道出了所有块缩放格式的本质边界：<em>“Use a separate scale factor per block, so actually get more dynamic range (but just can't vary freely from neighbors).”</em> 同一 16 元素块共享同一把标尺，意味着如果 15 个正常值在 <code>0.02</code> 附近，而第 16 个邻居突发异常值 <code>60.0</code>，块缩放因子被迫拉大 10 倍，其余 15 个邻居除以 10 后全部跌破最小非零阈值 <code>0.25</code> 而坍缩为 <code>0.0</code>。在 2026 年 3 月发布的 <strong>Nemotron 3 Super</strong>（一款面向 agentic 推理的开源混合 Mamba-Transformer MoE 大模型）中，NVIDIA 结合 2D 权重分块缩放、随机舍入、以及对少数对精度极端敏感的层（如首末层、注意力、路由器与 Mamba 敏感状态）保留高精度的混合配方，在 Blackwell 上成功完成了原生 NVFP4 预训练。</p>
+
+    <h4>影响与传承</h4>
+    <p>讲师在 step 117 提醒道：“Some of this is done in NVIDIA libraries outside of user control.” 现实中你几乎不会在 PyTorch 里手写 4-bit 打包与两级反缩放——这些操作深度绑定在 cuBLASLt、CUTLASS 与 NVIDIA Transformer Engine 硬件内核中。但理解 E2M1 + 两级微缩放的原理，能让你一眼明白为什么低比特模型对 outlier 极其敏感，以及为何现代量化算法（SmoothQuant、Hadamard 旋转）都在想方设法把异常值“抹平”到各个通道上。</p>
+
+    <div class="insight">
+      <span class="tag">导师点评 · 从 FP32 → BF16 → FP8 → NVFP4 的统一演化规律</span>
+      回看本模块的三代低精度演进，一条极其清晰的主线贯通始终：<strong>硬件不断用“局部共享指数（块缩放因子）”替代“每个标量独享的大指数位”</strong>。FP32 每个数独享 8 位指数；FP8 用整张张量或 128 块共享一个 FP32 缩放标尺；NVFP4 进一步缩小到每 16 个数共享一个 FP8 标尺并配全局 FP32 二级标尺。这种从“标量浮点”向“块浮点（Block Floating Point）”的回归，正是突破 8 比特壁垒、同时压榨带宽与晶体管面积的根本范式。
+    </div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=111">step 111</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=112">step 112</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=113">step 113</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=114">step 114</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=115">step 115</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=116">step 116</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=117">step 117</a></div>
+
+  <h2 id="sec-gpu">6 · 张量上 GPU：存储金字塔、零拷贝构造与 CUDA Caching Allocator</h2>
+
+  <p>至此我们搞清了显存账的“存什么”（五类张量）与“每元素占几字节”（FP32 到 NVFP4）。显存部分的最后一节 <code>tensors_on_gpus()</code>（<code>steps 119–134</code>）把视角转向物理位置：<strong>张量到底存在哪一块硅片内存里？</strong>在 PyTorch 中，默认构造的所有张量都位于主机（Host）的 <strong>CPU DRAM</strong> 中；要释放 GPU 上百个流多处理器（SM）的大规模并行能力，必须把张量搬到或直接创建在 GPU 设备（Device）的 <strong>HBM 显存</strong>中。</p>
+
+  <p>把一台现代 8 卡 H100 节点从计算单元内部到主机内存的完整<strong>存储带宽金字塔</strong>列出来，很多此前模糊的工程规范立刻变得不言自明：</p>
+
+  <table class="kv">
+    <thead><tr><th>存储层级</th><th>典型容量（H100 节点）</th><th>典型有效带宽</th><th>相对 HBM 速度</th><th>对应编程与优化手段</th></tr></thead>
+    <tbody>
+      <tr><td><strong>SM 寄存器 / 片上 Shared SRAM</strong></td><td>每 SM 256 KB 寄存器 + 228 KB SRAM（全卡 ~30 MB）</td><td>~30+ TB/s</td><td>约 10×</td><td>CUDA / Triton 算子融合（fusion）与分块（tiling）</td></tr>
+      <tr><td><strong>L2 统一缓存</strong></td><td>50 MB（全卡共享）</td><td>~10–12 TB/s</td><td>约 3–4×</td><td>算子重用与持久化矩阵块调度</td></tr>
+      <tr><td><strong>GPU HBM3（主显存）</strong></td><td>80 GB / 卡（单机 640 GB）</td><td><strong>3.35 TB/s</strong></td><td><strong>1×（基准）</strong></td><td>大模型参数、梯度、优化器与激活的主战场</td></tr>
+      <tr><td><strong>卡间 NVLink + NVSwitch</strong></td><td>单机 8 卡全互联</td><td>900 GB/s（双向）</td><td>慢约 3.7×</td><td>单机内张量并行（TP=8）与序列并行（SP）</td></tr>
+      <tr><td><strong>CPU ↔ GPU PCIe Gen5 ×16</strong></td><td>主机与设备连接总线</td><td><strong>~64 GB/s（单向）</strong></td><td><strong>慢约 52×</strong></td><td>数据加载（Dataloader）、Pinned Memory 异步传输</td></tr>
+      <tr><td><strong>CPU 主内存（Host DRAM）</strong></td><td>1 – 2 TB</td><td>~300–500 GB/s</td><td>慢约 8×（且 GPU 不可直算）</td><td>数据预处理、检查点异步卸载与 ZeRO-Offload</td></tr>
+    </tbody>
+  </table>
+
+  <p>看清了 PCIe 只有 HBM 带宽 1/52 的鸿沟之后，再回头读 <code>tensors_on_gpus()</code> 里展示的两种上卡写法（<code>steps 126–133</code>），你就会明白后一种写法绝不只是语法糖：</p>
+
+  <pre class="code-block"><code>x = torch.zeros(32, 32)
+assert x.device == torch.device("cpu")      # 默认创建在 CPU DRAM (steps 122-123)
+
+device = cuda_if_available()                # @inspect device -&gt; cuda:0 (step 126, H100 实测)
+
+# 写法一：先在 CPU 分配内存并填零，再经慢速 PCIe 拷贝到 GPU
+x = x.to(device)                            # 返回 GPU 上的新张量（非原地操作）(step 128)
+
+# 写法二：直接在 GPU HBM 上分配并初始化（跳过 CPU 分配与 PCIe 拷贝）
+with torch.device(device):                  # (steps 130-133)
+    x = torch.zeros(32, 32)
+    assert x.device == device</code></pre>
+
+  <p>除了构造位置，做数据加载时还有一对不可或缺的工程配合：<strong>页锁定内存（Pinned Memory，<code>DataLoader(..., pin_memory=True)</code>）</strong>与<strong>异步传输（<code>x.to(device, non_blocking=True)</code>）</strong>。常规 CPU 内存是操作系统可换页（pageable）的虚拟内存，GPU 的 DMA 引擎不能直接读取，因此一次普通的 <code>x.to("cuda")</code> 实际上包含两步：CPU 先把数据拷贝到一块临时 pinned 缓冲区，GPU DMA 再经 PCIe 拉进 HBM。预先将数据放进不可换页的 Pinned Memory 并配合 <code>non_blocking=True</code>，既能直接走满 PCIe 带宽，又能让下一个 batch 的 H2D 传输与当前 batch 的 GPU 矩阵乘计算完全重叠。</p>
+
+  <div class="note">
+    <span class="tag">工程技巧 · <code>device="meta"</code> 零显存骨架初始化</span>
+    当你需要在单张 80 GB 显卡上检查一个 70B 参数模型的架构形状，或在 FSDP 切分前构建模型树时，如果在 CPU 或 GPU 上常规构造，仅初始化就会先耗尽内存。PyTorch 提供了虚拟设备 <strong><code>with torch.device("meta"):</code></strong>——它只记录每个参数张量的 <code>shape</code>、<code>dtype</code> 与 <code>stride</code> 元数据，<strong>分配 0 字节真实内存</strong>。你可以在毫秒级瞬间完成 70B 模型的参数量审计与并行分片规划，再按分片把真正属于本卡的权重加载进 HBM。
+  </div>
+
+  <p>最后，为了看懂模块 9a 中 <code>gpu_util.py</code> 的 <code>get_max_memory_usage()</code> 究竟在测什么，我们必须掀开 <strong>PyTorch CUDA Caching Allocator（缓存分配器）</strong>的盖子：</p>
+
+  <pre class="code-block"><code># 仓库 gpu_util.py 第 11-19 行
+def get_max_memory_usage(func):
+    if not torch.cuda.is_available():
+        return 0
+    torch.cuda.empty_cache()            # 将缓存池中【当前未被张量占用】的空闲块归还给 CUDA 驱动
+    torch.cuda.reset_peak_memory_stats()# 清零历史峰值高水位计数器
+    func()
+    return torch.cuda.max_memory_allocated()  # 返回执行期间【活跃张量真实占用】的最高字节数</code></pre>
+
+  <p>为什么 PyTorch 要自己做一个 Caching Allocator，而不是每次新建张量都调用底层 <code>cudaMalloc</code>、释放张量都调用 <code>cudaFree</code>？因为原生的 <code>cudaMalloc / cudaFree</code> 是<strong>全局同步操作</strong>，会强制阻塞整个 GPU 流水线并带来毫秒级延迟。PyTorch 的做法是向驱动一次性批发大块显存（记为 <strong><code>memory_reserved</code></strong>，也是 <code>nvidia-smi</code> 里看到的显存占用），然后在内部高速切分给活跃张量（记为 <strong><code>memory_allocated</code></strong>）；当某个张量被 Python <code>del</code> 释放后，空间并不立刻还给操作系统，而是留在 PyTorch 的空闲池里供下一毫秒的新张量秒级复用。</p>
+
+  <div class="warn">
+    <span class="tag">两个最常被误解的 CUDA 显存监控现象</span>
+    <ol>
+      <li><strong>为什么 <code>del x</code> 之后 <code>nvidia-smi</code> 显示的显存纹丝不动？</strong>因为 <code>nvidia-smi</code> 反映的是 <code>memory_reserved</code>（缓存池总量），<code>del x</code> 只降低了 <code>memory_allocated</code>，释放出来的显存留在池子里准备复用，并不意味着发生了显存泄漏。</li>
+      <li><strong><code>torch.cuda.empty_cache()</code> 并不能拯救真正的 OOM</strong>：它只把池子里本来就空闲的块还给 CUDA 驱动，<strong>绝对不会释放任何仍然被引用的活跃张量</strong>。在训练循环里频繁盲目调用 <code>empty_cache()</code> 不仅救不了 OOM，反而会迫使后续步骤重新触发昂贵的同步 <code>cudaMalloc</code>，显著拖慢训练速度。它真正的用途只有两个：在精细测量内存前清理残留缓存（如 <code>gpu_util.py</code>），或者在同一张卡上让位给其他非 PyTorch 进程。</li>
+    </ol>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=119">step 119</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=121">step 121</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=125">step 125</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=126">step 126</a>（@inspect device = cuda:0）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=128">step 128</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=130">step 130</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=132">step 132</a></div>
+
+  <h2 id="sec-recap">7 · 精度选型与设备管理一页纸串联</h2>
+
+  <div class="formula left no-mathjax">
+    <strong>为什么纯 BF16 仍不够？</strong>7 位尾数引发参数更新吞噬（swamping）与 Adam 二阶矩失真<br>
+    &nbsp;&nbsp;├─ <strong>第一代工业标配：Mixed Precision + AMP</strong><br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 论文三件套（Micikevicius 2017）：FP32 主权重与优化器状态 + 16-bit 矩阵乘（FP32 内部累加）+ FP16 动态 Loss Scaling（BF16 可省）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ PyTorch AMP：按算子白/黑名单分流（matmul 降 bf16、exp/softmax/norm 留 fp32），工厂函数 <code>zeros</code> 不变（step 104）<br>
+    &nbsp;&nbsp;├─ <strong>第二代 H100 主力：FP8 双格式（2022）</strong>：E4M3（<code>±448</code> 无 Inf，前向）+ E5M2（<code>±57344</code>，反向）+ 延迟/分块缩放（DeepSeek-V3 1×128 / 128×128）<br>
+    &nbsp;&nbsp;├─ <strong>第三代 B200 前沿：NVFP4（2025–2026）</strong>：E2M1 15 个非重实数 + 每 16 元素 FP8 E4M3 微块缩放 + 全局 FP32 缩放（等效 4.5 bits，Nemotron 3 Super）<br>
+    &nbsp;&nbsp;└─ <strong>物理落地：GPU 存储体系</strong>：PCIe 比 HBM 慢 52× → <code>with torch.device(device):</code> 直接上卡、Pinned Memory 异步 H2D、区分 <code>memory_allocated</code> 与 <code>memory_reserved</code>
+  </div>
+
+  <h2 id="sec-quiz">8 · 自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 假设某层权重 \(w = 0.5\)，当前学习率 \(\eta = 10^{-4}\)，经 AdamW 归一化后的有效更新方向为 \(1.0\)（即期望更新量 \(\Delta w = 10^{-4}\)）。如果不维护 FP32 主权重而直接将 \(w - \Delta w\) 存入 BF16（无随机舍入），权重会发生什么变化？如果把 \(w\) 放进 FP32 主权重里维护，最小能精确感知到多小的 \(\Delta w\)？</summary>
+      <div class="answer"><span class="tag">参考答案</span>权重 \(0.5 = 2^{-1}\) 向下方微调进入 \([0.25, 0.5)\) 区间，该区间 BF16 的步长 \(\ULP = 2^{-2} \times 2^{-7} = 2^{-9} \approx 1.953 \times 10^{-3}\)，半个 ULP 约为 \(9.77 \times 10^{-4}\)。因为期望更新量 \(10^{-4} \lt 9.77 \times 10^{-4}\)，BF16 加法会将其直接舍入回 <strong>0.5（更新彻底归零，发生 swamping）</strong>。而在 FP32 主权重中，\([0.25, 0.5)\) 区间的步长是 \(2^{-2} \times 2^{-23} = 2^{-25} \approx 2.98 \times 10^{-8}\)，半个 ULP 仅 \(1.49 \times 10^{-8}\)——比 \(10^{-4}\) 小近 4 个数量级，连续数万步微小更新都能精确累积，待累积量超过 BF16 的 ULP 后便稳定反映到前向权重上。</div>
+    </details>
+    <details>
+      <summary>Q2 · 在 <code>with torch.amp.autocast("cuda", dtype=torch.bfloat16):</code> 上下文内依次执行四行代码（设所有张量都在 <code>cuda:0</code>）：① <code>a = torch.randn(16, 32, device="cuda")</code>；② <code>b = torch.randn(32, 16, device="cuda")</code>；③ <code>c = a @ b</code>；④ <code>d = torch.softmax(c, dim=-1)</code>。请分别指出 <code>a, b, c, d</code> 的精确 <code>dtype</code> 与底层原因。</summary>
+      <div class="answer"><span class="tag">参考答案</span><code>a</code> 和 <code>b</code> 均为 <strong><code>torch.float32</code></strong>（工厂函数不在 <code>autocast</code> 拦截名单内，与 trace step 104 原理完全相同）；<code>c = a @ b</code> 为 <strong><code>torch.bfloat16</code></strong>（矩阵乘处于低精度白名单，AMP 在执行前自动将输入 cast 为 bf16 以走 Tensor Core）；<code>d = torch.softmax(c, dim=-1)</code> 为 <strong><code>torch.float32</code></strong>（<code>softmax</code> 含 <code>exp</code> 与归一化求和，处于高精度黑名单，AMP 自动升回 fp32 保障数值稳定）。</div>
+    </details>
+    <details>
+      <summary>Q3 · 对比 FP8 的 E4M3 与 E5M2：按标准 IEEE 754 规则（保留全 1 指数行给 Inf/NaN），4 位指数 3 位尾数（<code>bias = 7</code>）的最大正规数本应是多少？E4M3 通过哪一项非标准改动把上限抬高到了 448？为什么 E5M2 没有效仿 E4M3 放弃 Inf？</summary>
+      <div class="answer"><span class="tag">参考答案</span>按标准 IEEE 规则，4 位指数的最大正规码为 <code>e = 14</code>（实际指数 <code>14 − 7 = 7</code>），乘以最大尾数 <code>(1 + 7/8)</code> 得 <code>1.875 × 128 = <strong>240</strong></code>。FP8 E4M3 刻意<strong>放弃了 <code>±Inf</code></strong>，在全 1 指数行 <code>e = 15</code>（实际指数 <code>15 − 7 = 8</code>）中只保留 <code>m = 111</code> 表示 <code>NaN</code>，把 <code>m = 000 .. 110</code> 共 7 个编码全部释放为正规数，最大值为 \((1 + \frac{6}{8}) \times 2^8 = 1.75 \times 256 =\) <strong>448</strong>。E5M2 没有放弃 Inf 的原因在于：它本身已拥有 5 位指数（上限 57,344 足够宽），且严格对齐 IEEE 754 与 FP16 规范，既保留了 Inf 异常传播语义用于监测梯度爆炸，又能与 FP16 实现近乎零逻辑成本的硬件互转。</div>
+    </details>
+    <details>
+      <summary>Q4 · 请比较 OCP MXFP4（32 元素共享 1 个 E8M0 缩放因子）与 NVIDIA NVFP4（16 元素共享 1 个 FP8 E4M3 缩放因子 + 全局 FP32 缩放）的等效每元素平均比特数，并解释为何 NVFP4 尽管多花了 0.25 bit/元素，在预训练精度上却有显著优势？</summary>
+      <div class="answer"><span class="tag">参考答案</span>MXFP4 等效位宽 = <code>4 + 8/32 = <strong>4.25 bits/value</strong></code>；NVFP4 等效位宽 = <code>4 + 8/16 = <strong>4.50 bits/value</strong></code>（全局单个 FP32 缩放因子分摊到百万级元素上可忽略不计）。NVFP4 仅多付 0.25 bit 却获得两大优势：（1）微块尺寸减半（16 vs 32），单个异常值（outlier）拖累的同块邻居数量直接减少一半；（2）E4M3 缩放因子自带 3 位尾数，可以精细贴合每块真实最大值（对齐到 6.0），而 MXFP4 的 E8M0 只能按 2 的整数次幂粗调，常导致高达 1/3 的动态档位空置。</div>
+    </details>
+    <details>
+      <summary>Q5 · 某工程师在训练脚本里发现 <code>nvidia-smi</code> 显示显存占了 74 GB / 80 GB，于是每隔 10 个 step 就在训练循环中插入 <code>torch.cuda.empty_cache()</code>，却发现单步速度变慢了 8%，而且加大 batch size 时依然 OOM。请用 PyTorch CUDA Caching Allocator 原理解释这两种现象。</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）为什么加大 batch 依然 OOM：<code>empty_cache()</code> 只能归还 Caching Allocator 池中已经空闲的碎片块，无法释放任何仍被计算图或模型引用的活跃张量；而且当 PyTorch 分配新张量遇到池内空间不足时，本来就会<strong>自动</strong>向驱动整理并回收空闲缓存，手动调用并不会凭空变出额外显存。（2）为什么速度变慢 8%：每次人为清空缓存池后，下一步前向和反向重新申请激活与梯度张量时，被迫回退到昂贵的同步 <code>cudaMalloc</code> 系统调用，反复打断 GPU 异步执行流水线，徒增同步延迟。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_03a.html"><span class="dir">← 上一模块</span>3a · 浮点基石：FP32/FP16/BF16</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>4 · Einops 命名张量代数</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · 深度网络、反向 AD 与 6ND 严格证明 · CS336 L2 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L2</a><span>资源核算深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 动机与核算思维</div>
+    <a href="module_01.html">1 · 餐巾纸估算与核算思维</a>
+    <div class="nav-group">第二部分 · 显存账与数值精度</div>
+    <a href="module_02.html">2 · 张量底层与权重解剖</a>
+    <a href="module_03a.html">3a · 浮点基石：FP32/FP16/BF16</a>
+    <a href="module_03b.html">3b · 混合精度、FP8/NVFP4 与 GPU</a>
+    <div class="nav-group">第三部分 · 算力账与 Roofline</div>
+    <a href="module_04.html">4 · Einops 命名张量代数</a>
+    <a href="module_05.html">5 · FLOPs、GPU 规格与 MFU</a>
+    <a href="module_06.html">6 · 算术强度与 Roofline 模型</a>
+    <div class="nav-group">第四部分 · 反向传播与训练循环</div>
+    <a href="module_07.html" class="active">7 · 深度网络、反向 AD 与 6ND</a>
+    <a href="module_08a.html">8a · 优化器、四账合一与训练循环</a>
+    <a href="module_08b.html">8b · Transformer 算账全攻略</a>
+    <div class="nav-group">第五部分 · 显存优化与总复盘</div>
+    <a href="module_09a.html">9a · 梯度累积与激活重计算</a>
+    <a href="module_09b.html">9b · 全讲总复盘与集群实战</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 2<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 7 · 第四部分 · 反向传播与训练循环</div>
+  <h1>深度网络、反向模式自动微分与 6ND 黄金法则严格证明</h1>
+  <p class="lede">至此，我们已经完成了单个张量的内存账与单个前向算子的算力账。从本模块起，讲座把视角从孤立算子抬升到完整的神经网络训练过程（<code>deep_network()</code>、<code>gradients_basics()</code> 与 <code>gradients_flops()</code>，<code>steps 367–462</code>）。本模块首先精读教学骨架模型 <code>DeepNetwork</code> 并严格推导出其权重初始化缩放因子的方差守恒依据；接着从第一性原理讲透为何整个深度学习建立在<strong>反向模式自动微分（Reverse-Mode AD）</strong>而非前向模式之上；随后逐分量、逐行代码严格证明全课程最著名的算力定律——<strong>前向 \(2ND\) + 反向 \(4ND\) = 总计 \(6ND\)</strong>，同时揭示为何反向传播必须缓存全部前向激活（直接触发模块 9a 的显存优化），并借助两张完整文献卡片标定 6ND 在长上下文、MoE、冻结微调与 LoRA 下的精确修正边界。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-deepnet">深度网络骨架解剖：<code>Block</code>、<code>ModuleList</code> 与方差守恒初始化</a></li>
+      <li><a href="#sec-ad-theory">第一性原理：为什么深度学习只能用反向模式自动微分</a></li>
+      <li><a href="#sec-grad-basics">PyTorch Autograd 走查：计算图、<code>retain_grad()</code> 与梯度累加</a></li>
+      <li><a href="#card-ad">论文深读卡片 · Automatic Differentiation in Machine Learning（2018）</a></li>
+      <li><a href="#sec-6nd-proof">6ND 黄金法则的严格证明：单层反向为何精确等于前向 2 倍</a></li>
+      <li><a href="#sec-foreshadow">关键推论：<code>w2.grad</code> 对 <code>h1</code> 的依赖与冻结层的不对称算力</a></li>
+      <li><a href="#card-flops-calculus">文献深读卡片 · The FLOPs Calculus（2022）与 Transformer Math 101（2023）</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-deepnet">1 · 深度网络骨架解剖：<code>Block</code>、<code>ModuleList</code> 与方差守恒初始化</h2>
+
+  <p>在 <code>deep_network()</code>（<code>steps 367–408</code>）中，讲师用二十余行代码构造了一个结构透明的多层前馈网络，用来承载后半场所有的梯度、优化器、训练循环与重计算演示（源码第 577–599 行）：</p>
+
+  <pre class="code-block"><code>class Block(nn.Module):
+    """Simple block that applies a linear transformation followed by a ReLU nonlinearity."""
+    def __init__(self, dim: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim, dim) / math.sqrt(dim))
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        x = x @ self.weight   # (B, D) @ (D, D) -&gt; (B, D)
+        x = F.relu(x)         # 逐元素非线性
+        return x
+
+class DeepNetwork(nn.Module):
+    def __init__(self, dim: int, num_layers: int):
+        super().__init__()
+        self.layers = nn.ModuleList([Block(dim) for i in range(num_layers)])
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x</code></pre>
+
+  <p>这段极简骨架里有三个值得认真咀嚼的工程与数学细节：</p>
+
+  <p><strong>第一，<code>nn.Parameter</code> 与 <code>nn.ModuleList</code> 的注册契约。</strong>在 PyTorch 中，一个 <code>nn.Module</code> 并非自动追踪其全部成员变量。只有被显式包装为 <code>nn.Parameter</code> 的张量，才会进入 <code>model.parameters()</code> 迭代器与 <code>model.state_dict()</code> 字典，并默认开启 <code>requires_grad=True</code>；同样，只有把子模块列表装进 <code>nn.ModuleList</code>（而不是普通 Python <code>list</code>），调用 <code>model.to(device)</code>、<code>model.parameters()</code> 或 <code>get_num_parameters(model)</code> 时才能递归触达每一层的权重。如果误写成 <code>self.layers = [Block(dim) ...]</code>，<code>get_num_parameters(model)</code> 会静默返回 <code>0</code>，优化器将无参数可更新。</p>
+
+  <p><strong>第二，初始化缩放因子 <code>/ math.sqrt(dim)</code> 的严格方差推导。</strong>设某层输入向量 \(x \in \mathbb{R}^D\) 各分量独立同分布、均值为 0、方差为 \(\Var(x_j) = 1\)；权重矩阵元素 \(W_{jk}\) 独立采样自均值为 0、方差为 \(\sigma^2\) 的正态分布。线性变换输出的第 \(k\) 个分量为 \(z_k = \sum_{j=1}^{D} x_j W_{jk}\)，根据独立随机变量乘积与和的方差性质：</p>
+
+  <div class="formula">
+    \[
+      \Var(z_k) = \sum_{j=1}^{D} \Var(x_j) \cdot \Var(W_{jk}) = D \cdot 1 \cdot \sigma^2
+    \]
+    <small>欲使跨层信号方差守恒（\(\Var(z_k) = 1\)），必须令 \(\sigma^2 = 1 / D\)，即标准差 \(\sigma = 1 / \sqrt{D}\)（LeCun / Xavier 尺度）。若不除以 \(\sqrt{D}\) 而取 \(\sigma = 1\)，经过 \(L\) 层后方差放大为 \(D^L\)——当 \(D = 256, L = 16\) 时直接达到 \(2^{128} \approx 3.4 \times 10^{38}\)，精准撞上 FP32 溢出边界。</small>
+  </div>
+
+  <p>进一步思考：<code>Block</code> 在线性层后面紧跟了 <code>F.relu(x)</code>，而 ReLU 会把对称分布中一半的负值截断为 0，使激活二阶矩恰好减半。因此 He et al. (2015, Kaiming 初始化) 证明 ReLU 网络的最佳初始化标准差应放大 \(\sqrt{2}\) 倍为 \(\sqrt{2 / D}\)；而在带残差连接的现代深层 Transformer（如 GPT-2、LLaMA）中，由于 \(L\) 个残差块的输出不断叠加到同一条残差流上，输出投影权重（\(W_o\) 与 FFN \(W_{\text{down}}\)）往往还需再乘一个 \(1 / \sqrt{2L}\) 缩放因子，确保深层残差流方差不随深度 \(L\) 线性发散。</p>
+
+  <p><strong>第三，H100 轨迹核对（<code>steps 371–407</code>）。</strong>演示中取 \(D = 8, L = 3, B = 4\)，<code>get_num_parameters(model)</code> 精确返回 \(8 \times 8 \times 3 = 192\)（step 388）；随机正态输入 <code>x: (4, 8)</code>（step 391）穿过多层后输出 <code>y: (4, 8)</code>（step 407），观察 env 面板中 <code>y</code> 的元素可见大量精确的 <code>0.0</code>（被 ReLU 截断）以及幅度温和落在 <code>0.02–0.38</code> 之间的正激活值，直观验证了 \(1/\sqrt{D}\) 初始化防止信号爆炸的效果。</p>
+
+  <div class="warn">
+    <span class="tag">PyTorch 工程契约 · <code>nn.Parameter</code>、<code>register_buffer</code> 与普通属性的三分法</span>
+    在 Assignment 1 编写完整 Transformer 时，并非所有挂在模型上的张量都应包成 <code>nn.Parameter</code>。PyTorch 为模块成员规定了三类角色：① <strong>可学习权重</strong>（如 <code>W_q, W_k, W_v, W_o</code>、RMSNorm 增益 \(\gamma\)）必须包装为 <code>nn.Parameter</code>，使其进入优化器并追踪梯度；② <strong>非学习持久/临时常量张量</strong>（如 RoPE 预计算的 <code>cos / sin</code> 旋转表、因果下三角掩码 <code>causal_mask</code>）必须调用 <code>self.register_buffer("mask", tensor, persistent=False)</code>——这样当调用 <code>model.to("cuda")</code> 时它会自动随模型迁移到 GPU，却不会被计入 <code>model.parameters()</code> 与优化器状态；③ <strong>子模块容器</strong>必须使用 <code>nn.ModuleList</code> 或 <code>nn.ModuleDict</code>，绝不可使用裸 Python <code>list</code>，否则参数和设备迁移都会静默失效。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=368">step 368</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=374">step 374</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=388">step 388</a>（@inspect num_parameters = 192）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=391">step 391</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=407">step 407</a></div>
+
+  <h2 id="sec-ad-theory">2 · 第一性原理：为什么深度学习只能用反向模式自动微分</h2>
+
+  <p>在写下 <code>loss.backward()</code> 之前，先停下来回答一个根本问题：对一个拥有 \(N = 70 \times 10^9\) 个参数、输出为单一标量交叉熵损失的函数 \(L: \mathbb{R}^N \to \mathbb{R}\)，我们为什么必须采用<strong>反向模式自动微分（Reverse-Mode AD，在神经网络领域即反向传播 Backpropagation）</strong>，而不能用直觉上更简单的前向模式（Forward-Mode AD）或有限差分（Finite Differences）？</p>
+
+  <p>把复合函数 \(L = f_L(f_{L-1}(\dots f_1(\theta)\dots))\) 的总导数按链式法则展开，它本质上是若干雅可比矩阵的连乘：\(J_{\text{total}} = J_L \cdot J_{L-1} \cdots J_1\)，其中最左侧 \(J_L\) 的形状是 <code>(1, D)</code>（因为最终输出是 1 个标量 loss），中间各层雅可比形状约 <code>(D, D)</code>，最右侧面向全部参数 \(\theta \in \mathbb{R}^N\)。这又回到了我们在模块 4 学过的<strong>矩阵连乘加括号顺序问题</strong>：</p>
+
+  <ul>
+    <li><strong>前向模式（Forward-Mode AD，从右向左乘，计算雅可比-向量积 JVP）</strong>：每次选定一个单位基向量 \(e_i \in \mathbb{R}^N\)（代表扰动第 \(i\) 个参数），随前向传播一路算出标量偏导 \(\partial L / \partial \theta_i\)。它的内存只需 \(O(1)\)（无需保存前向激活），但为了凑齐全部 \(N\) 个参数的梯度，<strong>必须运行整整 \(N\) 遍前向传播</strong>——对于 70B 参数模型，算一步梯度要跑 700 亿遍前向，彻底不可计算；</li>
+    <li><strong>反向模式（Reverse-Mode AD，从左向右乘，计算向量-雅可比积 VJP）</strong>：从最左侧的标量 \(1 \in \mathbb{R}^1\)（即 \(\partial L / \partial L = 1\)）出发，由输出端逆序向输入端逐层左乘雅可比矩阵：每一步维护的都是与当前激活同形状的“上游梯度向量” \(g_l = \partial L / \partial h_l\)，<strong>只需 1 遍前向建图 + 1 遍反向回传，就能一次性拿到全部 \(N = 70\text{B}\) 个参数的精确梯度</strong>。</li>
+  </ul>
+
+  <p>天下没有免费的午餐：反向模式把时间复杂度从 \(O(N)\) 遍压缩到了 <strong>\(O(1)\) 遍</strong>，代价则是空间复杂度——因为计算局部雅可比需要前向传播时的输入值（例如 \(y = x \cdot w\) 对 \(w\) 的局部导数就是 \(x\)），反向模式<strong>必须把前向传播的中间激活保存在内存里直到反向扫过</strong>。这一时间与空间的根本交换，构成了整个大模型系统工程的主矛盾。</p>
+
+  <p>以神经网络中最常见的两个非线性算子为例，可以直观地体会 VJP（Vector-Jacobian Product）的简洁威力：对于逐元素 ReLU \(y = \max(0, z)\)，虽然它的完整雅可比矩阵是一个 \((B \cdot D) \times (B \cdot D)\) 的巨型对角矩阵，但在反向模式中绝不会显式构造这张矩阵，只需按上游梯度 \(g_y\) 做一次逐元素掩码乘法 \(g_z = g_y \odot \mathbf{1}(y \gt 0)\)（注意此处仅凭输出 \(y \gt 0\) 即可判定掩码，这一细节将成为模块 9a 破案 H100 重计算反增显存的关键线索）；对于 Softmax \(p = \softmax(s)\)，上游梯度 \(g_p\) 经 VJP 反传至打分 \(s\) 的闭合解析式为 \(g_s = p \odot \big(g_p - (g_p \cdot p)\big)\)——全过程只用到前向输出概率 \(p\)，同样避开了 \(S \times S\) 雅可比矩阵的物化。</p>
+
+  <div class="note">
+    <span class="tag">知识延展 · 前向模式 AD（<code>torch.func.jvp</code>）并非毫无用武之地</span>
+    反向模式统治深度学习是因为训练目标为“高维输入 \(N\) → 一维标量输出 1”（\(N \gg 1\)）。但在两类特殊场景中，前向模式 AD 反而具有不可替代的优势：其一是输入维度极低、输出维度极高的函数（\(\mathbb{R}^k \to \mathbb{R}^M,\; k \ll M\)，例如物理信息神经网络对 3D 时空坐标求导）；其二是二阶优化中计算 <strong>Hessian–向量积（HVP）</strong>——先做一次反向模式算出梯度，再对其叠加一次前向模式（Forward-over-Reverse），即可在不显式构造 \(N \times N\) Hessian 矩阵的情况下精确算出 \(H v\)。
+  </div>
+
+  <h2 id="sec-grad-basics">3 · PyTorch Autograd 走查：计算图、<code>retain_grad()</code> 与梯度累加</h2>
+
+  <p><code>gradients_basics()</code>（<code>steps 409–423</code>）用一个极简的二次损失函数演示了 PyTorch 动态计算图（Define-by-Run）的语义：</p>
+
+  <pre class="code-block"><code># 标量模型：L(w) = 0.5 * (x · w - 5)^2  (steps 414-422)
+x = torch.tensor([1., 2, 3])
+w = torch.tensor([1., 1, 1], requires_grad=True)  # 叶子张量，声明追踪梯度
+pred_y = x @ w                                    # 1*1 + 2*1 + 3*1 = 6.0，挂载 DotBackward0
+loss = 0.5 * (pred_y - 5).pow(2)                  # 0.5 * (6 - 5)^2 = 0.5
+
+loss.backward()                                   # 沿计算图逆序执行 VJP
+assert torch.equal(w.grad, torch.tensor([1, 2, 3]))  # @inspect w.grad -&gt; [1.0, 2.0, 3.0] (step 422)</code></pre>
+
+  <p>手算链式法则逐节点验算：首先 \(\partial L / \partial(\text{pred}\_\text{y} - 5) = (\text{pred}\_\text{y} - 5) = 6 - 5 = 1\)；接着 \(\partial(\text{pred}\_\text{y} - 5) / \partial\,\text{pred}\_\text{y} = 1\)；最后对内积 \(\text{pred}\_\text{y} = x \cdot w\) 求 VJP 得 \(\partial L / \partial w = (\partial L / \partial\,\text{pred}\_\text{y}) \cdot x = 1 \cdot [1, 2, 3] = [1, 2, 3]\)，与 step 422 实测严格一致。</p>
+
+  <div class="note">
+    <span class="tag">PyTorch Autograd 必须吃透的三条运行语义</span>
+    <ol>
+      <li><strong>默认累加而非覆盖</strong>：连续两次调用 <code>loss.backward()</code> 而不清零时，<code>w.grad</code> 会变成 <code>[2, 4, 6]</code>（执行 <code>+=</code>）。这正是模块 8a 必须调用 <code>optimizer.zero_grad()</code>、以及模块 9a 零代码成本实现梯度累积的底层机制；</li>
+      <li><strong>非叶子节点默认不留 <code>.grad</code></strong>：为了节省显存，PyTorch 反向传播只把梯度持久化写入 <code>is_leaf == True</code> 且 <code>requires_grad == True</code> 的叶子张量（模型权重），而像 <code>pred_y</code>、<code>h1</code>、<code>h2</code> 这样的中间激活在向下游传完 VJP 后会立刻丢弃自身梯度。因此在下一节 <code>gradients_flops()</code> 中，为了用断言核验 <code>h1.grad</code> 与手算值是否相等，源码第 521–522 行必须显式调用 <code>h1.retain_grad()</code> 与 <code>h2.retain_grad()</code>；</li>
+      <li><strong>计算图“用完即焚”</strong>：默认情况下，一次 <code>loss.backward()</code> 扫过计算图后，PyTorch 会立即释放全部为反向保存的前向激活缓冲区（除非传 <code>retain_graph=True</code>）。这保障了前向激活不会在下一轮迭代中泄漏累积。</li>
+    </ol>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=410">step 410</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=414">step 414</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=417">step 417</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=421">step 421</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=422">step 422</a>（@inspect w.grad = [1, 2, 3]）</div>
+
+  <h2 id="card-ad">4 · 论文深读卡片 · Automatic Differentiation in Machine Learning（2018）</h2>
+
+  <div class="paper-card">
+    <h3>Automatic Differentiation in Machine Learning: a Survey</h3>
+    <div class="paper-meta"><span class="org">University of Oxford / Maynooth / Hamilton Institute</span> · Atılım Güneş Baydin, Barak A. Pearlmutter, Alexey Andreyevich Radul, Jeffrey Mark Siskind · JMLR 2018 · <a href="https://arxiv.org/abs/1502.05767">arXiv:1502.05767</a></div>
+    <div class="tldr">机器学习自动微分领域的经典综述：系统厘清自动微分（AD）与数值微分、符号微分的本质区别，并阐明支撑整个深度学习算力账的 <strong>Baur–Strassen 复杂度界</strong>——反向模式求标量函数的全部梯度，计算量永远被前向计算量的一个极小常数倍锁住。</div>
+
+    <h4>背景与动机</h4>
+    <p>机器学习社区长期把“反向传播”当作神经网络专属的启发式算法，甚至常将其与“符号微分（symbolic differentiation，如 SymPy 展开解析公式）”或“数值微分（finite differences，用 \((f(x+h)-f(x))/h\) 逼近）”混为一谈。Baydin 等人系统溯源了自 1970 年代 Linnainmaa 与 Speelpenning 以来的自动微分（AD）理论，将深度学习的反向传播精准定位为反向模式 AD 在标量损失函数上的特例。</p>
+
+    <h4>核心方法：三类求导法的根本对比与 Baur–Strassen 定理</h4>
+    <table class="kv">
+      <thead><tr><th>求导范式</th><th>核心机制</th><th>精度</th><th>\(\mathbb{R}^N \to \mathbb{R}\) 计算复杂度</th><th>局限</th></tr></thead>
+      <tbody>
+        <tr><td>数值微分（有限差分）</td><td>逐坐标加扰动 \(h\) 差分</td><td>有截断误差与浮点抵消误差</td><td>\(O(N)\) 遍前向</td><td>既慢又不准，仅作单元测试梯度校验（<code>gradcheck</code>）</td></tr>
+        <tr><td>符号微分</td><td>对数学表达式树做代数求导</td><td>精确</td><td>表达式可能呈<strong>指数级膨胀（expression swell）</strong></td><td>难以处理循环、条件分支等控制流</td></tr>
+        <tr><td><strong>反向模式自动微分（AD）</strong></td><td>沿执行轨迹记录原语算子与中间值，逆序计算 VJP</td><td><strong>机器精度精确</strong></td><td><strong>\(O(1)\) 遍（至多 \(\le 5\times\) 前向，矩阵乘精确为 \(2\times\)）</strong></td><td>需保存前向中间激活（空间换时间）</td></tr>
+      </tbody>
+    </table>
+
+    <p><strong>Baur–Strassen 定理（1983）与 Griewank 界</strong>是这篇综述最核心的理论基石：对任何由基础算术原语构成的标量输出程序，其反向模式 AD 计算全部 <code>N</code> 个输入偏导数的总算术运算次数，严格不超过原前向程序运算次数的 <strong>5 倍</strong>（对绝大多数神经网络算子，实际系数落在 <strong>2 倍左右</strong>）——且这个上界<strong>完全独立于参数个数 <code>N</code></strong>。无论模型有 100 万参数还是 1 万亿参数，算全网梯度的代价恒定为前向的约 2 倍。</p>
+
+    <h4>影响与传承</h4>
+    <p>综述清晰对比了早期静态图框架（Theano、TensorFlow 1.x，先定义图再运行）与现代动态图框架（PyTorch <em>define-by-run</em>，边前向边录磁带 tape，天然支持 Python 控制流）的权衡。如今 PyTorch 2.x 的 <code>torch.compile</code>（AOTAutograd）更是把两者合二为一：保留动态图的开发体验，同时在底层提前捕获前向与反向联合计算图以执行跨算子融合与自动选择性激活重计算。</p>
+
+    <div class="note"><span class="tag">易混淆点</span>自动微分（AD）<strong>既不是</strong>数值差分近似，<strong>也不是</strong>先化简整张大公式的符号微分。它在每个基本算子（加、乘、matmul、ReLU）层面应用精确局部导数，但在中间节点处直接复用数值结果而不展开公共子表达式，因此彻底避免了符号微分的指数级表达式膨胀。</div>
+  </div>
+
+  <h2 id="sec-6nd-proof">5 · 6ND 黄金法则的严格证明：单层反向为何精确等于前向 2 倍</h2>
+
+  <p>带着 Baur–Strassen 定理的宏观直觉，现在我们进入 <code>gradients_flops()</code>（<code>steps 424–461</code>），亲手用显微镜逐行证明为什么对线性层（以及由此推及整个 MLP 与短上下文 Transformer），<strong>反向传播的 FLOPs 严格等于前向传播的 2 倍，从而得出 \(2ND + 4ND = 6ND\)</strong>。</p>
+
+  <p>源码构造了一个 <code>B = 1024, D = 256</code> 的两层线性网络，先用 PyTorch 跑通真实前向和反向，再把镜头聚焦到第 2 层 <code>h2 = h1 @ w2</code>，用两行手工 <code>einsum</code> 精确复现 PyTorch 自动算出的梯度并逐项断言验证：</p>
+
+  <pre class="code-block"><code>B, D = 1024, 256
+x  = torch.ones(B, D, device=cuda_if_available())
+w1 = torch.randn(D, D, device=cuda_if_available(), requires_grad=True)
+w2 = torch.randn(D, D, device=cuda_if_available(), requires_grad=True)
+
+# Forward pass (steps 434-436)
+h1 = einsum(x,  w1, "batch in, in out -&gt; batch out")     # x @ w1
+h2 = einsum(h1, w2, "batch in, in out -&gt; batch out")     # h1 @ w2
+loss = (h2.mean() - 0) ** 2
+
+# Backward pass (steps 437-439)
+h1.retain_grad(); h2.retain_grad()
+loss.backward()
+
+# === 放大第 2 层 h2 = h1 @ w2 ===
+num_forward_flops = 2 * B * D * D                        # @inspect -&gt; 134,217,728 (step 443)
+
+# 反向必须计算【两张】梯度张量，每张都是一次同规模矩阵乘 (steps 448-451)
+h1_grad = einsum(h2.grad, w2, "batch out, in out -&gt; batch in")  # = h2.grad @ w2.T
+assert torch.allclose(h1.grad, h1_grad)
+
+w2_grad = einsum(h2.grad, h1, "batch out, batch in -&gt; in out")  # = h1.T @ h2.grad
+assert torch.allclose(w2.grad, w2_grad)
+
+num_backward_flops = (2 * B * D * D) + (2 * B * D * D)   # @inspect -&gt; 268,435,456 (step 452)</code></pre>
+
+  <h3>标量分量链式法则严格推导（适用于任意矩形权重 \(W \in \mathbb{R}^{D_{\text{in}} \times D_{\text{out}}}\)）</h3>
+
+  <p>设某线性层输入 \(H_{\text{in}} \in \mathbb{R}^{B \times D_{\text{in}}}\)，权重 \(W \in \mathbb{R}^{D_{\text{in}} \times D_{\text{out}}}\)，输出 \(H_{\text{out}} = H_{\text{in}} W \in \mathbb{R}^{B \times D_{\text{out}}}\)，单层参数量为 \(N_l = D_{\text{in}} \cdot D_{\text{out}}\)。写出单个标量元素的前向关系：\(H_{\text{out}}[b, o] = \sum_{i=1}^{D_{\text{in}}} H_{\text{in}}[b, i] \cdot W[i, o]\)。当上游已经把标量损失对输出的梯度张量 \(G_{\text{out}}[b, o] = \partial L / \partial H_{\text{out}}[b, o]\) 回传到本层后，按多元微积分链式法则分别求本层两个下游导数：</p>
+
+  <table class="kv">
+    <thead><tr><th>计算方向</th><th>标量偏导推导</th><th>等价矩阵乘与 Einops 形态</th><th>精确 FLOPs（记 \(N_l = D_{\text{in}} D_{\text{out}}\)）</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>前向输出</strong><br>\(H_{\text{out}}\)</td>
+        <td>\(\sum_i H_{\text{in}}[b, i] \cdot W[i, o]\)</td>
+        <td>\(H_{\text{in}} W\)<br><code>(B, D_in) @ (D_in, D_out)</code></td>
+        <td><strong>\(2 B D_{\text{in}} D_{\text{out}} = 2 B N_l\)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>反向 ① · 激活梯度</strong><br>\(\frac{\partial L}{\partial H_{\text{in}}}\)</td>
+        <td>\(\sum_o \frac{\partial L}{\partial H_{\text{out}}[b, o]} \cdot \frac{\partial H_{\text{out}}[b, o]}{\partial H_{\text{in}}[b, i]}\)<br>\(= \sum_o G_{\text{out}}[b, o] \cdot W[i, o]\)</td>
+        <td>\(G_{\text{out}} W^\top\)<br><code>(B, D_out) @ (D_out, D_in)</code></td>
+        <td><strong>\(2 B D_{\text{out}} D_{\text{in}} = 2 B N_l\)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>反向 ② · 权重梯度</strong><br>\(\frac{\partial L}{\partial W}\)</td>
+        <td>\(\sum_b \frac{\partial L}{\partial H_{\text{out}}[b, o]} \cdot \frac{\partial H_{\text{out}}[b, o]}{\partial W[i, o]}\)<br>\(= \sum_b G_{\text{out}}[b, o] \cdot H_{\text{in}}[b, i]\)</td>
+        <td>\(H_{\text{in}}^\top G_{\text{out}}\)<br><code>(D_in, B) @ (B, D_out)</code></td>
+        <td><strong>\(2 D_{\text{in}} B D_{\text{out}} = 2 B N_l\)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>单层训练总计</strong></td>
+        <td>前向 + 反向 ① + 反向 ②</td>
+        <td>3 次维度三元组完全相同的矩阵乘</td>
+        <td><strong>\((2 + 2 + 2) B N_l = 6 B N_l\)</strong></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>这项推导的美妙之处在于它对任意宽度变化（例如 FFN 先升维 \(d \to 4d\) 再降维 \(4d \to d\)）全无例外：把全部 \(L\) 个线性层求和，记总参数量 \(N = \sum_{l=1}^{L} N_l\)，便得到单训练步的精确矩阵乘算力为 <strong>前向 \(2 B N\) + 反向 \(4 B N\) = 总计 \(6 B N\) FLOPs</strong>（<code>steps 456–459</code>）。把所有训练步的样本（tokens）加总为语料规模 \(D\)，就完成了从模块 1 一直沿用至今的 <strong>\(6 N D\)</strong> 黄金法则的严格证明。</p>
+
+  <div class="note">
+    <span class="tag">系统架构彩蛋 · 反向双矩阵乘的关键路径分离（Zero-Bubble Pipeline 的核心武器）</span>
+    仔细审视上表中反向 ①（\(dx = G_{\text{out}} W^\top\)）与反向 ②（\(dW = H_{\text{in}}^\top G_{\text{out}}\)）之间的数据依赖关系，你会发现一个在现代分布式训练中价值连城的结构特征：<strong>只有 \(dx\) 位于跨层反向传播的关键路径上</strong>——第 \(l - 1\) 层必须等待第 \(l\) 层算出 \(dx\) 后才能启动；而 <strong>\(dW\) 对下游层的反传毫无依赖</strong>，只要本层激活 \(H_{\text{in}}\) 与上游梯度 \(G_{\text{out}}\) 就绪，\(dW\) 可以被拆出来推迟到任意时刻执行。前沿的 <strong>Zero-Bubble Pipeline（Qi et al., 2024）</strong>与 <strong>DeepSeek-V3 DualPipe</strong> 正是把反向显式拆成 <code>B</code>（算 \(dx\)）与 <code>W</code>（算 \(dW\)）两个独立调度块，用原本无依赖的 <code>W</code> 块精准填补流水线气泡与跨机通信空隙，从而将集群气泡压近于零。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=434">step 434</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=437">step 437</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=443">step 443</a>（fwd = 134,217,728）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=448">step 448</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=450">step 450</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=452">step 452</a>（bwd = 268,435,456）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=457">step 457</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=459">step 459</a></div>
+
+  <h2 id="sec-foreshadow">6 · 关键推论：<code>w2.grad</code> 对 <code>h1</code> 的依赖与冻结层的不对称算力</h2>
+
+  <p>把上面那张表里的两个反向公式再深读一层，立刻能推导出两条在训练系统优化与微调工程中极具含金量的推论：</p>
+
+  <p><strong>推论一：激活显存危机的精确数学源头。</strong>观察反向 ①（<code>h1.grad</code> \(= \text{h2.grad} \cdot w_2^\top\)）与反向 ②（<code>w2.grad</code> \(= h_1^\top \cdot \text{h2.grad}\)）各自依赖哪些输入：反向 ① 只依赖上游传来的 <code>h2.grad</code> 和本就常驻显存的权重 <code>w2</code>；但反向 ② <strong>直接依赖前向传播在很久之前算出的输入激活 <code>h1</code></strong>。在深度网络中，<code>h1</code> 早在前向经过第 1 层时就已产生，却必须一路憋在显存里等待前向穿过第 \(2\dots L\) 层、再等反向从第 \(L\) 层退回第 2 层，才终于被消费以算出 <code>w2.grad</code>。同理，非线性激活层（如 ReLU 的反向掩码 \(h \gt 0\)、GeLU/SiLU 与 Softmax 的导数）也全部需要前向输入或输出。<strong>正是反向 ② 里的那个 <code>h1</code>，把训练期的激活显存从推理期的 \(O(1)\) 推高到了 \(O(B \cdot S \cdot L)\)</strong>，从而直接催生了模块 9a 的激活重计算技术。</p>
+
+  <p><strong>推论二：微调冻结层与 LoRA 下的不对称反向算力。</strong>由于反向传播分成两个完全独立的矩阵乘——“传给前一层的 \(2 B N_l\)”与“更新本层权重的 \(2 B N_l\)”——冻结不同位置的层省下的 FLOPs 截然不同：</p>
+
+  <ul>
+    <li><strong>冻结前一半层，只训后一半层</strong>：后一半层照常花费 \(4 \cdot (N/2) \cdot D = 2ND\)；前一半层既无需更新权重（省 <code>w.grad</code>），往更前面也没有任何待训参数（连 <code>h.grad</code> 都无需继续回传），反向开销为 0，故总训练算力从 \(6ND\) 骤降至 <strong>\(4ND\)</strong>（降幅 33%）；</li>
+    <li><strong>冻结后一半层，只训前一半层</strong>：后一半层虽然省掉了自己的 <code>w.grad</code>（省 \(1ND\)），却<strong>必须执行 <code>h.grad</code> \(= G_{\text{out}} W^\top\) 把误差一路传回前一半待训层</strong>（仍花 \(1ND\)），因此总训练算力为 \(2ND + (1ND + 2ND) =\) <strong>\(5ND\)</strong>（仅省 17%）；</li>
+    <li><strong>参数高效微调 LoRA（Low-Rank Adaptation）</strong>：在全网每一层旁路挂上极小的可训练低秩矩阵 \(\Delta W = A B\)、同时冻结主权重 \(W\)。因为低层也有 LoRA 需要梯度，主干每一层虽然省掉了庞大的 <code>W.grad</code>（省 \(2ND\)），但<strong>主干的激活梯度 <code>h.grad</code> \(= G_{\text{out}} W^\top\) 一层也不能少</strong>（仍花 \(2ND\)），加上前向 \(2ND\)，LoRA 的理论总训练算力约为 <strong>\(4ND\)</strong>（即全量微调 \(6ND\) 的 \(2/3\)，约提速 1.5× 而非 100×——LoRA 真正省掉一个数量级的是<strong>优化器状态和梯度显存</strong>，而非计算量）。</li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 为什么 LoRA 的速度收益常常低于直觉预期</span>
+    很多初学微调的同学误以为“LoRA 只训练 0.5% 的参数，所以训练应该快 100 倍”。有了模块 7 对两个反向矩阵乘的清晰拆分，你一秒就能识破这个误区：前向 \(2ND\) 一分没少，反向误差沿冻结主干回传的 \(2ND\) 也一分没少，LoRA 仅仅免掉了冻结主权重的 <code>W.grad</code>（\(2ND\)）以及庞大的 AdamW 状态更新，因此端到端 FLOPs 下限停在 \(4ND\)（比全量微调省约 1/3 算力，实际再叠加节省的优化器/通信时间通常提速约 1.3×–1.6×）。
+  </div>
+
+  <h2 id="card-flops-calculus">7 · 文献深读卡片 · The FLOPs Calculus 与 Transformer Math 101</h2>
+
+  <p>在 <code>gradients_flops()</code> 末尾，讲师提醒道（<code>steps 460–461</code>）：<em>“This is for multilayer perceptrons (MLPs)... but it turns out to be a good approximation for Transformers for short context lengths as well.”</em> 在仓库 <code>references.py</code> 中，讲师特意收录了两篇把 \(6ND\) 从 MLP 严谨推广到完整 Transformer 并标定边界的权威博文——它们是理解模块 8b 作业一算账题的直接理论底座：</p>
+
+  <div class="paper-card">
+    <h3>The FLOPs Calculus of Language Model Training &amp; Transformer Math 101</h3>
+    <div class="paper-meta"><span class="org">Dzmitry Bahdanau (2022) &amp; EleutherAI (2023)</span> · <a href="https://medium.com/@dzmitrybahdanau/the-flops-calculus-of-language-model-training-3b19c1f025e4">Bahdanau 博文</a> · <a href="https://blog.eleuther.ai/transformer-math/">EleutherAI Transformer Math 101</a></div>
+    <div class="tldr">将 \(6ND\) 近似公式精细化为完整的 Transformer 计算量代数体系：精确计入非参数化的注意力序列项 \(12 L d S\)、词表输出头、激活重计算 \(8ND\) 以及短上下文与长上下文之间的定量转折点。</div>
+
+    <h4>背景与动机</h4>
+    <p>Kaplan et al. (2020) 在原始 Scaling Laws 论文中引入了简洁的 \(C \approx 6\, N_{\text{non-emb}}\, D\) 近似，并省略了 Embedding 查表与注意力序列项。随着社区进入 2022–2024 年的开源大模型复现潮（Chinchilla、GPT-NeoX、LLaMA、长上下文 32K–128K 训练），工程师迫切需要一套无黑盒的推导：在什么模型尺寸和上下文长度下 \(6ND\) 误差不到 5%，在什么条件下它会严重失真？</p>
+
+    <h4>核心公式体系与短/长上下文临界点</h4>
+    <p>在一个 \(L\) 层、隐藏维度 \(d\)、上下文长度 \(S\) 的标准 Decoder-only Transformer 中，每层参数量约为 \(N_{\text{layer}} = 4d^2\text{ (QKV/O)} + 8d^2\text{ (FFN)} = 12d^2\)，每 token 线性层训练算力为 \(6 \times 12d^2 = 72d^2\)。除此之外，自注意力核心 \(Q K^\top\) 与 \(\Attn \cdot V\) 虽<strong>不含有任何权重参数</strong>，却在每层前向各需 \(2 S d\) FLOPs（共 \(4 S d\)），计入反向（2× 前向）则每层每 token 额外贡献 <strong>\(12 S d\) FLOPs</strong>（注：若按因果下三角只算有效一半则为 \(6 S d\)，多数稠密核算遵循 Kaplan/PaLM 保留完整矩阵乘口径 \(12 S d\)）：</p>
+
+    <div class="formula">
+      \[
+        C_{\text{transformer}} \approx D \cdot \big( 6\, N_{\text{non-emb}} + 12\, L\, d_{\text{model}}\, S \big)
+      \]
+      <small>两项比值 \(= \frac{12 L d S}{72 L d^2} = \frac{S}{6 d}\)。当 \(S \ll 6d\)（短上下文，如 \(d = 4096, S = 2048\) 时比值仅 8.3%）时，\(6ND\) 高度准确；一旦 <strong>\(S \approx 6\, d_{\text{model}}\)</strong>（如 \(d = 4096\) 对应 \(S = 24\text{K}\)，若按因果折半则对应 \(S = 48\text{K}\)），注意力二次项即追平全网全部线性投影，正式反客为主。</small>
+    </div>
+
+    <h4>其他三项必须核对的边界情形</h4>
+    <table class="kv">
+      <thead><tr><th>边界情形</th><th>对 \(6ND\) 的修正规则</th><th>原因</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Embedding 查表层</strong></td><td>通常从 \(N\) 中扣除输入 Embedding（但保留 LM Head）</td><td>输入查表零矩阵乘；LM Head <code>(d, V)</code> 是真实矩阵乘，小模型中占比可达 25%+</td></tr>
+        <tr><td><strong>稀疏 MoE 模型</strong></td><td>\(N\) 必须取<strong>单 token 活跃参数量 \(N_{\text{active}}\)</strong></td><td>未路由命中的专家既不做前向也不做反向（如 DeepSeek-V3 用 37B 而非 671B）</td></tr>
+        <tr><td><strong>全量激活重计算</strong></td><td>硬件实际执行 FLOPs 升至 <strong>\(8ND\)</strong>（+33.3%）</td><td>反向阶段需重跑一遍前向（\(2ND\)），但注意汇报 MFU 分子仍只认 \(6ND\)</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>这两篇博文确立了当今几乎所有大模型技术报告汇报训练 FLOPs 的标准算术规范，也是你在下一单元（模块 8b）独立完成 CS336 Assignment 1 资源核算题的直接操作指南。</p>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=460">step 460</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=461">step 461</a></div>
+
+  <h2 id="sec-recap">8 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula left no-mathjax">
+    <strong>多层骨架</strong>：<code>DeepNetwork(L, D)</code>，<code>nn.Parameter + ModuleList</code>；<code>1/√D</code> 初始化保跨层方差守恒（ReLU 需 <code>√(2/D)</code>）<br>
+    &nbsp;&nbsp;├─ <strong>自动微分地基</strong>：<code>L: ℝ^N → ℝ</code> 必须走反向模式 AD（VJP）——以 <code>O(L)</code> 激活显存换取 <code>O(1)</code> 遍求全部 <code>N</code> 个梯度（Baur–Strassen 定理）<br>
+    &nbsp;&nbsp;├─ <strong><code>6ND</code> 严格证明</strong>：单层线性 <code>H_out = H_in @ W</code> → 前向 <code>2BN_l</code> + 反向激活梯度 <code>2BN_l</code> + 反向权重梯度 <code>2BN_l</code> = <strong><code>6BN_l</code></strong><br>
+    &nbsp;&nbsp;├─ <strong>两大核心推论</strong>：① <code>W.grad = H_inᵀ @ G_out</code> 强依赖前向激活（引发显存危机）；② 冻结前/后半层与 LoRA（<code>4ND</code>）呈不对称算力削减<br>
+    &nbsp;&nbsp;└─ <strong>Transformer 边界</strong>：<code>C ≈ D·(6N + 12LdS)</code>；短上下文（<code>S ≪ 6d</code>）用 <code>6ND</code>，超长上下文（<code>S ≳ 6d</code>）注意力二次项反超，MoE 取 <code>N_active</code>
+  </div>
+
+  <h2 id="sec-quiz">9 · 自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 考虑一个 \(L = 24\) 层的均匀稠密 MLP（每层参数量相等，总参数量 \(N\)）。分别计算以下三种微调配置的单 token 训练 FLOPs（不含优化器更新）：（a）全量微调；（b）冻结前 18 层、只训练最后 6 层；（c）冻结最后 18 层、只训练前 6 层。</summary>
+      <div class="answer"><span class="tag">参考答案</span>前向传播在三种情况下都必须跑完全部 24 层，恒为 <strong>\(2N\)</strong>。<br>• <strong>(a) 全量微调</strong>：24 层全部计算激活梯度与权重梯度 → \(2N + 4N =\) <strong>\(6N\)</strong>。<br>• <strong>(b) 仅训最后 6 层（占 \(N/4\)）</strong>：后 6 层算完整反向 \(4 \cdot (N/4) = 1N\)；前 18 层上游不再有待训参数，既不算权重梯度也不必继续回传激活梯度（0 FLOPs）→ 总计 \(2N + 1N =\) <strong>\(3N\)</strong>（直接省去一半总算力）。<br>• <strong>(c) 仅训前 6 层（占 \(N/4\)）</strong>：后 18 层虽不算权重梯度，却<strong>必须</strong>算激活梯度把误差回传给前 6 层，消耗 \(2 \cdot (3N/4) = 1.5N\)；前 6 层算完整反向 \(4 \cdot (N/4) = 1N\) → 总计 \(2N + 1.5N + 1N =\) <strong>\(4.5N\)</strong>（比场景 b 多消耗 50% 算力）。</div>
+    </details>
+    <details>
+      <summary>Q2 · 在 <code>gradients_flops()</code> 第 518 行之后，如果删掉第 521 行的 <code>h1.retain_grad()</code> 并照常运行 <code>loss.backward()</code>，再访问 <code>h1.grad</code> 会得到什么值？这是否意味着 PyTorch 反向传播没有计算 \(\partial L / \partial h_1\)？</summary>
+      <div class="answer"><span class="tag">参考答案</span><code>h1.grad</code> 会返回 <strong><code>None</code></strong>（并伴随 PyTorch 提示访问非叶子节点梯度的 <code>UserWarning</code>）。但这<strong>绝不意味着</strong> PyTorch 跳过了计算 \(\partial L / \partial h_1\)：为了把梯度传给 <code>w1</code>，反向传播引擎在内部依然完整执行了 \(\text{h2.grad} \cdot w_2^\top\) 算出 \(\partial L / \partial h_1\)，只是在用它算完 <code>w1.grad</code> 之后立刻把这块临时梯度缓冲区销毁了以节省显存；调用 <code>retain_grad()</code> 只是要求引擎把这份中间梯度额外拷贝保留在 <code>h1.grad</code> 属性里供调试检查。</div>
+    </details>
+    <details>
+      <summary>Q3 · 为什么在反向传播推导中，对线性层 <code>h2 = h1 @ w2</code> 求 <code>h1.grad</code> 与 <code>w2.grad</code> 时，如果 batch size \(B = 1\)（单个样本），<code>w2_grad = einsum(h2.grad, h1, "batch out, batch in -&gt; in out")</code> 在算术强度上会发生什么退化？（联动模块 6 Roofline）</summary>
+      <div class="answer"><span class="tag">参考答案</span>当 \(B = 1\) 时，<code>h2.grad</code> 是 <code>(1, D)</code> 行向量，<code>h1</code> 是 <code>(1, D)</code> 行向量，<code>w2_grad</code> \(= h_1^\top \cdot \text{h2.grad}\) 退化成了两个向量的<strong>外积（outer product）</strong>：FLOPs 仅 \(D^2\) 次乘法（无加法归约），却必须向 HBM 写出整张 \(2D^2\) 字节的 <code>w2.grad</code> 矩阵（如果叠加进已有梯度还要再读 \(2D^2\) 字节），算术强度跌到惨淡的 <strong>\(\AI \approx 0.25\text{–}0.5\text{ FLOP/byte}\)</strong>，彻底沦为深度 memory-bound。这也是为什么训练绝不能用太小的 micro-batch size（必须保持 \(B \cdot S\) 足够大，让反向的两个矩阵乘也都保持在 Roofline 屋顶右侧）。</div>
+    </details>
+    <details>
+      <summary>Q4 · 设一个 7B 稠密模型（\(d_{\text{model}} = 4096,\; L = 32\)）做长上下文持续预训练，上下文长度 \(S\) 从 <code>4,096</code> 拉长到 <code>131,072</code>（128K）。请用 \(6N + 12 L d S\) 估算：在 \(S = 4\text{K}\) 与 \(S = 128\text{K}\) 时，每消耗 1 个 token 的训练 FLOPs 各自大约是多少？如果总训练 token 数 \(D\) 保持不变，拉长到 128K 后总训练时间大约会增加几倍？</summary>
+      <div class="answer"><span class="tag">参考答案</span>线性主项 \(6N \approx 6 \times 7\times 10^9 =\) <strong>\(42.0\text{ GFLOPs/token}\)</strong>。注意力序列项 \(12 L d S = 12 \times 32 \times 4096 \cdot S = 1.573 \times 10^6 \cdot S\)：<br>• <strong>\(S = 4{,}096\)</strong>：注意力项 \(= 1.573\times 10^6 \times 4096 = 6.44\text{ GFLOPs/token}\) → 合计 <strong>\(48.44\text{ GFLOPs/token}\)</strong>（注意力仅占 13.3%，\(6N\) 是好近似）；<br>• <strong>\(S = 131{,}072\)</strong>：注意力项 \(= 1.573\times 10^6 \times 131072 =\) <strong>\(206.2\text{ GFLOPs/token}\)</strong> → 合计 <strong>\(248.2\text{ GFLOPs/token}\)</strong>（注意力反超占到 <strong>83.1%</strong>）。<br>同等 token 数 \(D\) 下，拉长到 128K 后总训练计算量与时间会变为 4K 时的 \(248.2 \div 48.44 \approx\) <strong>5.12 倍</strong>（即便按因果下三角折半算注意力，仍增至 \((42 + 103.1) / (42 + 3.22) \approx 3.21\) 倍）。</div>
+    </details>
+    <details>
+      <summary>Q5 · 为什么第一讲模块 2 提到早期深层网络难以训练，而本模块 <code>Block</code> 仅靠一行 <code>/ math.sqrt(dim)</code> 就能在 \(L = 3\) 时保持输出尺度健康？如果把 <code>DeepNetwork</code> 加深到 \(L = 100\) 层（仍保留 <code>F.relu</code> 和 <code>/ math.sqrt(dim)</code>，不加残差连接和归一化），输出激活会发生什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>因为 <code>F.relu(x)</code> 截断了一半负值，每经过一层 \(\text{Linear}(/\sqrt{D}) + \ReLU\)，激活的二阶矩（方差）会被精确乘以 <strong>\(0.5\)</strong>。在 \(L = 3\) 时，\(0.5^3 = 0.125\)，输出幅度（标准差 \(\approx 0.35\)，正好呼应 trace step 407 里 <code>y</code> 落在 <code>0.02–0.38</code> 的实测值）尚属正常；但如果加深到 \(L = 100\) 层，方差衰减为 <strong>\(0.5^{100} \approx 7.9 \times 10^{-31}\)</strong>，信号彻底消失（vanishing activations/gradients）。解决方案正是采用 Kaiming 初始化（把分子扩大 \(\sqrt{2}\)，即 <code>* math.sqrt(2.0 / dim)</code>），并配合残差连接与 RMSNorm。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_06.html"><span class="dir">← 上一模块</span>6 · 算术强度与 Roofline 模型</a>
+    <a class="next" href="module_08a.html"><span class="dir">下一模块 →</span>8a · 优化器、四账合一与训练循环</a>
+  </div>
+
+</div></main>
+</body>
+</html>

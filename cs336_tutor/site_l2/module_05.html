@@ -38,7 +38,7 @@
 
   <div class="kicker">MODULE 5 · 第三部分 · 算力账与 Roofline</div>
   <h1>FLOPs、GPU 规格表陷阱与 H100 MFU 实测剖析</h1>
-  <p class="lede">解决了“张量怎么表示、存在哪里”之后，讲座正式切入算力核算（<code>tensor_operations_flops()</code>，<code>steps 182–257</code>）。本模块先严格厘清业内最容易混淆的算力量纲（FLOP / MAC / FLOPs / FLOP/s），沿着 GPT-3 与 GPT-4 的历史标杆建立宏观算力坐标系；接着深度解读源码 <code>get_promised_flop_per_sec()</code> 背后的 NVIDIA 三代旗舰 GPU 规格表，拆穿 2:4 结构化稀疏折半与 CUDA Core / Tensor Core 15 倍算力鸿沟的硬件真相；随后完整走查真实 H100 上 8.80 TFLOPs 矩阵乘的计时实验，讲透 CUDA 异步执行同步机制、<strong>79.1% MFU</strong> 为何依然达不到 100% 的微架构原因，并以 PaLM 论文确立的 MFU / HFU 指标体系收束，为下一模块的 Roofline 模型铺好舞台。</p>
+  <p class="lede">解决了“张量怎么表示、存在哪里”之后，讲座正式切入算力核算（<code>tensor_operations_flops()</code>，<code>steps 182–257</code>）。本模块先严格厘清业内最容易混淆的算力量纲（FLOP / MAC / FLOPs / FLOP/s），沿着 GPT-3 的公开数据与 GPT-4 的第三方估算建立宏观算力坐标系；接着深度解读源码 <code>get_promised_flop_per_sec()</code> 背后的 NVIDIA 三代旗舰 GPU 规格表，拆穿 2:4 结构化稀疏折半与 CUDA Core / Tensor Core 算力鸿沟的硬件真相；随后完整走查真实 H100 上 8.80 TFLOPs 矩阵乘的计时实验，讲透 CUDA 异步执行同步机制、<strong>79.1% MFU</strong> 背后可能存在的微架构因素，并以 PaLM 论文确立的 MFU / HFU 指标体系收束，为下一模块的 Roofline 模型铺好舞台。</p>
 
   <div class="page-toc">
     <div class="toc-title">本页内容</div>
@@ -84,12 +84,13 @@
 total_flops = 8 * 2 * (60 * 60 * 24 * 7) * h100_flop_per_sec     # @inspect total_flops -&gt; 9.5751936e+21 (step 195)</code></pre>
 
   <div class="paper-card">
-    <h3>从 GPT-3 到 GPT-4 的算力跃迁：两篇业界算力考证与课堂预算对照</h3>
-    <div class="paper-meta"><span class="org">Lambda Labs (2020) &amp; Pat McGuinness (2023)</span> · 讲座 step 190–191 引用博文 · <a href="https://lambdalabs.com/blog/demystifying-gpt-3">Demystifying GPT-3</a> · <a href="https://patmcguinness.substack.com/p/gpt-4-details-revealed">GPT-4 Details Revealed</a></div>
-    <div class="tldr">短短三年间，前沿语言模型的训练算力从 GPT-3 的 \(3.14 \times 10^{23}\text{ FLOPs}\) 跃升约 64 倍至 GPT-4 坊间估算的 \(\approx 2 \times 10^{25}\text{ FLOPs}\)；而一台 8×H100 顶配节点满载两周的理论极限（\(9.58 \times 10^{21}\)），仅有 GPT-3 的约 3%。</div>
+    <h3>从 GPT-3 到 GPT-4：公开数据、第三方传闻与课堂预算必须分开</h3>
+    <div class="paper-meta"><span class="org">OpenAI / Lambda Labs / Pat McGuinness</span> · 讲座 step 190–191 引用博文 · <a href="https://arxiv.org/abs/2303.08774">GPT-4 官方技术报告</a> · <a href="https://lambdalabs.com/blog/demystifying-gpt-3">Demystifying GPT-3</a> · <a href="https://patmcguinness.substack.com/p/gpt-4-details-revealed">GPT-4 Details Revealed（第三方转述）</a></div>
+    <div class="tldr">GPT-3 的 \(3.14 \times 10^{23}\text{ FLOPs}\) 有公开论文依据；GPT-4 官方没有披露训练算力。若仅把 Pat McGuinness 转述的<strong>未经官方确认</strong>估算 \(\approx 2 \times 10^{25}\text{ FLOPs}\) 作为情景假设，二者相差约 63.7 倍；一台 8×H100 节点满载两周的理论极限 \(9.58 \times 10^{21}\)，则为 GPT-3 的约 3.05%。</div>
 
     <h4>背景与核心考证</h4>
-    <p>OpenAI 在 2020 年的 GPT-3 论文中公开了总训练算力 <strong>\(3.14 \times 10^{23}\text{ FLOPs}\)</strong>（3,640 PFLOP/s-days），Lambda Labs 的经典博文将其拆解还原为 \(6 \times 175\text{B} \times 300\text{B} \approx 3.15 \times 10^{23}\text{ FLOPs}\)，并估算在单张 V100（按当年有效吞吐计）上需要跑 355 年、在 1024 张 V100 上需约 1 个月、按当年云端算力单价折合成本约 $4.6M。到了 2023 年的 GPT-4，由于技术报告不再披露架构与算力（第一讲模块 1 详述），社区通过多方工程分析（如 Pat McGuinness 汇总的泄漏信息）普遍估算其为约 1.8T 总参的稀疏 MoE（每 token 活跃约 220B–280B 参数），在约 13T tokens 上训练，总计算量达到 <strong>\(\approx 2.0 \times 10^{25}\text{ FLOPs}\)</strong>——在 ~25,000 张 A100 上耗时约 90–100 天，训练成本逼近 1 亿美元量级。</p>
+    <p>OpenAI 在 2020 年的 GPT-3 论文中公开了总训练算力 <strong>\(3.14 \times 10^{23}\text{ FLOPs}\)</strong>（3,640 PFLOP/s-days），Lambda Labs 的博文将其估算还原为 \(6 \times 175\text{B} \times 300\text{B} = 3.15 \times 10^{23}\text{ FLOPs}\)，并按 V100 的 28 TFLOP/s 理论峰值估算单卡 355 GPU-years、按当年云端单价折合 $4.6M。与之不同，<a href="https://arxiv.org/abs/2303.08774">GPT-4 官方技术报告第 2 节</a>明确说明不披露模型规模、硬件、训练算力和数据集构建等信息。Pat McGuinness 的文章则是在转述 SemiAnalysis / Yam Peleg 的泄漏信息，并亲自声明“not official nor confirmed”。因此，<strong>1.8T 总参数、16 个专家、每 token 约 280B 活跃参数、13T token passes、\(2.15\times10^{25}\) FLOPs、25,000 张 A100 跑 90–100 天及 $63M 硬件成本，全部只是未经独立核实的第三方数字，不是 OpenAI 官方事实</strong>；下文表格的 \(2.00\times10^{25}\) 仅沿用讲座的取整情景。</p>
+    <p><strong>GPU-hours 只按占卡墙钟时间计算，不再乘 MFU</strong>：8×H100 两周为 \(8\times14\times24=2{,}688\) H100·h；若对上述第三方传闻做条件演算，则 \(25{,}000\times(90\text{–}100)\times24=54\text{–}60\) 百万 A100·h。这个换算验证的是算术，不是传闻真实性。</p>
 
     <h4>关键量级对照表</h4>
     <table class="kv">
@@ -99,12 +100,12 @@ total_flops = 8 * 2 * (60 * 60 * 24 * 7) * h100_flop_per_sec     # @inspect tota
         <tr><td>Marin 2026 公开预测验证 run</td><td>\(1.00 \times 10^{23}\)</td><td>约 <strong>292 天</strong>（近 10 个月）</td><td>10.4×</td></tr>
         <tr><td>GPT-3 175B（2020）</td><td>\(3.14 \times 10^{23}\)</td><td>约 <strong>2.5 年</strong></td><td>32.8×</td></tr>
         <tr><td>Llama 3 70B × 15T（2024）</td><td>\(6.30 \times 10^{24}\)</td><td>约 <strong>50.5 年</strong></td><td>658×</td></tr>
-        <tr><td>GPT-4（2023 估算）</td><td>\(\approx 2.00 \times 10^{25}\)</td><td>约 <strong>160 年</strong></td><td>~2,090×</td></tr>
+        <tr><td>GPT-4 第三方传闻情景（2023，<strong>非官方</strong>）</td><td>\(\approx 2.00 \times 10^{25}\)</td><td>条件演算约 <strong>160 年</strong></td><td>约 2,089×</td></tr>
       </tbody>
     </table>
 
     <h4>影响与传承</h4>
-    <p>这组数字直观解释了第一讲提出的两难：即使硬件从 2020 年的 V100 进化到 2023 年的 H100（单卡算力提升约 8 倍），前沿模型的算力胃口却同步膨胀了 60–100 倍。学术界单机 8×H100 跑两周所能撬动的 \(\approx 5 \times 10^{21}\) 有效 FLOPs，只够做精准的小规模控制实验、算法效率验证与缩放曲线采样点——而绝不能靠蛮力硬撞前沿。</p>
+    <p>这组数字用于练习数量级换算，而不是断言前沿模型的真实训练规模。即使硬件从 2020 年的 V100 进化到 2023 年的 H100，第三方估算所描绘的模型算力需求也增长得更快。按 50% MFU 假设，单机 8×H100 跑两周只能完成约 \(4.79 \times 10^{21}\) 有效 FLOPs，适合小规模控制实验、算法效率验证与缩放曲线采样点；具体能否完成研究目标仍取决于模型、数据与算法。</p>
 
     <div class="note"><span class="tag">易混淆点 · 计算最优（Chinchilla 20×）vs 推理最优（Llama-3 214× 过训练）</span>比较 GPT-3（\(175\text{B} \times 300\text{B}\)，数据参数比仅 1.7×）与 Llama-3 70B（\(70\text{B} \times 15\text{T}\)，数据参数比高达 214×）会发现一个极具时代意义的范式转变：如果只追求给定训练 FLOPs 下验证损失最低，Chinchilla 缩放律建议按约 \(D \approx 20N\) 配比；但工业界开源与商业模型上线后要服务数以亿计的推理请求，宁可训练时多烧 10 倍算力（把 70B 喂进 15T tokens），也要换取一个参数量更小、显存更省、线上解码延迟更低的紧凑模型。因此在核算现代模型算力时，不能再默认用 \(D = 20N\) 反推总 FLOPs，必须核查其真实训练 token 规模。</div>
   </div>
@@ -117,30 +118,29 @@ total_flops = 8 * 2 * (60 * 60 * 24 * 7) * h100_flop_per_sec     # @inspect tota
 
   <div class="paper-card">
     <h3>NVIDIA 三代数据中心 GPU 架构规格对照（A100 · H100 · B200 SXM）</h3>
-    <div class="paper-meta"><span class="org">NVIDIA</span> · 官方架构白皮书与 Datasheet · <a href="https://resources.nvidia.com/en-us-gpu-resources/h100-datasheet-24306">H100 SXM Datasheet</a> · 源码 <code>lecture_02.py:795-827</code></div>
-    <div class="tldr">读懂 GPU 规格表的两条铁律：其一，手册最大号字体印的算力普遍包含 2:4 结构化稀疏，稠密训练必须严格除以 2；其二，FP32 与 BF16/FP8 在芯片内部走的是截然不同的运算电路（CUDA Cores vs Tensor Cores），算力相差超过一个数量级。</div>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · 官方产品页、Datasheet 与参考架构（2026-12 联网核验） · <a href="https://www.nvidia.com/en-us/data-center/a100/">A100 官方规格</a> · <a href="https://resources.nvidia.com/en-us-gpu-resources/h100-datasheet-24306">H100 SXM Datasheet</a> · <a href="https://www.nvidia.com/en-us/data-center/dgx-b200/">DGX B200 官方规格</a> · <a href="https://docs.nvidia.com/reference-architectures/hgx-ai-factory-h100-h200-b200/components">HGX 参考架构</a> · 源码 <code>lecture_02.py:795-827</code></div>
+    <div class="tldr">读懂 GPU 规格表的两条铁律：其一，先确认星号脚注是否包含 2:4 结构化稀疏，稠密训练不能把稀疏峰值直接当分母；其二，FP32 与 BF16/FP8 在芯片内部走的是不同的运算路径（CUDA Cores vs Tensor Cores），峰值相差一个数量级以上。下表统一列出稠密值，并另列宣传口径。</div>
 
     <h4>三代旗舰核心参数矩阵（全部换算为无稀疏稠密峰值）</h4>
     <table class="kv">
       <thead><tr><th>指标（SXM 形态）</th><th>A100 80GB（Ampere, 2020）</th><th>H100 80GB（Hopper, 2022）</th><th>B200 180GB（Blackwell, 2024）</th></tr></thead>
       <tbody>
-        <tr><td><strong>FP32（CUDA Cores）</strong></td><td>19.5 TFLOP/s</td><td><strong>67.5 TFLOP/s</strong></td><td>75 TFLOP/s</td></tr>
-        <tr><td><strong>TF32（Tensor Core 稠密）</strong></td><td>156 TFLOP/s</td><td>494.7 TFLOP/s</td><td>1,125 TFLOP/s</td></tr>
+        <tr><td><strong>FP32（CUDA Cores）</strong></td><td>19.5 TFLOP/s</td><td><strong>67 TFLOP/s</strong>（当前官方；源码/trace 用 67.5）</td><td>75 TFLOP/s</td></tr>
+        <tr><td><strong>TF32（Tensor Core 稠密）</strong></td><td>156 TFLOP/s</td><td>约 494.5 TFLOP/s（989/2）</td><td>约 1,100 TFLOP/s</td></tr>
         <tr><td><strong>BF16 / FP16（稠密）</strong></td><td><strong>312 TFLOP/s</strong></td><td><strong>989.5 TFLOP/s</strong>（\(1979/2\)）</td><td><strong>2,250 TFLOP/s</strong>（\(4.5\text{P}/2\)）</td></tr>
         <tr><td>BF16 宣传册标称（2:4 稀疏）</td><td>624 TFLOP/s</td><td>1,979 TFLOP/s</td><td>4,500 TFLOP/s</td></tr>
         <tr><td><strong>FP8（Tensor Core 稠密）</strong></td><td>不支持</td><td><strong>1,979 TFLOP/s</strong>（\(3958/2\)）</td><td><strong>4,500 TFLOP/s</strong></td></tr>
         <tr><td><strong>FP4（Tensor Core 稠密）</strong></td><td>不支持</td><td>不支持</td><td><strong>9,000 TFLOP/s</strong>（9 PFLOP/s）</td></tr>
-        <tr><td>HBM 容量与带宽</td><td>80 GB · 2.04 TB/s</td><td>80 GB · <strong>3.35 TB/s</strong></td><td>180 GB · <strong>8.0 TB/s</strong></td></tr>
-        <tr><td><strong>BF16 / FP32 算力倍数</strong></td><td>16.0×</td><td><strong>14.7×</strong></td><td><strong>30.0×</strong></td></tr>
+        <tr><td>HBM 容量与带宽</td><td>80 GB · 2.039 TB/s</td><td>80 GB · <strong>3.35 TB/s</strong></td><td>180 GB · <strong>最高 8.0 TB/s</strong>（DGX B200）</td></tr>
+        <tr><td><strong>BF16 / FP32 算力倍数</strong></td><td>16.0×</td><td><strong>14.7×</strong>（源码 67.5 口径；官方 67 时为 14.8×）</td><td><strong>30.0×</strong></td></tr>
         <tr><td>BF16 硬件脊点（FLOP/B）</td><td>153</td><td><strong>295.4</strong></td><td>281.3</td></tr>
       </tbody>
     </table>
+    <p><small>来源口径：A100/H100 由上述 NVIDIA 官方表直接读取；B200 的显存、带宽及 FP8/FP4 可由 NVIDIA DGX/HGX 官方页交叉核验，单卡 FP32/TF32/BF16 还参照源码所用 datasheet 与 <a href="https://lenovopress.lenovo.com/lp2226-thinksystem-nvidia-b200-180gb-1000w-gpu">180GB HGX B200 OEM 规格</a>。不同 SKU 的 TF32 舍入与带宽不可混用。</small></p>
+    <p><strong>机制一：什么是 2:4 结构化稀疏（Structured Sparsity），为什么不能直接用宣传册数字？</strong>自 Ampere 架构起，NVIDIA 在 Tensor Core 内加入细粒度结构化稀疏支持：若权重满足规定的 2:4 稀疏模式，硬件可只处理非零值及索引元数据，标称 Tensor Core 吞吐相对稠密模式翻倍（因此 H100 BF16 的稀疏值为 <code>1979 TFLOP/s</code>，稠密值取一半）。普通稠密 LLM 预训练并不自动满足该模式，模型质量与 kernel 支持也必须另行验证，所以本页所有稠密资源核算均使用<strong>稠密峰值</strong>，而不是看到宣传数字就机械除以 2。</p>
+    <p><strong>机制二：CUDA Cores 与 Tensor Cores 的物理分轨。</strong>为什么同一张 H100，纯 FP32 路径与 BF16 Tensor Core 路径的峰值相差约 15 倍（B200 为 30 倍）？因为普通标量/向量 FP32 运算主要使用 <strong>CUDA Cores</strong>，而 BF16 / FP16 / FP8 / FP4 矩阵乘法使用 <strong>Tensor Cores</strong>；后者用 MMA/WGMMA 等矩阵指令提高每周期乘加吞吐，但“一条矩阵指令”并不等于整个矩阵只需一个时钟周期。上述比值均由表中峰值直接相除，不应外推为任意算子的实测加速比。</p>
 
-    <h4>必须彻底理解的两项微架构机制</h4>
-    <p><strong>机制一：什么是 2:4 结构化稀疏（Structured Sparsity），为什么不能直接用宣传册数字？</strong>自 Ampere 架构起，NVIDIA 在 Tensor Core 内加入了 2:4 细粒度稀疏压缩电路：如果权重矩阵的每 4 个连续元素中恰好有 2 个精确为 0，硬件只需加载那 2 个非零值和 2-bit 索引掩码，就能跳过一半乘法，使标称吞吐翻倍（因此宣传册把 H100 BF16 印成 <code>1979 TFLOP/s</code>，B200 印成 <code>4.5 PFLOP/s</code>）。但普通大模型预训练的权重是全稠密的，强行剪枝到 2:4 稀疏往往会损失模型质量，因此几乎所有 LLM 预训练和稠密推理都只运行在稠密模式下——所有资源核算公式中必须牢记 <strong>÷ 2</strong>。</p>
-    <p><strong>机制二：CUDA Cores 与 Tensor Cores 的物理分轨。</strong>为什么同一张 H100，跑 FP32 矩阵乘只有 67.5 TFLOP/s，换成 BF16 却跃升到 989.5 TFLOP/s（B200 更是相差 30 倍）？因为普通标量/向量运算和纯 IEEE FP32 乘法运行在传统的 <strong>CUDA Cores</strong>（逐元素标量 FMA 流水线）上；而 BF16 / FP16 / FP8 / FP4 矩阵乘法走的是芯片上专设的 <strong>Tensor Cores</strong>（单条硬件指令即可在单个时钟周期内完成一整块 \(m \times n \times k\) 小矩阵乘加，如 Hopper 的 WGMMA 指令）。从芯片晶体管预算看，B200 几乎把全部新增面积都倾斜给了低精度 Tensor Core，而 FP32 算力仅比 H100 微增 11%（75 vs 67.5）。</p>
-
-    <div class="note"><span class="tag">易混淆点 · 警惕 PCIe 版与 SXM 版的规格差异</span>上表及源码中的数字均对应服务器级 <strong>SXM 模块版</strong>（如 DGX / HGX 节点上的 H100 SXM5，700W TDP，3.35 TB/s 带宽）。如果是插在普通 PCIe 卡槽上的 H100 PCIe 版（350W TDP），其 BF16 稠密峰值会降至约 756 TFLOP/s，HBM 带宽降至 2.0 TB/s——在租用云端算力或核算机房配置时务必先看清卡型后缀。</div>
+    <div class="note"><span class="tag">易混淆点 · 警惕 PCIe 版与 SXM 版的规格差异</span>上表对应服务器级 <strong>SXM 模块版</strong>（如 DGX / HGX 节点上的 H100 SXM5，最高 700W TDP，3.35 TB/s 带宽）。旧款 H100 PCIe 版规格不同：其 BF16 稀疏标称 1,513 TFLOP/s，对应稠密约 756.5 TFLOP/s，HBM 带宽为 2.0 TB/s。B200 的 8.0 TB/s 则明确采用 DGX B200 的 64 TB/s ÷ 8 口径，不应套到所有第三方整机。租卡或核算机房配置时必须先看清具体 SKU。</div>
   </div>
 
   <h2 id="sec-matmul-trace">4 · 矩阵乘 FLOPs 推导与 H100 真实 Benchmark 全走查</h2>
@@ -173,12 +173,12 @@ mfu                   = actual_flop_per_sec / promised_flop_per_sec  # @inspect 
       <tr><td>理论计算量</td><td><code>8,796,093,022,208</code>（\(2^{43}\)）</td><td>step 206</td><td>\(2 \times 2^{14} \times 2^{15} \times 2^{13} = 2^{43} \approx 8.796\text{ TFLOPs}\)</td></tr>
       <tr><td>5 轮平均墙钟耗时</td><td><code>0.164736 秒</code>（164.74 ms）</td><td>step 236</td><td><code>benchmark(func, num_trials=5)</code> 含 CUDA 同步</td></tr>
       <tr><td>实测有效算力速率</td><td><code>53.395 TFLOP/s</code></td><td>step 238</td><td>\(8.796093 \times 10^{12} \div 0.16473603\)</td></tr>
-      <tr><td>硬件识别与承诺峰值</td><td><code>NVIDIA H100 80GB HBM3</code> → <code>67.5 TFLOP/s</code></td><td>steps 245, 250</td><td>查 <code>dtype == torch.float32</code> 分支（非 BF16 的 989.5 TF/s）</td></tr>
+      <tr><td>硬件识别与承诺峰值</td><td><code>NVIDIA H100 80GB HBM3</code> → <code>67.5 TFLOP/s</code></td><td>steps 245, 250</td><td>查源码 <code>dtype == torch.float32</code> 分支；当前官方页列为 67，复算本 trace 时必须保留其 67.5 口径</td></tr>
       <tr><td><strong>实测 MFU</strong></td><td><strong><code>0.7910</code>（79.1%）</strong></td><td>step 253</td><td>\(53.395 \div 67.5 = 0.791038\)</td></tr>
     </tbody>
   </table>
 
-  <p>妨碍初学者真正读懂 <code>get_promised_flop_per_sec()</code>（<code>lecture_02.py:795–827</code>）的往往不是公式，而是代码里的硬件分支细节：当 <code>torch.cuda.is_available()</code> 为假时，函数退回一个占位值 <code>1</code>（因此如果同学在无 GPU 的笔记本上直接跑该脚本，不仅矩阵规模自动缩小到 CPU 分支 <code>B=16, D=32, K=8</code>，算出的 <code>mfu</code> 也失去了百分比含义）；而在真实 H100 节点上，函数调用 <code>torch.cuda.get_device_properties(cuda_if_available())</code> 读取设备名字符串 <code>"NVIDIA H100 80GB HBM3"</code>（step 245），匹配 <code>"H100" in properties.name</code> 后，再严格按照张量自身的 <code>x.dtype</code> 分发返回值——<code>float32</code> 返回 <code>67.5e12</code>，<code>bfloat16 / float16</code> 返回 <code>1979e12 / 2</code>。不妨顺手做一次对照推演：如果把上面两行构造代码加上 <code>dtype=torch.bfloat16</code>，总计算量依然是 <code>8.796 TFLOPs</code>，但硬件立刻从 67.5 TFLOP/s 的 CUDA Cores 切到 989.5 TFLOP/s 的 BF16 Tensor Cores。按类似的 75%–80% 大矩阵利用率（~750 TFLOP/s）估算，这次矩阵乘的耗时将从 <strong>164.7 毫秒骤降到约 11.7 毫秒</strong>，直接提速约 14 倍，同时三张矩阵的显存占用从 3.5 GiB 减半至 1.75 GiB。</p>
+  <p>妨碍初学者真正读懂 <code>get_promised_flop_per_sec()</code>（<code>lecture_02.py:795–827</code>）的往往不是公式，而是代码里的硬件分支细节：当 <code>torch.cuda.is_available()</code> 为假时，函数退回一个占位值 <code>1</code>（因此如果同学在无 GPU 的笔记本上直接跑该脚本，矩阵规模会走 CPU 分支，算出的 <code>mfu</code> 也没有硬件利用率含义）；而在真实 H100 节点上，函数调用 <code>torch.cuda.get_device_properties(cuda_if_available())</code> 读取设备名字符串 <code>"NVIDIA H100 80GB HBM3"</code>（step 245），匹配 <code>"H100" in properties.name</code> 后，再按照张量自身的 <code>x.dtype</code> 分发返回值——<code>float32</code> 返回 <code>67.5e12</code>，<code>bfloat16 / float16</code> 返回 <code>1979e12 / 2</code>。若把构造代码加上 <code>dtype=torch.bfloat16</code>，总计算量仍为 <code>8.796 TFLOPs</code>，理论峰值口径改为 989.5 TFLOP/s，三张矩阵的显存从 3.5 GiB 减半至 1.75 GiB。<strong>纯假设</strong>新 kernel 实测达到 750 TFLOP/s，则耗时为 \(8.796093\times10^{12}/750\times10^{12}=11.73\) ms，相对 164.74 ms 约 14.0×；这只是条件演算，不是 trace 中测过的 BF16 加速比。</p>
 
   <h2 id="sec-bench-method">5 · GPU 计时方法论：CUDA 异步发射、<code>synchronize()</code> 与 Warmup</h2>
 
@@ -236,23 +236,23 @@ def benchmark_cuda_ms(func, warmup: int = 10, trials: int = 50, flush_l2: bool =
 
   <p>在 step 253 看到 <code>mfu = 0.791</code> 时，敏锐的读者应当立刻产生一个追问：下一模块会讲到内存带宽是拖低 MFU 的主因，但眼前这个 <code>(16384, 32768) @ (32768, 8192)</code> 的 FP32 矩阵乘，总计算量高达 8.80 TFLOPs，总读写字节仅 3.5 GiB（\(3.76 \times 10^9\text{ bytes}\)），算术强度高达 <strong>\(\approx 2{,}340\text{ FLOP/byte}\)</strong>——比 H100 的 FP32 脊点（\(20.15\text{ FLOP/byte}\)）高出 <strong>116 倍</strong>。既然它早已彻底摆脱内存带宽限制，又是维度全是 2 的整数次幂的最理想稠密矩阵乘，<strong>剩下的 20.9% 理论峰值算力究竟损耗在了哪里？</strong></p>
 
-  <p>这正是硬件规格表与真实物理硅片之间的四道现实落差：</p>
+  <p>理论峰值与实际 kernel 之间可能存在以下几类落差。<strong>trace 只给出墙钟时间与峰值查表结果，并未采集时钟、功耗或 kernel profile，所以下面是候选解释，不是对本次 20.9% 差距的实测归因：</strong></p>
 
   <ol>
-    <li><strong>持续功耗墙（TDP Power Throttling）压低实际时钟频率</strong>：NVIDIA 手册标称的 <code>67.5 TFLOP/s</code>（以及 BF16 的 <code>989.5 TFLOP/s</code>）是按全部 132 个 SM 同时运行在<strong>最高 Boost 频点（1.98 GHz）</strong>算出来的。但连续满载执行高强度稠密 GEMM 时，整卡功耗会迅速触及 700W TDP 散热天花板，硬件电源管理单元不得不主动把频率回调到 ~1.6–1.75 GHz——仅功耗降频一项就天然吃掉了约 10%–15% 的纸面峰值；</li>
+    <li><strong>持续功耗与温度约束可能压低实际时钟</strong>：规格表峰值依赖特定时钟与所有计算单元持续工作；长时间高负载 kernel 的实际频率会受功耗、温度和电源管理策略影响。没有本 trace 的时钟/功耗采样，就不能声称某个固定降频区间或把差距精确分配给功耗墙；</li>
     <li><strong>指令发射与非浮点辅助开销（Instruction Issue Overhead）</strong>：芯片在每个周期内除了执行核心的浮点乘加指令（FFMA），SM 调度器还必须穿插执行地址指针递增、循环分支判断、同步屏障（<code>__syncthreads</code>）以及数据从 Shared Memory 加载到寄存器的 <code>LDS</code> 指令，不可能做到 100% 时钟周期全发射浮点指令；</li>
-    <li><strong>分块波次量化效应（Wave Quantization）</strong>：H100 SXM 拥有 <strong>132 个 SM</strong>（注意 132 并非 2 的幂，而是 \(11 \times 12\)）。当 cuBLAS 将输出矩阵 <code>(16384, 8192)</code> 切成例如 \(128 \times 128\) 的输出块（tiles）时，共产生 \(128 \times 64 = 8{,}192\) 个线程块；除以 132 个 SM 等于 <code>62.06</code> 个波次——最后一个波次只有 <code>8</code> 个 SM 在工作，其余 124 个 SM 全部空转等待。如果换成一个较小的矩阵只切出 <code>140</code> 个块，前 132 个占满第一波，剩下 8 个被迫再拉长整整第二波，有效算力瞬间腰斩近半；</li>
+    <li><strong>分块与波次量化效应（Wave Quantization）</strong>：H100 SXM 有 <strong>132 个 SM</strong>。用一个<strong>简化模型</strong>说明：若输出 <code>(16384, 8192)</code> 被切成 \(128\times128\) 的块，共 \(128\times64=8{,}192\) 个 tile，并假设每波最多每 SM 一个 tile，则 \(8{,}192=62\times132+8\)，最后一波只有 8 个 tile。真实 cuBLAS 可让多个线程块驻留同一 SM，也会选择不同 tile / split-K 策略，因此这个例子只说明“余数波次”概念，不能直接用来解释本次实测差距；</li>
     <li><strong>主机端同步与启动底噪</strong>：<code>timeit</code> 测量包含了每轮 <code>torch.cuda.synchronize()</code> 的主机-设备同步往返和内核调度开销（尽管在 165 ms 的长耗时下占比很小，但在短矩阵乘中会迅速放大）。</li>
   </ol>
 
   <div class="note">
     <span class="tag">架构设计彩蛋 · 为什么现代 LLM 的隐藏维与词表都刻意对齐 64 / 128 的倍数</span>
-    你或许好奇过，为什么 GPT-2 的词表 <code>50,257</code> 在 Megatron-LM 里总被手动填充（pad）成 <code>50,304</code>（128 的倍数），或者为什么 Llama-3 8B 的 SwiGLU 中间维不取 \((8/3) \times 4096 = 10{,}923\) 而取 <code>14,336</code>（256 的倍数）？除了 Tensor Core 硬件指令对 8/16/64 字节内存地址对齐的硬性要求外，把所有矩阵边长设为 <code>128</code> 或 <code>256</code> 的整数倍能彻底避免 cuBLAS 回退到低效的“边界余数修补内核（split-K / epilogue masking）”，仅这一项就能给词表输出层带来 15%–30% 的免费加速。
+    你或许好奇过，为什么 GPT-2 的词表 <code>50,257</code> 在 Megatron-LM 里会被填充（pad）成 <code>50,304</code>（128 的倍数），或者为什么 Llama-3 8B 的 SwiGLU 中间维取 <code>14,336</code>（256 的倍数）？合适的对齐能改善向量化、内存事务与矩阵分块，并减少尾部元素处理；但收益同时取决于矩阵形状、kernel、精度和硬件，<strong>不能保证固定的加速比</strong>。若找不到同形状、同软件栈的一手 benchmark，就只能写成“可能改善，需实测”，不能给出通用精确区间。
   </div>
 
   <div class="insight">
     <span class="tag">导师点评 · 区分“单算子上限”与“端到端训练 MFU”</span>
-    单算子超大稠密 GEMM 能跑出 <strong>75%–85%</strong>，这就是真实硅片在扣除功耗降频和指令调度后的物理实用天花板。当你把它放进完整的 Transformer 训练循环里，再叠加大量 memory-bound 的归一化/激活/Softmax、反向重计算、以及千卡跨机集合通信后，端到端 <strong>MFU 能站上 50%</strong>（即达到芯片实用上限的 60%–70%）就已经是非常出色的系统工程水准——这正是讲师在 step 254 写下 “Usually, MFU of ≥ 0.5 is quite good.” 的底层依据。
+    本 trace 的超大稠密 FP32 GEMM 跑出 <strong>79.1%</strong>，这是该硬件、形状与软件栈下的单点结果，不能外推成所有单算子的通用物理天花板。完整 Transformer 还包含 memory-bound 的归一化/激活/Softmax、可能的反向重计算以及跨卡通信，因此端到端 MFU 往往更低。讲座 step 254 的“Usually, MFU of ≥ 0.5 is quite good.”应理解为经验性评价，而非跨模型、跨硬件都成立的严格阈值。
   </div>
 
   <h2 id="card-mfu">7 · 论文深读卡片 · PaLM 与 MFU / HFU 指标体系（2022）</h2>
@@ -260,7 +260,7 @@ def benchmark_cuda_ms(func, warmup: int = 10, trials: int = 50, flush_l2: bool =
   <div class="paper-card">
     <h3>PaLM: Scaling Language Modeling with Pathways（MFU 指标的提出与规范化）</h3>
     <div class="paper-meta"><span class="org">Google Research</span> · Aakanksha Chowdhery, Sharan Narang, Jacob Devlin, Maarten Bosma, Gaurav Mishra, Adam Roberts, Paul Barham, Hyung Won Chung, Charles Sutton, Sebastian Gehrmann 等 · 2022 · <a href="https://arxiv.org/abs/2204.02311">arXiv:2204.02311</a></div>
-    <div class="tldr">首次正式定义并严格区分 <strong>MFU（Model FLOPs Utilization）</strong> 与 <strong>HFU（Hardware FLOPs Utilization）</strong>，把“端到端真实 tokens/sec 吞吐”映射为跨芯片、跨并行框架可公平比较的统一效率标尺。</div>
+    <div class="tldr">PaLM 在已有 <strong>HFU（Hardware FLOPs Utilization）</strong> 讨论的基础上明确提出 <strong>MFU（Model FLOPs Utilization）</strong>：MFU 排除重计算等实现相关操作，把“端到端真实 tokens/sec 吞吐”映射为更便于跨系统比较的效率标尺。依据为原文 §4.1 与 Table 3。</div>
 
     <h4>背景与动机</h4>
     <p>在 2022 年之前，不同实验室报告大模型训练效率时口径极为混乱。最典型的失真来自<strong>激活重计算（Activation Checkpointing）</strong>：如果一个系统为了省显存把每一层前向多算了一遍（硬件实际执行 \(8ND\) 次运算而非理论必需的 \(6ND\)），按“硬件实际执行的 FLOPs”计算出来的利用率会显得异常漂亮——哪怕它每秒钟实际消化掉的训练 token 数比不重算的系统还慢了 25%。PaLM 团队在 6,144 块 TPU v4 上训练 540B 模型时，迫切需要一个拒绝一切“刷指标作弊”的诚实度量。</p>
@@ -275,21 +275,21 @@ def benchmark_cuda_ms(func, warmup: int = 10, trials: int = 50, flush_l2: bool =
       \]
       <small>关键原则：\(\MFU\) 的分子<strong>严格排除</strong>重计算（rematerialization）、数据搬运、跨卡通信与优化器逐元素开销，只认单步前向 + 反向所必需的理论模型计算量（短上下文即 \(6N\) / token，长上下文计入注意力项 \(12 L d S\)）。</small>
     </div>
-    <p>在这个定义下，如果两套系统跑在相同的硬件上训练同一个模型，<strong>谁的 MFU 高，谁的端到端真实训练时间就严格更短</strong>。它把系统的所有取舍——是否开启激活重计算、是否用融合算子、如何组合 TP/PP/DP 并行——全部投影到同一把无偏尺子上。</p>
+    <p>在相同硬件、模型与总训练 token 数下，谁的 MFU 高，谁的端到端真实训练时间就更短。它把系统的所有取舍——是否开启激活重计算、是否用融合算子、如何组合 TP/PP/DP 并行——全部投影到同一把无偏尺子上。</p>
 
     <h4>行业旗舰训练实测 MFU 对照</h4>
     <table class="kv">
       <thead><tr><th>模型 / 系统</th><th>规模与硬件集群</th><th>实测 MFU</th><th>备注</th></tr></thead>
       <tbody>
-        <tr><td><strong>PaLM 540B</strong>（Google 2022）</td><td>6,144 × TPU v4</td><td><strong>46.2%</strong></td><td>同期 HFU 为 57.8%，差值 11.6% 正是全量激活重计算的额外前向开销</td></tr>
-        <tr><td><strong>Megatron-LM 1T</strong>（NVIDIA 2021）</td><td>3,072 × A100</td><td><strong>52%</strong></td><td>PTD-P 三维并行标杆（部分报道采用 HFU 口径，按 MFU 折算略低）</td></tr>
-        <tr><td><strong>MegaScale 175B</strong>（ByteDance 2024）</td><td>12,288 × GPU</td><td><strong>55.2%</strong></td><td>大规模通信计算重叠、拓扑感知调度的代表成绩</td></tr>
-        <tr><td><strong>Llama 3 405B</strong>（Meta 2024）</td><td>16,384 × H100</td><td><strong>38% – 43%</strong></td><td>超万卡长上下文（8K→128K）下兼顾高可靠容错的真实工业水平</td></tr>
+        <tr><td><strong>PaLM 540B</strong>（Google 2022）</td><td>6,144 × TPU v4</td><td><strong>46.2%</strong></td><td>原文 Table 3；HFU 为 57.8%，差 11.6 个百分点，HFU/MFU≈1.251。原文只说 HFU 含 rematerialization，不能把差额机械等同于完整 \(8ND/6ND\)</td></tr>
+        <tr><td><strong>Megatron-LM 1T</strong>（Korthikanti et al. 2022）</td><td>3,072 × A100</td><td><strong>56.3%</strong></td><td>原文 Table 5 同列 HFU 为 57.0%；这是“选择性重计算 + 序列并行”配置，不与 PaLM 的硬件直接比快慢</td></tr>
+        <tr><td><strong><a href="https://arxiv.org/abs/2402.15627">MegaScale 175B</a></strong>（ByteDance 2024）</td><td>12,288 × GPU</td><td><strong>55.2%</strong></td><td>大规模通信计算重叠、拓扑感知调度的代表成绩</td></tr>
+        <tr><td><strong><a href="https://arxiv.org/abs/2407.21783">Llama 3 405B</a></strong>（Meta 2024）</td><td>16,384 × H100</td><td><strong>38% – 43%</strong></td><td>超万卡长上下文（8K→128K）下兼顾高可靠容错的真实工业水平</td></tr>
       </tbody>
     </table>
 
     <h4>影响与传承</h4>
-    <p>MFU 提出后迅速成为全行业唯一公认的训练系统效率标准，无论论文评测新并行算法（如 Megatron-SP、DualPipe）、新 kernel（FlashAttention-3）还是新硬件世代，最终都要落到端到端 MFU 上接受检验。讲座在 step 255–256 用一个悬念自然引出下一模块：既然单算子超大矩阵乘能拿到 79% MFU，那真实网络里那些让端到端 MFU 跌到 50% 甚至更低的元凶究竟是什么？答案在于 GPU 上“算力与带宽的剧烈不平衡”——也就是模块 6 的<strong>算术强度与 Roofline 模型</strong>。</p>
+    <p>MFU 提出后迅速成为训练系统效率的常用标准之一。论文评测新并行算法（如 Megatron-SP、DualPipe）、新 kernel（如 FlashAttention-3）或新硬件时，仍需同时说明模型、精度、重计算与硬件口径，不能只看一个百分比。讲座在 step 255–256 用一个悬念自然引出下一模块：既然单算子超大矩阵乘能拿到 79% MFU，那真实网络里那些让端到端 MFU 跌到 50% 甚至更低的元凶究竟是什么？答案在于 GPU 上“算力与带宽的剧烈不平衡”——也就是模块 6 的<strong>算术强度与 Roofline 模型</strong>。</p>
   </div>
 
   <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=251">step 251</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=252">step 252</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=253">step 253</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=254">step 254</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=255">step 255</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=256">step 256</a></div>
@@ -298,11 +298,11 @@ def benchmark_cuda_ms(func, warmup: int = 10, trials: int = 50, flush_l2: bool =
 
   <div class="formula left no-mathjax">
     <strong>算力账基础概念</strong>：1 MAC/FMA = 2 FLOPs；FLOPs（总量）vs FLOP/s（速率）；<code>(B,D)@(D,K) ≈ 2BDK</code><br>
-    &nbsp;&nbsp;├─ <strong>宏观标尺</strong>：8×H100 两周理论极限 <code>9.58×10²¹</code> ≪ Marin <code>10²³</code> &lt; GPT-3 <code>3.14×10²³</code> ≪ GPT-4 <code>~2×10²⁵</code><br>
-    &nbsp;&nbsp;├─ <strong>硬件规格两铁律</strong>：① 宣传册大字含 2:4 稀疏必须 <strong>÷ 2</strong>；② FP32 走 CUDA Core（67.5 TF/s），BF16 走 Tensor Core（989.5 TF/s，快 14.7×）<br>
+    &nbsp;&nbsp;├─ <strong>宏观标尺</strong>：8×H100 两周理论极限 <code>9.58×10²¹</code>（2,688 H100·h）≪ Marin <code>10²³</code> &lt; GPT-3 <code>3.14×10²³</code>；GPT-4 <code>~2×10²⁵</code> 仅是 Pat 等第三方未经确认的估算情景<br>
+    &nbsp;&nbsp;├─ <strong>硬件规格两铁律</strong>：① 先查稀疏脚注，稠密核算用稠密峰值；② 当前官方 H100 FP32 为 <code>67 TF/s</code>，源码/trace 查表为 <code>67.5 TF/s</code>；BF16 稠密为 <code>989.5 TF/s</code><br>
     &nbsp;&nbsp;├─ <strong>H100 实测与计时纪律</strong>：FP32 <code>8.80 TFLOPs</code> 耗时 <code>164.7 ms</code> → <code>53.40 TF/s</code> → <strong>MFU = 79.1%</strong>；CUDA 异步执行决定了前后必须 <code>synchronize()</code> + warmup<br>
-    &nbsp;&nbsp;├─ <strong>为何 79.1% 而非 100%</strong>：TDP 功耗墙降频、指令调度开销、132 SM 波次量化<br>
-    &nbsp;&nbsp;└─ <strong>评估统一尺子（PaLM 2022）</strong>：MFU 只认有效模型算力、排斥重算刷分；端到端训练 ≥ 50% 即属优秀 → 引出模块 6 Roofline 模型
+    &nbsp;&nbsp;├─ <strong>为何 79.1% 而非 100%</strong>：可能有时钟/功耗、指令调度、分块波次等因素；trace 未做 profiling，不能把差距精确归因；维度对齐也无通用固定加速区间<br>
+    &nbsp;&nbsp;└─ <strong>评估统一尺子（PaLM 2022）</strong>：MFU 排除重算，HFU 包含实际执行操作；PaLM <code>46.2% / 57.8%</code> 的差是 11.6 个百分点，不能机械套成完整重算的 <code>6/8</code>；<code>≥50%</code> 只是讲座经验性评价<br>
   </div>
 
   <h2 id="sec-quiz">9 · 自测题</h2>
@@ -317,7 +317,7 @@ def benchmark_cuda_ms(func, warmup: int = 10, trials: int = 50, flush_l2: bool =
     </details>
     <details>
       <summary>Q3 · 在 <code>tensor_operations_flops()</code> 的真实 H100 trace 中（step 250），为什么 <code>get_promised_flop_per_sec(x.dtype)</code> 返回的是 <code>67.5e12</code> 而不是 <code>989.5e12</code>？如果此时你在脚本开头加入了 <code>torch.set_float32_matmul_precision("high")</code>（开启 TF32）但没改 <code>get_promised_flop_per_sec()</code> 的查表代码，算出的 MFU 会出现什么奇怪现象？</summary>
-      <div class="answer"><span class="tag">参考答案</span>源码第 308–309 行构造 <code>x</code> 与 <code>w</code> 未指定 dtype，默认是 <code>torch.float32</code>，因此函数查表返回 H100 的纯 FP32 CUDA Core 峰值 <code>67.5 TFLOP/s</code>。如果开启了 TF32，张量存储类型依然是 <code>torch.float32</code>（查表分母仍返回 <code>67.5 TFLOP/s</code>），但底层矩阵乘却改走了 494.7 TFLOP/s 的 TF32 Tensor Core，实测吞吐可能高达 ~350–400 TFLOP/s——于是分子 ÷ 分母会算出 <strong>超过 500%（> 5.0）的荒谬 MFU</strong>。做 benchmark 时承诺峰值的查表口径必须与实际触发的计算单元严格匹配。</div>
+      <div class="answer"><span class="tag">参考答案</span>源码构造 <code>x</code> 与 <code>w</code> 时未指定 dtype，默认是 <code>torch.float32</code>，因此函数按源码返回 <code>67.5 TFLOP/s</code>（当前 NVIDIA 官方页的 FP32 值为 67）。如果开启了 TF32，张量存储类型依然是 <code>torch.float32</code>，查表分母不变，但底层矩阵乘可能改走稠密峰值约 <code>494.5 TFLOP/s</code> 的 TF32 Tensor Core。此时只要实测吞吐超过 67.5 TFLOP/s，算出的“MFU”就会<strong>超过 100%</strong>；具体超出多少必须实测，不能预先编造。根因是分子对应 TF32 实际执行、分母却仍对应纯 FP32 峰值，口径不一致。</div>
     </details>
     <details>
       <summary>Q4 · 为什么严谨的 GPU 微基准测试除了在计时前后调用 <code>torch.cuda.synchronize()</code> 之外，还常常需要（1）Warmup 预热，以及（2）对小张量算子做 L2 Cache Flush？</summary>
@@ -325,7 +325,7 @@ def benchmark_cuda_ms(func, warmup: int = 10, trials: int = 50, flush_l2: bool =
     </details>
     <details>
       <summary>Q5 · 比较一台 8×H100 节点与一台 8×B200 节点在运行大规模稠密预训练时的理论算力与显存容量提升倍数。如果单张 B200 的租用价格是 H100 的 1.8 倍（且两者均能跑到 50% MFU），单纯从每美元购买到的 BF16 训练 FLOPs 看，哪一代更划算？</summary>
-      <div class="answer"><span class="tag">参考答案</span>• <strong>BF16 稠密算力比</strong>：\(2250 \div 989.5 \approx\) <strong>\(2.27\times\)</strong>（若进一步启用 FP4 则差距更大）；<br>• <strong>HBM 显存容量比</strong>：\(180\text{ GB} \div 80\text{ GB} =\) <strong>\(2.25\times\)</strong>（带宽比 \(8.0 \div 3.35 \approx 2.39\times\)）。<br>如果 B200 租金仅贵 1.8 倍，则其每美元换取的有效 BF16 FLOPs 是 H100 的 \(2.27 \div 1.8 \approx\) <strong>1.26 倍</strong>（性价比高出 26%），并且 2.25× 的大显存还能容纳更大 batch 或减少跨机并行切分，进一步推高实际 MFU。</div>
+      <div class="answer"><span class="tag">参考答案</span>• <strong>BF16 稠密算力比</strong>：\(2250 \div 989.5 \approx\) <strong>\(2.274\times\)</strong>（若进一步启用 FP4 则差距更大）；<br>• <strong>HBM 显存容量比</strong>：\(180\text{ GB} \div 80\text{ GB} =\) <strong>\(2.25\times\)</strong>；按 DGX B200 的最高带宽口径，带宽比 \(8.0 \div 3.35 \approx 2.388\times\)。<br>如果 B200 租金仅贵 1.8 倍，则其每美元对应的理论有效 BF16 FLOPs 是 H100 的 \(2.274 \div 1.8 \approx\) <strong>1.263 倍</strong>（约高 26.3%）。这是题目给定 50% MFU 下的纸面比较；大显存可能改善并行配置，但实际 MFU、整机价格与可用带宽仍须按具体系统测量。</div>
     </details>
   </div>
 

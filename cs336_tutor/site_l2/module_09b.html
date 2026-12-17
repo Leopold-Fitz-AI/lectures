@@ -176,7 +176,7 @@
     </tbody>
   </table>
 
-  <h3>现代数据中心 GPU 权威规格对照表（全部为稠密 Tensor Core 口径）</h3>
+  <h3>现代数据中心 GPU 官方规格对照表（稠密 Tensor Core 口径）</h3>
   <table class="kv">
     <thead><tr><th>GPU 型号</th><th>HBM 容量</th><th>HBM 带宽</th><th>FP32（非 TC）</th><th>BF16 稠密</th><th>FP8 稠密</th><th>BF16 脊点</th><th>FP8 脊点</th><th>NVLink 单向有效</th></tr></thead>
     <tbody>
@@ -195,7 +195,7 @@
         <td><strong>H100 SXM 80GB</strong></td>
         <td>80 GB HBM3</td>
         <td>3.35 TB/s</td>
-        <td>67.5 TF/s</td>
+        <td>67 TF/s</td>
         <td><strong>989.5 TF/s</strong></td>
         <td><strong>1,979 TF/s</strong></td>
         <td><strong>295.4 FLOP/B</strong></td>
@@ -206,7 +206,7 @@
         <td><strong>H200 SXM 141GB</strong></td>
         <td>141 GB HBM3e</td>
         <td>4.80 TB/s</td>
-        <td>67.5 TF/s</td>
+        <td>67 TF/s</td>
         <td><strong>989.5 TF/s</strong></td>
         <td><strong>1,979 TF/s</strong></td>
         <td><strong>206.1 FLOP/B</strong></td>
@@ -226,9 +226,7 @@
       </tr>
     </tbody>
   </table>
-
-  <div class="insight">
-    <span class="tag">导师点评 · 从规格表一眼读懂 H200 与 B200 的架构演进信号</span>
+  <p><small>来源与 SKU 口径：<a href="https://www.nvidia.com/en-us/data-center/a100/">NVIDIA A100</a>、<a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100</a>、<a href="https://www.nvidia.com/en-us/data-center/h200/">NVIDIA H200</a> 与 <a href="https://www.nvidia.com/en-us/data-center/dgx-b200/">NVIDIA DGX B200</a> 官方规格页；B200 单卡 FP32/BF16 等细分项另由 <a href="https://lenovopress.lenovo.com/lp2226-thinksystem-nvidia-b200-180gb-1000w-gpu">HGX B200 OEM 规格</a>交叉核对。H100/H200 当前官方 FP32 为 67 TF/s，旧资料及本讲 trace 辅助函数可能使用 67.5。B200 的 8.0 TB/s 采用 DGX B200 的 64 TB/s ÷ 8 口径；部分 HGX B200 规格为 7.7 TB/s，不可混用。NVLink 列采用厂商双向聚合值的一半，表示单向有效带宽。</small></p>
     留意表格倒数第三列“BF16 脊点”的变化轨迹：从 A100（153）到 H100（295.4），脊点几乎翻倍——这意味着算力增速一度大幅甩开了内存带宽增速，给小批量推理与非融合算子施加了沉重压力。但到了 <strong>H200</strong>（算力不变，HBM3e 带宽跃升至 4.8 TB/s，脊点反降至 206.1）与 <strong>B200</strong>（算力猛增 2.27× 至 2,250 TF/s，HBM3e 带宽同步猛增 2.39× 至 8.0 TB/s，脊点稳住在 281.3 甚至略低于 H100），芯片架构师已经清晰意识到大模型时代“带宽与容量是头号瓶颈”，开始不惜封装成本堆叠 HBM3e 堆栈与 NVLink 带宽以遏制脊点继续恶化。
   </div>
 
@@ -245,25 +243,26 @@
     <p>当模型规模从十亿级跨入千亿乃至万亿级（如 GPT-3 175B 与 1T 参数模型）时，任何单一并行维度都会触碰物理极限：纯数据并行（DP）无法装下超大模型权重与激活；纯张量并行（TP）每层都要做两次高带宽 AllReduce，一旦跨出单机 8 卡 NVLink 域落到慢速跨机 InfiniBand 网络，通信立即压垮计算；纯流水线并行（PP）按层切分模型后通信量极轻，但前后阶段之间的等待会产生严重的<strong>流水线气泡（Pipeline Bubble）</strong>。研究者迫切需要一套定量的组合准则，精确回答“给定 <code>G</code> 张 GPU 和 <code>N</code> 参数模型，<code>TP、PP、DP</code> 与微批数 <code>K</code> 应当如何配比”。</p>
 
     <h4>核心方法：3D 并行协同代数与交错 1F1B 调度</h4>
-    <p>论文从第一性原理出发，给出了集群并行设计的三条铁律：</p>
+    <p>论文从第一性原理出发，给出了集群并行设计的三条核心准则：</p>
     <ul>
-      <li><strong>张量并行（TP）锁在单机 NVLink 域内</strong>：因为 TP 通信与层内矩阵乘强耦合，将 \(\text{TP}\) 设为不超过单节点 GPU 数（通常 \(\text{TP} \le 8\)），确保 AllReduce 全程走节点内高带宽 NVLink，维持本卡 GEMM 处于 Roofline 算力区；</li>
-      <li><strong>流水线并行（PP）与微批数 \(K\) 共同决定气泡率</strong>：将 \(L\) 层均匀切分到 \(\text{PP}\) 个节点阶段，再把每条数据并行副本的本地批拆成 \(K\) 个微批（这与模块 9a 的梯度累积完全同构）流式送入流水线。在稳态 1F1B（One-Forward-One-Backward）调度下，流水线空闲气泡比例严格等于 <strong>\(\text{Bubble} = \frac{\text{PP} - 1}{\text{PP} - 1 + K}\)</strong>——只要让微批数 \(K \gg \text{PP}\)（例如 \(K \ge 4\,\text{PP}\)），气泡即可压到 20% 以下；通过“交错调度（Interleaved 1F1B）”让每张卡持有 \(v\) 个不连续虚拟阶段，气泡还可再缩小 \(v\) 倍；</li>
-      <li><strong>精确的端到端 FLOPs 与通信公式</strong>：论文写出了后来被学界广泛引用的 Transformer 迭代总算力表达式 \(96 B S L h^2 \big(1 + \frac{S}{6h} + \frac{V}{16 L h}\big)\)（含 \(6ND\) 线性项、注意力二次项与词表头项），直观展示如何把单卡核算无损推广到千卡集群。</li>
+      <li><strong>张量并行（TP）优先限制在单机 NVLink 域内</strong>：因为 TP 通信与层内矩阵乘强耦合，将 \(\text{TP}\) 设为不超过单节点 GPU 数（通常 \(\text{TP} \le 8\)），确保 AllReduce 全程走节点内高带宽 NVLink，维持本卡 GEMM 处于 Roofline 算力区；</li>
+      <li><strong>流水线并行（PP）与微批数 \(K\) 共同决定气泡率</strong>：将 \(L\) 层均匀切分到 \(\text{PP}\) 个节点阶段，再把每条数据并行副本的本地批拆成 \(K\) 个微批（这与模块 9a 的梯度累积完全同构）流式送入流水线。在稳态 1F1B（One-Forward-One-Backward）调度下，若把空泡时间除以“空泡 + 理想计算”的总时间，理想化空泡占比为 <strong>\(\frac{\text{PP}-1}{\text{PP}-1+K}\)</strong>；论文 §2.2 则将 pipeline bubble size 定义为相对理想计算时间的 \((\text{PP}-1)/K\)，比较数字时必须先确认分母。通过“交错调度（Interleaved 1F1B）”让每张卡持有 \(v\) 个不连续虚拟阶段，空泡时间还可缩小约 \(v\) 倍，但点对点通信量也会增加；</li>
+      <li><strong>端到端矩阵乘 FLOPs 下界</strong>：论文在 §5.1 式（3）给出 \(96 B S L h^2 \big(1 + \frac{S}{6h} + \frac{V}{16 L h}\big)\)（含 \(6ND\) 线性项、注意力二次项与词表头项）。该式计入了全量激活重计算的额外前向，但论文明确称它为真实 FLOP 数的下界，不能把它描述成包含所有逐元素操作的精确总数。</li>
     </ul>
 
     <h4>关键数字与结果</h4>
     <table class="kv">
       <thead><tr><th>模型规模</th><th>A100 GPU 数量</th><th>3D 并行配置（<code>TP × PP × DP</code>）</th><th>单卡吞吐（TF/s）</th><th>A100 BF16 MFU</th><th>集群聚合算力</th></tr></thead>
       <tbody>
-        <tr><td><strong>GPT 145B</strong></td><td>1,536</td><td><code>8 × 8 × 24</code></td><td>148 TF/s</td><td>47.4%</td><td>227 PFLOP/s</td></tr>
-        <tr><td><strong>GPT 530B</strong></td><td>2,240</td><td><code>8 × 35 × 8</code></td><td>163 TF/s</td><td>52.2%</td><td>365 PFLOP/s</td></tr>
-        <tr><td><strong>GPT 1T（1,008B）</strong></td><td><strong>3,072</strong></td><td><code>8 × 64 × 6</code></td><td><strong>163 TF/s</strong></td><td><strong>52.2%</strong></td><td><strong>502 PFLOP/s</strong></td></tr>
+        <tr><td><strong>GPT 145B</strong></td><td>1,536</td><td><code>8 × 8 × 24</code></td><td>148 TF/s</td><td>47.4%</td><td>227.1 PFLOP/s</td></tr>
+        <tr><td><strong>GPT 530B</strong></td><td>2,520</td><td><code>8 × 35 × 9</code></td><td>163 TF/s</td><td>52.2%</td><td>410.2 PFLOP/s</td></tr>
+        <tr><td><strong>GPT 1T（1,008B）</strong></td><td><strong>3,072</strong></td><td><code>8 × 64 × 6</code></td><td><strong>163 TF/s</strong></td><td><strong>52.2%</strong></td><td><strong>502.0 PFLOP/s</strong></td></tr>
       </tbody>
     </table>
+    <p><small>以上三行逐项对照 Narayanan et al. 的 <a href="https://arxiv.org/html/2104.04473v5#S5.T1">§5.1 Table 1</a>：529.6B 行对应 2,520 张 GPU、\(8\times35\times9\) 与 410.2 PFLOP/s；1,008B 行的 502 PFLOP/s 也可由论文摘要交叉验证。</small></p>
 
     <h4>影响与传承</h4>
-    <p>这篇 SC 2021 论文确立的 \(\text{TP} \le 8\)（机内）\(\times \text{PP}\)（跨机按层）\(\times \text{DP/ZeRO}\)（跨机按样本）\(\times\) 微批梯度累积的立体架构，几乎原封不动地沿用在了 Meta Llama 3 405B（16,384 H100）、DeepSeek-V3（结合 EP 专家并行与 DualPipe 零气泡调度）以及全球各大实验室的前沿模型训练中。它也是 CS336 Lecture 7 最核心的先导文献。</p>
+    <p>这篇 SC 2021 论文确立了机内 TP、跨机 PP 与 DP/ZeRO、微批梯度累积协同设计的基本框架。后续的 Meta Llama 3 405B 与 DeepSeek-V3 等系统在此基础上结合各自硬件、EP 专家并行和流水调度做了扩展，而不是不加修改地复用同一配置。它也是连接 CS336 后续系统讲座的重要先导文献。</p>
 
     <div class="note">
       <span class="tag">易混淆点 · <code>TP</code> 并非越大越好，<code>PP</code> 也不是零代价</span>
@@ -284,7 +283,7 @@
         \text{保守（}40\%\text{ MFU）：}\; &153.52\text{ 天} \qquad \Big|\qquad \text{FP8 混合精度（@ }50\%\text{ MFU）：}\; 61.41\text{ 天（约 2 个月）}
       \end{aligned}
     \]
-    <small>成本透视：按市场价约 $2.5 / H100-hour 计，BF16 完整训练约耗资 <strong>$59,000</strong>；若借助 TransformerEngine 稳定跑通 FP8 训练，墙钟周期与云算力账单直接腰斩至 <strong>$29,500</strong>。</small>
+    <small>成本透视：按假设单价 $2.5 / H100-hour 计，BF16 完整训练约耗资 <strong>$59,000</strong>；<strong>若</strong> TransformerEngine 能稳定跑通 FP8、且相同 50% MFU 与 2× 峰值确实转化为端到端加速，则理论情景约为 <strong>$29,500</strong>。真实成本还取决于 kernel、通信、故障与云报价。</small>
   </div>
 
   <h3>第二步 · 静态显存账与并行切分（模块 2、3b &amp; 8a）</h3>
@@ -293,7 +292,7 @@
 
   <h3>第三步 · 动态激活账、微批 Roofline 与梯度累积（模块 6、8b &amp; 9a）</h3>
   <p>单卡需要处理的全局批份额为 \(1{,}024 \div 8 = 128\) 条序列。先检验未优化的 Korthikanti 激活公式（\(b = 1, s = 4096, h = 4096, a = 32, L = 32\)）：全存高达 <code>97.00 GiB</code>（其中注意力 \(5 a s^2 b\) 独占 80.00 GiB），单序列就会爆卡。现在立刻启用第 1 顺位标配——<strong>FlashAttention（等效消除 \(5 a s^2 b\) 项）</strong>，单序列激活立降至 <strong><code>17.00 GiB</code></strong>。</p>
-  <p>于是我们可以放心设定每卡微批 <strong>\(b_{\text{micro}} = 2\)</strong>（单卡单步处理 \(2 \times 4096 = 8{,}192\text{ tokens}\)，是 H100 BF16 脊点 296 的 <strong>27.7 倍</strong>，所有线性层 100% 稳居算力屋顶，彻底避免带宽受限），此时激活占用 \(2 \times 17.00 =\) <strong>34.00 GiB</strong>，单卡总显存水位为：</p>
+  <p>于是我们可以放心设定每卡微批 <strong>\(b_{\text{micro}} = 2\)</strong>（单卡单步处理 \(2 \times 4096 = 8{,}192\text{ tokens}\)，是 H100 BF16 脊点 296 的 <strong>27.7 倍</strong>，按简化 Roofline 均落在线性层的算力受限区；实际 MFU 仍取决于 kernel、通信与其他开销），此时激活占用 \(2 \times 17.00 =\) <strong>34.00 GiB</strong>，单卡总显存水位为：</p>
   <div class="formula">
     \[
       \text{单卡峰值显存} = 14.0\text{ GB（FSDP 静态）} + 34.0\text{ GiB（}b_{\text{micro}}=2\text{ 激活）} + \approx 6\text{ GB（预取与缓存）} \approx 56.5\text{ GB} \lt 80\text{ GB}
@@ -303,7 +302,7 @@
 
   <div class="note">
     <span class="tag">实战复核 · 如果把上下文拉长到 \(S = 16{,}384\) 怎么办？</span>
-    只要沿着同一套账本重算一行：\(S\) 扩大 4 倍后，即使开着 FlashAttention，\(b_{\text{micro}} = 1\) 的线性激活也会升至 \(17 \times 4 = 68\text{ GiB}\)，叠加 14 GB 静态显存达到 82 GB，刚好越过 80 GB 红线。此时才按决策矩阵依次启用第 2 顺位武器——开启全量层块重计算（或仅对前 16 层做部分层重计算 Partial Checkpointing，只花 +16% 算力就把激活砍半至 34 GiB），精准控制成本而不做“一刀切”的浪费。
+    只要沿着同一套账本重算一行：\(S\) 扩大 4 倍后，即使开着 FlashAttention，\(b_{\text{micro}} = 1\) 的线性激活也会升至 \(17 \times 4 = 68\text{ GiB}\approx73.0\text{ GB}\)，叠加 14 GB 静态显存达到约 <strong>87 GB</strong>，越过 80 GB 红线。此时才按决策矩阵依次启用第 2 顺位武器——开启全量层块重计算（或仅对前 16 层做部分层重计算 Partial Checkpointing，只花 +16% 算力就把激活砍半至 34 GiB），精准控制成本而不做“一刀切”的浪费。
   </div>
 
   <h2 id="sec-case2">6 · 端到端集群实战二：用 1,024×B200 从零训练 70B 模型 × 15T Tokens</h2>
@@ -322,21 +321,21 @@
     <small>算力升级带来的不仅是成本压缩，更直接改变了研发迭代节奏——原本一个季度才能出结果的前沿 70B 实验，压缩到了一个月周期内。</small>
   </div>
 
-  <h3>第二步 · 集群总显存与 3D 并行拓扑设计（融合 Megatron-LM 铁律）</h3>
+  <h3>第二步 · 集群总显存与 3D 并行拓扑设计（融合 Megatron-LM 经验准则）</h3>
   <p>先看一眼整座集群的显存家底：\(1{,}024 \times 180\text{ GB} =\) <strong>184.32 TB</strong> 聚合 HBM3e 显存；而 70B 模型按 <code>16 bytes/param</code> 算，整份静态训练状态仅占 \(70 \times 10^9 \times 16 =\) <strong>1.12 TB</strong>——还不到整座集群总显存的 <strong>0.61%</strong>。显存总量极为宽裕，真正的架构设计核心在于<strong>最小化跨机通信开销、压低流水线气泡，并让单卡 GEMM 吃满 B200 的算力屋顶</strong>。</p>
-  <p>依据 Narayanan et al. (2021) 的 3D 并行铁律，我们在 1,024 卡上采用 <strong>\(\text{TP} = 8 \times \text{PP} = 4 \times \text{DP} = 32\)</strong>（共 \(8 \times 4 \times 32 = 1{,}024\) 卡）的清晰拓扑：</p>
+  <p>依据 Narayanan et al. (2021) 的 3D 并行经验准则，我们在 1,024 卡上采用 <strong>\(\text{TP} = 8 \times \text{PP} = 4 \times \text{DP} = 32\)</strong>（共 \(8 \times 4 \times 32 = 1{,}024\) 卡）的清晰拓扑：</p>
   <ul>
-    <li><strong>\(\text{TP} = 8\)（锁在单台 8×B200 节点内）</strong>：全程运行在单向 900 GB/s 的第五代 NVLink 上（通信带宽是 H100 的 2 倍），同时启用序列并行（Sequence Parallelism）将 LayerNorm 与残差激活同步切分为 \(1/8\)；</li>
-    <li><strong>\(\text{PP} = 4\)（跨 4 个节点，每阶段 20 层）</strong>：模型 80 层均分为 4 段，仅在阶段交界处跨机传递点对点激活张量（数据量极小，几乎不占 InfiniBand 带宽）；</li>
-    <li><strong>\(\text{DP} = 32\) + ZeRO-1（优化器状态跨 32 副本分片）</strong>：每个 \(\text{TP} \times \text{PP}\) 单元原本持有 \(70\text{B} \div 32 = 2.1875\text{B}\) 参数（未开 ZeRO 静态占 35.00 GB）；把 12 B/param 的 FP32 主权重与 Adam \(m, v\) 再跨 \(\text{DP} = 32\) 分片后，单卡静态显存骤降至 \(2.1875\text{B} \times (4 + 12/32) =\) <strong>9.57 GB/卡</strong>（即便保留主权重仅分片 \(m, v\) 也仅 18.05 GB），仅占 B200 180 GB 显存的 5.3%。</li>
+    <li><strong>\(\text{TP} = 8\)（优先利用单台 8×B200 节点内互连）</strong>：全程运行在单向 900 GB/s 的第五代 NVLink 上（通信带宽是 H100 的 2 倍），同时启用序列并行（Sequence Parallelism）将 LayerNorm 与残差激活同步切分为 \(1/8\)；</li>
+    <li><strong>\(\text{PP} = 4\)（跨 4 个节点，每阶段 20 层）</strong>：模型 80 层均分为 4 段，仅在阶段交界处跨机传递点对点激活张量；其通信通常比逐层 TP 集合通信更轻，但实际带宽占用仍需按消息大小与调度测量；</li>
+    <li><strong>\(\text{DP} = 32\) + ZeRO-1（优化器状态跨 32 副本分片）</strong>：每张卡原本持有 \(70\text{B} \div 32 = 2.1875\text{B}\) 参数（未开 ZeRO 静态占 35.00 GB）；把 12 B/param 的 FP32 主权重与 Adam \(m, v\) 再跨 \(\text{DP} = 32\) 分片后，单卡静态显存骤降至 \(2.1875\text{B} \times (4 + 12/32) =\) <strong>9.57 GB/卡</strong>（即便保留主权重仅分片 \(m, v\) 也仅 18.05 GB），仅占 B200 180 GB 显存的 5.3%。</li>
   </ul>
 
   <h3>第三步 · 激活显存、微批数量与流水线气泡联立验算</h3>
   <p>全局批大小 <code>2,048</code> 条序列均匀分给 \(\text{DP} = 32\) 组副本，每组模型副本需处理 <strong>64 条序列</strong>。若在 1F1B 流水线下取微批 <strong>\(b_{\text{micro}} = 2\)</strong>，则累积微批数为 <strong>\(K = 64 \div 2 = 32\)</strong>：</p>
   <ul>
-    <li><strong>流水线气泡率</strong>：标准 1F1B 气泡仅为 \((\text{PP} - 1) / (\text{PP} - 1 + K) = 3 / (3 + 32) =\) <strong>8.57%</strong>；若再配合 \(v = 2\) 虚拟交错阶段，气泡直接压至 <strong>4.5%</strong> 以内；</li>
-    <li><strong>单卡 Roofline 校验</strong>：\(b_{\text{micro}} = 2, S = 8192\) 提供 \(M = 16{,}384\) 行激活，即便在 \(\text{TP} = 8\) 切分后局部矩阵宽度仍为 \(d_{\text{ff}} / 8 \approx 3{,}584\) 与 \(h / 8 = 1{,}024\)，算术强度高达 \(\approx 800+\text{ FLOP/byte}\)，稳稳压过 B200 的 BF16 脊点（<code>281.3</code>）与 FP8 脊点（<code>562.5</code>）；</li>
-    <li><strong>单卡激活显存封顶</strong>：由模块 9a 验算已知，70B 模型 \(b = 1, s = 8192\) 剔除 FlashAttention 消除的 \(5 a s^2 b\) 后，全网线性激活为 <code>170 GiB</code>。在 \(\text{TP} = 8\)（含 SP）与 \(\text{PP} = 4\) 切分后，每个流水线阶段每微批占 \(170 \div 32 = 5.31\text{ GiB}\)；乘以 \(b_{\text{micro}} = 2\) 并计入 1F1B 流水线第 1 阶段最多同时在途的 \(\text{PP} = 4\) 个微批，单卡最大激活峰值仅为 \(5.31 \times 2 \times 4 =\) <strong>42.5 GiB</strong>。加上 9.6 GB 静态显存，总水位仅 <strong>~58 GB / 180 GB</strong>——全程<strong>零全量激活重计算</strong>，即便后续将上下文继续拉长至 \(S = 32{,}768\)，依然游刃有余。</li>
+    <li><strong>流水线气泡率</strong>：沿用上方“空泡 / 总时间”口径，标准 1F1B 的理想化空泡占比为 \((\text{PP} - 1) / (\text{PP} - 1 + K) = 3 / (3 + 32) =\) <strong>8.57%</strong>；若配合 \(v=2\) 虚拟交错阶段，则约为 \(3/(3+2\times32)=\) <strong>4.48%</strong>，同时点对点通信量也会增加；</li>
+    <li><strong>单卡 Roofline 校验</strong>：\(b_{\text{micro}} = 2, S = 8192\) 提供 \(M = 16{,}384\) 行激活，即便在 \(\text{TP} = 8\) 切分后局部矩阵宽度仍为 \(d_{\text{ff}} / 8 \approx 3{,}584\) 与 \(h / 8 = 1{,}024\)，算术强度约为 <strong>760–860 FLOP/byte</strong>（按局部 GEMM 形状的一阶读写模型估算），稳稳压过 B200 的 BF16 脊点（<code>281.3</code>）与 FP8 脊点（<code>562.5</code>）；</li>
+    <li><strong>单卡激活显存封顶</strong>：由模块 9a 验算已知，70B 模型 \(b = 1, s = 8192\) 剔除 FlashAttention 消除的 \(5 a s^2 b\) 后，全网线性激活为 <code>170 GiB</code>。在 \(\text{TP} = 8\)（含 SP）与 \(\text{PP} = 4\) 切分后，每个流水线阶段每微批占 \(170 \div 32 = 5.31\text{ GiB}\)；乘以 \(b_{\text{micro}} = 2\) 并计入 1F1B 流水线第 1 阶段最多同时在途的 \(\text{PP} = 4\) 个微批，单卡最大激活峰值仅为 \(5.31 \times 2 \times 4 =\) <strong>42.5 GiB</strong>（约 45.6 GB）。加上约 9.6 GB 静态显存，简化账本合计约 <strong>55.2 GB</strong>；logits、预取、通信缓冲与碎片仍需实测，但 8K 下在这组假设中无需仅因容量开启全量重计算。若上下文拉长到 \(S=32{,}768\)，线性激活扩大 4 倍至约 <strong>170 GiB（182.5 GB）</strong>，再加静态状态已约 <strong>192.1 GB</strong>，尚未计其余缓冲就超过 B200 的 180 GB。此时必须降低每卡微批或在途微批数、采用部分/全量激活重计算，或重新设计 TP/PP 拓扑；前两者会影响吞吐或增加重算，拓扑调整也会改变通信，绝非无代价扩展。</li>
   </ul>
 
   <div class="warn">
@@ -344,7 +343,7 @@
     上面流畅的算账证明了这套拓扑在显存、算力与气泡上都近乎完美，但在真实 1,024 卡数据中心里，工程师还要盯紧三笔纸面公式之外的现实账：
     <ol>
       <li><strong>检查点存储 I/O（Checkpointing I/O）</strong>：全模型训练状态重达 <code>1.12 TB</code>，若每 500 步同步落盘一次到共享并行文件系统，每次可能拖停全集群数分钟——因此生产框架均采用异步 CPU 内存暂存（Async Checkpointing）与分层存储；</li>
-      <li><strong>故障平均间隔（MTBF）与弹性容错</strong>：1,024 张高功耗芯片与数百条光模块链路连续满载运转两个月，平均每 1–3 天就会遭遇一次单卡 ECC 不可纠正错误或网络闪断（Meta Llama 3 405B 报告在 16,384 卡上 54 天内记录了 419 次非计划中断），集群有效产出必须乘以 <strong>Goodput（健康运行率，通常 90%–96%）</strong>；</li>
+      <li><strong>故障平均间隔（MTBF）与弹性容错</strong>：1,024 张高功耗芯片与数百条光模块链路连续满载运转两个月，平均每 1–3 天就会遭遇一次单卡 ECC 不可纠正错误或网络闪断（<a href="https://arxiv.org/abs/2407.21783">Meta Llama 3 405B 报告</a>在 16,384 卡规模、54 天预训练窗口内记录了 419 次非预期中断），集群有效产出必须乘以 <strong>Goodput（健康运行率，通常 90%–96%）</strong>；</li>
       <li><strong>掉队者效应（Straggler）</strong>：同步数据并行中，只要 1,024 张卡里有 1 张因散热过热降频慢了 15%，其余 1,023 张卡在 AllReduce 栅栏处全部被迫陪等 15%——这正是全集群温度均衡、功耗墙管理与实时 Profiler 监控的工程价值。</li>
     </ol>
   </div>
@@ -369,8 +368,8 @@
       <div class="answer"><span class="tag">参考答案</span>（1）<strong>静态显存</strong>：全量微调需 \(7\text{B} \times 16 =\) <strong>112 GB</strong>；而 LoRA 下，99.5% 的冻结主权重只需要保存 <code>2 bytes/param</code> 的 BF16 权重（<code>14.0 GB</code>），完全不需要梯度、FP32 主权重与 Adam 状态；只有 0.5%（<code>35M</code>）的 LoRA 参数消耗 <code>16 bytes/param</code>（仅 <code>0.56 GB</code>）。总静态显存从 112 GB 大幅降至 <strong>14.56 GB</strong>（下降 <strong>87%</strong>，若主权重再 4-bit QLoRA 量化则仅 ~4.5 GB）。<br>（2）<strong>训练 FLOPs</strong>：由模块 7 证明，前向仍须穿过冻结主干（\(2N\)），反向仍须沿主干逐层计算激活梯度 <code>h.grad</code> \(= G_{\text{out}} W^\top\) 将误差回传到底层 LoRA（\(2N\)），只省去了冻结主权重的权重梯度 <code>W.grad</code>（省 \(2N\)）。因此 FLOPs 仅从 \(6N\) 降至 <strong>\(4N\)</strong>（下降 <strong>33.3%</strong>）。两者差距悬殊的根本原因在于：冻结权重彻底免除了“与权重同体积的持久化梯度与优化器状态”，却无法免除“反向传播链式法则途经它时的激活梯度搬运与计算”。</div>
     </details>
     <details>
-      <summary>Q4 ·（模块 5 + 9a + 9b 联动）在实战案例二（1,024×B200 训 70B）中，假设某工程师把拓扑从 \(\text{TP}=8 \times \text{PP}=4 \times \text{DP}=32\) 改成了 \(\text{TP}=8 \times \text{PP}=16 \times \text{DP}=8\)，同时保持全局批大小 <code>2,048</code> 条序列与 \(b_{\text{micro}} = 2\) 不变。请计算新拓扑下的微批数 \(K\)、标准 1F1B 流水线气泡率，并判断这一改动是变快了还是变慢了。</summary>
-      <div class="answer"><span class="tag">参考答案</span>当 \(\text{DP}\) 从 32 降为 8 时，每个数据并行副本分配到的序列数反而从 \(2048/32 = 64\) 增至 \(2048/8 = 256\) 条，在 \(b_{\text{micro}} = 2\) 下，微批数增至 \(K = 256 \div 2 =\) <strong>128</strong>。<br>此时新流水线气泡率 \(= (\text{PP} - 1) / (\text{PP} - 1 + K) = 15 / (15 + 128) =\) <strong>10.49%</strong>（相比原方案的 8.57% 略增约 1.9 个百分点）。<br>不过更微妙的权衡在别处：① \(\text{PP} = 16\) 使每阶段只有 5 层，单卡权重仅 \(70\text{B} / 128 = 0.55\text{B}\)，但第 1 阶段需要同时缓冲多达 \(\text{PP} = 16\) 个在途微批的激活（相比原方案每卡总激活翻倍，因为单微批层数减为 1/4 而在途数增为 4 倍，总量大致持平）；② \(\text{DP}\) 缩减为 8 使跨机梯度 AllReduce 参与节点变少、同步更快，但 \(\text{PP} = 16\) 引入了 15 个跨节点点对点切面与更高的气泡。综合而言，在 B200 显存已高度宽裕的前提下，原 \(\text{PP} = 4\) 方案气泡更低、调优更简洁，整体性能更优。</div>
+      <summary>Q4 ·（模块 5 + 9a + 9b 联动）在实战案例二（1,024×B200 训 70B）中，假设某工程师把拓扑从 \(\text{TP}=8 \times \text{PP}=4 \times \text{DP}=32\) 改成了 \(\text{TP}=8 \times \text{PP}=16 \times \text{DP}=8\)，同时保持全局批大小 <code>2,048</code> 条序列与 \(b_{\text{micro}} = 2\) 不变。请计算新拓扑下的微批数 \(K\)、标准 1F1B 流水线气泡率，并判断能否只凭这些数字断定改动会变快还是变慢。</summary>
+      <div class="answer"><span class="tag">参考答案</span>当 \(\text{DP}\) 从 32 降为 8 时，每个数据并行副本分配到的序列数反而从 \(2048/32 = 64\) 增至 \(2048/8 = 256\) 条，在 \(b_{\text{micro}} = 2\) 下，微批数增至 \(K = 256 \div 2 =\) <strong>128</strong>。<br>此时新流水线气泡率 \(= (\text{PP} - 1) / (\text{PP} - 1 + K) = 15 / (15 + 128) =\) <strong>10.49%</strong>（相比原方案的 8.57% 略增约 1.9 个百分点）。<br>不过更微妙的权衡在别处：① \(\text{PP} = 16\) 使每阶段只有 5 层，单卡权重仅 \(70\text{B} / 128 = 0.55\text{B}\)，但第 1 阶段需要同时缓冲多达 \(\text{PP} = 16\) 个在途微批的激活（相比原方案，单微批层数减为 \(1/4\)、在途数增为 4 倍，理想化总量大致持平）；② \(\text{DP}\) 缩减为 8 会改变通信组大小、每卡切分和消息尺寸，不能直接断言同步更快，但 \(\text{PP} = 16\) 引入了 15 个跨节点点对点切面与更高的气泡。因此不能仅凭气泡率断言哪种拓扑更快；原 \(\text{PP}=4\) 方案气泡更低、调优更简洁，但最终墙钟性能仍需结合真实通信与 kernel profiling 判定。</div>
     </details>
     <details>
       <summary>Q5 ·（全讲哲学收官）回望模块 1 讲师提出的“Mechanics（机制）、Mindset（思维）、Intuitions（直觉）”三分法。经过全部 12 个模块的学习，如果明天突然发布了一款全新架构的新模型（比如结合状态空间与稀疏注意力的 120B 模型）与一款全新加速器（算力 <code>5,000 TF/s</code>、HBM <code>256 GB</code>、带宽 <code>10 TB/s</code>），请简述你会如何用五分钟的“餐巾纸五步法”迅速摸清它的训练边界？</summary>

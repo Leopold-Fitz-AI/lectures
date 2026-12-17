@@ -38,7 +38,7 @@
 
   <div class="kicker">MODULE 8A · 第四部分 · 反向传播与训练循环</div>
   <h1>优化器谱系、手写 AdaGrad、四账合一与最小训练循环</h1>
-  <p class="lede">模块 7 已经严格证明了反向传播如何以 \(4BN\) FLOPs 产出每个参数的梯度。然而，梯度本身并不会改变模型——真正把梯度转化为参数更新的是<strong>优化器（Optimizer）</strong>，而恰恰是优化器内部维护的统计状态，占据了大模型训练静态显存的最大一块份额（在 AdamW 下高达参数本身的四倍）。本模块沿着 <code>optimizer()</code> 与 <code>train_loop()</code>（<code>steps 463–906</code>），先梳理从 SGD 到 AdamW 与现代省显存优化器的演进脉络，精读 AdaGrad 与 Adam/AdamW 两篇经典文献，再逐行解剖讲师从零编写的 <code>AdaGrad</code> 类与 H100 轨迹中暴露的懒初始化和 ReLU 零梯度列，把单步训练的四项显存账与算力账彻底合拢，最后走通完整的五拍子训练循环并排雷其中两处微妙的工程细节。</p>
+  <p class="lede">模块 7 已经严格证明了反向传播如何以 \(4BN\) FLOPs 产出每个参数的梯度。然而，梯度本身并不会改变模型——真正把梯度转化为参数更新的是<strong>优化器（Optimizer）</strong>，而恰恰是优化器内部维护的统计状态，占据了大模型训练静态显存的最大一块份额（在 AdamW 下相对 BF16 参数本身高达四倍）。本模块沿着 <code>optimizer()</code> 与 <code>train_loop()</code>（<code>steps 463–906</code>），先梳理从 SGD 到 AdamW 与现代省显存优化器的演进脉络，精读 AdaGrad 与 Adam/AdamW 两篇经典文献，再逐行解剖讲师从零编写的 <code>AdaGrad</code> 类与 H100 轨迹中暴露的懒初始化和 ReLU 零梯度列，把单步训练的四项显存账与算力账彻底合拢，最后走通完整的五拍子训练循环并排雷其中两处微妙的工程细节。</p>
 
   <div class="page-toc">
     <div class="toc-title">本页内容</div>
@@ -132,7 +132,7 @@
     <div class="tldr">在 AdaGrad/RMSProp 的二阶自适应缩放之上叠加一阶动量与零初始化偏差修正，并以解耦权重衰减修复正则化扭曲——代价是每个参数需要额外维护 8 字节（FP32）的持久化优化器状态。</div>
 
     <h4>核心机制与偏差修正（Bias Correction）</h4>
-    <p>Adam 为每个参数维护两个初始化为全 0 的指数滑动平均状态：一阶动量 \(m_t = \beta_1 m_{t-1} + (1 - \beta_1) g_t\)（典型 \(\beta_1 = 0.9\)）与二阶矩 \(v_t = \beta_2 v_{t-1} + (1 - \beta_2) g_t^2\)（典型 \(\beta_2 = 0.95\) 或 \(0.999\)）。由于 \(m_0 = 0,\; v_0 = 0\)，在训练最初几步它们会严重偏向 0（例如第 1 步 \(v_1 = 0.001\, g_1^2\)，仅为真实二阶矩的千分之一）。因此 Adam 引入了精确的<strong>偏差修正</strong>：</p>
+    <p>Adam 为每个参数维护两个初始化为全 0 的指数滑动平均状态：一阶动量 \(m_t = \beta_1 m_{t-1} + (1 - \beta_1) g_t\)（典型 \(\beta_1 = 0.9\)）与二阶矩 \(v_t = \beta_2 v_{t-1} + (1 - \beta_2) g_t^2\)（典型 \(\beta_2 = 0.95\) 或 \(0.999\)）。由于 \(m_0 = 0,\; v_0 = 0\)，在训练最初几步它们会严重偏向 0（以 \(\beta_2=0.999\) 为例，第 1 步 \(v_1 = 0.001\, g_1^2\)，仅为真实二阶矩的千分之一）。因此 Adam 引入了精确的<strong>偏差修正</strong>：</p>
     <div class="formula">
       \[
         \hat{m}_t = \frac{m_t}{1 - \beta_1^t}, \qquad \hat{v}_t = \frac{v_t}{1 - \beta_2^t}, \qquad \theta_t = \theta_{t-1} - \eta \left(\frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \varepsilon} + \lambda \theta_{t-1}\right)
@@ -140,11 +140,11 @@
       <small>注意末项 \(-\eta\lambda\theta\) 直接作用在参数上而不混入梯度 \(g_t\) 中（AdamW 解耦权重衰减，详参 Lecture 1 模块 6b）。</small>
     </div>
 
-    <h4>为什么 \(m\) 和 \(v\) 必须用 FP32（讲师 step 521 批注的深层含义）</h4>
-    <p>讲师在 step 521 写道：<em>“It is customary to use fp32 for stability (accumulating averages over powers over many steps).”</em> 结合模块 3a/3b 的浮点原理，这里有两层硬约束：① \(v_t\) 存放的是<strong>梯度的平方</strong>——若单步梯度 \(g \approx 10^{-4}\)，则 \(g^2 \approx 10^{-8}\)，在 FP16 下直接下溢为 0，在 BF16 下叠加 \(1 - \beta_2 = 0.001\) 系数后的新项 \(0.001\, g^2\) 又因小于半个 ULP（\(0.0039\, v\)）而被 swamping 吞噬；② \(m_t\) 与 \(v_t\) 要平滑积分几百至几千步的历史信息，需要约 7 位十进制有效数字（FP32）才能无漂移地累加微小系数增量。由此锁死了 AdamW 的经典内存成本：\(m\)（4 B）+ \(v\)（4 B）= <strong>8 bytes/parameter</strong>。</p>
+    <h4>为什么经典 AdamW 通常用 FP32 保存 \(m\) 和 \(v\)（讲师 step 521 批注的深层含义）</h4>
+    <p>讲师在 step 521 写道：<em>“It is customary to use fp32 for stability (accumulating averages over powers over many steps).”</em> 结合模块 3a/3b 的浮点原理，这里有两层常见的稳定性动机：① \(v_t\) 存放的是<strong>梯度的平方</strong>——若单步梯度 \(g \approx 10^{-4}\)，则 \(g^2 \approx 10^{-8}\)，在 FP16 下直接下溢为 0，在 BF16 下叠加 \(1 - \beta_2 = 0.001\) 系数后的新项 \(0.001\, g^2\) 又因小于半个 ULP（\(0.0039\, v\)）而被 swamping 吞噬；② \(m_t\) 与 \(v_t\) 要平滑积分几百至几千步的历史信息，FP32 的约 7 位十进制有效数字可降低长期累加微小系数增量时的舍入漂移风险。由此形成了 AdamW 的经典内存成本：\(m\)（4 B）+ \(v\)（4 B）= <strong>8 bytes/parameter</strong>。</p>
 
     <h4>Roofline 视角下的优化器耗时特性</h4>
-    <p>从 FLOPs 账看，AdamW 每步对每个参数只执行约 12–15 次标量乘加开方，总算力约 \(15N\)——在批量 \(B = 100{,}000\) tokens 时相比主干的 \(6BN = 600{,}000N\) 只占不到 <code>0.003%</code>，因此从不计入 \(6ND\)。但从 <strong>Roofline</strong> 视角看，<code>optimizer.step()</code> 是纯逐元素操作：每步必须把参数、梯度、主权重、\(m\)、\(v\) 全部从 HBM 读入再写回（约 20–28 bytes/param），算术强度仅 <strong>\(\AI \approx 0.5\text{–}0.7\text{ FLOP/byte}\)</strong>，属于深度 memory-bound。这也是工业界在 PyTorch 中务必开启 <strong><code>AdamW(..., fused=True)</code></strong>（将全部参数循环融合进单个 Multi-Tensor CUDA kernel，避免上千次逐张量 kernel launch 与重复读写）的根本原因。</p>
+    <p>从 FLOPs 账看，AdamW 每步对每个参数只执行约 12–15 次标量乘加开方，总算力约 \(15N\)——在批量 \(B = 100{,}000\) tokens 时相比主干的 \(6BN = 600{,}000N\) 只占不到 <code>0.003%</code>，因此从不计入 \(6ND\)。但从 <strong>Roofline</strong> 视角看，<code>optimizer.step()</code> 是纯逐元素操作：每步必须把参数、梯度、主权重、\(m\)、\(v\) 全部从 HBM 读入再写回（约 20–28 bytes/param），算术强度仅 <strong>\(\AI \approx 0.5\text{–}0.7\text{ FLOP/byte}\)</strong>，属于深度 memory-bound。在支持的单设备 CUDA 场景中可考虑开启 <strong><code>AdamW(..., fused=True)</code></strong>，把同一参数的矩更新、偏差修正、衰减与写回融合起来，以减少中间 HBM 往返和 kernel launch；<code>fused</code> 与 <code>foreach</code>/multi-tensor 是不同优化维度，不保证所有参数只进一个 kernel，也不保证固定加速比。</p>
 
     <div class="note">
       <span class="tag">易混淆点 · L2 正则化与解耦权重衰减（AdamW）为何在自适应优化器中不等价</span>
@@ -177,11 +177,20 @@
                 # Update parameters
                 p.data -= lr * grad / torch.sqrt(g2 + 1e-5)  # 绕开 autograd 追踪直接修改权重数值</code></pre>
 
+  <div class="warn">
+    <span class="tag">实录勘误 · <code>dict.get</code> 的默认值不是惰性表达式</span>
+    上面保留的是讲座原始写法。<code>state.get("g2", torch.zeros_like(grad))</code> 会先求值 <code>torch.zeros_like(grad)</code>，再调用 <code>get</code>；因此即使 <code>g2</code> 已存在，默认张量仍会被创建，并在未使用时成为临时分配。持久状态确实只保存一份，但这行代码并不保证 <code>zeros_like</code> 只在首次执行。若要让状态分配本身也只发生一次，核心片段（省略外层循环缩进）应写成：
+    <pre class="code-block"><code>state = self.state[p]
+if "g2" not in state:
+    state["g2"] = torch.zeros_like(grad)  # 只有首次 step 创建持久状态
+g2 = state["g2"]</code></pre>
+  </div>
+
   <p>把这段实现和 H100 轨迹中 <code>step 477</code>（<code>model.state_dict()</code>）与 <code>step 513</code>（<code>optimizer_state</code>）的真实变量渲染对照起来，有四个在写作业和排查线上故障时极有价值的微观细节：</p>
 
   <p><strong>第一，<code>self.param_groups</code> 的分组调度意义。</strong>PyTorch 之所以不把待训参数直接存成平坦列表，而是套上一层 <code>param_groups</code> 字典列表，是因为现代 LLM 训练几乎总要给不同结构的参数分配差异化超参——最典型的配置是<strong>对所有 2D 线性权重矩阵施加 <code>weight_decay = 0.1</code>，但对 1D 的 RMSNorm 增益向量与 bias 显式设 <code>weight_decay = 0.0</code></strong>（以及在 Muon 混合配方中只给隐藏层矩阵挂 Muon，而给 Embedding 与 LM Head 保留 AdamW）。每个参数组都可以独立配置 <code>lr</code>、<code>betas</code> 与 <code>weight_decay</code>，由外层 <code>for group in self.param_groups:</code> 统一调度。</p>
 
-  <p><strong>第二，优化器状态的“懒初始化”（Lazy Allocation）与第 0 步 OOM 悬案。</strong>观察第 673 行 <code>g2 = state.get("g2", torch.zeros_like(grad))</code>：在 <code>step 476</code> 刚刚构造完 <code>AdaGrad(model.parameters())</code> 时，<code>optimizer.state</code> 是一个完全空的字典，此时优化器在 HBM 中的真实显存占用为 <strong>0 字节</strong>。直到 <code>step 483</code> 第一次调用 <code>optimizer.step()</code> 时，代码才瞬间为全网每一个参数分配出 <code>torch.zeros_like(grad)</code>。这也解开了无数初学者曾被困扰的工程谜团：为什么模型加载成功了、前向传播跑通了、连最耗激活显存的反向传播都平安度过了，程序却偏偏在第 0 步的 <code>optimizer.step()</code> 这一行突然报 <code>CUDA out of memory</code>——原因正是高达 \(8N\) 字节的 AdamW 一阶矩与二阶矩张量在此时首次落地分配。</p>
+  <p><strong>第二，优化器状态的“懒初始化”（Lazy Allocation）与第 0 步 OOM 悬案。</strong>观察第 673 行可见，<code>AdaGrad(model.parameters())</code> 构造完成时 <code>optimizer.state</code> 仍为空字典，持久优化器状态尚未进入 HBM；第一次调用 <code>optimizer.step()</code> 时，返回的零张量才被写入 <code>state["g2"]</code> 并跨步保留。需要同时记住上方勘误：原始 <code>dict.get</code> 写法会在后续步骤继续求值默认的 <code>zeros_like</code>，只是这些临时张量不会替换已有状态。这也解开了无数初学者曾被困扰的工程谜团：为什么模型加载成功了、前向传播跑通了、连最耗激活显存的反向传播都平安度过了，程序却偏偏在第 0 步的 <code>optimizer.step()</code> 这一行突然报 <code>CUDA out of memory</code>——这也解释了第 0 步 OOM 的一种常见原因：若此处换成经典 AdamW，额外的 \(8N\) 字节 FP32 一阶矩与二阶矩会在首次更新时落地；而本页实际 AdaGrad 示例对应的是 \(4N\) 字节的 \(g_2\)。</p>
 
   <p><strong>第三，H100 Trace step 513 中 <code>g2</code> 的整列精确 <code>0.0</code> 现象。</strong>打开 step 513 的 <code>optimizer_state</code> 渲染面板，你会看到第 0 层 \(4 \times 4\) 的 <code>g2</code> 矩阵中，第 1、2、3 列全部是精确的 <code>0.0</code>，只有第 0 列非零（<code>0.5346, 0.0447, 0.0506, 0.0751</code>）。这并非计算错误，而是 <code>Block</code> 内部 <code>F.relu(x)</code> 激活函数的直观微观印证：在该随机初始化与 <code>B = 2</code> 微小批次下，第 0 层线性输出的第 1、2、3 个输出通道对两个样本恰好均为负数，经过 ReLU 后截断为 0，反向传播的梯度乘以 ReLU 导数 0 后精确归零，平方累加到 <code>g2</code> 里依然全为 <code>0.0</code>。在深层 ReLU 网络中，如果某个神经元对整个训练集都长期输出负数，它就沦为了“死亡 ReLU（Dead ReLU）”，这也是现代大模型普遍改用平滑非零斜率激活函数（GeLU / SiLU-SwiGLU）的重要原因。</p>
 
@@ -203,10 +212,12 @@ def step(self, closure=None):
             t, m, v = state["t"], state["m"], state["v"]
             m.mul_(beta1).add_(g, alpha=1.0 - beta1)        # 一阶动量原地更新
             v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2) # 二阶矩原地更新
-            alpha_t = lr * math.sqrt(1.0 - beta2 ** t) / (1.0 - beta1 ** t)
-            p.addcdiv_(m, v.sqrt().add_(eps), value=-alpha_t)
             if wd != 0.0:
-                p.mul_(1.0 - lr * wd)                       # 解耦权重衰减（直接作用于权重，不进 m/v）</code></pre>
+                p.mul_(1.0 - lr * wd)                       # 先衰减旧权重；不进 m/v，也不缩放自适应更新
+            bias_correction1 = 1.0 - beta1 ** t
+            bias_correction2 = 1.0 - beta2 ** t
+            denom = v.sqrt().div_(math.sqrt(bias_correction2)).add_(eps)  # sqrt(v_hat) + eps
+            p.addcdiv_(m, denom, value=-lr / bias_correction1)</code></pre>
 
   <div class="warn">
     <span class="tag">Assignment 1 经典失分点 · 解耦权重衰减（AdamW）绝不可写成 <code>g = g + wd * p</code></span>
@@ -268,8 +279,8 @@ flops                  = 6 * B * num_parameters   # 6 * 2 * 48      @inspect -&g
   <p>可以看到，把单卡账本的四个科目（参数、梯度、优化器状态、激活）拆分清楚之后，分布式显存优化的逻辑就完全透明了：静态三项靠 <strong>ZeRO / FSDP / TP</strong> 沿卡数 \(P\) 均摊，而剩下的动态大头——激活显存——则交给模块 9a 的<strong>梯度累积</strong>与<strong>激活重计算</strong>（以及 Megatron Sequence Parallelism）去削减。</p>
 
   <div class="insight">
-    <span class="tag">导师点评 · 为什么 ZeRO Stage 1 和 Stage 2 的通信总量与标准 DDP 完全相等</span>
-    仔细核对上表备注栏，你可能好奇：既然 ZeRO-1/2 把优化器与梯度切散到了 \(P\) 张卡上，为什么说它们“零额外通信”？原因在于 Ring All-Reduce 的代数分解：标准 DDP 在反向结束后对全量梯度执行一次 Ring All-Reduce（总通信量 \(2 \cdot \frac{P-1}{P}\Phi \approx 2\Phi\) 字节），底层本来就是先做一遍 <strong>Reduce-Scatter（\(1\Phi\)）</strong>再做一遍 <strong>All-Gather（\(1\Phi\)）</strong>。ZeRO-1/2 做的不过是把这两步拆开：反向结束只做 <strong>Reduce-Scatter（\(1\Phi\)）</strong>让每张卡拿到属于自己的 \(1/P\) 梯度分片并在本地更新对应的 \(1/P\) 优化器状态，更新完毕后再做一遍 <strong>All-Gather（\(1\Phi\)）</strong>把新权重广播给全集群——总通信字节数严格仍为 \(1\Phi + 1\Phi = 2\Phi\)，以零通信代价换回了 4×–7× 静态显存缩减。只有 ZeRO-3 / FSDP 因为前向和反向各需多拉一次全量权重，总通信量才从 \(2\Phi\) 增至 \(3\Phi\)（+50%）。
+    <span class="tag">导师点评 · 理想 Ring 模型下 ZeRO Stage 1 / 2 与 DDP 的通信量关系</span>
+    仔细核对上表备注栏，你可能好奇：既然 ZeRO-1/2 把优化器与梯度切散到了 \(P\) 张卡上，为什么说它们“零额外通信”？原因在于 Ring All-Reduce 的代数分解（以下假设相同 dtype、\(\Phi\) 采用同一字节口径，并忽略拓扑、分层实现与启动开销）：标准 DDP 在反向结束后对全量梯度执行一次 Ring All-Reduce（总通信量 \(2 \cdot \frac{P-1}{P}\Phi \approx 2\Phi\) 字节），底层本来就是先做一遍 <strong>Reduce-Scatter（\(1\Phi\)）</strong>再做一遍 <strong>All-Gather（\(1\Phi\)）</strong>。ZeRO-1/2 做的不过是把这两步拆开：反向结束只做 <strong>Reduce-Scatter（\(1\Phi\)）</strong>让每张卡拿到属于自己的 \(1/P\) 梯度分片并在本地更新对应的 \(1/P\) 优化器状态，更新完毕后再做一遍 <strong>All-Gather（\(1\Phi\)）</strong>把新权重广播给全集群——总通信字节数严格仍为 \(1\Phi + 1\Phi = 2\Phi\)，以零通信代价换回了 4×–7× 静态显存缩减。只有 ZeRO-3 / FSDP 因为前向和反向各需多拉一次全量权重，总通信量才从 \(2\Phi\) 增至 \(3\Phi\)（+50%）。
   </div>
 
   <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=515">step 515</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=517">step 517</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=518">step 518</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=519">step 519</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=520">step 520</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=521">step 521</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=524">step 524</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=525">step 525</a>（total=432）<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_02.json&step=528">step 528</a>（flops=576）</div>
@@ -291,7 +302,7 @@ for t in range(num_train_steps):           # H100 trace 运行了 10 步，磁�
     optimizer.step()                       # 第 4 拍：更新参数与 g2（首次 step 分配 g2）
     optimizer.zero_grad(set_to_none=True)  # 第 5 拍：清空梯度引用，归还显存准备下一轮</code></pre>
 
-  <p>走查 H100 轨迹时，还有一个值得顺手建立的动态直觉——<strong>单步五拍子过程中的 GPU 显存水位并非一条水平直线，而是随拍子剧烈起伏的锯齿波形</strong>。在第 0 步初始化模型与优化器对象完毕时，显存里仅驻留模型权重（\(2N\)，以及若提前分配的 FP32 主权重 \(4N\)），优化器状态尚未落地；进入第 2 拍前向传播后，随着数据逐层穿过 \(L\) 个模块，前向激活线性攀升，抵达 loss 处形成前向峰值；进入第 3 拍反向传播时，呈现“此消彼长”的动态交换——梯度张量 <code>p.grad</code>（\(2N\)）自顶向下逐层涌现，而被消费完毕的前向激活同步被 autograd 逐层释放；来到第 0 步的第 4 拍 <code>optimizer.step()</code> 时，全网 \(8N\) 字节的优化器状态 \(m, v\) 在梯度尚未清零的瞬间一次性懒分配，往往构成整次训练最高的“第 0 步尖峰水位”；最后第 5 拍 <code>zero_grad(set_to_none=True)</code> 释放梯度，水位回落至静态底座（权重 + 优化器状态），并从第 1 步起进入稳定周期循环。理解这条波形，你在看 PyTorch Memory Snapshot（显存火焰图）排查 OOM 时便能一眼定位事故究竟发生在前向激活膨胀、还是首次优化器步态分配。</p>
+  <p>走查 H100 轨迹时，还有一个值得顺手建立的动态直觉——<strong>单步五拍子过程中的 GPU 显存水位并非一条水平直线，而是随拍子剧烈起伏的锯齿波形</strong>。在第 0 步初始化模型与优化器对象完毕时，显存里仅驻留模型权重（\(2N\)，以及若提前分配的 FP32 主权重 \(4N\)），优化器状态尚未落地；进入第 2 拍前向传播后，随着数据逐层穿过 \(L\) 个模块，前向激活线性攀升，抵达 loss 处形成前向峰值；进入第 3 拍反向传播时，呈现“此消彼长”的动态交换——梯度张量 <code>p.grad</code>（\(2N\)）自顶向下逐层涌现，而被消费完毕的前向激活同步被 autograd 逐层释放；来到第 0 步的第 4 拍 <code>optimizer.step()</code> 时，本例 AdaGrad 的全网 \(4N\) 字节 \(g_2\)（若换成 AdamW，则是 \(8N\) 字节的 \(m, v\)）在梯度尚未清零的瞬间一次性懒分配，往往构成整次训练最高的“第 0 步尖峰水位”；最后第 5 拍 <code>zero_grad(set_to_none=True)</code> 释放梯度，水位回落至静态底座（权重 + 优化器状态），并从第 1 步起进入稳定周期循环。理解这条波形，你在看 PyTorch Memory Snapshot（显存火焰图）排查 OOM 时便能一眼定位事故究竟发生在前向激活膨胀、还是首次优化器步态分配。</p>
 
   <p>此外，比对现场 H100 轨迹与磁盘源码时，有两处细节值得用导师放大镜特别圈出来，以免你在并排对照或模仿写作业代码时踩坑：</p>
 
@@ -340,8 +351,8 @@ for t in range(num_train_steps):           # H100 trace 运行了 10 步，磁�
       <div class="answer"><span class="tag">参考答案</span>静态显存 \(= 16 \times 48 = 768\text{ bytes}\)。激活显存 \(= 2 \times B \times 4 \times 3 = 24B\text{ bytes}\)。令 \(24B = 768\)，解得 <strong>\(B = 32\)</strong>。换言之，对这个宽度 \(D = 4\) 的玩具网络，只要批大小超过 32，动态激活就会反超全部静态显存；更一般地，对 <code>DeepNetwork(L, D)</code>，临界批大小满足 \(2 B D L = 16 D^2 L \implies B_{\text{crit}} = 8D\)（只取决于宽度 \(D\) 而与深度 \(L\) 无关）。</div>
     </details>
     <details>
-      <summary>Q4 · 请指出为什么在生产级 PyTorch 训练中，开启 <code>torch.optim.AdamW(..., fused=True)</code> 往往能把 <code>optimizer.step()</code> 的墙钟耗时缩短 3–5 倍？它减少的是 FLOPs 还是别的东西？</summary>
-      <div class="answer"><span class="tag">参考答案</span><code>fused=True</code> <strong>几乎不减少任何 FLOPs</strong>。它缩减的是两项纯系统开销：① <strong>HBM 往返次数</strong>——未融合版在每个参数上把 <code>m</code> 更新、<code>v</code> 更新、开方除法、weight decay 拆成多条独立 PyTorch 算子，每条都要读写 HBM；融合 kernel 只把参数、梯度、<code>m</code>、<code>v</code> 一次性读进寄存器算完写回；② <strong>Kernel Launch 开销</strong>——现代 Transformer 有数百上千个参数张量，未融合版需要 Python 逐个参数发射数千个微小 CUDA kernel，而 fused multi-tensor 版本把所有张量打包进极少数批量 kernel，彻底消除 CPU 调度气泡。</div>
+      <summary>Q4 · 为什么在适用的 CUDA 场景中，<code>torch.optim.AdamW(..., fused=True)</code> 可能缩短 <code>optimizer.step()</code> 的墙钟耗时？它减少的是数学所需 FLOPs 还是系统开销？为什么不能承诺固定的 3–5 倍加速？</summary>
+      <div class="answer"><span class="tag">参考答案</span><code>fused=True</code> <strong>几乎不减少数学上的 FLOPs</strong>，主要减少系统开销：① 将同一参数的 <code>m</code>、<code>v</code>、偏差修正、权重衰减和参数写回融合，减少中间结果反复读写 HBM；② 减少逐算子、逐张量的 kernel launch 与 Python 调度间隙。<code>fused</code> 不等于 <code>foreach</code>/multi-tensor，后者关注跨张量批处理；实际后端会按设备与实现选择路径。因此加速取决于参数数量与形状、设备、通信重叠和其他训练负载，必须在目标模型上计时，不能预设 3–5 倍。</div>
     </details>
     <details>
       <summary>Q5 · 某同学仿照本讲 <code>AdaGrad</code> 写好了作业一的 <code>AdamW</code>，但在跑包含冻结层（部分参数 <code>requires_grad=False</code>）的单元测试时直接崩溃。结合本讲代码，指出最可能缺失哪两处防御性写法？</summary>

@@ -78,7 +78,7 @@
     <p>在阅读 Kaplan et al. (2020)、Chinchilla (2022) 和 PaLM (2022) 等缩放定律论文时，各家对同一模型的 FLOPs 估算常常存在 5%–15% 的出入：有的忽略词嵌入与 LM Head，有的把因果注意力的下三角掩码折半计入，有的直接把总参数乘 6。Adam Casson 这篇经典博文从头逐层核对每一个矩阵乘法，给出了透明、无歧义的逐项计算框架，成为 CS336 Assignment 1 资源核算题的直接蓝本。</p>
 
     <h4>核心方法：通用 Decoder-only Transformer 逐组件参数与前向 FLOPs 总表</h4>
-    <p>记词表大小 \(V\)、层数 \(L\)、批大小 \(B\)、序列长度 \(S\)、模型隐藏维 \(d\)、查询头数 \(H\)、键值头数 \(H_{kv}\)（标准 MHA 取 \(H_{kv} = H\)，单头维 \(d_{\text{head}} = d / H\)）、FFN 中间维 \(d_{\text{ff}}\)（SwiGLU 含 3 个矩阵，标准 FFN 含 2 个矩阵）。单次完整前向传播（反向约为前向的 2 倍，整步训练为 3 倍）的精确分解如下：</p>
+    <p>记词表大小 \(V\)、层数 \(L\)、批大小 \(B\)、序列长度 \(S\)、模型隐藏维 \(d\)、查询头数 \(H\)、键值头数 \(H_{kv}\)（标准 MHA 取 \(H_{kv} = H\)，单头维 \(d_{\text{head}} = d / H\)）、FFN 中间维 \(d_{\text{ff}}\)（SwiGLU 含 3 个矩阵，标准 FFN 含 2 个矩阵）。单次前向的矩阵乘 FLOPs 可精确分解如下（反向矩阵乘为前向的 2 倍，整步训练为 3 倍）；RMSNorm 等非矩阵乘运算另行标注，通常忽略：</p>
     <table class="kv">
       <thead><tr><th>模型组件</th><th>全网参数量（无 bias）</th><th>单次前向 FLOPs（全网，批 \(B \times\) 序列 \(S\)）</th><th>核算要点</th></tr></thead>
       <tbody>
@@ -98,18 +98,18 @@
     <p>在自回归解码器中，第 \(i\) 个位置只能关注 \(0 \dots i\) 的前文，注意力矩阵的上三角全部被掩码置为 \(-\infty\)（有效元素仅占约一半）。因此业内存在两套口径：<strong>稠密口径</strong>按完整 \(S \times S\) 矩阵乘计为 \(4 L B S^2 d\)（适用于朴素 PyTorch 实现——因为朴素实现先算出整张 \(S \times S\) 再施加掩码，硬件确实做了全部运算，CS336 Assignment 1 也通常采用此口径）；<strong>有效/Flash 口径</strong>按因果下三角跳过上三角块计为 \(2 L B S^2 d\)（如 FlashAttention-2 在分块调度中直接跳过全掩码上三角块，真实减少近一半注意力计算量）。做核算题时，只要明确声明采用哪一口径，便无任何歧义。</p>
 
     <h4>影响与传承</h4>
-    <p>把这张表内化之后，遇到任何新架构变体都能秒速推导出它的算力账：例如 GQA 只缩减了表中 K/V 投影那一行，对 \(Q K^\top\) 和 FFN 毫无影响；而 MoE 只按激活专家比例 \(k / E\) 缩减 FFN 那一行。这正是“理解原理而非背公式”的力量。</p>
+    <p>把这张表内化之后，遇到任何新架构变体都能秒速推导出它的算力账：例如 GQA 只缩减了表中 K/V 投影那一行，对 \(Q K^\top\) 和 FFN 毫无影响；而 top-k MoE 的 FFN 算力必须先说清比较基准：相对<strong>一个同尺寸稠密 FFN</strong>，每 token 实际计算 \(k\) 个专家，活跃 FFN 计算约为 \(k\) 份，而不是 \(k/E\) 份；只有相对“把全部 \(E\) 个专家都计算一遍”的稠密专家集合，活跃比例才是 \(k/E\)。这正是“理解原理而非背公式”的力量。</p>
 
     <div class="note"><span class="tag">易混淆点 · 词表权重共享（Weight Tying）如何同时影响参数账与 FLOPs 账</span>在 GPT-2、Gemma 等中小参数模型中，输入 Token Embedding 矩阵 <code>W_emb: (V, d)</code> 与输出头 LM Head 矩阵 <code>W_lm: (d, V)</code> 共享同一块物理权重张量（\(W_{\text{lm}} = W_{\text{emb}}^\top\)）；而在 GPT-3、Llama-3 与 CS336 Assignment 1 的大尺寸配置中，两者独立分配。请特别注意两条不对称规则：① 在<strong>参数量与静态显存账</strong>上，共享权重只计 1 份 \(V \cdot d\)（省去整份 LM Head 的权重、梯度与 Adam 状态）；② 在<strong>前向与反向 FLOPs 账</strong>上，无论是否共享权重，LM Head 投影 <code>(B·S, d) @ (d, V)</code> 的前向 \(2 B S d V\) 与反向 \(4 B S d V\) 一次都不能少（因为共享只是复用了存储指针，并未省掉最后一层向全词表投影的矩阵乘法）。</div>
 
-    <div class="insight"><span class="tag">架构泛化 · 如何用同一张表 10 秒拆解 MoE 与 DeepSeek MLA</span>一旦吃透上表，遇到最新的前沿稀疏与低秩架构也无需重新发明公式，只需精准修改其中两行：① <strong>混合专家架构（MoE，如 DeepSeek-V3 / Mixtral）</strong>：参数账与静态显存仍按全部 \(E\) 个路由专家加共享专家之和 \(N_{\text{total}}\) 核算（如 671B），但 FFN 前向/反向 FLOPs 一行严格按每 token 实际激活的 \(k\) 个专家（活跃参数 \(N_{\text{active}} = 37\text{B}\)）计算，其余未命中专家消耗 0 FLOPs；② <strong>多头潜在注意力（MLA，回扣模块 2）</strong>：将 K、V 投影拆解为低秩压缩矩阵 <code>W_DKV: (d, d_c)</code>（\(d_c = 512\)）与升维矩阵 <code>W_UK, W_UV</code>，使推理阶段 KV Cache 只需缓存极窄的潜在向量 \(c_{KV}\)，空间占用相对标准 MHA 压缩超过 90%。</div>
+    <div class="insight"><span class="tag">架构泛化 · 如何用同一张表 10 秒拆解 MoE 与 DeepSeek MLA</span>一旦吃透上表，遇到最新的前沿稀疏与低秩架构也无需重新发明公式，只需精准修改其中两行：① <strong>混合专家架构（MoE，如 DeepSeek-V3 / Mixtral）</strong>：参数账与静态显存仍按全部 \(E\) 个路由专家加共享专家之和 \(N_{\text{total}}\) 核算（如 671B），但 FFN 前向/反向 FLOPs 按每 token 实际激活的 \(k\) 个路由专家（以及共享专家，若有）计算，其余未命中专家不贡献 FFN 矩阵乘 FLOPs；整网总参数与活跃参数可分别记为 \(N_{\text{total}}\)（如 671B）与 \(N_{\text{active}}\)（如 37B），不能把后者直接当作 FFN 的 \(k/E\) 系数；② <strong>多头潜在注意力（MLA，回扣模块 2）</strong>：将 K、V 投影拆解为低秩压缩矩阵 <code>W_DKV: (d, d_c)</code>（\(d_c = 512\)）与升维矩阵 <code>W_UK, W_UV</code>，使推理阶段 KV Cache 只需缓存极窄的潜在向量 \(c_{KV}\)，空间占用相对标准 MHA 压缩超过 90%。</div>
   </div>
 
   <h2 id="card-rees">3 · 文献深读卡片 · Evan Rees《Transformer Memory Usage》与激活张量清单</h2>
 
   <div class="paper-card">
     <h3>Transformer Memory Usage：训练期每一份显存字节的去向追踪</h3>
-    <div class="paper-meta"><span class="org">Engineering Blog</span> · Evan Rees · 2023 · <a href="https://erees.dev/transformer-memory/">erees.dev/transformer-memory/</a>（讲座 step 532 推荐）</div>
+    <div class="paper-meta"><span class="org">Engineering Blog</span> · Evan Rees · 2023 · <a href="https://erees.dev/transformer-memory/">原站链接</a>（当前可能不可用）· <a href="https://web.archive.org/web/20251011221025/https://erees.dev/transformer-memory/">Wayback 存档（2025-10-11）</a>（讲座 step 532 推荐）</div>
     <div class="tldr">把 Transformer 训练时的峰值显存逐字节拆解为“静态模型状态（参数/梯度/主权重/优化器）”与“层内逐算子前向激活”，精准揭示为何未启用 FlashAttention 或重计算时，激活显存会瞬间反超权重本身。</div>
 
     <h4>背景与动机</h4>
@@ -140,9 +140,9 @@
     </div>
 
     <h4>影响与传承</h4>
-    <p>Evan Rees 的拆解让“估算模型能不能塞进单卡”彻底走出猜谜时代：把 \(L\) 层激活加上最后一层极其庞大的 <strong>LM Head logits <code>(B, S, V)</code></strong>（FP32 下，哪怕 \(B=4, S=4096, V=128{,}256\) 仅这一个 logits 张量就占 <strong>\(4 \times 4096 \times 128256 \times 4 = 8.4\text{ GB}\)</strong>）与静态显存相加，就能在开训前以极高精度预测峰值显存。</p>
+    <p>Evan Rees 的拆解让“估算模型能不能塞进单卡”彻底走出猜谜时代：把 \(L\) 层激活加上最后一层极其庞大的 <strong>LM Head logits <code>(B, S, V)</code></strong>（FP32 下，哪怕 \(B=4, S=4096, V=128{,}256\) 仅这一个 logits 张量就占 <strong>\(4 \times 4096 \times 128256 \times 4 = 8.4\text{ GB}\)</strong>）与静态显存相加，把激活与静态状态相加可得到可审查的一阶容量估算；具体峰值仍受 kernel、缓存生命周期和框架预取影响，需用 memory profiling 校验。</p>
 
-    <div class="warn"><span class="tag">极易漏算的隐藏大户 · 末层 Logits 与 Cross-Entropy 显存</span>很多同学算完 <code>L</code> 层 Transformer 激活后，依然在最后算 <code>F.cross_entropy(logits, targets)</code> 时突然 OOM。原因正是大词表时代 <code>logits</code> 形状为 <code>(B, S, V)</code> 且在 AMP 黑名单中被强升为 <strong>FP32（4 bytes）</strong>。在 Llama-3（<code>V = 128,256</code>）或 GPT-5（<code>V = 200,019</code>）词表下，<code>B=8, S=4096, V=200K</code> 仅单个 FP32 logits 张量就吃掉 <strong>26.2 GB</strong>（加上反向梯度副本超过 50 GB）。现代框架（如 Liger Kernel 的 Fused Linear Cross-Entropy）通过沿序列维分块融合 LM Head 线性投影与交叉熵，彻底避免物化完整的 <code>(B, S, V)</code> 张量。</div>
+    <div class="warn"><span class="tag">极易漏算的隐藏大户 · 末层 Logits 与 Cross-Entropy 显存</span>很多同学算完 <code>L</code> 层 Transformer 激活后，依然在最后算 <code>F.cross_entropy(logits, targets)</code> 时突然 OOM。原因正是大词表时代 <code>logits</code> 形状为 <code>(B, S, V)</code>：即使 LM Head 在 autocast 下输出 BF16，<code>F.cross_entropy</code> 按 FP32 执行时仍可能物化同形状的 <strong>FP32（4 bytes）</strong> 副本（显式 <code>logits.float()</code> 亦然）。在 Llama-3（<code>V = 128,256</code>）或 GPT-5（<code>V = 200,019</code>）词表下，<code>B=8, S=4096, V=200K</code> 仅单个 FP32 logits 张量就吃掉 <strong>26.2 GB</strong>（加上反向梯度副本超过 50 GB）。现代框架（如 Liger Kernel 的 Fused Linear Cross-Entropy）通过沿序列维分块融合 LM Head 线性投影与交叉熵，彻底避免物化完整的 <code>(B, S, V)</code> 张量。</div>
   </div>
 
   <h2 id="sec-three-models">4 · 三套经典模型全流程手算实战</h2>
@@ -154,7 +154,7 @@
 
   <p>逐项盘点参数量：Token Embedding 矩阵占 \(50{,}257 \times 768 = 38.60\text{M}\)（独自吃掉全网高达 <strong>31.2%</strong> 的参数）；12 层 Attention 的 Q/K/V/O 四个方阵合计 \(12 \times 4 \times 768^2 = 28.31\text{M}\)（占比 22.9%）；12 层传统 FFN 合计 \(12 \times 2 \times 768 \times 3{,}072 = 56.62\text{M}\)（占比 45.8%）；全网 25 个 LayerNorm 增益仅占 <code>0.02M</code>。四项相加得 <strong><code>123,551,232</code>（123.55M）</strong>核心参数，加上绝对位置嵌入与全部 bias 项即精准对应论文报告的 <strong>124.4M</strong>。</p>
 
-  <p>再看单条序列（\(B = 1, S = 1{,}024\)）的前向 FLOPs 分布：12 层 Attention 线性投影消耗 \(2 \times 1{,}024 \times 28.31\text{M} = 58.0\text{ GFLOPs}\)（占 19.9%）；12 层 Attention 核心 \(Q K^\top + \Attn \cdot V\) 消耗 \(4 \times 12 \times 1{,}024^2 \times 768 = 38.7\text{ GFLOPs}\)（占 13.3%）；12 层 FFN 消耗 \(2 \times 1{,}024 \times 56.62\text{M} = 116.0\text{ GFLOPs}\)（占 39.8%）；而虽然与 Embedding 共享存储、却必须实打实做矩阵乘的 <strong>LM Head 消耗 \(2 \times 1{,}024 \times 768 \times 50{,}257 = 79.1\text{ GFLOPs}\)（占比高达 27.1%）</strong>，全网单次前向总计 <strong>\(291.6\text{ GFLOPs}\)</strong>（完整训练一步乘 3 为 \(874.8\text{ GFLOPs}\)）。</p>
+  <p>再看单条序列（\(B = 1, S = 1{,}024\)）的前向 FLOPs 分布：12 层 Attention 线性投影消耗 \(2 \times 1{,}024 \times 28.31\text{M} = 58.0\text{ GFLOPs}\)（占 19.9%）；12 层 Attention 核心 \(Q K^\top + \Attn \cdot V\) 消耗 \(4 \times 12 \times 1{,}024^2 \times 768 = 38.7\text{ GFLOPs}\)（占 13.3%）；12 层 FFN 消耗 \(2 \times 1{,}024 \times 56.62\text{M} = 116.0\text{ GFLOPs}\)（占 39.8%）；而虽然与 Embedding 共享存储、却必须实打实做矩阵乘的 <strong>LM Head 消耗 \(2 \times 1{,}024 \times 768 \times 50{,}257 = 79.1\text{ GFLOPs}\)（占比高达 27.1%）</strong>，全网单次前向总计 <strong>\(291.6\text{ GFLOPs}\)</strong>（完整训练一步的矩阵乘 FLOPs 乘 3 为 \(874.9\text{ GFLOPs}\)）。</p>
 
   <p><strong>核心洞察</strong>：在小参数模型里，词嵌入和 LM Head 是绝对不容忽视的重量级玩家——吃掉了近三分之一的参数与超过四分之一的算力。如果此时草率套用 \(2 S N_{\text{non-emb}}\)（把 38.6M 嵌入完全踢掉且忘了加回 LM Head），算出的前向算力只有 <code>174 GFLOPs</code>，低估幅度超过 40%；只有同时看清“输入查表 0 FLOPs”与“输出头实打实消耗 \(2 S d V\) FLOPs”的不对称性，才能精准驾驭小模型实验。</p>
 
@@ -170,14 +170,14 @@
       <tr><td><strong>Attention 核心 \(Q K^\top + A V\)</strong></td><td><strong><code>0</code></strong></td><td><strong>0.0%</strong></td><td><code>0.322 T</code></td><td><strong>7.1%</strong></td><td><strong><code>82.46 T</code></strong></td><td><strong>55.2%</strong></td></tr>
       <tr><td>SwiGLU FFN（3 矩阵）</td><td><code>1,474.56 M</code></td><td><strong>69.3%</strong></td><td><code>3.020 T</code></td><td><strong>66.9%</strong></td><td><code>48.32 T</code></td><td>32.3%</td></tr>
       <tr><td>LM Head（不共享）</td><td><code>80.41 M</code></td><td>3.8%</td><td><code>0.165 T</code></td><td>3.6%</td><td><code>2.64 T</code></td><td>1.8%</td></tr>
-      <tr><td><strong>全网总计</strong></td><td><strong><code>2,127,057,600</code>（2.13B）</strong></td><td><strong>100%</strong></td><td><strong><code>4.513 TFLOPs</code></strong></td><td><strong>100%</strong></td><td><strong><code>149.53 TFLOPs</code></strong></td><td><strong>100%</strong></td></tr>
+      <tr><td><strong>全网总计</strong></td><td><strong><code>2,127,057,600</code>（2.13B）</strong></td><td><strong>100%</strong></td><td><strong><code>4.513 TFLOPs</code></strong></td><td><strong>100%</strong></td><td><strong><code>149.52 TFLOPs</code></strong></td><td><strong>100%</strong></td></tr>
     </tbody>
   </table>
 
-  <p>请停下来咀嚼这两列占比的戏剧性变化：在 \(S = 1024\) 时，SwiGLU FFN 独占 66.9% 算力，注意力核心只占区区 7.1%，用 \(2 S N_{\text{non-emb}}\)（含 LM Head，2.047B）估算得 <code>4.192 TFLOPs</code>，与精确值 <code>4.513 TFLOPs</code> 误差仅 7.7%。但当上下文长度拉到 \(S = 16{,}384\)（16×）时，所有线性层 FLOPs 同步增长 16×，而注意力核心 \(4 L B S^2 d\) 却猛增 <strong>256×</strong>（从 <code>0.322T</code> 跳到 <code>82.46T</code>），一举以 <strong>55.2%</strong> 的份额反超 FFN 成为绝对瓶颈。这与 Lecture 1 模块 1 中 Stephen Roller 关于“小模型短上下文瓶颈在 MLP、长上下文前沿瓶颈反转至 Attention”的论断严丝合缝。</p>
+  <p>请停下来咀嚼这两列占比的戏剧性变化：在 \(S = 1024\) 时，SwiGLU FFN 独占 66.9% 算力，注意力核心只占区区 7.1%，用 \(2 S N_{\text{non-emb}}\)（含 LM Head，2.047B）估算得 <code>4.192 TFLOPs</code>，该近似比精确值 <code>4.513 TFLOPs</code> 低约 7.1%。但当上下文长度拉到 \(S = 16{,}384\)（16×）时，所有线性层 FLOPs 同步增长 16×，而注意力核心 \(4 L B S^2 d\) 却猛增 <strong>256×</strong>（从 <code>0.322T</code> 跳到 <code>82.46T</code>），一举以 <strong>55.2%</strong> 的份额反超 FFN 成为绝对瓶颈。这与 Lecture 1 模块 1 中 Stephen Roller 关于“小模型短上下文瓶颈在 MLP、长上下文前沿瓶颈反转至 Attention”的论断严丝合缝。</p>
 
   <h3>实战三 · Llama-3 8B（GQA + 128K 大词表 + 8K 上下文）</h3>
-  <p>最后验算现代开源大模型的标杆架构 Llama-3 8B：配置为 <code>V = 128,256 · S = 8,192 · L = 32 · d = 4,096 · H = 32 · H_kv = 8 (d_head = 128) · d_ff = 14,336</code>，采用 Pre-RMSNorm、RoPE、SwiGLU 三矩阵以及独立不共享的 Embedding 与 LM Head。请顺手留意一个耐人寻味的架构数字：Llama-3 8B 的 SwiGLU 中间维 \(d_{\text{ff}} = 14{,}336\) 等于 \(3.5 d\)（而非早年 LLaMA-1/2 的 \((8/3) d \approx 10{,}923\)），这既是为了把更多参数容量倾斜给知识存储核心 FFN，也是为了确保矩阵维度严格对齐 256 的倍数（\(14{,}336 = 56 \times 256\)）以消除模块 5 讨论过的 Tensor Core 边界余数开销。</p>
+  <p>最后验算现代开源大模型的标杆架构 Llama-3 8B：配置为 <code>V = 128,256 · S = 8,192 · L = 32 · d = 4,096 · H = 32 · H_kv = 8 (d_head = 128) · d_ff = 14,336</code>，采用 Pre-RMSNorm、RoPE、SwiGLU 三矩阵以及独立不共享的 Embedding 与 LM Head。请顺手留意一个耐人寻味的架构数字：Llama-3 8B 的 SwiGLU 中间维 \(d_{\text{ff}} = 14{,}336\) 等于 \(3.5 d\)（而非早年 LLaMA-1/2 的 \((8/3) d \approx 10{,}923\)），\(d_{\text{ff}}=14{,}336=3.5d\) 是 Llama-3 的架构选择；它同时满足 256 的倍数对齐，但不能仅凭这一点声称知道 Meta 的设计动机，也不能把对齐等同于消除所有 Tensor Core 尾部开销。</p>
 
   <table class="kv">
     <thead><tr><th>组件（Llama-3 8B）</th><th>精确公式与数值</th><th>参数占比</th><th>前向 FLOPs（\(B=1, S=8192\)）</th><th>FLOPs 占比</th></tr></thead>
@@ -192,21 +192,21 @@
     </tbody>
   </table>
 
-  <p>观察这张表格可以验证两项关键工程收益：第一，上述逐项相加得到的 <code>8,030,261,248</code> 与 Meta 官方公布的 Llama-3 8B 权重文件总参数量一字不差，证明了我们这套框架的零偏差精度；第二，通过引入 4:1 的分组查询注意力（GQA，\(H_q = 32, H_{kv} = 8\)），<code>W_k</code> 与 <code>W_v</code> 的参数量从原本 MHA 的 <code>1,073.7M</code> 压缩至 <code>268.4M</code>（净省 <code>805.3M</code> 参数），而在推理阶段带来的收益更是直接决定生死——单条 8K 序列在 BF16 下的 KV Cache 体积从 <code>4.29 GB</code> 骤降至 <strong><code>1.07 GB</code></strong>（精确 <code>128 KiB/token</code>），让单张显卡能够同时服务的长上下文并发用户数整整扩大 4 倍。</p>
+  <p>观察这张表格可以验证两项关键工程收益：第一，上述逐项相加得到的 <code>8,030,261,248</code> 与 Llama-3 8B 官方 config 的架构尺寸一致，这是对模型结构的完整核对，而不是对权重文件逐张量的独立审计；第二，通过引入 4:1 的分组查询注意力（GQA，\(H_q = 32, H_{kv} = 8\)），<code>W_k</code> 与 <code>W_v</code> 的参数量从原本 MHA 的 <code>1,073.7M</code> 压缩至 <code>268.4M</code>（净省 <code>805.3M</code> 参数），而在推理阶段带来的收益更是直接决定生死——单条 8K 序列在 BF16 下的 KV Cache 体积从 <code>4.29 GB</code> 骤降至 <strong><code>1.07 GB</code></strong>（精确 <code>128 KiB/token</code>），让<strong>同等 KV Cache 预算</strong>可容纳的序列上下文总量扩大为 4 倍；整系统并发还受权重、激活和调度开销限制，不能直接声称用户数也扩大 4 倍。</p>
 
   <div class="note">
     <span class="tag">Assignment 1 书面算账题 · 五步标准答题核查清单</span>
-    在做 CS336 Assignment 1（或任何技术面试中的 Transformer 算账大题）时，严格按以下五步推进即可杜绝一切遗漏与重复计算：① <strong>先查三项开关</strong>：Embedding 与 LM Head 是否共享？FFN 是 2 矩阵 GeLU 还是 3 矩阵 SwiGLU？注意力是 MHA 还是 GQA（\(H_{kv}\) 数值）？② <strong>逐层汇总参数</strong>：单层 \(N_{\text{layer}} = d(2d + 2 H_{kv} d_{\text{head}}) + m d d_{\text{ff}}\)（\(m=2\) 或 \(3\)），全网再加 1 份或 2 份 \(V \cdot d\) 与 \((2L+1)d\) 归一化增益；③ <strong>区分参数账与算力账</strong>：输入 Embedding 记入参数却记 <code>0</code> FLOPs，LM Head 永远记 \(2 B S d V\) 前向 FLOPs；④ <strong>补足非参数二次项</strong>：无论 MHA 还是 GQA，单次前向注意力核心永远是 \(4 L B S^2 d\)（若题干明确声明按因果下三角折半则为 \(2 L B S^2 d\)）；⑤ <strong>训练步与静态显存封尾</strong>：完整训练一步 FLOPs \(= 3 \times \text{前向 FLOPs}\)，静态显存按题目要求口径（通常 \(16N\)，纯 FP32 作业参考实现为 \(16N\) 即 4+4+8 字节）并与动态激活分开列示。
+    在做 CS336 Assignment 1（或任何技术面试中的 Transformer 算账大题）时，严格按以下五步推进即可杜绝一切遗漏与重复计算：① <strong>先查三项开关</strong>：Embedding 与 LM Head 是否共享？FFN 是 2 矩阵 GeLU 还是 3 矩阵 SwiGLU？注意力是 MHA 还是 GQA（\(H_{kv}\) 数值）？② <strong>逐层汇总参数</strong>：单层 \(N_{\text{layer}} = d(2d + 2 H_{kv} d_{\text{head}}) + m d d_{\text{ff}}\)（\(m=2\) 或 \(3\)），全网再加 1 份或 2 份 \(V \cdot d\) 与 \((2L+1)d\) 归一化增益；③ <strong>区分参数账与算力账</strong>：输入 Embedding 记入参数却记 <code>0</code> FLOPs，LM Head 永远记 \(2 B S d V\) 前向 FLOPs；④ <strong>补足非参数二次项</strong>：无论 MHA 还是 GQA，单次前向注意力核心永远是 \(4 L B S^2 d\)（若题干明确声明按因果下三角折半则为 \(2 L B S^2 d\)）；⑤ <strong>训练步与静态显存封尾</strong>：完整训练一步的矩阵乘 FLOPs \(= 3 \times \text{前向矩阵乘 FLOPs}\)，静态显存按题目要求口径（通常 \(16N\)，纯 FP32 作业参考实现为 \(16N\) 即 4+4+8 字节）并与动态激活分开列示。
   </div>
 
   <div class="insight">
     <span class="tag">导师点评 · 从三套模型对比看清缩放规律</span>
-    横向比较 GPT-2 Small（124M）→ GPT-2 XL（2.13B）→ Llama-3 8B（8.03B）：① 随着模型变宽（\(d\) 从 768 → 1600 → 4096），词表嵌入与 LM Head 的参数占比迅速萎缩（31.2% → 3.8% → 6.5% 尽管词表翻了 2.5 倍）；② 随着 FFN 升级为 SwiGLU 且注意力引入 GQA，FFN 占比稳定攀升至 ~60%–70%（这正是后来 MoE 只把 FFN 稀疏化就能大幅省算力的直接动机）；③ 决定 Attention 核心是否反超的关键无量纲比值永远是 <strong>\(S / d\)</strong>（GPT-2 XL 在 1K 时 \(S/d = 0.64 \to 7.1\%\)，Llama-3 在 8K 时 \(S/d = 2.0 \to 22.2\%\)，GPT-2 XL 在 16K 时 \(S/d = 10.2 \to 55.2\%\)）。
+    横向比较 GPT-2 Small（124M）→ GPT-2 XL（2.13B）→ Llama-3 8B（8.03B）：① 随着模型变宽（\(d\) 从 768 → 1600 → 4096），词表嵌入与 LM Head 的参数占比迅速萎缩（31.2% → 3.8% → 6.5% 尽管词表翻了 2.5 倍）；② 随着 FFN 升级为 SwiGLU 且注意力引入 GQA，FFN 占比稳定攀升至 ~60%–70%（这正是后来 MoE 相对“全专家均计算”只稀疏执行部分 FFN 专家就能大幅省算力的直接动机）；③ 决定 Attention 核心是否反超的关键无量纲比值永远是 <strong>\(S / d\)</strong>（GPT-2 XL 在 1K 时 \(S/d = 0.64 \to 7.1\%\)，Llama-3 在 8K 时 \(S/d = 2.0 \to 22.2\%\)，GPT-2 XL 在 16K 时 \(S/d = 10.2 \to 55.2\%\)）。
   </div>
 
   <h2 id="sec-crossover">5 · 静态显存 vs 动态激活：精确翻转临界点与系统含义</h2>
 
-  <p>最后，把显存账的“静态项”（\(16 N\) 字节）与“动态项”（\(L\) 层激活 + 末层 FP32 logits）放到一起，推导出一条决定你何时必须启用模块 9a 优化武器的解析交叉公式。对于标准稠密 Transformer，每层非嵌入参数约为 \(12 d^2\)，全网静态混合精度显存约为 \(M_{\text{static}} \approx 16 \times 12 L d^2 = 192 L d^2\) 字节；在开启 FlashAttention 消除 \(S^2\) 项后，全网线性激活显存约为 \(M_{\text{act}} \approx 34 L B S d\) 字节。令两者相等，层数 \(L\) 在等式两边竟奇迹般地完全约去：</p>
+  <p>最后，把显存账的“静态项”（\(16 N\) 字节）与“动态项”（\(L\) 层激活 + 若物化的末层 FP32 logits 副本）放到一起，推导出一条决定你何时必须启用模块 9a 优化武器的解析交叉公式。对于标准稠密 Transformer，每层非嵌入参数约为 \(12 d^2\)，全网静态混合精度显存约为 \(M_{\text{static}} \approx 16 \times 12 L d^2 = 192 L d^2\) 字节；在开启 FlashAttention 消除 \(S^2\) 项后，全网线性激活显存约为 \(M_{\text{act}} \approx 34 L B S d\) 字节。令两者相等，层数 \(L\) 在等式两边竟奇迹般地完全约去：</p>
 
   <div class="formula">
     \[
@@ -217,9 +217,9 @@
 
   <p>以 <strong>Llama-3 8B（\(N = 8.03\text{B},\; L = 32, d = 4096, H = 32\)）</strong> 在 \(S = 8{,}192\) 上训练为例，把这笔账落到真实 8×H100 节点上验证：全模型静态显存（16 B/param）为 \(16 \times 8.03\times 10^9 = 128.5\text{ GB}\)，单张 H100 80GB 无法独立容纳，须借助 FSDP 切分到 8 卡，使每卡静态基底降至仅 <strong>16.1 GB</strong>。</p>
 
-  <p>然而再算单卡动态激活显存（设单卡微批为 \(B_{\text{micro}}\) 条 8K 序列）：在未启用 FlashAttention 时，仅 32 层的注意力二次激活项 \(32 \times 5 \times 32 \times 8192^2\) 就高达 <strong>343.6 GB（320 GiB）</strong>，单条序列瞬间击穿四张半 H100。即便开启了 FlashAttention 彻底清除二次项，剩余 32 层的线性与 FFN 激活仍需 \(32 \times 34 \times 1 \times 8192 \times 4096 \approx 36.5\text{ GB}\)，叠加末层 FP32 logits 张量 \(1 \times 8192 \times 128256 \times 4 \approx 4.2\text{ GB}\)，仅仅 <strong>\(B_{\text{micro}} = 1\) 就已经吃掉约 40.7 GB 动态激活</strong>（达到单卡静态显存 16.1 GB 的 2.5 倍）。</p>
+  <p>然而再算单卡动态激活显存（设单卡微批为 \(B_{\text{micro}}\) 条 8K 序列）：在未启用 FlashAttention 时，仅 32 层的注意力二次激活项 \(32 \times 5 \times 32 \times 8192^2\) 就高达 <strong>343.6 GB（320 GiB）</strong>，单条序列瞬间击穿四张半 H100。即便开启了 FlashAttention 彻底清除二次项，按本页上述 SwiGLU 清单，Llama-3 的 \(d_{\text{ff}}=3.5d\) 对应线性项系数约 \(37\text{–}44\)，而非传统 GeLU 口径的 34；32 层线性与 FFN 激活因此约为 \(32 \times (37\text{–}44) \times 1 \times 8192 \times 4096 \approx 39.7\text{–}47.2\text{ GB}\)。若末层再物化一份 FP32 logits 副本 \(1 \times 8192 \times 128256 \times 4 \approx 4.2\text{ GB}\)，则 <strong>\(B_{\text{micro}} = 1\) 的动态激活约为 43.9–51.4 GB</strong>（达到单卡静态显存 16.1 GB 的 2.7–3.2 倍）。</p>
 
-  <p>这立刻给出了一个无法回避的系统边界：扣除 16.1 GB 静态状态后，单张 H100 剩余 <code>63.9 GB</code> 可用空间，哪怕开了 FlashAttention 也只能硬塞下 <strong>\(B_{\text{micro}} = 1\)（8,192 tokens/卡）</strong>；只要尝试把单卡微批提到 \(B_{\text{micro}} = 2\)（激活升至 ~81.4 GB），显存立即溢出。要在此物理约束下稳定跑通百万 token 级的大批量预训练与更长上下文窗口，必须请出第五部分的两大核心武器——<strong>梯度累积</strong>与<strong>激活重计算</strong>。</p>
+  <p>这立刻给出了一个无法回避的系统边界：扣除 16.1 GB 静态状态后，单张 H100 名义上剩余 <code>63.9 GB</code>。按上述估算，<strong>\(B_{\text{micro}}=2\)</strong> 的 87.9–102.9 GB 激活必然超过容量；即使 \(B_{\text{micro}}=1\)，也必须为通信缓冲、临时张量与碎片预留空间并实测，不能把估算区间当作“必能装下”的保证。要扩大全局 batch，可用梯度累积增加微批次数；但要降低单微批峰值，仍需激活重计算、更小的微批/序列或其他 kernel 优化。<strong>梯度累积本身不会降低单个微批的激活峰值。</strong></p>
 
   <div class="warn">
     <span class="tag">缩放直觉 · 增加深度 \(L\)、宽度 \(d\) 与序列长 \(S\) 对显存结构的三种截然不同效应</span>
@@ -228,40 +228,40 @@
 
   <div class="note">
     <span class="tag">易混淆点 · 为什么论文里的 \(6ND\) 在估算训练耗时时往往略微偏小</span>
-    拿上面 Llama-3 8B（\(S = 8192\)）的精确数据验算一下：按简单公式 \(2 S N_{\text{total}}\) 估算单条序列前向 FLOPs 得 \(2 \times 8192 \times 8.03\times 10^9 = 131.6\text{ TFLOPs}\)；而我们的逐组件精确值（不含 Embedding 矩阵乘、但含 22.2% 的注意力 \(Q K^\top + A V\) 二次项）是 <strong>\(158.1\text{ TFLOPs}\)</strong>——精确值比 \(2 S N\) 高出约 <strong>20%</strong>。在做 Assignment 1 精确核算以及长上下文（8K+）训练排期时，切记把 \(4 L B S^2 d\) 注意力项加上。
+    拿上面 Llama-3 8B（\(S = 8192\)）的精确数据验算一下：按简单公式 \(2 S N_{\text{total}}\) 估算单条序列前向 FLOPs 得 \(2 \times 8192 \times 8.03\times 10^9 = 131.6\text{ TFLOPs}\)；而我们的逐组件矩阵乘精确值（不含 Embedding 查表、但含 22.2% 的注意力 \(Q K^\top + A V\) 二次项）是 <strong>\(158.1\text{ TFLOPs}\)</strong>——精确值比 \(2 S N\) 高出约 <strong>20%</strong>。在做 Assignment 1 精确核算以及长上下文（8K+）训练排期时，切记把 \(4 L B S^2 d\) 注意力项加上。
   </div>
 
   <h2 id="sec-recap">6 · 全模块逻辑串联（一页纸回顾）</h2>
 
   <div class="formula left no-mathjax">
-    <strong>Transformer 算账五项关键差异</strong>：Embedding 零 FLOPs · LM Head 吃算力且 logits 占 FP32 大显存 · Attention 核心 <code>0</code> 参数却吃 <code>4LBS²d</code> · SwiGLU 3 矩阵 · 单层内部留存十余份激活<br>
+    <strong>Transformer 算账五项关键差异</strong>：Embedding 零矩阵乘 FLOPs · LM Head 吃算力且 FP32 logits 副本可占大显存 · Attention 核心 <code>0</code> 参数却吃 <code>4LBS²d</code> · SwiGLU 3 矩阵 · 单层内部留存十余份激活<br>
     &nbsp;&nbsp;├─ <strong>FLOPs 逐项分解（Adam Casson）</strong>：QKV/O 投影 + Attention 核心 <code>4LBS²d</code> + SwiGLU <code>6LBSdd_ff</code> + LM Head <code>2BSdV</code>（整步训练 <code>× 3</code>）<br>
-    &nbsp;&nbsp;├─ <strong>激活显存分解（Evan Rees）</strong>：<code>L · (32–37·BSd + 4–6·BHS²)</code> + 末层 FP32 logits <code>4·BSV</code>（FlashAttention 根除 <code>S²</code> 项）<br>
+    &nbsp;&nbsp;├─ <strong>激活显存分解（Evan Rees）</strong>：<code>L · (约28–40·BSd + 4–6·BHS²)</code>（传统系数34；SwiGLU按实际清单重算） + 可选末层 FP32 logits 副本 <code>4·BSV</code>（FlashAttention 根除 <code>S²</code> 项）<br>
     &nbsp;&nbsp;├─ <strong>三模型实算印证</strong>：GPT-2 Small (124M, Emb 31%) → GPT-2 XL SwiGLU (2.13B, 1K→16K 注意力从 7.1% 反转至 55.2%) → Llama-3 8B (精确 8.03B, GQA 省 4× KV)<br>
-    &nbsp;&nbsp;└─ <strong>显存危机落地</strong>：8B 模型在 8K 上下文下哪怕用 FlashAttention，<code>B_micro = 2</code> 激活就破 80 GB → 必然引入模块 9a 梯度累积与激活重计算
+    &nbsp;&nbsp;└─ <strong>显存危机落地</strong>：8B 模型在 8K 上下文下哪怕用 FlashAttention，<code>B_micro = 2</code> 激活估算已超 80 GB → 用重计算/更小微批降峰值；梯度累积只补足全局 batch
   </div>
 
   <h2 id="sec-quiz">7 · 自测题（Assignment 1 难度实战）</h2>
   <div class="quiz">
     <details>
-      <summary>Q1 · 已知一个小型 CS336 作业一实验模型配置如下：<code>V = 10,000 · S = 256 · L = 4 · d = 512 · H = 16 · d_ff = 1,344</code>（Pre-RMSNorm + MHA + SwiGLU 3 矩阵，Embedding 与 LM Head 不共享，无 bias）。请精确算出它的（1）总参数量；（2）按 16 B/param 算静态显存；（3）单条序列（<code>B = 1</code>）的前向总 FLOPs。</summary>
+      <summary>Q1 · 已知一个小型 CS336 作业一实验模型配置如下：<code>V = 10,000 · S = 256 · L = 4 · d = 512 · H = 16 · d_ff = 1,344</code>（Pre-RMSNorm + MHA + SwiGLU 3 矩阵，Embedding 与 LM Head 不共享，无 bias）。请精确算出它的（1）总参数量；（2）按 16 B/param 算静态显存；（3）单条序列（<code>B = 1</code>）按上表矩阵乘口径计算的前向 FLOPs（忽略 RMSNorm 等非矩阵乘运算）。</summary>
       <div class="answer"><span class="tag">参考答案</span>（1）<strong>参数量</strong>：Embedding \(= 10000 \times 512 = 5.120\text{M}\)；LM Head \(= 5.120\text{M}\)；4 层 Attention 投影 \(= 4 \times 4 \times 512^2 = 4.194\text{M}\)；4 层 SwiGLU FFN \(= 4 \times 3 \times 512 \times 1344 = 8.258\text{M}\)；9 个 RMSNorm \(= 0.005\text{M}\)。合计 \(=\) <strong><code>22,696,448</code>（约 22.70M）</strong>（注意小模型里 Emb + LM Head 占了 45.1%）。<br>（2）<strong>静态显存</strong>（16 B/param）：\(22.70\text{M} \times 16 \approx\) <strong>\(363.1\text{ MB}\)</strong>。<br>（3）<strong>前向 FLOPs（\(B=1, S=256\)）</strong>：Attention 投影 \(2 \times 256 \times 4.194\text{M} = 2.147\text{ G}\)；Attention 核心 \(4 \times 4 \times 256^2 \times 512 = 0.537\text{ G}\)；SwiGLU FFN \(2 \times 256 \times 8.258\text{M} = 4.228\text{ G}\)；LM Head \(2 \times 256 \times 5.120\text{M} = 2.621\text{ G}\)。总计 \(=\) <strong>\(9.533\text{ GFLOPs}\)</strong>（整步训练 \(\times 3 \approx 28.60\text{ GFLOPs}\)）。</div>
     </details>
     <details>
-      <summary>Q2 · 在实战三的 <strong>Llama-3 8B</strong> 中，如果把 GQA（\(H_{kv} = 8\)）改回传统 MHA（\(H_{kv} = 32\)），其他超参数完全不变：（1）全网总参数量会增加多少？（2）在 \(S = 8{,}192\) 下单条序列前向总 FLOPs 会增加多少百分比？（3）推理时单条 8K 序列的 BF16 KV Cache 显存会增加多少倍？</summary>
-      <div class="answer"><span class="tag">参考答案</span>（1）<strong>参数增量</strong>：仅每层的 <code>W_k, W_v</code> 从 \(2 \times 4096 \times 1024\) 扩为 \(2 \times 4096 \times 4096\)（增加 3 倍），32 层净增 \(32 \times 2 \times 4096 \times 3072 =\) <strong>\(805.3\text{M}\) 参数</strong>（总参从 8.03B 涨至 8.84B，约 +10%）。<br>（2）<strong>FLOPs 增量</strong>：<code>W_k, W_v</code> 前向 FLOPs 净增 \(2 \times 8192 \times 805.3\text{M} = 13.19\text{ TFLOPs}\)，相对于原 158.14 TFLOPs 仅增加 <strong>+8.3%</strong>（因为 FFN 和 \(Q K^\top\) 核心完全没变）。<br>（3）<strong>KV Cache 增量</strong>：每层每 token 需缓存 \(2 H_{kv} d_{\text{head}}\) 个 BF16 数，\(H_{kv}\) 从 8 变为 32 使 KV Cache 体积直接涨为 <strong>4 倍</strong>（8K 上下文下从 \(32 \times 2 \times 8192 \times 1024 \times 2 = 1.07\text{ GB}\) 涨至 <strong>4.29 GB/序列</strong>）。这就是 GQA 以极小表达力代价换取 4× 推理并发容量的精髓。</div>
+      <summary>Q2 · 在实战三的 <strong>Llama-3 8B</strong> 中，如果把 GQA（\(H_{kv} = 8\)）改回传统 MHA（\(H_{kv} = 32\)），其他超参数完全不变：（1）全网总参数量会增加多少？（2）在 \(S = 8{,}192\) 下单条序列前向矩阵乘总 FLOPs 会增加多少百分比？（3）推理时单条 8K 序列的 BF16 KV Cache 显存会增加多少倍？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<strong>参数增量</strong>：仅每层的 <code>W_k, W_v</code> 从 \(2 \times 4096 \times 1024\) 扩为 \(2 \times 4096 \times 4096\)（增加 3 倍），32 层净增 \(32 \times 2 \times 4096 \times 3072 =\) <strong>\(805.3\text{M}\) 参数</strong>（总参从 8.03B 涨至 8.84B，约 +10%）。<br>（2）<strong>FLOPs 增量</strong>：<code>W_k, W_v</code> 前向 FLOPs 净增 \(2 \times 8192 \times 805.3\text{M} = 13.19\text{ TFLOPs}\)，相对于原 158.14 TFLOPs 仅增加 <strong>+8.3%</strong>（因为 FFN 和 \(Q K^\top\) 核心完全没变）。<br>（3）<strong>KV Cache 增量</strong>：每层每 token 需缓存 \(2 H_{kv} d_{\text{head}}\) 个 BF16 数，\(H_{kv}\) 从 8 变为 32 使 KV Cache 体积直接涨为 <strong>4 倍</strong>（8K 上下文下从 \(32 \times 2 \times 8192 \times 1024 \times 2 = 1.07\text{ GB}\) 涨至 <strong>4.29 GB/序列</strong>）。这就是 GQA 用架构权衡换取 4× KV Cache 容量的核心收益；具体模型质量与并发收益仍需分别评测。</div>
     </details>
     <details>
       <summary>Q3 · 在使用 \(V = 200{,}019\)（GPT-5 词表）训练一个 \(d = 2048\) 的模型时，设单卡 \(B = 16, S = 2048\)。仅末层计算 <code>F.cross_entropy</code> 时产生的 FP32 <code>logits</code> 张量以及其反向梯度 <code>logits.grad</code>，一共占用多少 GiB 显存？有什么工程方法可以几乎消除这笔显存？</summary>
-      <div class="answer"><span class="tag">参考答案</span>单个 FP32 <code>logits</code> 张量形状为 <code>(16, 2048, 200019)</code>，元素数 \(= 6.554 \times 10^9\)。每元素 4 字节，单份 <code>logits</code> 占 \(26.22\text{ GB} \approx\) <strong>\(24.42\text{ GiB}\)</strong>；反向传播时若同时存在 <code>logits</code> 与 <code>logits.grad</code>（以及 softmax 临时缓冲），瞬间峰值高达 <strong>48.8–73 GiB</strong>——仅仅最后一层分类头就能把整张 80 GB H100 击穿。工程解法是 <strong>Chunked / Fused Linear Cross-Entropy</strong>（如 Liger Kernel / Cut Cross-Entropy）：沿 \(B \cdot S\) 维度切成小块（如每次 1024 tokens）逐块算 LM Head 投影 + 融合交叉熵 + 立刻反传累加梯度，全程不物化完整的 <code>(B, S, V)</code> 巨型张量，可将峰值压至 &lt; 1 GiB。</div>
+      <div class="answer"><span class="tag">参考答案</span>单个 FP32 <code>logits</code> 张量形状为 <code>(16, 2048, 200019)</code>，元素数 \(= 6.554 \times 10^9\)。每元素 4 字节，单份 <code>logits</code> 占 \(26.22\text{ GB} \approx\) <strong>\(24.42\text{ GiB}\)</strong>；反向传播时若同时存在 <code>logits</code> 与 <code>logits.grad</code>，两份合计 \(52.43\text{ GB}\approx\) <strong>\(48.83\text{ GiB}\)</strong>；若还额外物化一份同尺寸 softmax 临时张量，峰值约为 <strong>\(73.25\text{ GiB}\)</strong>——仅仅最后一层分类头就能把整张 80 GB H100 击穿。工程解法是 <strong>Chunked / Fused Linear Cross-Entropy</strong>（如 Liger Kernel / Cut Cross-Entropy）：沿 \(B \cdot S\) 维度切成小块（如每次 1024 tokens）逐块算 LM Head 投影 + 融合交叉熵 + 立刻反传累加梯度，全程不物化完整的 <code>(B, S, V)</code> 巨型张量，可将峰值压至 &lt; 1 GiB。</div>
     </details>
     <details>
-      <summary>Q4 · 请比较 GPT-2 XL SwiGLU 在 \(S = 1024\) 时用 \(2 S N_{\text{total}}\)（含 Embedding）估算的前向 FLOPs 与精确值 <code>4.513 TFLOPs</code> 的差异，并说明为什么在大模型短上下文估算时，Chinchilla 论文会特别强调 \(N\) 应使用“非嵌入参数量”或包含输出头参数量。</summary>
-      <div class="answer"><span class="tag">参考答案</span>\(2 \times 1024 \times 2.127\times 10^9 = 4.356\text{ TFLOPs}\)（相比精确值 <code>4.513 T</code> 偏小 3.5%，之所以更接近是因为多算了不耗 FLOPs 的 80.4M Embedding 恰好抵消了一半 <code>0.322 T</code> 的注意力二次项）。但在小模型（如实战一 GPT-2 Small，Embedding 占 31% 参数）或超长上下文（\(S = 16384\)，注意力占 55% FLOPs）下，这种巧合抵消会完全失效——因此 Chinchilla 论文附录 F 严格区分了词嵌入（0 FLOPs）、非嵌入线性层（\(2N\)）与注意力二次项（\(4 L B S^2 d\)），避免小模型缩放点与大模型缩放点口径错位。</div>
+      <summary>Q4 · 请比较 GPT-2 XL SwiGLU 在 \(S = 1024\) 时用 \(2 S N_{\text{total}}\)（含 Embedding）估算的前向矩阵乘 FLOPs 与精确值 <code>4.513 TFLOPs</code> 的差异，并说明为什么必须声明 \(N\) 是否包含 Embedding 与输出头，以及这与 Chinchilla 附录 F 的口径有何差别。</summary>
+      <div class="answer"><span class="tag">参考答案</span>\(2 \times 1024 \times 2.127\times 10^9 = 4.356\text{ TFLOPs}\)（相比精确值 <code>4.513 T</code> 偏小 3.5%，之所以更接近是因为多算了不耗矩阵乘 FLOPs 的 80.4M Embedding 恰好抵消了一半 <code>0.322 T</code> 的注意力二次项）。但在小模型（如实战一 GPT-2 Small，Embedding 占 31% 参数）或超长上下文（\(S = 16384\)，注意力占 55% FLOPs）下，这种巧合抵消会失效，因此必须声明 \(N\) 的口径。Chinchilla 附录 F 明确将嵌入矩阵计入总参数，并称纳入其贡献的训练 FLOPs，且另列 Final Logits；本页则按输入 Embedding 查表为 0 矩阵乘 FLOPs、输出头 \(2 B S d V\) 单独计。两种口径不可混用，也不能把本页的非嵌入参数规则误归给 Chinchilla。</div>
     </details>
     <details>
       <summary>Q5 · 为什么说在未开启 FlashAttention 时，一个 \(L = 32, H = 32, d = 4096\) 的 7B/8B 模型在 \(S = 8192\) 下即使把 \(B_{\text{micro}}\) 降到 1、把全部静态显存用 FSDP 切到 8 张卡上，单张 80 GB H100 依然会必然 OOM？</summary>
-      <div class="answer"><span class="tag">参考答案</span>因为朴素注意力必须为每一层物化 <code>(B, H, S, S)</code> 的注意力分数与 Softmax 概率（以及可选 Dropout 掩码），按 Korthikanti 2022 的公式仅注意力二次项每层就占 \(5 H S^2 B\) 字节（即便仅留存 1 份 BF16 概率 + 1 份 FP32 分数也达 \(6 H S^2 B\)）。代入 \(L=32, H=32, S=8192, B=1\)：\(32 \times 5 \times 32 \times 8192^2 = 3.436 \times 10^{11}\text{ bytes} \approx\) <strong>320 GiB</strong>。哪怕单卡静态显存切到只剩 16 GB，320 GiB 的单条序列朴素注意力激活依然是单卡 80 GB 显存的 4 倍。因此长上下文训练必须依赖 FlashAttention（或模块 9a 的选择性激活重计算）消除物化的 \(S \times S\) 矩阵。</div>
+      <div class="answer"><span class="tag">参考答案</span>因为朴素注意力必须为每一层物化 <code>(B, H, S, S)</code> 的注意力分数与 Softmax 概率（以及可选 Dropout 掩码），按 Korthikanti 2022 的公式仅注意力二次项每层就占 \(5 H S^2 B\) 字节（即便仅留存 1 份 BF16 概率 + 1 份 FP32 分数也达 \(6 H S^2 B\)）。代入 \(L=32, H=32, S=8192, B=1\)：\(32 \times 5 \times 32 \times 8192^2 = 3.436 \times 10^{11}\text{ bytes} \approx\) <strong>320 GiB</strong>。哪怕单卡静态显存切到只剩 16 GB，320 GiB 的单条序列朴素注意力激活依然是单卡 80 GB 显存的 4 倍。因此长上下文训练需要避免全网各层同时保存这种矩阵：FlashAttention 通过分块避免完整物化，选择性重计算则可丢弃层间保存并在反向重建；两者的峰值与重算成本不同。</div>
     </details>
   </div>
 

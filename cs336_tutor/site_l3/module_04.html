@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · 位置编码与 RoPE · CS336 L3 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L3</a><span>架构与超参数深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 架构全景</div>
+    <a href="module_01.html">1 · 从 Transformer 到现代 LM</a>
+    <div class="nav-group">第二部分 · 核心部件</div>
+    <a href="module_02.html">2 · 残差流与归一化</a>
+    <a href="module_03.html">3 · 门控 FFN 与并行层</a>
+    <a href="module_04.html" class="active">4 · 位置编码与 RoPE</a>
+    <div class="nav-group">第三部分 · 形状与稳定训练</div>
+    <a href="module_05.html">5 · FFN 宽度与模型形状</a>
+    <a href="module_06.html">6 · 头维、词表与正则化</a>
+    <a href="module_07.html">7 · 数值与训练稳定性</a>
+    <div class="nav-group">第四部分 · 注意力效率</div>
+    <a href="module_08a.html">8a · KV Cache、MQA/GQA/MLA</a>
+    <a href="module_08b.html">8b · 稀疏与混合注意力</a>
+    <div class="nav-group">第五部分 · 综合设计</div>
+    <a href="module_09.html">9 · 全讲复盘与设计工作坊</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 3<br><a href="../site/index.html">Lecture 1 讲义</a> · <a href="../site_l2/index.html">Lecture 2 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 4 · PDF 30–35 · 核心部件</div>
+  <h1>位置编码与 RoPE：怎样让内积只看见相对位移？</h1>
+  <p class="lede">自注意力本身不知道 token 的先后顺序。绝对位置编码把位置向量加到输入上，相对位置 bias 直接修改注意力 logit，而 RoPE 选择了一条更代数化的道路：在每个 head 的 Q/K 上施加依赖位置的二维旋转，使两者内积自然只含相对位移。理解它的关键不是背 <code>cos</code>、<code>sin</code> 代码，而是抓住 \(R(m)^\top R(n)=R(n-m)\) 这一条恒等式。</p>
+
+  <div class="card-grid">
+    <div class="mini-card"><div class="n">核心问题 1</div><div class="t">位置从哪里进入？</div><div class="d">输入 embedding、每层 attention logit、还是每层 Q/K？进入位置不同，参数、计算图和相对位置语义都不同。</div></div>
+    <div class="mini-card"><div class="n">核心问题 2</div><div class="t">为什么旋转能给出相对位置？</div><div class="d">旋转的转置是反向旋转，两次旋转的角相加，因此绝对位置 \(m,n\) 在内积中合成 \(n-m\)。</div></div>
+    <div class="mini-card"><div class="n">核心问题 3</div><div class="t">为什么实现会“看起来都对”却不兼容？</div><div class="d">相邻偶奇对与前后半段配对都是合法布局，但权重坐标、Q/K 和 sin/cos 必须采用同一约定。</div></div>
+  </div>
+
+  <div class="note"><span class="tag">先修与记号</span>需要矩阵转置、正交矩阵、二维向量内积，以及 \(QK^\top/\sqrt{d_h}\) 注意力。本页采用<strong>列向量</strong>，单个 head 的 \(q,k\in\mathbb{R}^{d_h}\)，内积写 \(q^\top k\)；位置从 0 开始只是代码选择，恒等式对整数位置平移不变。可先复习 Lecture 1 的 <a href="../site/module_06a.html#card-rope">RoPE 卡片</a>。原始范围：<a class="chip" href="../../lecture_03.pdf#page=30">PDF p.30</a> 至 <a class="chip" href="../../lecture_03.pdf#page=35">PDF p.35</a>。</div>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-families">正弦、可学习绝对、相对 bias 与 RoPE 的位置观</a></li>
+      <li><a href="#sec-constraint">核心约束：为什么加性绝对位置不满足纯相对内积</a></li>
+      <li><a href="#sec-rotation">二维旋转、自绘几何图与正交性</a></li>
+      <li><a href="#sec-multifreq">多频率分块矩阵与 \(R(m)^\top R(n)=R(n-m)\)</a></li>
+      <li><a href="#sec-layer">每层 Q/K、不是只在输入加一次，也不旋转 V</a></li>
+      <li><a href="#sec-layout">相邻对 vs 前后半段：两种坐标排列约定</a></li>
+      <li><a href="#card-roformer">论文深读 · RoFormer 的方法、性质与证据边界</a></li>
+      <li><a href="#sec-code">实际运行的最小 PyTorch RoPE 算例</a></li>
+      <li><a href="#sec-recap">Recap 与易混点</a></li>
+      <li><a href="#sec-quiz">5 道分层自测与完整答案</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-families">1 · 四类位置方案：先问“在哪里进入计算图” <a class="chip" href="../../lecture_03.pdf#page=30">PDF p.30</a></h2>
+
+  <p>PDF p.30 给出四条路线。它们都可以让模型区分顺序，但“含有位置信息”远远不等于“内积只依赖相对位置”。设 token 内容为 \(v_x\)，位置为 \(i\)。</p>
+
+  <div class="formula">
+    \[
+      \begin{aligned}
+      \text{正弦绝对：}\quad &e(x,i)=v_x+p_i,\\
+      \text{可学习绝对：}\quad &e(x,i)=v_x+u_i,\\
+      \text{相对 bias：}\quad &s_{mn}=\frac{q_m^\top k_n}{\sqrt{d_h}}+b_{h,r(m,n)},\\
+      \text{RoPE：}\quad &q_m\mapsto R(m)q_m,\qquad k_n\mapsto R(n)k_n.
+      \end{aligned}
+    \]
+    <small>\(p_i\) 是固定正弦/余弦向量，\(u_i\) 是查表学习向量；相对 bias 的 \(r(m,n)\) 常是相对距离或其分桶。RoPE 不增加一个词表式的位置 embedding 表。</small>
+  </div>
+
+  <h3>1.1 正弦绝对位置</h3>
+  <p><a href="https://arxiv.org/abs/1706.03762">原始 Transformer（Vaswani 等，2017）</a>在输入 embedding 上加入确定性的多频率正弦/余弦：</p>
+  <div class="formula">
+    \[
+      p_{i,2r}=\sin\!\left(\frac{i}{10000^{2r/d_{\text{model}}}}\right),\qquad
+      p_{i,2r+1}=\cos\!\left(\frac{i}{10000^{2r/d_{\text{model}}}}\right).
+    \]
+    <small>没有可学习位置参数；频率设计与 RoFormer 后来的 \(\theta_i\) 有历史联系，但进入网络的方式是“相加”，不是旋转 Q/K。</small>
+  </div>
+
+  <h3>1.2 可学习绝对位置</h3>
+  <p>为每个位置学习 \(u_i\in\mathbb{R}^{d_{\text{model}}}\)，若最大表长为 \(L_{\max}\)，位置表本身有 \(L_{\max}d_{\text{model}}\) 个参数。优点是灵活，缺点是新长度没有天然的新行；复制、插值或继续训练都是额外方法，不是原表自动获得的能力。PDF p.30 列出 GPT-1/2/3、OPT 作为实例。</p>
+
+  <h3>1.3 相对位置 bias / 表示</h3>
+  <p>这一家族在注意力计算中直接使用 \(m-n\)，可以表达“相对距离近或远应当怎样影响分数”的先验。以常见的每头标量 bias 为例，参数通常由<strong>距离桶数、头数与层间共享方式</strong>决定，而不是 \(L_{\max}d_{\text{model}}\)。<a href="https://arxiv.org/abs/1910.10683">T5 论文</a>采用相对位置 embedding 的具体分桶与共享方案；PDF p.30 还列出 Gopher、Chinchilla。不同“relative embedding”实现可能修改 K/V 表示或只加 logit bias，不能把一个公式当作整个家族的唯一形式。</p>
+
+  <table class="kv">
+    <thead><tr><th>方案</th><th>主要进入位置</th><th>可学习位置参数</th><th>相对位置语义</th><th>长度边界的正确口径</th></tr></thead>
+    <tbody>
+      <tr><td>正弦绝对</td><td>输入 embedding，加一次</td><td>无</td><td>有平移结构，但完整 Q/K 内积不自动满足纯相对约束</td><td>可计算新位置 ≠ 已训练模型必然外推好</td></tr>
+      <tr><td>可学习绝对</td><td>输入 embedding，加一次</td><td>典型 \(L_{\max}d_{\text{model}}\)</td><td>位置向量本身按绝对索引学习</td><td>超出表长需额外处理</td></tr>
+      <tr><td>相对 bias / 表示</td><td>attention 分数或 K/V</td><td>依赖桶、头、共享设计</td><td>直接使用相对距离，表达最直白</td><td>桶截断与训练长度仍限制实际行为</td></tr>
+      <tr><td>RoPE</td><td>每次 attention 前的 Q/K</td><td>固定频率版本无位置表参数</td><td>Q/K 内积中严格出现 \(R(n-m)\)</td><td>任意位置可算旋转 ≠ 无限上下文质量保证</td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="sec-constraint">2 · 核心相对内积约束 <a class="chip" href="../../lecture_03.pdf#page=31">PDF p.31</a></h2>
+
+  <p>PDF p.31 把目标写成一个函数方程：能否找到位置相关的表示 \(f\)，使得</p>
+  <div class="formula">
+    \[
+      \boxed{\;\langle f(x,i),f(y,j)\rangle=g(x,y,i-j)\;}
+    \]
+    <small>内容 \(x,y\) 可以任意影响内积，但位置只能以差 \(i-j\) 出现。下文用 \(m,n\) 时会自然得到 \(R(n-m)\)；把 \(g\) 的第三参数反号即可切换 \(m-n\) 与 \(n-m\) 记号，重要的是全篇符号一致。</small>
+  </div>
+
+  <p>为什么简单相加绝对位置不够？令 \(e_m=x_m+p_m\)、\(e_n=x_n+p_n\)，再投影 \(q_m=W_qe_m\)、\(k_n=W_ke_n\)，展开内积：</p>
+  <div class="formula">
+    \[
+      \begin{aligned}
+      q_m^\top k_n
+      ={}&x_m^\top W_q^\top W_kx_n
+      +x_m^\top W_q^\top W_kp_n\\
+      &+p_m^\top W_q^\top W_kx_n
+      +p_m^\top W_q^\top W_kp_n.
+      \end{aligned}
+    \]
+    <small>除内容—内容项外，还有内容—位置、位置—内容和位置—位置交叉项。它们一般同时依赖 \(m,n\)，不是只依赖 \(m-n\)。正弦的位移性质不会让前三类所有交叉项凭空消失。</small>
+  </div>
+
+  <p>可学习绝对位置同样有这个一般性问题。相对 bias 则直接给 logit 加 \(b_{m-n}\)，所以可以满足更广义的“分数含相对位置”目标，但它不是把 \(f(x,m)\) 自身的内积分解为纯相对形式——PDF p.31 的“relative embeddings: is not an inner product”应在这个特定目标下理解，而不是说相对 bias 不能有效建模位置。</p>
+
+  <div class="insight"><span class="tag">导师点评 · RoPE 的突破口</span>不要试图从加法式里逐项消除交叉项，而是改变运算：对内积两边分别施加可逆、保范数、角度可加的变换。绝对位置随后会因矩阵复合而自动相减。</div>
+
+  <h2 id="sec-rotation">3 · 二维旋转：位置改变方向，不改变范数 <a class="chip" href="../../lecture_03.pdf#page=32">PDF p.32</a></h2>
+
+  <p>先看一个二维平面。定义位置 \(m\) 对应角度 \(\alpha=m\theta\)：</p>
+  <div class="formula">
+    \[
+      R(\alpha)=
+      \begin{pmatrix}
+      \cos\alpha&-\sin\alpha\\
+      \sin\alpha&\cos\alpha
+      \end{pmatrix},\qquad
+      R(\alpha)
+      \begin{pmatrix}q_1\\q_2\end{pmatrix}
+      =
+      \begin{pmatrix}
+      q_1\cos\alpha-q_2\sin\alpha\\
+      q_1\sin\alpha+q_2\cos\alpha
+      \end{pmatrix}.
+    \]
+  </div>
+
+  <figure class="diagram">
+    <svg viewBox="0 0 780 390" width="780" height="390" role="img" aria-labelledby="rope-svg-title rope-svg-desc">
+      <title id="rope-svg-title">RoPE 二维旋转示意图</title>
+      <desc id="rope-svg-desc">向量 q 绕原点旋转角度 m 乘 theta，得到 R(m)q。旋转保持长度，并给出两个坐标使用正弦余弦更新的公式。</desc>
+      <defs>
+        <marker id="rope-axis-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#8b8578"/></marker>
+        <marker id="rope-q-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#2f6f8f"/></marker>
+        <marker id="rope-r-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#b65f3d"/></marker>
+      </defs>
+      <rect x="1" y="1" width="778" height="388" rx="10" fill="#fbfaf6" stroke="#ded8ca"/>
+      <text x="34" y="38" font-family="system-ui, sans-serif" font-size="17" font-weight="700" fill="#3d3a34">同一个二维坐标平面</text>
+      <line x1="75" y1="245" x2="430" y2="245" stroke="#8b8578" stroke-width="1.5" marker-end="url(#rope-axis-arrow)"/>
+      <line x1="245" y1="330" x2="245" y2="65" stroke="#8b8578" stroke-width="1.5" marker-end="url(#rope-axis-arrow)"/>
+      <text x="435" y="251" font-family="serif" font-size="18" fill="#6d675c">q₁ 轴</text>
+      <text x="252" y="62" font-family="serif" font-size="18" fill="#6d675c">q₂ 轴</text>
+      <circle cx="245" cy="245" r="4" fill="#555047"/>
+      <text x="226" y="267" font-family="serif" font-size="16" fill="#6d675c">O</text>
+
+      <line x1="245" y1="245" x2="394" y2="205" stroke="#2f6f8f" stroke-width="4" marker-end="url(#rope-q-arrow)"/>
+      <line x1="245" y1="245" x2="307" y2="99" stroke="#b65f3d" stroke-width="4" marker-end="url(#rope-r-arrow)"/>
+      <path d="M 323 230 A 82 82 0 0 0 279 170" fill="none" stroke="#9a704e" stroke-width="2.5" marker-end="url(#rope-r-arrow)"/>
+      <text x="326" y="184" font-family="serif" font-size="19" font-style="italic" fill="#9a704e">α = mθ</text>
+
+      <line x1="394" y1="205" x2="394" y2="245" stroke="#2f6f8f" stroke-width="1.2" stroke-dasharray="5 5" opacity="0.65"/>
+      <line x1="245" y1="205" x2="394" y2="205" stroke="#2f6f8f" stroke-width="1.2" stroke-dasharray="5 5" opacity="0.65"/>
+      <line x1="307" y1="99" x2="245" y2="99" stroke="#b65f3d" stroke-width="1.2" stroke-dasharray="5 5" opacity="0.65"/>
+      <line x1="307" y1="99" x2="307" y2="245" stroke="#b65f3d" stroke-width="1.2" stroke-dasharray="5 5" opacity="0.65"/>
+      <circle cx="394" cy="205" r="4" fill="#2f6f8f"/>
+      <circle cx="307" cy="99" r="4" fill="#b65f3d"/>
+      <text x="374" y="192" font-family="serif" font-size="19" font-weight="700" fill="#2f6f8f">q</text>
+      <text x="312" y="88" font-family="serif" font-size="19" font-weight="700" fill="#b65f3d">R(m)q</text>
+      <text x="104" y="354" font-family="system-ui, sans-serif" font-size="15" fill="#6d675c">‖R(m)q‖₂ = ‖q‖₂；只改方向，不改长度</text>
+
+      <line x1="490" y1="65" x2="490" y2="330" stroke="#ded8ca"/>
+      <text x="520" y="90" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#3d3a34">坐标更新</text>
+      <text x="520" y="139" font-family="serif" font-size="18" fill="#3d3a34">q′₁ = q₁ cos(mθ)</text>
+      <text x="548" y="166" font-family="serif" font-size="18" fill="#3d3a34">− q₂ sin(mθ)</text>
+      <text x="520" y="215" font-family="serif" font-size="18" fill="#3d3a34">q′₂ = q₁ sin(mθ)</text>
+      <text x="548" y="242" font-family="serif" font-size="18" fill="#3d3a34">+ q₂ cos(mθ)</text>
+      <text x="520" y="297" font-family="system-ui, sans-serif" font-size="14" fill="#6d675c">两行都用原始 q₁、q₂，</text>
+      <text x="520" y="320" font-family="system-ui, sans-serif" font-size="14" fill="#6d675c">不能把已更新的 q′₁ 再代入。</text>
+    </svg>
+    <figcaption>本页自绘示意图（不是 PDF 原图）：位置 \(m\) 选择旋转角 \(m\theta\)。Q 与 K 都在各自二维平面做同类旋转，随后才计算内积。</figcaption>
+  </figure>
+
+  <p>旋转矩阵满足 \(R(\alpha)^\top R(\alpha)=I\)、\(\det R(\alpha)=1\)，所以保范数、保同一变换下的内积：\((Rq)^\top(Rk)=q^\top k\)。但 RoPE 中 Q 与 K 的位置一般不同，受到的是 \(R(m)\) 与 \(R(n)\)，内积会按相对角度改变，而不是始终不变。</p>
+
+  <div class="note"><span class="tag">易混点 · “内积对旋转不变”有两个版本</span>对<strong>同一个</strong> \(R\) 同时旋转 q、k，内积不变；RoPE 的有用性质更强也更具体：不同位置的两个旋转在内积中合成 \(R(n-m)\)。若只背“旋转不改变内积”，反而会漏掉注意力分数为何能依赖距离。</div>
+
+  <h2 id="sec-multifreq">4 · 多频率分块旋转与相对位置恒等式 <a class="chip" href="../../lecture_03.pdf#page=33">PDF p.33</a> <a class="chip" href="../../lecture_03.pdf#page=34">PDF p.34</a></h2>
+
+  <p>PDF p.33 问“旋转有很多种，选哪一种”，RoFormer 的回答是把偶数维 \(d_h\) 分成 \(d_h/2\) 个二维平面。PDF p.34 给出的显式矩阵就是这些二维旋转的分块对角矩阵：</p>
+  <div class="formula">
+    \[
+      R_{\Theta}(m)=
+      \operatorname{diag}\!\left(
+      R(m\theta_1),R(m\theta_2),\ldots,R(m\theta_{d_h/2})
+      \right),
+    \]
+    \[
+      \theta_i=10000^{-2(i-1)/d_h},\qquad i=1,\ldots,d_h/2.
+    \]
+    <small>这里的 \(\theta_i\) 是 RoFormer 原论文的频率设置，不应被写成所有现代模型永远固定不变的配置。每个平面的角度都是位置 \(m\) 乘自己的频率。</small>
+  </div>
+
+  <p>多频率提供不同时间尺度：较大的 \(\theta_i\) 使角随位置快速变化，较小的 \(\theta_i\) 变化缓慢。它们共同形成丰富的相对位移特征，但不应把某个平面机械解释成唯一负责某种语言现象。每个二维旋转都有周期性，多频率也不等于对任意无界位置提供无歧义、无损且高质量的外推保证。</p>
+
+  <h3>4.1 最关键的一行推导</h3>
+  <div class="formula">
+    \[
+      R(m)^\top=R(-m),\qquad R(a)R(b)=R(a+b),
+    \]
+    \[
+      \boxed{\;R(m)^\top R(n)=R(-m)R(n)=R(n-m).\;}
+    \]
+    <small>这里为简洁省略 \(\Theta\) 下标；对多频率分块矩阵，同一等式在每个平面分别成立，因此整体也成立。</small>
+  </div>
+
+  <p>令未旋转的每 head 投影为 \(q_m=W_qx_m\)、\(k_n=W_kx_n\)，RoPE 后内积为：</p>
+  <div class="formula">
+    \[
+      \begin{aligned}
+      \tilde q_m^\top\tilde k_n
+      &=(R(m)q_m)^\top(R(n)k_n)\\
+      &=q_m^\top R(m)^\top R(n)k_n\\
+      &=q_m^\top R(n-m)k_n\\
+      &=x_m^\top W_q^\top R(n-m)W_kx_n.
+      \end{aligned}
+    \]
+    <small>内容仍由 \(x_m,x_n,W_q,W_k\) 决定；位置旋转只以 \(n-m\) 出现。这正是第 2 节所求的相对内积形式。</small>
+  </div>
+
+  <h3>4.2 整体平移不变性</h3>
+  <p>若所有位置同时平移 \(c\)，即 \(m\mapsto m+c\)、\(n\mapsto n+c\)，则相对差不变。也可直接看：</p>
+  <div class="formula">
+    \[
+      R(m+c)^\top R(n+c)
+      =R(-m-c)R(n+c)=R(n-m).
+    \]
+    <small>因此固定 Q/K 内容时，把整段序列的绝对起点一起挪动，不改变 RoPE 后的两两内积。这是可由代码精确检验的代数性质。</small>
+  </div>
+
+  <h2 id="sec-layer">5 · 在每次 attention 前旋转每层 Q/K <a class="chip" href="../../lecture_03.pdf#page=35">PDF p.35</a></h2>
+
+  <p>PDF p.35 的代码顺序是：先做通常的 Q/K/V 投影和多头 reshape，再取得当前位置的 cos/sin，随后只对 <code>query_states</code> 与 <code>key_states</code> 应用 RoPE，最后继续通常的注意力。对第 \(\ell\) 层、第 \(h\) 个 head，可写成：</p>
+  <div class="formula">
+    \[
+      q_{\ell,m}=W_{q,\ell}x_{\ell,m},\quad k_{\ell,n}=W_{k,\ell}x_{\ell,n},\quad v_{\ell,n}=W_{v,\ell}x_{\ell,n},
+    \]
+    \[
+      \tilde q_{\ell,m}=R_\ell(m)q_{\ell,m},\qquad
+      \tilde k_{\ell,n}=R_\ell(n)k_{\ell,n},\qquad
+      s_{\ell,mn}=\frac{\tilde q_{\ell,m}^{\top}\tilde k_{\ell,n}}{\sqrt{d_h}}.
+    \]
+    <small>实际实现常跨层共享预计算的频率或 cos/sin 表，但“共享角度表”不等于“只在第一层应用”。每一层新生成的 Q/K 都要执行旋转。</small>
+  </div>
+
+  <p><strong>为什么不是只在输入 embedding 旋转一次？</strong>第 4 节恒等式针对的是每一层实际的 \(W_{q,\ell}x_{\ell,m}\) 与 \(W_{k,\ell}x_{\ell,n}\)。只在输入做一次变换后，后续多层线性映射与残差更新一般不保持这个逐层 Q/K 形式，矩阵也不会无条件与旋转交换顺序。</p>
+
+  <div class="warn"><span class="tag">V 不旋转</span>RoPE 通过 Q/K 内积把位置注入注意力权重；V 提供被加权的值表示，标准 RoPE 不对 V 施加同一个位置旋转。PDF p.35 截图中 <code>rotary_emb(value_states, position_ids)</code> 以 value 张量提供设备、dtype 或形状等上下文，并不表示随后旋转 V；真正的 <code>apply_rotary_pos_emb</code> 只接收 query 和 key。</div>
+
+  <h2 id="sec-layout">6 · 相邻偶奇对 vs 前后半段：坐标排列约定 <a class="chip" href="../../lecture_03.pdf#page=34">PDF p.34</a></h2>
+
+  <p>显式分块矩阵最自然对应<strong>相邻配对</strong>：\((x_0,x_1),(x_2,x_3),\ldots\)。但很多高效实现采用<strong>前后半段配对</strong>：\((x_0,x_{r}),(x_1,x_{r+1}),\ldots\)，其中 \(r=d_h/2\)。两者都在配对的二维平面应用同一个公式，差别是哪些坐标被视作一对、输出如何排回。</p>
+
+  <table class="kv">
+    <thead><tr><th>约定</th><th>输入配对</th><th>输出排布</th><th>典型代码形状</th></tr></thead>
+    <tbody>
+      <tr><td>相邻 / interleaved</td><td>\((x_{2i},x_{2i+1})\)</td><td>每对算完再 interleave 回原偶奇位置</td><td><code>view(..., r, 2)</code>，取 <code>a,b</code>，最后 <code>stack</code> + <code>flatten</code></td></tr>
+      <tr><td>前后半段 / half-split</td><td>\((x_i,x_{i+r})\)</td><td><code>cat(a*c-b*s, b*c+a*s)</code></td><td><code>x1,x2=x[..., :r],x[..., r:]</code> 或 <code>rotate_half</code></td></tr>
+    </tbody>
+  </table>
+
+  <p>若 \(P\) 是把相邻布局重排为半段布局的置换矩阵，则 \(x_h=Px_a\)，并且 \(R_h=PR_aP^\top\)。因此两种实现可以在<strong>坐标和权重布局一起一致置换</strong>时表达同一个线性变换；但对同一组已经投影好的 q/k 坐标，随便把 Q 用相邻配对、K 用半段配对，通常会得到错误内积。</p>
+
+  <div class="warn"><span class="tag">加载检查点的审查项</span>必须同时确认：Q/K 投影输出的坐标顺序、每个 \(\theta_i\) 与配对的对应关系、cos/sin 的 broadcast 形状，以及转换脚本是否已置换相应权重。两边都“shape 正确”并不能捕获布局错误；应使用第 8 节的显式矩阵参考实现做逐元素测试。</div>
+
+  <h2 id="card-roformer">7 · 论文深读 · RoFormer <a class="chip" href="../../lecture_03.pdf#page=32">PDF p.32</a> <a class="chip" href="../../lecture_03.pdf#page=33">PDF p.33</a></h2>
+  <div class="paper-card">
+    <h3><em>RoFormer: Enhanced Transformer with Rotary Position Embedding</em></h3>
+    <div class="paper-meta"><span class="org">追一科技</span> · Jianlin Su、Yu Lu、Shengfeng Pan、Ahmed Murtadha、Bo Wen、Yunfeng Liu · arXiv 2021 · <a href="https://arxiv.org/abs/2104.09864">arXiv:2104.09864</a></div>
+    <div class="tldr">用旋转矩阵编码绝对位置，同时在 self-attention 内积中引入显式相对位置依赖。它不是把位置向量加在 token 上，而是让位置以正交线性变换进入 Q/K。</div>
+
+    <h4>背景与方法</h4>
+    <p>论文先回顾正弦绝对位置、可学习绝对位置和相对位置表示，再把目标写成内积只通过 \(m-n\) 依赖位置。二维情形可用复数简洁表达：\((W_qx_m)e^{im\theta}\) 与 \((W_kx_n)e^{in\theta}\) 的内积实部含 \(e^{i(m-n)\theta}\)；高维情形则拆成 \(d_h/2\) 个二维旋转。复数视角与实数 \(2\times2\) 矩阵是同一机制，不是两种需要分别学习的算法。</p>
+
+    <h4>关键数字与性质</h4>
+    <table class="kv">
+      <thead><tr><th>项目</th><th>原论文内容</th><th>本页应保留的边界</th></tr></thead>
+      <tbody>
+        <tr><td>二维平面数</td><td>偶数维 \(d_h\) 分成 \(d_h/2\) 个平面</td><td>奇数维需额外布局约定；本页最小实现要求偶数维</td></tr>
+        <tr><td>频率</td><td>\(\theta_i=10000^{-2(i-1)/d_h}\)</td><td>10000 是原文设置，不是所有后续模型配置的法律</td></tr>
+        <tr><td>序列长度灵活</td><td>任意整数位置可计算相应旋转</td><td>可计算性不是超过训练长度后的质量承诺</td></tr>
+        <tr><td>远程衰减</td><td>论文分析并主张随相对距离增加而衰减的性质</td><td>不是任意 q/k、任意单个距离上内积绝对值都严格单调下降</td></tr>
+        <tr><td>linear attention</td><td>论文讨论为线性自注意力加入相对位置编码的兼容性</td><td>不能由此推导所有线性注意力实现都可无修改替换</td></tr>
+      </tbody>
+    </table>
+
+    <h4>实验、影响与易混点</h4>
+    <p>原论文在多种长文本分类 benchmark 上报告 RoFormer 相对其对照方法的一致优势，这是支持设计的<strong>经验证据</strong>，不是“RoPE 在所有语言模型与长度上最好”的定理。其真正持久的贡献是把一个清晰代数恒等式变成可高效实现的架构原语。Lecture 1 已有 <a href="../site/module_06a.html#card-rope">RoFormer / RoPE 复习卡</a>；本页重点是补全推导、坐标约定和可运行验证，而不是重复模型名单。</p>
+    <div class="note"><span class="tag">PDF p.33 的 partial-rotation 备注</span>原页右侧另有“Gemma 4 alternative: just first 2”的部分旋转示例。本模块未独立核验该具体模型配置，因此不把这行备注扩写成事实细节。抽象地说，partial RoPE 是只对选定的坐标/平面旋转，其余坐标保持恒等；具体旋转多少、选哪些平面必须查相应实现。</div>
+  </div>
+
+  <h2 id="sec-code">8 · 最小 PyTorch 算例：显式矩阵、向量实现与相对内积互验</h2>
+  <p>以下代码在编写时以 PyTorch CPU、<code>float64</code> 实际运行，使用 \(d_h=4\)、两个频率 \(\theta=[1,0.01]\) 和位置 \([0,1,3,6]\)。它不是课程官方代码，而是本页的独立最小参考实现。测试不止检查 shape：还逐元素比较显式矩阵与相邻配对向量公式，并验证完整 score 矩阵等于 \(q_m^\top R(n-m)k_n\)，以及所有位置同时加 11 后内积不变。</p>
+
+  <pre class="code-block"><code>import torch
+
+torch.manual_seed(7)
+torch.set_default_dtype(torch.float64)
+
+theta = 10000.0 ** (-torch.arange(0, 4, 2) / 4)  # [1.0, 0.01]
+positions = torch.tensor([0., 1., 3., 6.])
+q = torch.randn(len(positions), 4)
+k = torch.randn(len(positions), 4)
+
+# 参考实现：显式构造 4×4 分块旋转矩阵
+def R_explicit(position, theta):
+    out = torch.zeros(4, 4)
+    for i, frequency in enumerate(theta):
+        angle = position * frequency
+        c, s = torch.cos(angle), torch.sin(angle)
+        out[2*i:2*i+2, 2*i:2*i+2] = torch.stack((
+            torch.stack((c, -s)), torch.stack((s, c))))
+    return out
+
+# 高效实现的核心：相邻对 (x0,x1), (x2,x3)，不显式造大矩阵
+def rope_vector(x, positions, theta):
+    angle = positions[:, None] * theta[None, :]
+    cos, sin = torch.cos(angle), torch.sin(angle)
+    a, b = x.reshape(len(positions), -1, 2).unbind(dim=-1)
+    rotated = torch.stack((a*cos - b*sin,
+                           b*cos + a*sin), dim=-1)  # a,b 都是原值
+    return rotated.reshape_as(x)
+
+q_vec = rope_vector(q, positions, theta)
+k_vec = rope_vector(k, positions, theta)
+q_mat = torch.stack([R_explicit(positions[i], theta) @ q[i]
+                     for i in range(len(positions))])
+k_mat = torch.stack([R_explicit(positions[i], theta) @ k[i]
+                     for i in range(len(positions))])
+assert torch.allclose(q_vec, q_mat)
+assert torch.allclose(k_vec, k_mat)
+print("matrix/vector max error:",
+      max((q_vec-q_mat).abs().max(), (k_vec-k_mat).abs().max()).item())
+# 实际输出：0.0
+
+# 检查 score[m,n] = q[m]^T R(n-m) k[n]
+scores = q_vec @ k_vec.T
+scores_relative = torch.empty_like(scores)
+for m in range(len(positions)):
+    for n in range(len(positions)):
+        R_rel = R_explicit(positions[n] - positions[m], theta)
+        scores_relative[m, n] = q[m] @ (R_rel @ k[n])
+assert torch.allclose(scores, scores_relative)
+print("relative identity max error:",
+      (scores-scores_relative).abs().max().item())
+# 实际输出：4.440892098500626e-16
+
+# 全部绝对位置同时 +11，两两内积不变
+shifted = positions + 11
+scores_shifted = (rope_vector(q, shifted, theta)
+                  @ rope_vector(k, shifted, theta).T)
+assert torch.allclose(scores, scores_shifted)
+assert torch.allclose(q_vec.norm(dim=-1), q.norm(dim=-1))
+print("absolute shift max error:",
+      (scores-scores_shifted).abs().max().item())
+# 实际输出：1.7763568394002505e-15</code></pre>
+
+  <div class="insight"><span class="tag">为什么这个测试比 shape assert 强</span>相邻配对写错、第二个坐标误用更新后的值、频率顺序错、Q/K 的相对角符号反了，都可能保持输出 shape，却会被矩阵对照或 \(R(n-m)\) 恒等式抓住。整体平移测试再单独验证“绝对起点消失”的几何意义。</div>
+
+  <h2 id="sec-recap">9 · Recap 与易混点</h2>
+  <div class="formula left no-mathjax">
+    <strong>位置进入计算图的四条路线</strong><br>
+    &nbsp;&nbsp;├─ 正弦绝对：固定 pᵢ 加到输入；无位置表参数，但完整 Q/K 内积仍含一般交叉项<br>
+    &nbsp;&nbsp;├─ 可学习绝对：uᵢ 加到输入；典型表参数 Lmax·dmodel，超表长需额外处理<br>
+    &nbsp;&nbsp;├─ 相对 bias / 表示：在 attention 中直接使用距离；不必满足“纯 f 内积”分解<br>
+    &nbsp;&nbsp;└─ RoPE：每层、每 head 在 Q/K 上乘分块旋转，V 不旋转<br><br>
+    <strong>一条主线</strong>：二维旋转保范数 → 多频率分块 → R(m)ᵀR(n)=R(n−m)<br>
+    &nbsp;&nbsp;→ q̃ₘᵀk̃ₙ = qₘᵀR(n−m)kₙ → 整体位置平移不改变两两内积<br><br>
+    <strong>两个实现警报</strong>：只在输入加一次不等于每层 Q/K RoPE；相邻对与前后半段不能无置换混用<br>
+    <strong>一个证据边界</strong>：能计算任意位置 ≠ 无限长度泛化；RoFormer 实验收益不是普遍定理
+  </div>
+
+  <table class="kv">
+    <thead><tr><th>易混说法</th><th>纠正</th></tr></thead>
+    <tbody>
+      <tr><td>“RoPE 是绝对或相对，二选一。”</td><td>它对每个 Q/K 使用绝对位置角度，在内积中得到相对位置依赖；两者描述不同层次。</td></tr>
+      <tr><td>“相对 bias 不满足第 2 节形式，所以不是相对编码。”</td><td>它直接建模相对距离，只是不通过同一个 \(f\) 的纯内积分解。</td></tr>
+      <tr><td>“旋转不改变内积，所以 RoPE 分数不变。”</td><td>同一旋转同时作用时不变；不同位置旋转复合成 \(R(n-m)\)，分数随相对位移变化。</td></tr>
+      <tr><td>“sin/cos 只在 embedding 层准备即可。”</td><td>可预计算并缓存角度，但每次 attention 的当前层 Q/K 都要应用。</td></tr>
+      <tr><td>“两种配对只是代码风格。”</td><td>它们对应不同坐标置换；与检查点权重和 Q/K 约定必须一致。</td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="sec-quiz">10 · 自测：先推导，再展开答案</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 概念辨析｜分别指出正弦绝对、可学习绝对、相对 logit bias、RoPE 的位置进入点与典型可学习位置参数。为什么“正弦和 RoPE 都能计算任意整数位置”不能推出二者都有良好的长上下文外推？</summary>
+      <div class="answer"><span class="tag">完整答案</span>正弦绝对把固定 \(p_i\) 加到输入，位置本身无可学习参数；可学习绝对把表项 \(u_i\) 加到输入，典型表有 \(L_{\max}d_{\text{model}}\) 参数；相对 logit bias 在 attention 分数上加入由相对距离/桶索引的项，参数取决于桶数、头数和共享方式；固定频率 RoPE 在每层 attention 前旋转 Q/K，无位置 embedding 表参数。计算新位置只说明函数定义域不受表长限制，不说明网络在训练分布之外仍具有合适表示、注意力尺度和语义泛化；训练长度、频率、数据与模型优化都会影响外推。</div>
+    </details>
+    <details>
+      <summary>Q2 · 机制推导｜从 \(R(\alpha)=\begin{pmatrix}\cos\alpha&amp;-\sin\alpha\\\sin\alpha&amp;\cos\alpha\end{pmatrix}\) 出发，证明 \(R(m)^\top R(n)=R(n-m)\)，再证明所有位置同时加常数 \(c\) 时 RoPE 的 Q/K 内积不变。</summary>
+      <div class="answer"><span class="tag">完整答案</span>由直接相乘或正交性，\(R(\alpha)^\top=R(-\alpha)\)，且 \(R(a)R(b)=R(a+b)\)。所以 \(R(m)^\top R(n)=R(-m)R(n)=R(n-m)\)。旋转后内积为 \((R(m)q_m)^\top(R(n)k_n)=q_m^\top R(n-m)k_n\)。位置平移后变成 \(q_m^\top R(m+c)^\top R(n+c)k_n=q_m^\top R(-m-c)R(n+c)k_n=q_m^\top R(n-m)k_n\)，与原内积相同。多频率分块矩阵逐平面应用同一证明即可。</div>
+    </details>
+    <details>
+      <summary>Q3 · 定量计算｜单个二维平面中 \(q=(1,0)^\top\)、\(k=(0,2)^\top\)，Q 的位置 \(m=2\)，K 的位置 \(n=0\)，频率 \(\theta=\pi/4\)。求 RoPE 后的 q、k 及其内积；再用 \(q^\top R(n-m)k\) 复核，并检查范数。</summary>
+      <div class="answer"><span class="tag">完整答案</span>Q 的旋转角 \(m\theta=2\cdot\pi/4=\pi/2\)，故 \(\tilde q=R(\pi/2)(1,0)^\top=(0,1)^\top\)。K 在位置 0 不旋转，\(\tilde k=(0,2)^\top\)。内积 \(\tilde q^\top\tilde k=0\cdot0+1\cdot2=2\)。复核时 \(n-m=-2\)，相对角 \((n-m)\theta=-\pi/2\)，\(R(-\pi/2)k=(2,0)^\top\)，所以原 \(q^\top(2,0)^\top=2\)。旋转前 \(\|q\|=1,\|k\|=2\)，旋转后仍为 1、2；内积改变来自相对方向，不是范数被放大。</div>
+    </details>
+    <details>
+      <summary>Q4 · 架构权衡｜一个模型需要直接控制“相距多少 token 的注意力先验”，另一模型希望以无位置表的 Q/K 内积实现相对位置并兼容高效旋转 kernel。分别讨论相对 bias 与 RoPE 的适配点；为什么还要检查每层应用、坐标布局和训练长度？</summary>
+      <div class="answer"><span class="tag">完整答案</span>相对 bias 直接把可学习标量或分桶函数加到 logit，距离先验的入口直观，易按头/桶控制，但参数、桶截断和层间共享依实现而定，也不是纯 \(f\) 内积形式。RoPE 用固定频率时可无位置表，并通过正交旋转在 Q/K 内积中严格得到 \(R(n-m)\)，可用逐元素 sin/cos kernel 高效实现。工程上仍须每层对新 Q/K 应用而非只处理输入；相邻/半段布局、频率顺序和检查点必须一致；可计算更长位置不保证超过训练长度后质量不降级，需目标长度评测。</div>
+    </details>
+    <details>
+      <summary>Q5 · 错误诊断｜某 half-split 实现写 <code>q1r = q1*cos - q2*sin; q2r = q2*cos + q1r*sin</code>，并且 Q 用 half-split、K 用相邻配对。指出两处错误，说明为什么 shape 检查可能全通过，并给出两个能捕获问题的参考测试。</summary>
+      <div class="answer"><span class="tag">完整答案</span>第一处错误是 <code>q2r</code> 使用了已旋转的 <code>q1r</code>；正确公式必须使用原始 <code>q1</code>：<code>q2r = q2*cos + q1*sin</code>。第二处错误是 Q/K 坐标约定不一致：Q 把 \((i,i+r)\) 配对，K 却把 \((2i,2i+1)\) 配对，通常不再对应同一个 \(R(m)^\top R(n)\)。两行都产生与输入相同的末维，Q/K reshape 和最终 score shape 也都可能合法，所以 shape assert 无法发现。测试一：用相同坐标布局构造显式分块矩阵，将每个位置输出与向量实现逐元素比较，可抓住误用 <code>q1r</code>。测试二：独立计算 \(q_m^\top R(n-m)k_n\) 并与完整 Q/K score 矩阵比较，或做所有位置同时加常数的平移不变测试；Q/K 布局混用通常会破坏这些恒等式。修复时应统一约定，必要时连同投影权重做置换，而不是只改函数名。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_03.html"><span class="dir">← 上一模块</span>3 · 门控 FFN 与并行层</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>5 · FFN 宽度与模型形状</a>
+  </div>
+
+</div></main>
+</body>
+</html>

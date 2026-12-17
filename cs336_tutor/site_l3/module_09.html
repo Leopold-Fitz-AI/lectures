@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 9 · 全讲复盘与架构设计工作坊 · CS336 L3 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L3</a><span>架构与超参数深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 架构全景</div>
+    <a href="module_01.html">1 · 从 Transformer 到现代 LM</a>
+    <div class="nav-group">第二部分 · 核心部件</div>
+    <a href="module_02.html">2 · 残差流与归一化</a>
+    <a href="module_03.html">3 · 门控 FFN 与并行层</a>
+    <a href="module_04.html">4 · 位置编码与 RoPE</a>
+    <div class="nav-group">第三部分 · 形状与稳定训练</div>
+    <a href="module_05.html">5 · FFN 宽度与模型形状</a>
+    <a href="module_06.html">6 · 头维、词表与正则化</a>
+    <a href="module_07.html">7 · 数值与训练稳定性</a>
+    <div class="nav-group">第四部分 · 注意力效率</div>
+    <a href="module_08a.html">8a · KV Cache、MQA/GQA/MLA</a>
+    <a href="module_08b.html">8b · 稀疏与混合注意力</a>
+    <div class="nav-group">第五部分 · 综合设计</div>
+    <a href="module_09.html" class="active">9 · 全讲复盘与设计工作坊</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 3<br><a href="../site/index.html">Lecture 1 讲义</a> · <a href="../site_l2/index.html">Lecture 2 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 9 · 第五部分 · 综合设计</div>
+  <h1>全讲复盘与架构设计工作坊：从一份 Config 走到可审查的模型</h1>
+  <p class="lede"><a class="chip" href="../../lecture_03.pdf#page=67">PDF p.67</a> 用大表收束全讲：大型语言模型共享许多架构与超参数，但位置、激活、tokenization 等仍有明显差异。真正的毕业标准不是复述“LLaMA-like”配方，而是拿到陌生 config 后，能恢复每个张量的去向，算清参数、FLOPs 与 KV Cache，指出稳定性机制的适用范围，并知道哪些字段或论文证据仍然缺失。本页用一个完整的假想模型把这些动作连成一条审计流水线。</p>
+
+  <div class="insight">
+    <span class="tag">核心问题</span>
+    <ol>
+      <li>哪些是现代 dense LM 的共同骨架，哪些只是某一模型、某一版本甚至某一训练阶段的选择？</li>
+      <li>如何从 config 同时推出<strong>计算图、参数账、序列成本、推理字节与稳定性边界</strong>，而不是分别背公式？</li>
+      <li>面对幻灯片中的印刷矛盾、不明引文和闭源模型数字，怎样给出可复核的修正或保留意见？</li>
+      <li>完成本讲后，哪些机制应回到 Lecture 1/2 复习，哪些问题应交给 Lecture 6/7/10 继续回答？</li>
+    </ol>
+  </div>
+
+  <div class="note">
+    <span class="tag">先修与使用方法</span>
+    本页默认你已完成 <a href="module_01.html">模块 1</a>–<a href="module_08b.html">8b</a>。先独立演算工作坊，再读参考解；所有数字都是根据页面中显式给出的<strong>假想 config</strong>独立计算，不对应任何真实发布模型，也不包含训练曲线、trace 或硬件实测。
+  </div>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-consensus">共同骨架与必须逐模型核查的配置</a></li>
+      <li><a href="#sec-checklist">完整架构设计审查清单：四角框架如何相互作用</a></li>
+      <li><a href="#sec-workshop">综合工作坊：先读 config 并独立作答</a></li>
+      <li><a href="#sec-solution">参考解：计算图、参数、FLOPs、KV Cache 与稳定性</a></li>
+      <li><a href="#sec-errata">全讲勘误与证据边界汇总</a></li>
+      <li><a href="#sec-paths">跨讲复习、后续路径与全讲 Recap</a></li>
+      <li><a href="#sec-quiz">5 道高综合自测与完整答案</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-consensus">1 · 共同骨架不是统一配方 <a class="chip" href="../../lecture_03.pdf#page=67">PDF p.67</a></h2>
+  <p>把 PDF p.67 的结论与前 66 页合起来看，最稳妥的抽象是“<strong>decoder-only、堆叠残差 block、注意力 + 位置机制 + 门控 FFN、最终词表投影</strong>”，而不是“所有模型都是同一个 LLaMA”。相同骨架下，norm 的位置、Q/K 是否再归一化、full/local attention 的排布、KV 头数与 tied embedding 都会改变函数和资源账。</p>
+
+  <table class="kv">
+    <thead><tr><th>层级</th><th>可以作为分析起点的共同结构</th><th>仍须逐模型 / checkpoint 核查的项目</th><th>漏查会直接影响的账</th></tr></thead>
+    <tbody>
+      <tr><td>Block 骨架</td><td>残差连接；attention 与 FFN；训练时常用非残差主路上的 norm</td><td>pre/post/double/reordered norm；serial 或 parallel；每个子层是否有 bias</td><td>残差语义、梯度路径、可融合矩阵、参数量</td></tr>
+      <tr><td>Norm</td><td>RMSNorm 很常见，LayerNorm 仍有使用</td><td>减均值与否、epsilon、gain/bias、QK-Norm 的 per-head 与 affine 约定</td><td>归约与访存、少量参数、QK logit 上界</td></tr>
+      <tr><td>FFN</td><td>SwiGLU/GeGLU 等门控结构成为强共识</td><td>具体激活、\(d_{ff}\)、三矩阵取整、Squared ReLU 等例外</td><td>矩阵参数、前向/反向 FLOPs、kernel 效率</td></tr>
+      <tr><td>位置</td><td>RoPE 是现代模型的重要起点</td><td>theta、旋转维数、pairing、缩放/长上下文扩展、NoPE 层、QK-Norm 与 RoPE 顺序</td><td>相对位置语义、长度外推、QK 范数界是否保留</td></tr>
+      <tr><td>Attention</td><td>多头 Q/K/V 与因果 mask 是基线</td><td><code>head_dim</code> 是否等于 \(d/H\)、GQA/MQA/MLA、attention scale、full/SWA 排布、窗口与 global token</td><td>QKVO 参数、score FLOPs、KV Cache、信息传播与实际 kernel</td></tr>
+      <tr><td>输入输出</td><td>token embedding + 最终 logits</td><td>tokenizer 实际 vocab、模型 padded vocab、tied/untied head、embedding norm 或 soft-cap</td><td>\(Vd\) 参数、logit 矩阵乘与输出稳定性</td></tr>
+      <tr><td>训练配方</td><td>常用低精度矩阵乘、weight decay 与稳定性监控</td><td>dropout、weight-decay 排除项、初始化、LR/warmup、z-loss、grad clipping、归约 dtype</td><td>优化动态、梯度和静态显存；不能仅由架构名称推定</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note"><span class="tag">易混淆点 · “共识”是频率陈述，不是数学定理</span>PDF 中 “everyone”“standard”“sweet spot”等表述应读作讲师对当时模型样本的经验总结。pre-norm、RMSNorm、GLU、RoPE 的高采用率不证明唯一最优；同一个模型家族的不同尺寸和发布日期也可能改变配置。</div>
+
+  <h2 id="sec-checklist">2 · 完整设计审查清单：每个选择都过四本账</h2>
+  <p>建议使用 <strong>expressivity（表达）/ stability（稳定）/ efficiency（资源）/ systems（实现）</strong>四角框架，但不要为每个部件孤立打四个勾。下面这张表强调部件之间的因果连接：一个字段往往同时改变另一部件的公式与证据边界。</p>
+
+  <table class="kv">
+    <thead><tr><th>审查步骤</th><th>必须写出的内容</th><th>跨部件联动与通过条件</th></tr></thead>
+    <tbody>
+      <tr><td><strong>1. 固定证据版本</strong></td><td>模型全名、checkpoint、论文版本、config 下载日期；区分 PDF、官方 config、第三方转述</td><td>同一名字不足以定位架构；无法定位来源的数字不得进入“已验证事实”列</td></tr>
+      <tr><td><strong>2. 恢复 token 到 logits 的数据流</strong></td><td>每个 block 的串/并联、norm 位置、残差加法、最终 norm、输出 embedding 是否共享</td><td>parallel block 不是“少一次顺序计算”的简单加速，它改变残差函数；tied head 改变参数账</td></tr>
+      <tr><td><strong>3. 给所有轴命名</strong></td><td>\(B,S,L,d,H_q,H_{kv},d_h,d_{ff},V,w\)；写出 Q/K/V/O 与 FFN 矩阵 shape</td><td>不要默认 \(H_qd_h=d\) 或 \(H_{kv}=H_q\)；GQA 分组率 \(g=H_q/H_{kv}\) 必须整除</td></tr>
+      <tr><td><strong>4. 数参数而非只报“模型级别”</strong></td><td>逐层 QKVO、FFN、norm、bias，外加 embedding、LM head、最终 norm</td><td>GLU 的 \(8/3d\) 是等参起点而非取整规则；小模型中 vocab 与 norm 参数未必可忽略</td></tr>
+      <tr><td><strong>5. 分阶段算序列成本</strong></td><td>训练/prefill 的线性矩阵与 attention 对；decode 每步权重和 KV 读取；训练再考虑反向与重算</td><td>full causal attention 的 token-pair 数为 \(S(S+1)/2\)；理想 SWA 为 \(w(w+1)/2+(S-w)w\)（\(S\ge w\)）</td></tr>
+      <tr><td><strong>6. 把渐进复杂度落到 kernel</strong></td><td>实际 mask、layout、融合、量化、batch、硬件与 profiler 方案</td><td>稀疏 mask 不自动减少密集 GEMM；FLOPs 降低不自动等于墙钟同比例降低；没有实测就只报理论账</td></tr>
+      <tr><td><strong>7. 单列 KV Cache</strong></td><td>每层每 token 的 K/V 元素、dtype、层数、并发与上下文；SWA 是否淘汰旧 KV</td><td>每条序列每 token 的基线为 \(2LH_{kv}d_h\times\text{dtype\_bytes}\) bytes，并发数再另乘；MLA 需按 latent 与 RoPE 支路另算，不能套 GQA 公式</td></tr>
+      <tr><td><strong>8. 审稳定性机制的位置和强度</strong></td><td>稳定 log-sum-exp、z-loss 的 \(\lambda\) 与 reduction、QK-Norm 的 affine/eps、soft-cap 的位置与 \(c\)</td><td>输出 z-loss、attention QK-Norm 和 soft-cap 解决不同自由度；任何一个都不是全训练稳定性证明</td></tr>
+      <tr><td><strong>9. 审优化与正则化</strong></td><td>初始化、LR schedule、batch、warmup、grad clip、AdamW 参数、dropout、weight decay 及排除项</td><td>weight decay 不只是“防过拟合”；dropout 未报告不等于闭源模型一定为零；预训练与微调不能混用</td></tr>
+      <tr><td><strong>10. 用最小实现闭环</strong></td><td>shape 断言、解析梯度/数值梯度、参数独立复算、注意力 mask 与 cache 逐元素对照</td><td>小算例验证局部机制；完整训练质量、长上下文与系统性能仍需相应实验，不越级宣称</td></tr>
+    </tbody>
+  </table>
+
+  <div class="insight"><span class="tag">审查输出的最小形式</span>一份合格审查不应只有“该模型使用 SwiGLU + RoPE”。至少交付四张表：<strong>张量与数据流表、参数/FLOPs 表、显存/KV Cache 表、证据与未知字段表</strong>。最后一张表和前三张同样重要，因为它阻止你把假设静默升级为事实。</div>
+
+  <h2 id="sec-workshop">3 · 综合工作坊：从假想 config 还原一个完整模型</h2>
+  <p>下面是一份刻意很小、但包含本讲主要耦合关系的假想配置。它不属于任何真实模型。设推理/训练样例均为 \(B=4,S=32\)，权重和 KV Cache 使用 BF16（每元素 2 bytes）；所有 attention 都是 causal。</p>
+  <pre class="code-block"><code>{
+  "num_layers": 3,
+  "d_model": 16,
+  "d_ff": 40,
+  "vocab_size": 100,
+  "num_heads": 4,
+  "num_key_value_heads": 2,
+  "head_dim": 4,
+  "block_order": "serial_prenorm",
+  "norm": "rmsnorm",
+  "norm_weight": true,
+  "final_norm_weight": true,
+  "bias": false,
+  "ffn": "swiglu",
+  "qk_norm": {"type": "rmsnorm", "per_head": true,
+              "weight": false, "eps": 1e-6, "before_rope": true},
+  "position": "rope_full_head_dim",
+  "attention_scale": "1/sqrt(head_dim)",
+  "attention_pattern": ["swa", "swa", "full"],
+  "sliding_window": 8,
+  "tie_word_embeddings": true,
+  "attention_soft_cap": null,
+  "final_soft_cap": null,
+  "z_loss_weight": 1e-4,
+  "dropout": 0.0,
+  "weight_decay": 0.1
+}</code></pre>
+  <div class="note">
+    <span class="tag">先独立作答，再读下一节</span>
+    请先在纸上完成五项任务：<strong>A.</strong> 画出每层数据流并标注 Q/K/V 与 score 形状；<strong>B.</strong> 算出总参数量；<strong>C.</strong> 算 \(B\times S=128\) 个位置的线性层与 attention 核心前向 FLOPs；<strong>D.</strong> 算完整 prompt 的 KV Cache，并讨论 SWA 淘汰旧 KV 后的稳态占用；<strong>E.</strong> 给出能证明和不能证明的稳定性结论。最后列出若要真实训练仍需补充的字段。
+  </div>
+
+  <h2 id="sec-solution">4 · 工作坊参考解</h2>
+
+  <h3>4.1 计算图：先固定顺序，再谈实现</h3>
+  <p>输入 token 先查 \(E\in\mathbb R^{100\times16}\)。每个 serial pre-norm block 为：</p>
+  <div class="formula">
+    \[
+      h=x+\Attn(\RMSNorm(x)),\qquad
+      y=h+\big(\operatorname{SiLU}(uW_1)\odot uV_g\big)W_2,\quad u=\RMSNorm(h).
+    \]
+    <small>Attention 内部依次为 Q/K/V 投影、逐 head 无仿射 Q/K RMSNorm、RoPE、按 \(g=H_q/H_{kv}=2\) 分组的注意力、causal SWA/full mask、输出投影。最后用带 gain 的 RMSNorm，再以共享的 \(E\) 做 \(xE^\top\) 得到 100 维 logits；训练时使用稳定 CE 并加 \(10^{-4}(\log Z)^2\)。</small>
+  </div>
+  <table class="kv">
+    <thead><tr><th>张量</th><th>逻辑形状</th><th>本例形状</th><th>关键约定</th></tr></thead>
+    <tbody>
+      <tr><td>Q</td><td>\([B,H_q,S,d_h]\)</td><td>\([4,4,32,4]\)</td><td>4 个 query heads；QK-Norm 后接 RoPE</td></tr>
+      <tr><td>K、V</td><td>\([B,H_{kv},S,d_h]\)</td><td>\([4,2,32,4]\)</td><td>2 个 KV heads；每个 KV 组服务 2 个 Q heads</td></tr>
+      <tr><td>Scores</td><td>\([B,H_q,S,S]\) 的逻辑矩阵</td><td>\([4,4,32,32]\)</td><td>前两层只保留窗口内可见对；第三层为完整 causal 下三角</td></tr>
+      <tr><td>SwiGLU 两个输入投影</td><td>\([d,d_{ff}]\) 各一份</td><td>\([16,40]\times2\)</td><td>SiLU 门与线性值分支逐元素相乘</td></tr>
+    </tbody>
+  </table>
+
+  <h3>4.2 参数账：Q/K/V 头数不同，QKVO 不再是 \(4d^2\)</h3>
+  <div class="formula">
+    \[
+    \begin{aligned}
+      P_{QKVO}&=d(H_qd_h)+2d(H_{kv}d_h)+(H_qd_h)d=256+256+256=768,\\
+      P_{SwiGLU}&=3dd_{ff}=3\times16\times40=1920,\\
+      P_{\text{main norms}}&=2d=32,\qquad P_{\text{layer}}=768+1920+32=2720,\\
+      P_{\text{total}}&=3(2720)+Vd+d=8160+1600+16=\boxed{9776}.
+    \end{aligned}
+    \]
+    <small>QK-Norm 与 RoPE 没有可学习参数；tied LM head 复用 embedding，不重复计 \(Vd\)；最后的 \(+d\) 是最终 RMSNorm gain。若未说明 tied/untied 或 norm affine，这个整数就不能唯一确定。</small>
+  </div>
+  <p>按本例的纯 BF16 权重口径，权重为 \(9776\times2=\)<strong>19,552 bytes</strong>。若仅为演示而采用 Lecture 2 的一种混合精度 AdamW 假设（BF16 权重/梯度 + FP32 主权重与 \(m,v\)，合计 16 bytes/param），静态状态为 <strong>156,416 bytes</strong>；这不是所有框架的统一显存公式，更不含激活与临时缓冲。</p>
+
+  <h3>4.3 线性层与 attention 核心 FLOPs：把可见 token-pair 数写出来</h3>
+  <p>矩阵乘按乘加合计 2 FLOPs，先不计 norm、RoPE、softmax、残差与逐元素门控。每位置、每层的 QKVO 为 \(2P_{QKVO}=1536\)，FFN 为 \(2P_{SwiGLU}=3840\)；三层后，再加 tied LM head 的 \(2dV=3200\)：</p>
+  <div class="formula">
+    \[
+      F_{\text{linear/token}}=3(1536+3840)+3200=19328,\qquad
+      F_{\text{linear}}=128\times19328=\boxed{2,473,984}.
+    \]
+  </div>
+  <p>对一个 head 的一个可见 query-key pair，\(QK^\top\) 与概率乘 V 合计约 \(4d_h\) FLOPs。令 \(P(S,w)\) 为每个 head 的可见 pair 数，则：</p>
+  <div class="formula">
+    \[
+    \begin{aligned}
+      P_{\text{full}}&=\frac{S(S+1)}2=528,\\
+      P_{\text{local}}&=\frac{w(w+1)}2+(S-w)w=36+192=228,\\
+      F_{\text{attn/layer/seq}}&=4H_qd_hP=64P.
+    \end{aligned}
+    \]
+    <small>因此 local 层为 14,592 FLOPs/层/序列，full 层为 33,792；两层 local + 一层 full，再乘 \(B=4\)，得到 \(F_{\text{attn}}=\boxed{251,904}\)。上述“选定矩阵乘”的前向合计为 <strong>2,725,888 FLOPs</strong>。若按理想化反向约两倍前向估算，同一选定项的三倍为 8,177,664；这不是包含所有算子的精确训练总数。</small>
+  </div>
+  <div class="warn"><span class="tag">复杂度不等于实测</span>14,592 与 33,792 是只计算可见对的代数下界。若 kernel 仍生成完整 \(S\times S\) score，再套 local mask，实际 FLOPs 可能接近 full attention。没有目标 kernel 与 profile，就不能把 228/528 的比例写成墙钟加速比。</div>
+
+  <h3>4.4 KV Cache：GQA 与 SWA 是两种可组合的节省</h3>
+  <div class="formula">
+    \[
+    \begin{aligned}
+      M_{\text{full prompt}}
+      &=B\,S\,L\times2_{K,V}\times H_{kv}d_h\times2_{\text{bytes}}\\
+      &=4\times32\times3\times2\times2\times4\times2
+       =\boxed{12,288\text{ bytes}}.
+    \end{aligned}
+    \]
+    <small>若改成 \(H_{kv}=H_q=4\) 的 MHA，同一 prompt 为 24,576 bytes。GQA 改变的是 K/V 头数；SWA 若支持淘汰窗口外 KV，则还能改变各 local 层保留的历史长度。</small>
+  </div>
+  <p>若两个 SWA 层在序列已超过窗口后各只保留 \(w=8\) 个位置，而 full 层保留全部 \(S=32\) 个位置，则理想稳态为 \(B(2w+S)\times2H_{kv}d_h\times2=\)<strong>6,144 bytes</strong>。这依赖实现确实淘汰旧 KV；只 mask 注意力但仍保存完整 cache，不会得到该节省。</p>
+
+  <h3>4.5 稳定性审查：写出局部保证，也写出未知项</h3>
+  <ul>
+    <li><strong>残差主路：</strong>serial pre-norm 保留 \(x+\Sublayer(\RMSNorm(x))\) 的恒等通道，但深度、初始化和 LR 仍会影响训练；它不是无条件稳定证明。</li>
+    <li><strong>QK logit：</strong>无仿射 per-head RMSNorm 给出 \(\|\widehat q\|,\|\widehat k\|\le2\)，RoPE 不改变范数，缩放为 \(1/2\)，所以数学上 \(|\ell|\le2\)。该结论不覆盖 V 或最终输出 logits。</li>
+    <li><strong>输出 z-loss：</strong>\(10^{-4}(\log Z)^2\) 偏好最终 softmax normalizer 的 \(\log Z=0\)，并打破共同平移不变性；它不限制最终 logits 的所有 pairwise gap，也与 attention QK-Norm 不是同一机制。</li>
+    <li><strong>正则化：</strong>dropout 为零和 weight decay 为 0.1 只是一份配方。还需知道 weight decay 是否排除 norm/embedding、optimizer 是否真正采用 decoupled decay，以及它们如何与 LR schedule 交互。</li>
+  </ul>
+  <div class="warn"><span class="tag">不能从这份 config 得出的结论</span>没有初始化、LR/warmup、batch schedule、optimizer \(\beta/\epsilon\)、grad clipping、CE/logZ 的累加 dtype、z-loss reduction、attention kernel、RoPE theta 与长度外推设置，也没有数据与训练曲线。因此不能声称“该模型会稳定训练”“SWA 一定更快”或“9776 参数就是某真实模型”。这正是配置审查应保留的未知字段清单。</div>
+
+  <h2 id="sec-errata">5 · 全讲勘误与证据边界汇总</h2>
+  <p>下表把“印刷错误”“公式口径”“经验表述”和“未核实来源”分开。修正写在导师页面中，原始 PDF 保持不变。</p>
+  <table class="kv">
+    <thead><tr><th>位置</th><th>原文或风险</th><th>核对结果与正确口径</th></tr></thead>
+    <tbody>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=11">PDF p.11</a>–<a class="chip" href="../../lecture_03.pdf#page=12">PDF p.12</a></td><td><em>Ngyuen</em> 拼写</td><td>应为 <strong>Nguyen</strong>。同时，pre-norm 的 warmup/梯度收益来自特定研究和训练设置，不应改写成所有深度网络都无需 warmup。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=37">PDF p.37</a>–<a class="chip" href="../../lecture_03.pdf#page=41">PDF p.41</a></td><td>“\(d_{ff}=4d\) almost always true”与 GLU、T5 例外并置</td><td>4× 是普通两矩阵 FFN 的常见起点，GLU 常以 \(8/3d\) 做等参补偿；实际取整与例外必须看 config。T5 64× 能训练不等于最优，后续改小也只是经验证据。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=43">PDF p.43</a></td><td>PaLM 行印为 48 heads、head dim 258、\(d=18432\)、ratio 1.48</td><td>按表中数字 \(48\times258/18432=0.671875\)，倒数为 1.488372。<a href="https://arxiv.org/abs/2204.02311">PaLM 原论文 Table 1</a> 明确 attention head size 为 <strong>256</strong>；故 \(48\times256/18432=2/3\)，倒数为 1.5。印刷的 258 与 1.48 不能同时当作已验证配置。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=44">PDF p.44</a>–<a class="chip" href="../../lecture_03.pdf#page=46">PDF p.46</a>、<a class="chip" href="../../lecture_03.pdf#page=51">PDF p.51</a></td><td>深宽比 “sweet spot / good values 100–200”</td><td>这是特定模型样本与 scaling 实验的经验区间，不是普适最优定理。深模型增加串行层数与延迟，宽模型改变矩阵效率和并行；须在同预算、同实现下比较。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=38">PDF p.38</a>、<a class="chip" href="../../lecture_03.pdf#page=47">PDF p.47</a>、<a class="chip" href="../../lecture_03.pdf#page=49">PDF p.49</a></td><td>Qwen 14B/15B 命名、GPT-4 vocab 100276、闭源模型正则化表</td><td>没有明确系列/checkpoint 的 Qwen 数字不可跨代复用；GPT-4 的 tokenizer 数字也不能在缺少官方模型 config 时直接当成 LM head 维度。闭源模型“未讨论 dropout”不等于已证实为零。本页不替这些项目猜一个修正值。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=50">PDF p.50</a></td><td>Weight decay 不只是控制过拟合</td><td>正确方向是把 decay 与 LR schedule、优化动态共同分析；但具体论文现象不是所有数据、模型与 schedule 上的普遍因果保证。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=54">PDF p.54</a></td><td>“From Devlin 2014”不完整；公式采用 log-prob 最大化；Baichuan 2 被列为 z-loss 例子</td><td>不明引文不补猜。最小化时应写 \(\CE+\lambda(\log Z)^2\)。Baichuan 2 原文是 \(2\times10^{-4}z_{\max}^2\) 的 <strong>Max-z loss</strong>，不是标准 logZ 形式；OLMo 2 的 Table 1 与 §3.3.3 还存在 \(10^{-5}\) / \(10^{-4}\) 系数差异。详见 <a href="module_07.html#sec-zloss">模块 7 一手证据表</a>。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=55">PDF p.55</a></td><td><em>Dehgani</em>、<em>Idefcs</em> 拼写；模型清单容易被整体当作已核实事实</td><td>应为 <strong>Dehghani</strong>、<strong>IDEFICS</strong>。QK-Norm 的原论文链接是 <a href="https://arxiv.org/abs/2302.05442">ViT-22B</a>；其他模型须逐项看论文/config，不能以清单代替证据。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=56">PDF p.56</a></td><td>Soft-cap 截图与下方 “Table 4” 消融图来源层次不同</td><td>上方公式及 \(c=50/30\) 可由 <a href="https://arxiv.org/abs/2408.00118">Gemma 2 §2</a> 核实；下方表在原页没有文献标签，本站未唯一确认其出处，不引用其中数值作质量结论。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=58">PDF p.58</a>–<a class="chip" href="../../lecture_03.pdf#page=61">PDF p.61</a></td><td>文本抽取会丢失上下标、括号与 inverse 结构；另有 <em>arithmetric</em> 拼写</td><td><em>arithmetric</em> 应为 <strong>arithmetic</strong>。资源公式应从张量 shape 独立推导，不能照抄抽取字符串；prefill 与 decode、权重与 KV 字节必须分账。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=63">PDF p.63</a>–<a class="chip" href="../../lecture_03.pdf#page=66">PDF p.66</a></td><td>MQA/GQA 的 perplexity 影响、full/local 交替与新型号配置</td><td>“低/无损”是特定规模、任务与训练配方下的结果，不是保证。窗口、full 层周期、RoPE/NoPE 和 MLA 支路都要按官方实现核查；未核实的新型号只保留为 PDF 陈述。</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <span class="tag">全讲统一证据边界</span>
+    <strong>PDF</strong>证明讲师写了什么；<strong>原论文/官方 config</strong>证明某个版本报告或实现了什么；<strong>导师推导</strong>在显式假设下给出数学结论；<strong>最小代码</strong>验证局部数值与代数性质。四者可以相互补强，但不能相互冒名。本站没有 Lecture 3 的可执行 trace，也没有虚构 step、训练修复或硬件实测。
+  </div>
+
+  <h2 id="sec-paths">6 · 跨讲复习、后续路径与全讲 Recap</h2>
+  <div class="card-grid">
+    <div class="mini-card">
+      <div class="n">回到 Lecture 1</div>
+      <div class="t">架构机制与模型谱系</div>
+      <div class="d">复习 <a href="../site/module_06a.html#sec-norm">归一化与 QK-Norm</a>、<a href="../site/module_06a.html#sec-attn">GQA/MLA 与注意力变体</a>、<a href="../site/module_06b.html">正则化与优化背景</a>。目标是辨认部件，再回到本讲推导其约束。</div>
+    </div>
+    <div class="mini-card">
+      <div class="n">回到 Lecture 2</div>
+      <div class="t">把架构翻译成资源</div>
+      <div class="d">复习 <a href="../site_l2/module_04.html">Einops 与 shape</a>、<a href="../site_l2/module_05.html">FLOPs/MFU</a>、<a href="../site_l2/module_06.html">Roofline</a>、<a href="../site_l2/module_07.html">反向传播与 6ND</a>、<a href="../site_l2/module_09a.html">激活重计算</a>。目标是让每条架构公式落到字节和周期。</div>
+    </div>
+    <div class="mini-card">
+      <div class="n">继续前进</div>
+      <div class="t">Kernel → 并行 → 推理</div>
+      <div class="d"><a href="../../lecture_06.py">Lecture 6</a> 深入 GPU、benchmark/profile、Triton、融合与 tiling；<a href="../../lecture_07.py">Lecture 7</a> 处理集合通信及数据/张量/流水线并行；<a href="../../lecture_10.py">Lecture 10</a> 继续 KV Cache、量化、continuous batching 与投机采样。链接是仓库原始讲稿，不是本讲 trace。</div>
+    </div>
+  </div>
+
+  <h3>一页式 Recap：面对任何新模型，沿这条链走</h3>
+  <div class="formula left no-mathjax">
+    <strong>定位版本与证据</strong>：模型名 + checkpoint + 论文/config，而不是只看家族名<br>
+    &nbsp;&nbsp;↓<br>
+    <strong>恢复计算图</strong>：token → embedding → [norm → attention / FFN → residual] × L → final norm → logits<br>
+    &nbsp;&nbsp;├─ Norm：位置、统计量、affine/eps；QK-Norm 与主 norm 分开<br>
+    &nbsp;&nbsp;├─ Position：RoPE/相对/绝对/NoPE；进入每层 Q/K 的位置与顺序<br>
+    &nbsp;&nbsp;├─ Shape：d、L、d_ff、H_q、H_kv、d_h、V；不默认常见等式<br>
+    &nbsp;&nbsp;└─ Stability：稳定 LSE、z-loss、QK-Norm、soft-cap、优化器各自分管不同自由度<br>
+    &nbsp;&nbsp;↓<br>
+    <strong>四本资源账</strong>：参数 → 训练/prefill FLOPs → decode 权重与 KV bytes → 实际 kernel/通信<br>
+    &nbsp;&nbsp;↓<br>
+    <strong>最小验证 + 边界声明</strong>：局部公式可运行复核；质量、长上下文、稳定性和墙钟性能仍需对应实验
+  </div>
+
+  <h2 id="sec-quiz">7 · 高综合自测</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · Config → 参数 → Cache → 稳定性：把工作坊模型的 <code>num_key_value_heads</code> 从 2 改为 4，其余不变。新的总参数量和完整 prompt KV Cache 各是多少？QK logit 上界是否改变？</summary>
+      <div class="answer"><span class="tag">参考答案</span>此时成为 MHA。每层 K、V 投影各从 \(16\times8=128\) 增为 \(16\times16=256\)，合计每层增加 256 个参数，三层增加 768；总参数从 9,776 增至 <strong>10,544</strong>。完整 prompt KV Cache 随 \(H_{kv}\) 翻倍，从 12,288 增至 <strong>24,576 bytes</strong>。QK-Norm 仍逐 head 作用于 \(d_h=4\)，缩放仍为 \(1/2\)，RoPE 仍保持范数，所以每个 head 的数学上界仍是 <strong>2</strong>。这说明“增加 KV 头数改变参数和 cache”与“改变单头 QK logit 界”是两条不同的账。</div>
+    </details>
+    <details>
+      <summary>Q2 · FFN 等参与取整：设 \(d=4096\)。普通 ReLU FFN 取 \(d_{ff}=4d\)，SwiGLU 以 \(8/3d\) 为目标并四舍五入到 256 的倍数。分别计算两种 FFN 的参数量，解释为什么“8/3 等参规则”在实际 config 中仍可能不完全等参。</summary>
+      <div class="answer"><span class="tag">参考答案</span>普通 FFN 有两矩阵：\(2\times4096\times16384=\)<strong>134,217,728</strong> 参数。SwiGLU 目标为 \(4096\times8/3=10922.6667\)，最近的 256 倍数为 \(43\times256=\)<strong>11008</strong>；三矩阵参数为 \(3\times4096\times11008=\)<strong>135,266,304</strong>。后者多 1,048,576 参数，约多 <strong>0.78125%</strong>。原因是 \(8/3d\) 只是在未取整、同 \(d\) 且忽略 bias 时抵消第三个矩阵；硬件对齐的取整会改变比例，实际模型也可能刻意选择更宽或更窄的 FFN。</div>
+    </details>
+    <details>
+      <summary>Q3 · 序列、SWA 与 KV 综合：把工作坊的 \(S\) 从 32 延至 64，\(B=4,w=8\) 不变。求每个 head 的 local/full 可见 pair 数、两层 local + 一层 full 的理想 attention 核心 FLOPs、完整 prompt KV Cache；若 local 层淘汰旧 KV，稳态是多少？为什么不能仅由这些数字预测墙钟时间？</summary>
+      <div class="answer"><span class="tag">参考答案</span>\(P_{full}=64\times65/2=\)<strong>2080</strong>；\(P_{local}=8\times9/2+(64-8)8=36+448=\)<strong>484</strong>。每个 pair 跨所有 Q heads 为 \(4H_qd_h=64\) FLOPs，故一个 batch 的理想总量为 \(4\times64\times(2\times484+2080)=\)<strong>780,288 FLOPs</strong>。完整 prompt KV 为 \(4\times64\times3\times2\times2\times4\times2=\)<strong>24,576 bytes</strong>。若两个 local 层只保留 8 个位置而 full 层保留 64 个，稳态为 \(4(2\times8+64)\times2\times2\times4\times2=\)<strong>10,240 bytes</strong>。墙钟还取决于 kernel 是否只计算可见对、cache 淘汰实现、batch/layout、带宽与融合；这些只是代数资源账。</div>
+    </details>
+    <details>
+      <summary>Q4 · 稳定性根因定位：训练监控显示每个 attention head 在 QK-Norm 后都满足 logit 上界，但最终输出 logits 的共同偏移与 \(\log Z\) 持续漂移。你会优先考虑哪类干预？还应同时检查哪些实现细节？为什么不能直接选择更大的 QK-Norm 强度？</summary>
+      <div class="answer"><span class="tag">参考答案</span>症状位于<strong>最终输出 softmax 的 log-partition / 共同平移自由度</strong>，所以应优先审查稳定 log-sum-exp CE 与最终输出的 z-loss（例如明确 \(\lambda(\log Z)^2\)），而不是继续加强只约束 attention Q/K 的 norm。需要检查 \(\lambda\)、mean/sum reduction、ignore mask、logZ 和反向归约的 dtype、fused/参考实现梯度，以及上游残差/embedding norm 和 optimizer 更新。soft-cap 最终 logits可给 cap 后硬范围，但会改变函数并使饱和区梯度变小，是另一项有权衡的选择。QK-Norm 已保证 attention 局部上界，加强它无法逻辑上推出最终 \(\log Z\) 会受控。</div>
+    </details>
+    <details>
+      <summary>Q5 · 综合设计审查：某团队只提交一句“新模型是 LLaMA-like：RMSNorm + RoPE + SwiGLU + GQA + SWA，所以参数少、训练稳、长序列推理一定快”。请把它改写成一份可执行审查方案，至少覆盖计算图、参数/资源、稳定性与证据四个层面。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>① 计算图：</strong>索取 checkpoint/config，确定 serial/parallel、pre/post/reordered norm、norm affine/eps、QK-Norm 与 RoPE 顺序、RoPE 缩放、GQA 分组、SWA 窗口和 full 层周期、tied head、bias、soft-cap。<br><strong>② 参数与资源：</strong>用 \(L,d,d_{ff},H_q,H_{kv},d_h,V\) 逐矩阵算参数；分别算训练/prefill 的线性与可见-pair attention FLOPs，以及 decode 的权重读取和 \(2LH_{kv}d_h\times\text{dtype\_bytes}\) 基线 KV bytes/token/序列；确认 SWA 是否减少真实计算和旧 KV，而非只加 mask。<br><strong>③ 稳定性：</strong>分离稳定 LSE、最终 z-loss、attention QK-Norm 与 soft-cap；核查初始化、LR/warmup、grad clip、weight decay、dropout、精度与反向实现。部件名称本身不构成稳定保证。<br><strong>④ 证据与验证：</strong>把 PDF、论文、官方 config、导师推导和运行测试分栏；用 shape/参数独立复算、小注意力逐元素对照和梯度检查验证局部性质，再以目标长度/kernel/profile 测试性能，以受控训练实验评价质量和失稳。只有完成这些步骤，才能判断“参数少、训练稳、推理快”分别在什么条件下成立。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_08b.html"><span class="dir">← 上一模块</span>8b · 稀疏与混合注意力</a>
+    <a class="next" href="index.html"><span class="dir">回到总览 →</span>Lecture 3 全部 10 模块路线图</a>
+  </div>
+
+</div></main>
+</body>
+</html>

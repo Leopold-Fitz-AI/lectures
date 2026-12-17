@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · 数值与训练稳定性 · CS336 L3 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L3</a><span>架构与超参数深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 架构全景</div>
+    <a href="module_01.html">1 · 从 Transformer 到现代 LM</a>
+    <div class="nav-group">第二部分 · 核心部件</div>
+    <a href="module_02.html">2 · 残差流与归一化</a>
+    <a href="module_03.html">3 · 门控 FFN 与并行层</a>
+    <a href="module_04.html">4 · 位置编码与 RoPE</a>
+    <div class="nav-group">第三部分 · 形状与稳定训练</div>
+    <a href="module_05.html">5 · FFN 宽度与模型形状</a>
+    <a href="module_06.html">6 · 头维、词表与正则化</a>
+    <a href="module_07.html" class="active">7 · 数值与训练稳定性</a>
+    <div class="nav-group">第四部分 · 注意力效率</div>
+    <a href="module_08a.html">8a · KV Cache、MQA/GQA/MLA</a>
+    <a href="module_08b.html">8b · 稀疏与混合注意力</a>
+    <div class="nav-group">第五部分 · 综合设计</div>
+    <a href="module_09.html">9 · 全讲复盘与设计工作坊</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 3<br><a href="../site/index.html">Lecture 1 讲义</a> · <a href="../site_l2/index.html">Lecture 2 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 7 · 第三部分 · 形状与稳定训练</div>
+  <h1>数值与训练稳定性：从 Log-Sum-Exp 到 z-loss、QK-Norm 与 Soft-Capping</h1>
+  <p class="lede">一条 loss 曲线突然向上跳，只能告诉我们训练出了问题，不能单独证明是 softmax、学习率、数据还是硬件造成的。本模块把 <a class="chip" href="../../lecture_03.pdf#page=52">PDF p.52</a>–<a class="chip" href="../../lecture_03.pdf#page=56">PDF p.56</a> 拆成三个不同层级：<strong>稳定求值</strong>让同一个数学函数不产生本可避免的溢出；<strong>改变优化目标或计算图</strong>约束 logit 的某个自由度；<strong>训练诊断</strong>则必须同时检查前向、反向、数据与优化器。三者的证据和保证绝不能混用。</p>
+
+  <div class="insight">
+    <span class="tag">核心问题</span>
+    <ol>
+      <li>为什么直接计算 <code>exp(z) / sum(exp(z))</code> 会得到 NaN，而减去最大值后数学结果不变？</li>
+      <li>z-loss 究竟约束 <code>logZ</code>、logits 的整体平移，还是所有 logits 的范数？它的梯度是什么？</li>
+      <li>QK-Norm 能给 attention logit 多强的硬上界？LayerNorm、RMSNorm、可学习增益与 RoPE 会怎样改变结论？</li>
+      <li><code>c * tanh(z / c)</code> 与硬截断有何区别？输出有界为什么仍可能付出表达、梯度与运行时代价？</li>
+    </ol>
+  </div>
+
+  <div class="note">
+    <span class="tag">先修连接</span>
+    先复习 <a href="module_02.html">模块 2 的 pre-norm、RMSNorm 与残差通路</a>、<a href="module_04.html">模块 4 的 RoPE 正交旋转</a>；数值精度与求和误差见 <a href="../site_l2/module_03a.html">Lecture 2 · 浮点基石</a>，带宽与融合开销见 <a href="../site_l2/module_06.html">Lecture 2 · Roofline</a>。Dehghani 论文的一讲速览在 <a href="../site/module_06a.html#card-qknorm">Lecture 1 · QK-Norm 复习卡</a>。
+  </div>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-symptoms">Loss spike 是症状：先分离数值失败、饱和与优化失稳</a></li>
+      <li><a href="#sec-lse">Softmax 与 log-sum-exp 的稳定求值</a></li>
+      <li><a href="#sec-zloss">z-loss：logZ、整体平移自由度、梯度与一手使用证据</a></li>
+      <li><a href="#sec-qknorm">QK-Norm：Q/K 范数与 attention logit 的严格上界</a></li>
+      <li><a href="#sec-softcap">Soft-capping：上下界、导数、表达与系统代价</a></li>
+      <li><a href="#sec-code">实际运行的最小 PyTorch 验证</a></li>
+      <li><a href="#sec-recap">机制边界与一页式回顾</a></li>
+      <li><a href="#sec-quiz">5 道自测与完整答案</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-symptoms">1 · Loss spike 是症状，不是根因证明 <a class="chip" href="../../lecture_03.pdf#page=52">PDF p.52</a> <a class="chip" href="../../lecture_03.pdf#page=53">PDF p.53</a></h2>
+  <p>原幻灯片先给出不理想的训练曲线，再提醒“beware of softmaxes”，把风险归因于指数与除法。这个提醒应被精确化。对一行 logits \(z_1,\ldots,z_V\)，朴素实现先计算 \(e^{z_i}\)，再计算 \(Z=\sum_i e^{z_i}\) 与 \(p_i=e^{z_i}/Z\)。在 FP32 中，\(z_i=1000\) 已足以使 <code>exp(z_i)</code> 上溢为 <code>inf</code>；若分子和分母同时上溢，就会出现 <code>inf / inf = NaN</code>。若一行数都极小，朴素指数也可能全部下溢，令分母为零。</p>
+  <p>但还有两类性质必须与“计算溢出”分开：</p>
+  <ul>
+    <li><strong>饱和是数学函数本身的性质。</strong>即使所有运算都有限，很大的 logit 间隔也会让 softmax 接近 one-hot。此时梯度是增大、减小还是消失，取决于目标、正确类别与上游计算图，不能笼统写成“softmax 饱和必然梯度爆炸”。</li>
+    <li><strong>loss spike 是训练系统级别的观测量。</strong>异常 batch、学习率、初始化、归一化位置、混合精度归约和 optimizer 更新都可能参与。PaLM 论文 §5.1 就明确报告：即便采用 z-loss 和梯度裁剪，540B 训练仍出现约 20 次 loss spikes，且作者未能确定一套有原则的消除策略。</li>
+  </ul>
+  <div class="warn"><span class="tag">证据纪律</span>“加上某部件后曲线更平稳”是特定设置下的经验证据；“有限精度下不再溢出”是可证明的数值性质；“从此不会 loss spike”则不是前两者能推出的结论。本页的代码只验证前两类中的局部命题，不冒充完整训练修复。</div>
+
+  <h2 id="sec-lse">2 · 稳定 Log-Sum-Exp：换一个等价表达式，而不是换一个函数 <a class="chip" href="../../lecture_03.pdf#page=53">PDF p.53</a></h2>
+  <p>利用 softmax 对共同平移的不变性，令 \(m=\max_i z_i\)。对至少含一个有限 logit 的一行，可以写成：</p>
+  <div class="formula">
+    \[
+      \boxed{\;
+      \log Z = m + \log\!\left(\sum_i e^{z_i-m}\right),\qquad
+      p_i = e^{z_i-\log Z},\qquad
+      \CE(z,y)=\log Z-z_y
+      \;}
+    \]
+    <small>因为 \(z_i-m\le 0\)，每一项至多为一；最大项恰为 \(e^0=1\)。所以归约和满足 \(1\le\sum_i e^{z_i-m}\le V\)，同时避开大正数指数溢出与全行下溢成零。</small>
+  </div>
+  <p>这里最大的实现收益是把 <strong>log-partition function</strong> 与交叉熵直接绑定：不必先显式形成所有概率再取 <code>log</code>。对极小的 \(z_i-m\)，概率仍可能按 dtype 下溢为零；稳定算法并不承诺保留任意小概率，也不消除低精度下大 \(m\) 的舍入误差。此外，全被 mask 成 \(-\infty\) 的行没有有限最大值，需要由注意力实现另行处理，不能套公式假装得到正常分布。</p>
+  <div class="note"><span class="tag">易混淆点 · 稳定计算不等于限制幅度</span>稳定 log-sum-exp 可以安全地算出很大的 \(\log Z\)，但不会把它推向零，也不会限制 \(z_i-z_j\) 的间隔。z-loss、QK-Norm 和 soft-capping 都是在稳定求值之外额外改变目标或计算图。</div>
+
+  <h2 id="sec-zloss">3 · z-loss：惩罚 logZ，而不是直接惩罚所有 logits <a class="chip" href="../../lecture_03.pdf#page=54">PDF p.54</a></h2>
+
+  <h3>3.1 从最大化形式改写成常见的最小化形式</h3>
+  <p>PDF p.54 用 \(\log P(x_i)-\alpha(\log Z(x_i))^2\) 写出待最大化的目标。训练框架通常最小化损失，因此本站统一采用：</p>
+  <div class="formula">
+    \[
+      a=\log Z=\log\sum_j e^{z_j},\qquad
+      \mathcal L=\underbrace{a-z_y}_{\text{交叉熵}}+\lambda a^2,\qquad \lambda>0.
+    \]
+    <small>PaLM §5 明确使用 \(10^{-4}\log^2 Z\)，目的为鼓励 softmax normalizer 的 \(\log Z\) 接近零。</small>
+  </div>
+  <p>令 \(p=\softmax(z)\)，由 \(\partial a/\partial z_j=p_j\)，得到完整梯度：</p>
+  <div class="formula">
+    \[
+      \frac{\partial \mathcal L}{\partial z_j}
+      =\underbrace{p_j-\mathbf 1[j=y]}_{\text{交叉熵}}
+       +\underbrace{2\lambda a\,p_j}_{\text{z-loss}}.
+    \]
+    <small>z-loss 通过每个类别的概率 \(p_j\) 回传；它不是只在最大 logit 上求梯度，也不是 \(\lambda\|z\|_2^2\)。</small>
+  </div>
+
+  <h3>3.2 “整体尺度”要拆成共同平移与共同缩放</h3>
+  <p>若把每个 logit 都加上同一个 \(s\)，即 \(z'_j=z_j+s\)，则 \(a'=a+s\)、\(z'_y=z_y+s\)，所以交叉熵严格不变，而 z-loss 变为 \(\lambda(a+s)^2\)。固定所有 logit 间隔时，z-loss 会选择使 \(a'=0\) 的共同平移，消除交叉熵本来不在意的这个自由度。</p>
+  <p>若把 logits 共同乘以 \(\alpha\)，则 \(a(\alpha z)=\log\sum_je^{\alpha z_j}\)，<strong>一般不等于</strong> \(\alpha a(z)\)。所以 z-loss 对“整体尺度”的作用只是通过 \(\log Z\) 间接施加软偏好，不是对 logits 范数或 pairwise gap 的硬约束。一个极端反例是 \(z_j=-\log V\) 对所有 \(j\) 成立：此时 \(Z=1,a=0\)，z-loss 为零，但共同偏移并不为零；所有 logits 为零时反而有 \(a=\log V\)。</p>
+
+  <h3>3.3 一手来源与实际使用：模型名之后还要核对规模、版本和系数</h3>
+  <table class="kv">
+    <thead><tr><th>来源</th><th>可由原文核对的结论</th><th>不能据此推出的结论</th></tr></thead>
+    <tbody>
+      <tr><td><a href="https://arxiv.org/abs/2204.02311">Chowdhery et al., 2022 · PaLM</a> §5、§5.1</td><td>使用 \(10^{-4}\log^2Z\)；作者报告它增加训练稳定性。540B run 仍出现约 20 次 spikes。</td><td>不能写成“z-loss 消除了 PaLM 的所有失稳”，也不能把 PaLM 的共同作者名单当作另一条 z-loss 原始文献。</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2406.11794">Li et al., 2024 · DCLM</a> Appendix F、Table 10/27/31</td><td>采用 qk-LayerNorm 与 z-loss。Table 10 中 400M/1B/3B 的 z-loss 为 \(10^{-4}\)，7B-1x/2x 为 \(5\times10^{-6}\)；后续 7B 与 1B 大 run 又分别列出 \(5\times10^{-6}\) 与 \(10^{-6}\)。</td><td>不能把某一个系数当成整个 DCLM 项目跨规模、跨阶段的固定配方。</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2501.00656">OLMo Team, 2025 · OLMo 2</a> Table 1、§2.1、§3.3.2–3.3.3</td><td>采用 QK RMSNorm 与 z-loss；还报告 fused 与手工实现的 z-loss 前向相同、反向曲线分叉，作者怀疑精度差异并谨慎回退。</td><td><strong>论文内部系数不一致：</strong>Table 1 印为 \(10^{-5}\)，§3.3.3 写 \(10^{-4}\)。本页不擅自统一，复现必须继续核对对应 run config；“怀疑精度”也不是已证明根因。</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2512.13961">OLMo Team, 2025 · OLMo 3</a> Table 33</td><td>7B/32B 配置表列出 QK-Norm 与 z-loss weight \(10^{-5}\)。</td><td>不能用后续 OLMo 3 的表去倒填 OLMo 2 的系数。</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2309.10305">Baichuan, 2023 · Baichuan 2</a> §2.5</td><td>使用受 PaLM 启发的 <strong>Max-z loss</strong>：\(2\times10^{-4}\,z_{\max}^2\)，其中 \(z_{\max}\) 是最大 logit。</td><td>它不是 \(\lambda(\log\sum_je^{z_j})^2\) 的同义词；PDF p.54 的“other examples”需要保留这个变体区别。</td></tr>
+      <tr><td><a href="https://arxiv.org/abs/2405.09818">Chameleon Team, 2024</a> §2.3</td><td>多模态训练中使用 QK-Norm，并对最终 softmax 加 \(10^{-5}\log^2Z\)；不同规模还采用不同的 norm reordering / dropout 组合。</td><td>单个多模态配方不能证明某部件在任何语言模型上都必要或充分。</td></tr>
+    </tbody>
+  </table>
+
+  <div class="warn">
+    <span class="tag">引文勘误 · “Devlin 2014”不可补猜</span>
+    PDF p.54 只标注 <em>[From Devlin 2014]</em>，没有题名、完整作者或链接。本站无法由这张幻灯片唯一确定其文献身份，因此<strong>不为其编造书目或 arXiv 地址</strong>。上述公式和使用证据直接锚定 PaLM 等可读取的一手来源。类似地，Wortsman et al. 2023 的 <a href="https://arxiv.org/abs/2309.14322"><em>Small-scale proxies for large-scale Transformer training instabilities</em></a> 提供了高学习率小模型中的受控复现证据，但“小模型 proxy”不能自动升级为所有大模型训练的普遍定律。
+  </div>
+
+  <h2 id="sec-qknorm">4 · QK-Norm：先约束向量，再由 Cauchy–Schwarz 约束 logit <a class="chip" href="../../lecture_03.pdf#page=55">PDF p.55</a></h2>
+  <p>QK-Norm 的位置是在每个 attention head 内、计算点积之前，对 query 与 key 分别归一化。以最干净的无仿射 RMSNorm 为例，\(q,k\in\mathbb R^{d_h}\)：</p>
+  <div class="formula">
+    \[
+      \widehat q=q\big/\sqrt{\tfrac1{d_h}\|q\|_2^2+\epsilon},\qquad
+      \widehat k=k\big/\sqrt{\tfrac1{d_h}\|k\|_2^2+\epsilon},\qquad
+      \ell=\frac{\widehat q^\top\widehat k}{\sqrt{d_h}}.
+    \]
+  </div>
+  <p>由定义，\(\|\widehat q\|_2^2=\|q\|^2/(\|q\|^2/d_h+\epsilon)\le d_h\)，key 同理。再由 Cauchy–Schwarz 不等式：</p>
+  <div class="formula">
+    \[
+      \boxed{\quad \|\widehat q\|_2,\|\widehat k\|_2\le\sqrt{d_h}
+      \quad\Longrightarrow\quad
+      |\ell|\le\frac{\|\widehat q\|_2\|\widehat k\|_2}{\sqrt{d_h}}\le\sqrt{d_h}.\quad}
+    \]
+    <small>若 norm 后接完整或部分 RoPE 正交旋转，范数不变，上界保持。若使用逐元素增益 \(\gamma_q,\gamma_k\)，则保守上界变为 \(\sqrt{d_h}\,\|\gamma_q\|_\infty\|\gamma_k\|_\infty\)。带 bias 的 LayerNorm 或跨头共享/独立参数还需按实际定义重算，不能照抄无仿射结论。</small>
+  </div>
+  <p>这个证明给出了真正的硬上界，但也暴露了它的边界：它约束的是<strong>归一化后、缩放点积中的 Q/K</strong>；它不约束 V、输出层 logits、残差流或优化器状态。\(\sqrt{d_h}\) 也不是一个与 head dim 无关的常数。若想得到统一常数界，应改用单位 L2 范数或额外温度设计，并重新评估模型。</p>
+
+  <div class="paper-card">
+    <h3>Scaling Vision Transformers to 22 Billion Parameters</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Mostafa Dehghani, Josip Djolonga, Basil Mustafa 等 · 2023 · <a href="https://arxiv.org/abs/2302.05442">arXiv:2302.05442</a> · §2 “QK Normalization”</div>
+    <div class="tldr">原论文在 ViT-22B 中把 parallel layers、QK normalization 与去 bias 作为规模化改造的一部分；§2 的注意力公式显式写成 \(\softmax(d^{-1/2}\LN(XW^Q)\LN(XW^K)^\top)\)。</div>
+    <h4>背景与观察</h4>
+    <p>作者报告约 8B 规模的 ViT 在数千步后发散，并把该实例追溯到极大的 attention logits、近 one-hot 的注意力与近零熵。应用 Q/K LayerNorm 后，Figure 1 展示了该设置下发散得到抑制。这里既有架构机制，也有具体训练曲线，二者不能互相替代。</p>
+    <h4>实现细节与影响</h4>
+    <p>论文公式写 LN，同时说明 LayerNorm 不使用 bias 和 centering；后续模型又可能明确改用 RMSNorm。因此复现时必须看实现，而不能仅凭“QK-Norm”这个统称推断统计量、epsilon 和仿射参数。OLMo 2 报告还将 QK-Norm 与 attention/MLP 输出处的 RMSNorm 重排组合使用；其 Figure 7 的稳定性改善是<strong>组合干预</strong>的结果。</p>
+    <p>复习入口：<a href="../site/module_06a.html#card-qknorm">Lecture 1 · QK-Norm 卡片</a>。本页进一步补充范数证明与仿射参数边界，而不是重复卡片结论。</p>
+  </div>
+
+  <div class="note">
+    <span class="tag">原页文字与模型证据边界</span>
+    PDF p.55 的 <em>Dehgani</em> 应为 <strong>Dehghani</strong>，<em>Idefcs</em> 应为 <strong>IDEFICS</strong>。IDEFICS 的 <a href="https://arxiv.org/abs/2306.16527">OBELICS / IDEFICS 报告</a> Table 8 可以核实 z-loss weight \(10^{-3}\)，但正文检索未出现 QK-Norm 术语，因此本页不把它单独当作 QK-Norm 机制证据。Gemma 2 的已核实一手证据见下一节 soft-capping；其余新型号清单若未逐项核对官方报告/config，只能保留为幻灯片陈述。
+  </div>
+
+  <h2 id="sec-softcap">5 · Soft-Capping：软上界不是无代价保险 <a class="chip" href="../../lecture_03.pdf#page=56">PDF p.56</a></h2>
+  <p>对原始 logit \(z\) 与常数 \(c>0\)，soft-capping 定义与导数为：</p>
+  <div class="formula">
+    \[
+      \boxed{\quad y=c\tanh(z/c),\qquad -c<y<c,\qquad
+      \frac{dy}{dz}=\operatorname{sech}^2(z/c)=1-(y/c)^2.\quad}
+    \]
+    <small>在 \(z=0\) 附近，\(y\approx z\)、导数约为一；在 \(z=c\) 处，\(y=c\tanh1\approx0.761594c\)，导数约 \(0.419974\)；当 \(|z|\) 很大时，输出趋近 \(\pm c\)，对原始 logit 的导数趋近零。</small>
+  </div>
+  <table class="kv">
+    <thead><tr><th>维度</th><th>Soft-cap \(c\tanh(z/c)\)</th><th>硬截断 \(\clip(z,-c,c)\)</th></tr></thead>
+    <tbody>
+      <tr><td>输出</td><td>严格单调、渐近到 \(\pm c\)，有限输入不会真正等于端点</td><td>区间外直接贴在端点</td></tr>
+      <tr><td>梯度</td><td>处处为正，但饱和区指数级变小；会压缩大 logit 间隔对应的学习信号</td><td>区间外通常为零，区间内为一，交界不可微</td></tr>
+      <tr><td>表达与优化</td><td>改变所有非零 logit 的间隔，而非只处理异常值；可能限制模型形成极高置信度</td><td>同样改变函数，而且丢失区间外大小信息</td></tr>
+      <tr><td>系统成本</td><td>增加 tanh、前向存储/重算与反向工作；实际墙钟取决于融合和 kernel</td><td>比较/选择通常更简单，但也需看具体实现</td></tr>
+    </tbody>
+  </table>
+  <p>尤其要区分“<strong>cap 后输出有界</strong>”与“<strong>cap 前 z 不会增长</strong>”：后者并不成立。若 \(z\) 继续增大而 \(y\) 已近饱和，梯度还会变小，可能让纠正失稳信号更难传回。因此 PDF p.56 的“might have perf issues”既可能指下游质量，也可能指运行时性能，二者需要分别测量，不能由一个 tanh 公式给出固定代价数字。</p>
+  <div class="paper-card">
+    <h3>Gemma 2: Improving Open Language Models at a Practical Size</h3>
+    <div class="paper-meta"><span class="org">Google DeepMind</span> · Gemma Team · 2024 · <a href="https://arxiv.org/abs/2408.00118">arXiv:2408.00118</a> · §2 “Logit soft-capping”</div>
+    <div class="tldr">Gemma 2 报告在每个 attention layer 与 final layer 使用上述公式，分别设 <code>soft_cap = 50.0</code> 和 <code>30.0</code>。这是明确的一手使用证据，不是本页自行选择的超参数。</div>
+    <p>报告引用 <a href="https://arxiv.org/abs/1611.09940">Bello et al. (2016), <em>Neural Combinatorial Optimization with Reinforcement Learning</em></a>；后者 Appendix A.2 Eq.16 使用 \(\softmax(C\tanh(u))\)。若令 \(u=z/C\)，就与 \(C\tanh(z/C)\) 对应。引用时可以核实这一机制脉络，但不能把不同任务上的效果混为一谈。</p>
+  </div>
+  <div class="warn"><span class="tag">截图来源边界</span>PDF p.56 上方的 soft-cap 段落可由 Gemma 2 §2 逐字核对；下方另有一张标为 “Table 4” 的 perplexity 消融截图，但幻灯片没有给出该表的文献标签。本站没有足够信息唯一确认其出处，故不引用表中数值来宣称 soft-cap 或 QK-Norm 的质量优劣。</div>
+
+  <h2 id="sec-code">6 · 实际运行的最小 PyTorch 验证</h2>
+  <p>以下脚本在本环境以 <strong>CPU / PyTorch 2.15.0</strong> 实际运行，所有断言通过。它只验证稳定 log-sum-exp、z-loss 数值与梯度、QK-Norm 上界以及 soft-cap 输出/导数；没有训练循环，因而不能用来声称某种方案“修复了训练”。</p>
+  <pre class="code-block"><code>import torch
+
+# A. 朴素 FP32 softmax 溢出；max-shift 后保持有限
+x = torch.tensor([1000., 1001., 1002.], dtype=torch.float32)
+naive = torch.exp(x) / torch.exp(x).sum()
+m = x.max()
+logZ_x = m + torch.log(torch.exp(x - m).sum())
+p_x = torch.exp(x - logZ_x)
+assert torch.isnan(naive).all()
+assert torch.isfinite(logZ_x) and abs(p_x.sum().item() - 1) &lt; 2e-5
+
+# B. z-loss 数值、平移性质与 autograd / 解析梯度对照
+lam = 1e-4
+z = torch.tensor([0., 1., 2.], dtype=torch.float64, requires_grad=True)
+y = 1
+logZ = torch.logsumexp(z, dim=0)
+ce = logZ - z[y]
+zpen = lam * logZ.square()
+loss = ce + zpen
+loss.backward()
+p = torch.softmax(z.detach(), dim=0)
+onehot = torch.zeros_like(p); onehot[y] = 1
+expected_grad = p - onehot + 2 * lam * logZ.detach() * p
+assert torch.allclose(z.grad, expected_grad, atol=1e-12)
+ce_shift = torch.logsumexp(z.detach() + 7, 0) - (z.detach() + 7)[y]
+zpen_shift = lam * torch.logsumexp(z.detach() + 7, 0).square()
+assert torch.allclose(ce, ce_shift) and not torch.allclose(zpen, zpen_shift)
+
+# C. 无仿射、逐 head RMS QK-Norm，d_head = 4
+q = torch.tensor([3., 4., 0., 0.], dtype=torch.float64)
+k = torch.tensor([6., 8., 0., 0.], dtype=torch.float64)
+def rms(v): return v * torch.rsqrt(v.square().mean())
+qh, kh = rms(q), rms(k)
+raw_logit = q.dot(k) / 2
+bounded_logit = qh.dot(kh) / 2
+assert torch.allclose(qh.norm(), torch.tensor(2., dtype=torch.float64))
+assert torch.allclose(kh.norm(), torch.tensor(2., dtype=torch.float64))
+assert bounded_logit.abs() &lt;= 2 + 1e-12  # 数学上界；浮点比较有容差
+
+# D. soft-cap 输出与 dy/dz = 1 - tanh(z/c)^2
+c = 5.0
+s = torch.tensor([-10., 0., 5., 10.], dtype=torch.float64, requires_grad=True)
+out = c * torch.tanh(s / c)
+out.sum().backward()
+assert torch.allclose(s.grad, 1 - torch.tanh(s.detach() / c).square(), atol=1e-12)
+assert out.abs().max() &lt; c</code></pre>
+  <pre class="code-block"><code>naive softmax: [nan, nan, nan]
+stable logZ: 1002.4075927734375
+p: [0.09003175795078278, 0.24473169445991516, 0.6652497053146362]
+p.sum(): 1.0000131130218506
+logZ: 2.4076059644443806
+CE: 1.4076059644443806
+zpen: 0.0005796566480028157
+total: 1.4081856210923833
+shift +7: CE = 1.4076059644443806, zpen = 0.008850304998224949
+gradient check max error: 2.220446049250313e-16
+QK: raw logit = 25.0, ||q̂|| = ||k̂|| = 2.0,
+    normalized logit = 2.0000000000000004, mathematical bound = 2.0
+soft-cap output: [-4.82013790, 0.0, 3.80797078, 4.82013790]
+soft-cap dy/ds: [0.07065082, 1.0, 0.41997434, 0.07065082]
+ALL ASSERTIONS PASSED</code></pre>
+  <div class="insight"><span class="tag">两个值得保留的浮点观察</span>稳定 FP32 算例的概率和为 <code>1.000013113</code>，说明“有限且接近一”不等于逐位精确；QK 示例的数学上界是 2，浮点点积却得到 <code>2.0000000000000004</code>，所以断言使用 \(10^{-12}\) 容差。容差不是放宽数学结论，而是避免把舍入误差误判为公式错误。</div>
+
+  <h2 id="sec-recap">7 · 机制边界与一页式回顾</h2>
+  <table class="kv">
+    <thead><tr><th>工具</th><th>作用位置</th><th>真正提供的保证/偏好</th><th>没有提供什么</th></tr></thead>
+    <tbody>
+      <tr><td>Max-shift log-sum-exp</td><td>任意 softmax / CE 的求值</td><td>对含有限 logit 的行，避免大正数指数和分母零造成的可避免溢出</td><td>不改变优化目标；不限制 logit 间隔；不消除所有舍入误差</td></tr>
+      <tr><td>z-loss \(\lambda(\log Z)^2\)</td><td>通常是最终词表 softmax</td><td>对 CE 的共同平移不变性加入 \(a=\log Z\approx0\) 的软偏好；梯度含 \(2\lambda a p_j\)</td><td>不是 logits 的硬范数界；不直接归一化 attention Q/K；系数须逐 run 核查</td></tr>
+      <tr><td>QK-Norm</td><td>每个 head 的点积之前</td><td>无仿射 RMSNorm + \(1/\sqrt{d_h}\) 缩放下，\(|\ell|\le\sqrt{d_h}\)；RoPE 旋转不改变范数</td><td>不约束 V、最终 logits 或所有训练病态；增益/LN bias 会改变上界</td></tr>
+      <tr><td>Soft-cap</td><td>可作用于 attention 和/或最终 logits</td><td>cap 后严格落在 \((-c,c)\)，导数为 \(1-(y/c)^2\)</td><td>不阻止 cap 前数值增长；饱和区梯度趋零；质量和速度代价需另测</td></tr>
+    </tbody>
+  </table>
+  <div class="note"><span class="tag">易混淆点总汇合</span><code>logZ</code> 是 log-partition，不是最大 logit；QK-Norm 不是对 attention 概率再做一次 norm；soft-cap 不是硬 clip；稳定 kernel 的前向一致不保证反向一致；一次小张量验证也不等于完整训练稳定性证据。</div>
+
+  <h2 id="sec-quiz">8 · 自测题</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 概念辨析：某模型已使用 max-shift 的稳定 softmax，却仍出现 loss spike。为什么这既不矛盾，也不能据此断言“softmax 是根因”？请列出至少三类需要区分的机制。</summary>
+      <div class="answer"><span class="tag">参考答案</span>稳定实现只保证等价数学表达在有限精度下更稳妥，避免例如 <code>inf/inf</code>；它不改变 softmax 的饱和性质、模型优化目标或更新动力学。至少要区分：① 数值求值失败（上溢、下溢、NaN）；② 数学饱和与大 logit 间隔导致的梯度变化；③ 数据、学习率、初始化、norm 位置、优化器或反向精度等训练系统因素。诊断应同时记录 NaN/Inf 首次出现的位置、Q/K 与输出 logits、logZ、梯度范数、对应 batch 和 optimizer 状态，而不是只看 loss 曲线。</div>
+    </details>
+    <details>
+      <summary>Q2 · 推导与计算：对 \(z=(0,1,2)\)、目标 \(y=1\)、\(\lambda=10^{-4}\)，计算 \(a=\log Z\)、交叉熵、z-loss 与总损失；写出总损失对 \(z_j\) 的梯度。若所有 logits 加 7，哪一项保持不变？</summary>
+      <div class="answer"><span class="tag">参考答案</span>\(a=\log(e^0+e^1+e^2)=2.4076059644\)，\(\CE=a-z_y=1.4076059644\)，z-loss 为 \(10^{-4}a^2=0.0005796566480\)，总损失为 <strong>1.4081856211</strong>。梯度为 \(\partial\mathcal L/\partial z_j=p_j-\mathbf1[j=y]+2\lambda a p_j\)，其中 \(p=\softmax(z)\)。全部加 7 后，\(a\) 变为 \(a+7\)，但 \(z_y\) 也加 7，所以 CE 保持 <strong>1.4076059644</strong>；z-loss 则增至 <strong>0.0088503050</strong>，说明它打破了共同平移不变性。</div>
+    </details>
+    <details>
+      <summary>Q3 · 定量上界：某 head 的 \(d_h=64\)，对 Q/K 使用无仿射 RMSNorm，再以 \(1/8\) 缩放并施加 RoPE。attention logit 的绝对值上界是多少？若 norm 后又有逐元素增益，\(\|\gamma_q\|_\infty=2\)、\(\|\gamma_k\|_\infty=0.5\)，上界如何变化？</summary>
+      <div class="answer"><span class="tag">参考答案</span>无仿射 RMSNorm 给出 \(\|\widehat q\|,\|\widehat k\|\le8\)，RoPE 正交旋转不改变范数，因此 \(|\ell|\le8\times8/8=\)<strong>8</strong>。加入增益后，\(\|\Gamma_q\widehat q\|\le2\|\widehat q\|\)、\(\|\Gamma_k\widehat k\|\le0.5\|\widehat k\|\)，所以保守上界仍为 \(8\times2\times0.5=\)<strong>8</strong>；一般公式是 \(\sqrt{d_h}\|\gamma_q\|_\infty\|\gamma_k\|_\infty\)。这只是上界，不表示实际 logit 会达到它。</div>
+    </details>
+    <details>
+      <summary>Q4 · 架构权衡：设 \(c=5\)，计算 soft-cap 在 \(z=0,5,10\) 的输出与导数。为什么“输出永远不会超过 5”仍可能带来优化与质量代价？</summary>
+      <div class="answer"><span class="tag">参考答案</span>输出分别为 \(0\)、\(5\tanh1\approx\)<strong>3.80797078</strong>、\(5\tanh2\approx\)<strong>4.82013790</strong>；导数分别为 <strong>1</strong>、<strong>0.41997434</strong>、<strong>0.07065082</strong>。所有输出都严格位于 \((-5,5)\)，但非线性也压缩正常范围内的大 logit 间隔，可能限制高置信度决策；当原始 \(z\) 继续增大时，梯度趋零，cap 前增长并未被数学上禁止。额外 tanh 的运行时成本还需在目标 kernel 与融合实现中测量。</div>
+    </details>
+    <details>
+      <summary>Q5 · 错误诊断：某 fused CE 与纯 PyTorch CE 的前向损失一致，加入相同 z-loss 后反向曲线却逐步分叉。请给出最小审计方案，并说明为什么不能直接宣布“fused kernel 有 bug”或“z-loss 已修复训练”。</summary>
+      <div class="answer"><span class="tag">参考答案</span>先固定同一输入、target、dtype、归约方式和随机状态，对照 \(a=\log Z\)、CE、\(\lambda a^2\) 三个标量；再用小 logits 比较总梯度与解析式 \(p-\mathbf1_y+2\lambda a p\)，检查 z-loss 是 <code>mean</code> 还是 <code>sum</code>、概率/logZ 在哪一精度计算、mask 与 ignore index 是否一致，以及 fused backward 是否采用不同近似。随后做从高精度到目标精度的逐层对照，记录首个分叉点。前向相同不足以证明反向等价，但反向不同也可能来自合理的归约顺序或精度差异，需证据才能定位 bug。即使找到并修正实现差异，也只能修复该实现问题，不能据此保证整个训练不再 spike。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_06.html"><span class="dir">← 上一模块</span>6 · 头维、词表与正则化</a>
+    <a class="next" href="module_08a.html"><span class="dir">下一模块 →</span>8a · KV Cache、MQA/GQA/MLA</a>
+  </div>
+
+</div></main>
+</body>
+</html>

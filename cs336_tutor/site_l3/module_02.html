@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 2 · 残差流、Pre/Post-Norm 与 RMSNorm · CS336 L3</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L3</a><span>架构与超参数深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 架构全景</div>
+    <a href="module_01.html">1 · 从 Transformer 到现代 LM</a>
+    <div class="nav-group">第二部分 · 核心部件</div>
+    <a href="module_02.html" class="active">2 · 残差流与归一化</a>
+    <a href="module_03.html">3 · 门控 FFN 与并行层</a>
+    <a href="module_04.html">4 · 位置编码与 RoPE</a>
+    <div class="nav-group">第三部分 · 形状与稳定训练</div>
+    <a href="module_05.html">5 · FFN 宽度与模型形状</a>
+    <a href="module_06.html">6 · 头维、词表与正则化</a>
+    <a href="module_07.html">7 · 数值与训练稳定性</a>
+    <div class="nav-group">第四部分 · 注意力效率</div>
+    <a href="module_08a.html">8a · KV Cache、MQA/GQA/MLA</a>
+    <a href="module_08b.html">8b · 稀疏与混合注意力</a>
+    <div class="nav-group">第五部分 · 综合设计</div>
+    <a href="module_09.html">9 · 全讲复盘与设计工作坊</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 3<br><a href="../site/index.html">Lecture 1 讲义</a> · <a href="../site_l2/index.html">Lecture 2 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 2 · PDF 10–19 · 核心部件</div>
+  <h1>残差流、Pre/Post-Norm 与 RMSNorm：把梯度路径和字节账一起算清</h1>
+  <p class="lede">pre-norm 的优势不是“归一化提前了一点”，而是残差主干从反复经过归一化，变成可以跨层直达的加法通道；RMSNorm 的价值也不能只用“少几个 FLOPs”解释，因为归一化在矩阵乘主导的网络里可能 FLOPs 很少，却仍在数据搬运中占据显著位置。本模块先推导前向与局部 Jacobian，再处理 warmup、double-norm 例外和 LayerNorm/RMSNorm 的统计量，最后用一个已实际运行的 PyTorch 小张量算例与一份明确假设的访存账收束。</p>
+
+  <div class="note">
+    <span class="tag">核心问题</span>
+    <ol>
+      <li>为什么 pre-norm 的反向有一条不经过子层与 Norm 的恒等通道，而经典 post-norm 没有？</li>
+      <li>Xiong 的初始化梯度分析怎样解释 warmup？为什么它不等于“现代模型永远不需要 warmup”？</li>
+      <li>non-residual post-norm 与 double norm 怎样既保留残差恒等路径，又在支路出口约束尺度？</li>
+      <li>LayerNorm 与 RMSNorm 各自归约什么、存多少参数、移动多少逻辑字节？去 bias 的边界在哪里？</li>
+    </ol>
+  </div>
+
+  <p><strong>先修连接：</strong>先掌握上一页的 <a href="module_01.html#sec-compare">两套 block 数据流</a>；复习 Lecture 1 的 <a href="../site/module_06a.html#card-layernorm">LayerNorm / RMSNorm 卡片</a>、Lecture 2 的 <a href="../site_l2/module_07.html#sec-grad-basics">Autograd 与 Jacobian</a> 以及 <a href="../site_l2/module_06.html#sec-roofline">算术强度 / Roofline</a>。本页所有性能数字均标为论文或 PDF 引用，本站只运行机制算例，不做硬件速度基准。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-map">PDF 10–19 逐页导航与证据边界</a></li>
+      <li><a href="#sec-forward">前向路径：post、pre 与可展开的残差流</a></li>
+      <li><a href="#sec-gradient">反向路径：局部 Jacobian、梯度衰减与 warmup</a></li>
+      <li><a href="#sec-double">Double norm 与 non-residual post-norm 例外</a></li>
+      <li><a href="#sec-formulas">LayerNorm / RMSNorm：统计量、公式与不变性</a></li>
+      <li><a href="#sec-example">经运行验证的 PyTorch 最小算例</a></li>
+      <li><a href="#sec-systems">参数、归约与访存：为什么 FLOPs 不是 runtime</a></li>
+      <li><a href="#sec-papers">五篇论文深读：从机制到跨实现证据</a></li>
+      <li><a href="#sec-bias">去 bias：参数账、优化口径与适用边界</a></li>
+      <li><a href="#sec-recap">一页回顾与易混点</a></li>
+      <li><a href="#sec-quiz">5 道分层自测与完整答案</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-map">1 · PDF 10–19 逐页导航与证据边界</h2>
+  <table class="kv">
+    <thead><tr><th>原始页</th><th>原始知识点</th><th>本页展开方式</th></tr></thead>
+    <tbody>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=10">PDF p.10</a></td><td>pre/post-norm 图；现代 LM 多用 pre-norm，BERT 为 post-norm，OPT350M 是例外</td><td>用统一 \(x,F,N\) 公式复原图意；模型归属按 PDF 口径，不把“几乎全用”写成“全部”。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=11">PDF p.11</a></td><td>Salazar / Nguyen 与 Xiong 的验证损失、BLEU 曲线</td><td>区分任务、训练设置与图示趋势，不把一张曲线升级为全场景排名。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=12">PDF p.12</a></td><td>梯度衰减/尖峰、去 warmup 的原始动机，以及大模型稳定性与较大 LR</td><td>推导恒等梯度支路；说明 warmup 是优化控制，不是永久免责或必需定律。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=13">PDF p.13</a></td><td>double norm、non-residual post-norm；Grok、Gemma 2、OLMo 2 例外</td><td>列出四种位置公式；型号陈述标为 PDF 口径，防止版本泛化。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=14">PDF p.14</a></td><td>LayerNorm 与 RMSNorm 公式、代表模型名单</td><td>逐项定义 \(\mu,\sigma^2,\operatorname{RMS},\gamma,\beta\)，核对分母的 \(1/d\) 口径。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=15">PDF p.15</a></td><td>“RMSNorm 更快且一样好”的解释：少操作、少参数；矩阵乘占绝大多数 FLOPs</td><td>审查解释是否充分，区分逻辑操作数与端到端执行。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=16">PDF p.16</a></td><td>FLOPs 不是 runtime；统计归一化与逐元素算子的运行占比、FLOP/访存比</td><td>用 Ivanov 的 BERT 数据流分析解释归约、融合、HBM 与算术强度。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=17">PDF p.17</a></td><td>Narang 表中 RMSNorm 的 Step/s 与质量指标</td><td>复述 PDF 所引数字，同时深读论文的跨实现/跨任务警告，拒绝普遍化。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=18">PDF p.18</a></td><td>一般性地删除线性层 bias；原始与现代 FFN 对照</td><td>计算每类线性层省多少参数，区分经验动机与代数必要性。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=19">PDF p.19</a></td><td>recap：non-residual norm、pre-norm、第二 Norm、RMSNorm 与去 bias</td><td>用四条可推导结论收束，并保留所有证据边界。</td></tr>
+    </tbody>
+  </table>
+
+  <div class="warn"><span class="tag">书目勘误先读</span>PDF p.15–16 图下注为 “Ivanov et al 2023”，但 <a href="https://arxiv.org/abs/2007.00072">Data Movement Is All You Need</a> 的 arXiv v1 是 <strong>2020</strong>，camera-ready 为 <strong>MLSys 2021</strong>；PDF p.17 注为 “Narang et al 2020”，而 <a href="https://arxiv.org/abs/2102.11972">Do Transformer Modifications Transfer Across Implementations and Applications?</a> 的 arXiv v1 与 EMNLP 会议年份均为 <strong>2021</strong>。下文使用核验后的书目信息，PDF 页码仍保留以便对照。</div>
+
+  <h2 id="sec-forward">2 · 前向路径：post、pre 与可展开的残差流</h2>
+  <p>令 \(x\) 是当前残差状态，\(F\) 是 attention 或 FFN 子层，\(N\) 是归一化。<a class="chip" href="../../lecture_03.pdf#page=10">PDF p.10</a> 的两种结构可以统一写成：</p>
+  <div class="formula">
+    \[\operatorname{Post\text{-}LN}:\quad y=N\bigl(x+F(x)\bigr),\qquad \operatorname{Pre\text{-}LN}:\quad y=x+F\bigl(N(x)\bigr)\]
+    <small>Post-LN 在 Add 之后归一化整个主干；Pre-LN 只归一化支路输入，主干上仅剩与子层输出的加法。</small>
+  </div>
+  <p>若连续堆叠 \(L\) 个 pre-norm 子层，并简写 \(F_l\) 已包含其前置 Norm，则：</p>
+  <div class="formula">
+    \[x_{l+1}=x_l+F_l(x_l)\quad\Longrightarrow\quad x_L=x_l+\sum_{j=l}^{L-1}F_j(x_j)\]
+    <small>任意深层状态都显式包含较早的 \(x_l\)。这是一项代数性质，不依赖“梯度表现看起来不错”的事后解释。</small>
+  </div>
+  <p>经典 post-norm 则变成 \(x_{l+1}=N_{l+1}(x_l+F_l(x_l))\)。即使把每个 \(F_l\) 都设为零，深层状态仍会反复被 \(N_{l+1}\) 改写，无法像上式那样把早期 \(x_l\) 原样保留下来。这就是 PDF 所说“让 LayerNorm 不影响左侧 main residual signal path”的准确含义：<strong>不是网络里没有 Norm，而是 Norm 不插在恒等残差通道上。</strong></p>
+
+  <div class="note"><span class="tag">模型口径与最终 Norm</span>PDF p.10 说“almost all modern LMs use pre-norm”，并举 BERT 为 post-norm、OPT350M 为有趣例外；这些都是课程页面的模型观察，不能改写成绝对规则。pre-norm 堆栈通常仍需在最终 LM head 前做一次最终归一化，否则各层支路增量累积后的总尺度没有末端约束。</div>
+
+  <h2 id="sec-gradient">3 · 反向路径：恒等 Jacobian 从哪里来</h2>
+
+  <h3>3.1 Pre-norm：损失梯度有一条直达支路</h3>
+  <p>设 \(g_y=\partial\mathcal L/\partial y\)，\(J_F\) 与 \(J_N\) 分别是子层和 Norm 对各自输入的 Jacobian。对 \(y=x+F(N(x))\) 使用链式法则：</p>
+  <div class="formula">
+    \[\frac{\partial y}{\partial x}=I+J_F\bigl(N(x)\bigr)J_N(x),\qquad g_x=g_y+J_N(x)^\top J_F\bigl(N(x)\bigr)^\top g_y\]
+    <small>第一项 \(g_y\) 没有经过 \(F\) 或 \(N\)。即使某条支路的变换近似为零，也仍有恒等路径把误差信号直接传回 \(x\)。</small>
+  </div>
+  <p>跨层展开时，\(\partial x_L/\partial x_l\) 同样包含一个 \(I\) 项和一串支路 Jacobian 项。严格来说，其他支路仍可能产生很大或很小的梯度，所以恒等项不是“数值稳定”的充分证明；它提供的是<strong>结构上不被每个子层强制缩放的直达通道</strong>，与初始化、学习率和支路尺度共同决定可训练性。</p>
+
+  <h3>3.2 Post-norm：所有回传先穿过末端 Norm</h3>
+  <p>对 \(z=x+F(x)\)、\(y=N(z)\)，先定义 \(\delta=J_N(z)^\top g_y\)，则：</p>
+  <div class="formula">
+    \[g_z=J_N(z)^\top g_y=\delta,\qquad g_x=(I+J_F(x))^\top\delta=\delta+J_F(x)^\top\delta\]
+    <small>直接项是 \(\delta=J_N^\top g_y\)，不再是原始的 \(g_y\)。Norm 的 Jacobian 位于每一条回传路径上，深层复合时还会重复出现。</small>
+  </div>
+  <p>Xiong 等在初始化条件下进一步分析 LN Jacobian 的尺度，并报告 Post-LN 靠近输出层的参数期望梯度偏大、Pre-LN 更有界。<a class="chip" href="../../lecture_03.pdf#page=12">PDF p.12</a> 左侧把现象概括为 gradient attenuation，右侧则引用 Salazar 与 Nguyen 的 gradient spikes；二者并不矛盾：一个关注跨层传播时的不均匀/衰减，另一个关注训练过程中全局梯度范数的突刺。<strong>“有些位置太大”与“信号跨层传播不良”可以同时存在。</strong></p>
+
+  <h3>3.3 Warmup：给早期更新限速，不是改变计算图</h3>
+  <p>一种线性 warmup 写作 \(\eta_t=\eta_{\max}t/T_w\)（\(1\le t\le T_w\)），随后再接其他衰减调度。若初始化时 Post-LN 的输出附近梯度很大，直接从 \(\eta_{\max}\) 开始会把大梯度放大成不稳定更新；先让 \(\eta_t\) 较小，给参数和统计尺度一个适应阶段。Xiong 的论文由此解释 warmup 的实用性，并在其 Pre-LN 实验设置中展示去掉 warmup 仍可达到可比结果。</p>
+  <p>但要保留三条边界：</p>
+  <ul>
+    <li><strong>理论有假设：</strong>初始化、结构、损失和 mean-field 条件不能自动覆盖每个现代大模型；公式中的恒等通道也不是所有梯度分量的上界。</li>
+    <li><strong>实验有任务范围：</strong>“Pre-LN 可去 warmup”是原论文结果，不是所有数据集、优化器、深度和精度下的命令。现代训练仍可能因优化器、schedule 或大规模稳定性而保留 warmup。</li>
+    <li><strong>当代动机更广：</strong><a class="chip" href="../../lecture_03.pdf#page=12">PDF p.12</a> 将今日价值概括为 stability 与 larger LRs for large networks。重点已从单纯少一个调度阶段，转为在大网络中获得更可优化的训练区域。</li>
+  </ul>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=11">PDF p.11</a> 的曲线应这样读：Salazar 与 Nguyen 的英越翻译图比较低资源设置下多种归一化配方；Xiong 图比较 IWSLT 与 BERT 等设定中有无 warmup 的 Pre/Post-LN。它们支持“位置会影响优化”，但不能在架构、数据、任务和调参不完全相同时推出统一 BLEU 排名。另一个细节是 PDF 将 <strong>Nguyen</strong> 拼成 “Ngyuen”，正确论文为 <a href="https://arxiv.org/abs/1910.05895">Salazar &amp; Nguyen, IWSLT 2019</a>。</p>
+
+  <h2 id="sec-double">4 · Double norm 与 non-residual post-norm：把 Norm 放在支路出口</h2>
+  <p><a class="chip" href="../../lecture_03.pdf#page=13">PDF p.13</a> 提出一个自然反问：如果经典 post-norm 在残差主干上不理想，能否保留 post-sublayer 的尺度约束，却不让 Norm 截断恒等通道？关键是把“子层之后”与“残差相加之后”分开。四种结构并列如下：</p>
+
+  <table class="kv">
+    <thead><tr><th>结构</th><th>统一公式</th><th>残差主干</th><th>支路归一化</th></tr></thead>
+    <tbody>
+      <tr><td>经典 post-norm</td><td>\(y=N(x+F(x))\)</td><td>Add 后经过 \(N\)</td><td>无独立 pre/post 支路 Norm</td></tr>
+      <tr><td>pre-norm</td><td>\(y=x+F(N_{\mathrm{pre}}(x))\)</td><td>仅 Add，含恒等通道</td><td>只有子层输入 Norm</td></tr>
+      <tr><td>non-residual post-norm</td><td>\(y=x+N_{\mathrm{post}}(F(x))\)</td><td>仅 Add，含恒等通道</td><td>只有子层输出 Norm，且位于 Add 前</td></tr>
+      <tr><td>double norm</td><td>\(y=x+N_{\mathrm{post}}\bigl(F(N_{\mathrm{pre}}(x))\bigr)\)</td><td>仅 Add，含恒等通道</td><td>子层输入与输出各一次 Norm</td></tr>
+    </tbody>
+  </table>
+
+  <p>non-residual post-norm 的“post”指 \(F\) 之后，“non-residual”指 \(N_{\mathrm{post}}\) 位于残差分支内，而不是作用于 \(x+F(x)\) 的整体。double norm 则同时约束子层输入分布和回写残差流的增量尺度；代价是额外统计归约、参数、激活与 kernel 工作，也可能过度压缩支路信号，所以不能只凭“更稳”推断质量更好。</p>
+
+  <div class="warn"><span class="tag">型号例外必须带版本意识</span>PDF p.13 将 <strong>Grok、Gemma 2</strong> 列为近期 double-norm 例子，并称 <strong>OLMo 2</strong> 只做 non-residual post-norm。本页保留这一 <strong>PDF 口径</strong>，但幻灯片未在该页给出具体版本配置，故不扩写为“这些系列所有尺寸与后续版本都如此”。读模型代码时，应以实际张量路径判断 Norm 在 Add 的哪一侧，而不是只看模块名里有没有 <code>post_attention_layernorm</code>。</div>
+
+  <h2 id="sec-formulas">5 · LayerNorm / RMSNorm：统计量、公式与不变性</h2>
+  <p>对一个 token 的隐藏向量 \(x=(x_1,\ldots,x_d)\)，归一化统计沿最后一维 \(d_{\mathrm{model}}\) 计算，而不是跨 batch 或 sequence。定义：</p>
+  <div class="formula">
+    \[\mu=\frac1d\sum_{j=1}^{d}x_j,\qquad \sigma^2=\frac1d\sum_{j=1}^{d}(x_j-\mu)^2,\qquad \operatorname{RMS}(x)=\sqrt{\frac1d\sum_{j=1}^{d}x_j^2}\]
+    \[\LN(x)=\gamma\odot\frac{x-\mu}{\sqrt{\sigma^2+\varepsilon}}+\beta,\qquad \RMSNorm(x)=\gamma\odot\frac{x}{\sqrt{\operatorname{RMS}(x)^2+\varepsilon}}\]
+    <small>这里 \(\sigma^2\) 是除以 \(d\) 的总体方差（PyTorch 对应 <code>unbiased=False</code>）；\(\gamma,\beta\in\mathbb R^d\)，逐通道广播到所有 token。</small>
+  </div>
+
+  <table class="kv">
+    <thead><tr><th>比较项</th><th>LayerNorm</th><th>RMSNorm</th><th>结果与误区</th></tr></thead>
+    <tbody>
+      <tr><td>统计量</td><td>均值 \(\mu\) 与中心方差 \(\sigma^2\)</td><td>未中心化的二阶矩 \(\frac1d\sum x_j^2\)</td><td>\(\sigma^2=\frac1d\sum x_j^2-\mu^2\)，二者只在 \(\mu=0\) 时相同</td></tr>
+      <tr><td>中心和平移</td><td>减去 \(\mu\)，再加可学习 \(\beta\)</td><td>不减均值，标准形式无 \(\beta\)</td><td>RMSNorm 输出均值一般不为零</td></tr>
+      <tr><td>典型可学习参数</td><td>\(\gamma,\beta\)，共 \(2d\)</td><td>通常仅 \(\gamma\)，共 \(d\)</td><td>非参数变体另算，不能默认每个实现都有 \(\gamma\)</td></tr>
+      <tr><td>归约</td><td>可同时归约 \(\sum x\) 与 \(\sum x^2\)，或先均值后方差</td><td>只需归约 \(\sum x^2\)</td><td>归约次数取决于算法与融合，不是数学公式唯一指定</td></tr>
+      <tr><td>忽略 \(\varepsilon\) 的性质</td><td>正缩放与整体平移不改变归一化后的中间量</td><td>正缩放不变，整体平移通常会改变</td><td>“RMSNorm 与 LayerNorm 完全等价”错误</td></tr>
+      <tr><td>理想输出检查</td><td>均值约 0、方差约 1（\(\gamma=1,\beta=0\)）</td><td>均值通常非零、RMS 约 1（\(\gamma=1\)）</td><td>\(\varepsilon\) 使方差/RMS 与 1 有小偏差</td></tr>
+    </tbody>
+  </table>
+
+  <div class="warn"><span class="tag">PDF p.14 公式口径</span>原页 RMSNorm 图把分母简写为 \(\sqrt{\lVert x\rVert_2^2+\varepsilon}\)，没有显式写出除以 \(d\)。严格按该式会得到 L2 范数缩放，与标准 RMSNorm 相差 \(\sqrt d\) 的尺度。本页采用 <a href="https://arxiv.org/abs/1910.07467">原论文</a> 与常见实现的 \(\sqrt{\frac1d\sum x_j^2+\varepsilon}\)；复算或写 kernel 时不能丢掉 \(1/d\)，也不能把 \(\lVert x\rVert_2^2\) 误当均方。</div>
+
+  <p>PDF p.14 将 GPT-1/2/3、OPT、GPT-J、BLOOM 列为 LayerNorm 代表，将 LLaMA-family、PaLM、Chinchilla、T5 列为 RMSNorm 代表。这些名单在本页作为 <strong>PDF 的模型归类</strong>保留；具体实现仍需看版本、是否带仿射参数及代码中的 \(\varepsilon\) 位置。</p>
+
+  <h2 id="sec-example">6 · 经运行验证的 PyTorch 最小算例</h2>
+  <p>下面代码用同一张 FP64 小张量比较二者：LayerNorm 调用 PyTorch 实现，RMSNorm 按原论文公式直接写；断言同时检查参考公式、零均值/单位方差、非零均值/单位 RMS。代码已在 CPU 上实际运行通过，验证的是<strong>数学机制</strong>，不是任何硬件速度结论。</p>
+
+  <pre class="code-block"><code>import torch
+import torch.nn.functional as F
+
+x = torch.tensor([[1., 2., 4., 8.], [-2., 0., 3., 6.]], dtype=torch.float64)
+eps = 1e-8
+gamma = torch.ones(4, dtype=x.dtype)
+beta = torch.zeros(4, dtype=x.dtype)
+
+y_ln = F.layer_norm(x, (4,), gamma, beta, eps)
+y_rms = gamma * x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps)
+
+ln_ref = gamma * (x - x.mean(dim=-1, keepdim=True)) * torch.rsqrt(
+    x.var(dim=-1, keepdim=True, unbiased=False) + eps) + beta
+torch.testing.assert_close(y_ln, ln_ref)
+torch.testing.assert_close(y_ln.mean(dim=-1), torch.zeros(2, dtype=x.dtype), atol=1e-7, rtol=0)
+torch.testing.assert_close(y_ln.var(dim=-1, unbiased=False), torch.ones(2, dtype=x.dtype), atol=1e-7, rtol=0)
+torch.testing.assert_close(y_rms.square().mean(dim=-1).sqrt(), torch.ones(2, dtype=x.dtype), atol=1e-7, rtol=0)
+assert not torch.allclose(y_rms.mean(dim=-1), torch.zeros(2, dtype=x.dtype), atol=1e-7, rtol=0)
+
+print(y_ln.mean(dim=-1))
+print(y_ln.var(dim=-1, unbiased=False))
+print(y_rms.mean(dim=-1))
+print(y_rms.square().mean(dim=-1).sqrt())
+print(y_rms[0])</code></pre>
+
+  <pre class="code-block"><code>LayerNorm mean: tensor([-0., 0.], dtype=torch.float64)
+LayerNorm var : tensor([1., 1.], dtype=torch.float64)
+RMSNorm mean  : tensor([0.81348922, 0.50000000], dtype=torch.float64)
+RMSNorm RMS   : tensor([1., 1.], dtype=torch.float64)
+RMSNorm row 1 : tensor([0.21693046, 0.43386092, 0.86772183, 1.73544366], dtype=torch.float64)</code></pre>
+
+  <p>这里 \(d=4\)，带完整仿射参数的 LayerNorm 每个归一化有 \(\gamma\) 与 \(\beta\) 共 <strong>8</strong> 个参数，标准 RMSNorm 只有 \(\gamma\) 共 <strong>4</strong> 个。第一行 RMSNorm 输出的均值显然不是零，但四个输出的均方根为 1；若用“输出均值必须为零”的 LayerNorm 测试去验收 RMSNorm，会把正确实现误判为错误。</p>
+
+  <h2 id="sec-systems">7 · 参数、归约与访存：为什么 FLOPs 不是 runtime</h2>
+
+  <h3>7.1 先写清张量与假设，再谈“更省”</h3>
+  <p>设共有 \(T=B\times S\) 个 token，隐藏维为 \(d\)，激活每元素 \(b\) 字节，只统计前向输入输出，不计参数梯度、反向、临时 buffer 与统计量。参数账很直接：每个带 \(\gamma,\beta\) 的 LayerNorm 为 \(2d\)，标准 RMSNorm 为 \(d\)，少 \(d\) 个参数；若两者都以 BF16 存参数，每个归一化少 \(2d\) 字节。但它不能推出整体模型同比例省显存，因为大矩阵仍占主导。</p>
+
+  <table class="kv">
+    <thead><tr><th>逻辑实现口径</th><th>LayerNorm</th><th>RMSNorm</th><th>逻辑激活流量</th></tr></thead>
+    <tbody>
+      <tr><td>教材式非融合：每个统计阶段都重读 \(x\)</td><td>均值读一次、方差再读一次、归一化再读一次，写 \(y\) 一次</td><td>平方和读一次、缩放再读一次，写 \(y\) 一次</td><td>LN \(4Tdb\)；RMS \(3Tdb\)</td></tr>
+      <tr><td>两趟归约：第一趟同时求 \(\sum x,\sum x^2\)</td><td>读 \(x\) 两次、写 \(y\) 一次</td><td>读 \(x\) 两次、写 \(y\) 一次</td><td>两者都可为 \(3Tdb\)</td></tr>
+      <tr><td>理想融合下界：输入在片上保留</td><td>至少读 \(x\) 一次、写 \(y\) 一次</td><td>至少读 \(x\) 一次、写 \(y\) 一次</td><td>两者下界均为 \(2Tdb\)</td></tr>
+    </tbody>
+  </table>
+
+  <p>例如 \(T=1024,d=4096,b=2\) 字节，一次完整激活读或写是 \(Tdb=8{,}388{,}608\) 字节，即 <strong>8 MiB</strong>。教材式非融合口径对应 LN <strong>32 MiB</strong>、RMSNorm <strong>24 MiB</strong>；理想融合下界两者均为 <strong>16 MiB</strong>。BF16 下少一个 \(d\) 维 \(\beta\) 还节省 <strong>8,192 字节</strong>参数存储。上述都是按明确算法独立复算的<strong>逻辑流量</strong>，不是 HBM 实测；真实流量受缓存、片上保留、向量宽度、kernel 融合、反向实现与布局影响。</p>
+
+  <div class="insight"><span class="tag">导师点评 · “少一次归约”不必然等于“少一次 HBM 往返”</span>RMSNorm 少求均值，通常也少了中心化与 \(\beta\) 加法；但若 LayerNorm 第一趟已经同时累积 \(\sum x\) 与 \(\sum x^2\)，两者都可能用两趟完成。反过来，一个看似 FLOPs 更少的非融合实现也可能因多次读写而更慢。正确问题是“在这个 kernel 中，哪个数据被读几次、写几次、是否在片上复用”，而不是只比较公式项数。</div>
+
+  <h3>7.2 Ivanov 的表为什么颠覆了只看 FLOPs 的直觉</h3>
+  <p><a class="chip" href="../../lecture_03.pdf#page=15">PDF p.15</a> 先给出一个看似矛盾的事实：tensor contraction 占 99.80% FLOPs，那 RMSNorm 少一点操作为何还值得讨论？<a class="chip" href="../../lecture_03.pdf#page=16">PDF p.16</a> 补上 runtime 维度：</p>
+
+  <table class="kv">
+    <thead><tr><th>算子类别</th><th>FLOPs 占比</th><th>Runtime 占比</th><th>正确解读</th></tr></thead>
+    <tbody>
+      <tr><td>Tensor contraction</td><td>99.80%</td><td>61.0%</td><td>矩阵乘主导计算量，并有较高数据复用</td></tr>
+      <tr><td>Statistical normalization</td><td>0.17%</td><td>25.5%</td><td>包括 softmax 与 LayerNorm；归约和 map 使布局、向量化、访存很重要</td></tr>
+      <tr><td>Element-wise</td><td>0.03%</td><td>13.5%</td><td>bias、dropout、激活、残差等计算少，但读写不可忽略</td></tr>
+    </tbody>
+  </table>
+
+  <p>这是 Ivanov 等论文在其 PyTorch BERT encoder layer 设置下的数据，不是本站测量，也不是所有模型的常数。PDF p.16 右侧数据流图还标注：MHA 约 43G FLOPs、FLOP/访存比 153；dropout 与 residual add 各约 4M、比值 \(1/3\)；LayerNorm 约 29M、比值 3.5。这里右上的比值是 FLOPs 相对数据访问量，不是速度。MHA 的高复用与 LayerNorm/逐元素算子的低算术强度放在一起，正说明“99.80% FLOPs”与“只占 61% runtime”可以同时为真。</p>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=17">PDF p.17</a> 所引 Narang 表则给出另一层证据：Vanilla Transformer 与 RMS Norm 都是 223M 参数、11.1T Ops，Step/s 从 3.50 到 3.68；early loss 从 \(2.182\pm0.005\) 到 \(2.167\pm0.008\)，final loss 从 1.838 到 1.821，SGLUE 71.66→75.45、XSum 17.78→17.94、WebQ 23.02→24.07、WMT EnDe 26.62→27.14。这些数字仅按 PDF 所引表格复述，不与论文其他版本表格混排，也不是“RMSNorm 在所有任务必赢”的证据；论文整体结论恰恰强调许多改动不能跨实现、跨应用迁移。</p>
+
+  <h2 id="sec-papers">8 · 五篇论文深读：从机制到跨实现证据</h2>
+
+  <div class="paper-card">
+    <h3>Layer Normalization</h3>
+    <div class="paper-meta"><span class="org">University of Toronto</span> · Jimmy Lei Ba, Jamie Ryan Kiros, Geoffrey E. Hinton · 2016 · <a href="https://arxiv.org/abs/1607.06450">arXiv:1607.06450</a></div>
+    <div class="tldr">把归一化统计从 mini-batch 改为单个训练样本的一层内所有 summed inputs，使训练与测试计算一致，并自然适用于 RNN 的每个时间步。</div>
+    <h4>背景与方法</h4>
+    <p>BatchNorm 的统计量依赖 mini-batch，RNN 与小 batch 场景不易直接套用。LayerNorm 对每个样本独立求一层内均值与方差，再施加逐神经元 gain 与 bias；不同样本不再共享当次统计量。这解释了本页为什么始终沿 \(d_{\mathrm{model}}\) 归约，而不是沿 \(B\) 或 \(S\)。</p>
+    <h4>结果、影响与易混点</h4>
+    <p>原论文报告其能稳定 RNN 隐藏状态动力学并减少训练时间，随后成为 Transformer 的标准组件。它提供 re-centering 与 re-scaling，但“稳定训练”不意味着可以忽略残差位置；Xiong 的工作正是说明同一种 LN 放在不同位置会产生不同优化性质。文末年份已按 arXiv v1（2016-07-21）核验。</p>
+  </div>
+
+  <div class="paper-card">
+    <h3>Root Mean Square Layer Normalization（RMSNorm）</h3>
+    <div class="paper-meta"><span class="org">Biao Zhang, Rico Sennrich</span> · NeurIPS 2019 · <a href="https://arxiv.org/abs/1910.07467">arXiv:1910.07467</a></div>
+    <div class="tldr">提出“re-centering 可舍弃、re-scaling 是关键”的假设，以 RMS 替代均值/标准差归一化，并进一步研究只估计部分维度的 pRMSNorm。</div>
+    <h4>机制与关键结果</h4>
+    <p>对正缩放 \(\alpha>0\)，\(\operatorname{RMS}(\alpha x)=\alpha\operatorname{RMS}(x)\)，所以归一化结果具有缩放不变性；整体加常数却会改变 RMS，因而不具备 LayerNorm 的平移不变性。论文在机器翻译、阅读理解、图像描述检索等任务上报告与 LayerNorm 相当的效果和不同模型上 7%–64% 的运行时间下降，还报告 pRMSNorm 使用 6.25% summed inputs 的实验。</p>
+    <h4>影响与边界</h4>
+    <p>这些结果支持“可以删掉中心化”的实验假设，不是“任何模型都快 7%–64%”的承诺；其模型、kernel 与硬件不能直接套到现代 LLM。标准 RMSNorm 的 \(\gamma\) 与无 \(\beta\) 形式也不要与非参数变体、带额外 bias 的其他架构混为一谈。</p>
+  </div>
+
+  <div class="paper-card">
+    <h3>On Layer Normalization in the Transformer Architecture</h3>
+    <div class="paper-meta"><span class="org">Ruibin Xiong 等</span> · ICML 2020 · <a href="https://arxiv.org/abs/2002.04745">arXiv:2002.04745</a></div>
+    <div class="tldr">用初始化时的 mean-field 梯度分析解释 Post-LN 为何依赖 warmup，并以 Pre-LN 实验展示在其设置中去除 warmup 的可行性。</div>
+    <h4>理论—实验闭环</h4>
+    <p>论文不是只比较 loss 曲线：先推导 Post-LN 输出附近参数期望梯度较大，再用 warmup 实验验证大初始学习率的不稳定，随后分析 Pre-LN 的梯度更有界，最后在多类任务中比较 Pre-LN 无 warmup 的训练。PDF p.10–12 的架构图、初始化梯度柱状图与验证曲线均来自这一证据链。</p>
+    <h4>易混点</h4>
+    <p>“去掉 warmup”是论文在其条件下展示的优势，不是 Pre-LN 的定义，也不是现代训练的普遍禁忌或保证。本文的恒等 Jacobian 推导说明为什么 Pre-LN 有直接通道；具体梯度数界仍依赖原论文假设，不能用一句“有残差所以永不爆炸”替代。</p>
+  </div>
+
+  <div class="paper-card">
+    <h3>Data Movement Is All You Need: A Case Study on Optimizing Transformers</h3>
+    <div class="paper-meta"><span class="org">Andrei Ivanov, Nikoli Dryden, Tal Ben-Nun, Shigang Li, Torsten Hoefler</span> · arXiv 2020；MLSys 2021 · <a href="https://arxiv.org/abs/2007.00072">arXiv:2007.00072</a></div>
+    <div class="tldr">用 DaCe/SDFG 把 Transformer 训练表示为数据流图，按 tensor contraction、statistical normalization、element-wise 三类算子系统优化布局、融合与数据复用。</div>
+    <h4>方法与关键数字</h4>
+    <p>论文指出训练瓶颈越来越由数据移动主导，而非单纯计算。其配方先构造数据流图，再按数据复用寻找减量机会、选择布局并优化端到端配置。摘要报告数据移动最多减少 22.91%，BERT encoder layer 相对通用框架取得 1.30× 性能提升，整个 BERT 为 1.19×；这些属于原论文环境的结果。</p>
+    <h4>对本页的作用与易混点</h4>
+    <p>它解释为什么统计归一化只占极少 FLOPs 却可能占据较多 runtime，也支持融合和减少中间读写。它不直接证明“RMSNorm 必然快多少”：表中 statistical normalization 还包含 softmax，且布局与融合本身就能改变结果。PDF 的 “2023” 应改按 arXiv 2020 / MLSys 2021 引用。</p>
+  </div>
+
+  <div class="paper-card">
+    <h3>Do Transformer Modifications Transfer Across Implementations and Applications?</h3>
+    <div class="paper-meta"><span class="org">Sharan Narang 等</span> · EMNLP 2021 · <a href="https://arxiv.org/abs/2102.11972">arXiv:2102.11972</a></div>
+    <div class="tldr">在共享实验设置中系统评估大量 Transformer 改动，覆盖 T5 迁移学习与 WMT’14 EnDe，并同时报告参数、Ops、Step/s 和下游质量。</div>
+    <h4>背景、结果与真正结论</h4>
+    <p>许多架构修改只在原论文的实现与任务中被验证。Narang 等将它们放进共同代码与任务体系后，发现多数修改没有有意义的质量提升，较有效的改动往往来自同一代码体系或只是较小变化。RMSNorm 是其中被评估的归一化选项，PDF p.17 用它展示速度和质量可以同时改善的具体表格。</p>
+    <h4>影响与易混点</h4>
+    <p>正确的带走方式不是“RMSNorm 被普遍证明最佳”，而是<strong>任何架构改动都要检查迁移性</strong>：代码库、初始化、任务、调参与预算都可能改变结论。PDF 的 “Narang et al 2020” 与 arXiv 元数据不符；arXiv v1 为 2021-02-23，正式会议为 EMNLP 2021。</p>
+  </div>
+
+  <h2 id="sec-bias">9 · 去 bias：省什么，不能省掉哪些思考</h2>
+  <p><a class="chip" href="../../lecture_03.pdf#page=18">PDF p.18</a> 将 RMSNorm 无 \(\beta\) 的选择推广到线性层。原始 FFN 与许多现代非门控实现可对照为：</p>
+  <div class="formula">
+    \[\FFN_{\mathrm{original}}(x)=\max(0,xW_1+b_1)W_2+b_2,\qquad \FFN_{\mathrm{no\text{-}bias}}(x)=\sigma(xW_1)W_2\]
+    <small>这里的 \(\sigma\) 表示一般激活函数，不要见到希腊字母就误读成 logistic sigmoid；若采用 SwiGLU，还必须使用上一页的三矩阵门控公式。</small>
+  </div>
+  <p>一个线性层删除 bias 会少 \(d_{\mathrm{out}}\) 个参数、相应的参数梯度与优化器状态，也少一次向量加法和潜在读写。FFN 两个 bias 共省 \(d_{\mathrm{ff}}+d_{\mathrm{model}}\)； attention 的 Q/K/V/O 若原来各有 bias，还要分别按输出维计算。与矩阵权重相比通常很小，所以“删 bias 后参数几乎不变”和“删 bias 仍可能改善系统实现”并不矛盾。</p>
+  <p>PDF 给出的理由是 memory 与 optimization stability，但应把它们当工程动机而非普适定理。bias 在仿射函数族中确实提供平移自由度，某些输出层或特殊结构可能需要；归一化、后续矩阵和表示学习能否补偿，要靠任务实验。另一个常见账目遗漏是：去 bias 不只少 BF16 权重，训练时若存在梯度和 Adam 状态，还会减少这些同名张量的持久状态，但具体字节数必须按实际精度与优化器另算。</p>
+
+  <h2 id="sec-recap">10 · 一页回顾：PDF p.19 的四条结论怎样落到推导</h2>
+  <div class="formula left no-mathjax">
+    <strong>位置</strong>：pre-norm 把 Norm 留在支路，主 residual stream 只保留 Add → 反向含恒等 Jacobian<br>
+    &nbsp;&nbsp;├─ <strong>优化</strong>：Post-LN 的初始化大梯度/尖峰解释 warmup；Pre-LN 可去 warmup 是特定论文结果，不是普遍规则<br>
+    &nbsp;&nbsp;├─ <strong>变体</strong>：non-residual post = x + PostNorm(F(x))；double = x + PostNorm(F(PreNorm(x)))<br>
+    &nbsp;&nbsp;├─ <strong>统计</strong>：LayerNorm 求 μ/σ²、通常 2d 参数；RMSNorm 求均方、通常 d 参数且不保证零均值<br>
+    &nbsp;&nbsp;├─ <strong>系统</strong>：FLOPs 占比不等于 runtime；归约、布局、融合和数据搬运决定能否兑现收益<br>
+    &nbsp;&nbsp;└─ <strong>去 bias</strong>：减少向量参数、状态和加法，但不是表达力无损或所有层都该删除的定理
+  </div>
+
+  <div class="warn"><span class="tag">易混点总检查</span>① “Post-LN”是 Add 后 Norm，“non-residual post-norm”是子层后、Add 前 Norm，名字相近但数据流不同；② Pre-LN 仍需末端 Norm；③ RMSNorm 的 RMS 含 \(1/d\)，不是原始 L2 范数；④ LN 的零均值/单位方差是在 \(\gamma=1,\beta=0,\varepsilon\to0\) 的检查口径；⑤ Ivanov 表中的统计归一化不只 LayerNorm；⑥ Narang 的一行结果不是跨实现普遍排名；⑦ 所有 Grok/Gemma 2/OLMo 2 型号归属在本页均按 PDF p.13 口径。</div>
+
+  <h2 id="sec-quiz">11 · 自测：概念、推导、计算、权衡与诊断</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 概念辨析：RMSNorm 会不会把每个 token 的均值变成零？忽略 \(\varepsilon\) 时，输入做 \(x\mapsto\alpha x+c\mathbf1\)（\(\alpha>0\)）后，LayerNorm 与 RMSNorm 的归一化中间量分别怎样变化？</summary>
+      <div class="answer"><span class="tag">参考答案</span>RMSNorm 不减均值，输出均值一般不为零。对 LayerNorm，输入均值变为 \(\alpha\mu+c\)，中心化后是 \(\alpha(x-\mu)\)，标准差变为 \(\alpha\sigma\)，所以 \((x'-\mu')/\sigma'=(x-\mu)/\sigma\)，正缩放和整体平移均被消去；随后才由 \(\gamma,\beta\) 决定输出。对 RMSNorm，\(\operatorname{RMS}(\alpha x+c\mathbf1)^2=\frac1d\sum_j(\alpha x_j+c)^2\)，通常不等于 \(\alpha^2\operatorname{RMS}(x)^2\)，所以只有 \(c=0\) 的正缩放不变性，整体平移会改变结果。实际 \(\varepsilon>0\) 时，连严格缩放不变也会有小偏差。</div>
+    </details>
+    <details>
+      <summary>Q2 · 公式推导：分别写出 \(y=x+F(N(x))\) 与 \(y=N(x+F(x))\) 对 \(x\) 的局部梯度，并指出哪一项是 pre-norm 的恒等误差通道。为什么有恒等通道仍不能保证梯度永不爆炸？</summary>
+      <div class="answer"><span class="tag">参考答案</span>令 \(g_y=\partial\mathcal L/\partial y\)。Pre-norm 有
+        \[g_x=g_y+J_N(x)^\top J_F(N(x))^\top g_y,\]
+        第一项 \(g_y\) 就是未经过 \(F,N\) 的恒等通道。Post-norm 先写 \(\delta=J_N(x+F(x))^\top g_y\)，则
+        \[g_x=\delta+J_F(x)^\top\delta,\]
+        直接项也被 \(J_N^\top\) 变换。恒等项只保证结构上存在一条直达路径；其余支路 Jacobian 的乘积仍可能很大，参数更新、不同层项也可能不利地叠加，因此稳定性还依赖初始化、支路尺度、深度、精度和学习率。</div>
+    </details>
+    <details>
+      <summary>Q3 · 定量计算：对 \(x=[1,2,3,4]\)，取 \(\gamma=\mathbf1,\beta=\mathbf0,\varepsilon=0\)。求 \(\mu,\sigma^2,\operatorname{RMS}(x)\)、LayerNorm 与 RMSNorm 输出，并比较 \(d=4\) 时两者仿射参数量。</summary>
+      <div class="answer"><span class="tag">参考答案</span>\(\mu=10/4=2.5\)，\(\frac1d\sum x_j^2=30/4=7.5\)，故 \(\sigma^2=7.5-2.5^2=1.25\)，\(\operatorname{RMS}(x)=\sqrt{7.5}\)。因此
+        \[\LN(x)=\frac{[-1.5,-0.5,0.5,1.5]}{\sqrt{1.25}}=\frac{[-3,-1,1,3]}{\sqrt5},\qquad \RMSNorm(x)=\frac{[1,2,3,4]}{\sqrt{7.5}}.\]
+        LayerNorm 输出均值为 0、方差为 1；RMSNorm 输出均值为 \(2.5/\sqrt{7.5}\ne0\)，输出 RMS 为 1。完整 LayerNorm 的 \(\gamma,\beta\) 共 <strong>8</strong> 个参数，标准 RMSNorm 仅 \(\gamma\) 共 <strong>4</strong> 个。</div>
+    </details>
+    <details>
+      <summary>Q4 · 系统权衡：两个 kernel 的数学公式分别为 LayerNorm 与 RMSNorm。甲实现用一趟同时求 \(\sum x,\sum x^2\)，第二趟归一化；乙实现也读两遍求 \(\sum x^2\) 与缩放。能否仅凭“RMSNorm 少均值和 bias”断言乙更快？还需要哪些核算与验证？</summary>
+      <div class="answer"><span class="tag">参考答案</span>不能。按题设两者都可能读 \(x\) 两次、写 \(y\) 一次，逻辑激活流量同为 \(3Tdb\)；乙少求均值、中心化和 \(\beta\) 加法，并少 \(d\) 个参数，但这部分算术与参数读写不必然主导时间。还需比较归约实现、warp/block 同步、向量化、片上复用、布局、启动开销、输出精度以及反向传播；若要声称端到端收益，应在相同数据形状、dtype、硬件和软件栈下做独立 kernel 与整网对照，并同时检查任务质量。若进一步融合到读一次/写一次，两者又都可能接近 \(2Tdb\) 下界。</div>
+    </details>
+    <details>
+      <summary>Q5 · 错误诊断：某深模型采用 \(y=\LN(x+F(x))\)，开发者却称“这是 pre-norm，所以删除 warmup 一定安全”；随后用“输出均值必须为零”验收 RMSNorm，并用 FLOPs 减少 20% 预测 runtime 也必降 20%。请逐项诊断并给出修复方案。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>①</strong> 该式是经典 post-norm，Norm 在 Add 后；若目标是 pre-norm，应改为 \(x+F(\LN(x))\)。无论是否改结构，都不能无条件删除 warmup，应依据目标深度与学习率做稳定性对照。<strong>②</strong> RMSNorm 不做中心化，正确验收是输出 RMS 约 1（\(\gamma=1\)）及与公式参考实现逐元素一致，而非均值必须为零。<strong>③</strong> FLOPs 与 runtime 不是同一变量；应列出归约和读写次数，检查融合、算术强度与端到端 profiling，20% FLOPs 变化不能直接兑换成 20% 时间变化。三项分别对应计算图、统计测试和系统核算错误。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_01.html"><span class="dir">← 上一模块</span>1 · 从 Transformer 到现代 LM</a>
+    <a class="next" href="module_03.html"><span class="dir">下一模块 →</span>3 · 门控 FFN 与并行层</a>
+  </div>
+
+</div></main>
+</body>
+</html>

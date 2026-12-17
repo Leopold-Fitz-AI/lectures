@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · FFN 宽度与模型形状 · CS336 L3 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L3</a><span>架构与超参数深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 架构全景</div>
+    <a href="module_01.html">1 · 从 Transformer 到现代 LM</a>
+    <div class="nav-group">第二部分 · 核心部件</div>
+    <a href="module_02.html">2 · 残差流与归一化</a>
+    <a href="module_03.html">3 · 门控 FFN 与并行层</a>
+    <a href="module_04.html">4 · 位置编码与 RoPE</a>
+    <div class="nav-group">第三部分 · 形状与稳定训练</div>
+    <a href="module_05.html" class="active">5 · FFN 宽度与模型形状</a>
+    <a href="module_06.html">6 · 头维、词表与正则化</a>
+    <a href="module_07.html">7 · 数值与训练稳定性</a>
+    <div class="nav-group">第四部分 · 注意力效率</div>
+    <a href="module_08a.html">8a · KV Cache、MQA/GQA/MLA</a>
+    <a href="module_08b.html">8b · 稀疏与混合注意力</a>
+    <div class="nav-group">第五部分 · 综合设计</div>
+    <a href="module_09.html">9 · 全讲复盘与设计工作坊</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 3<br><a href="../site/index.html">Lecture 1 讲义</a> · <a href="../site_l2/index.html">Lecture 2 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 5 · 第三部分 · 形状与稳定训练 · PDF 36–41</div>
+  <h1>FFN 宽度与模型形状：从 4×、8/3× 到 64× 例外</h1>
+  <p class="lede">看到一个 <code>intermediate_size</code>，不能只说“它比隐藏维大几倍”。真正要回答的是：有几块矩阵、参数与 FLOPs 如何变、这个数字是否经过取整、它在什么实验里表现良好，以及放到固定预算和真实并行系统中是否仍合适。本模块把 <a class="chip" href="../../lecture_03.pdf#page=36">PDF p.36</a> 至 <a class="chip" href="../../lecture_03.pdf#page=41">PDF p.41</a> 的经验表格改造成一套可复算的宽度核算方法。</p>
+
+  <div class="note">
+    <span class="tag">核心问题与先修</span>
+    <strong>核心问题：</strong>普通 FFN 为什么常用 \(d_{\mathrm{ff}}=4d\)；GLU 为什么用 \(8d/3\) 做等参补偿；PaLM、Mistral、LLaMA、Qwen、DeepSeek、Yi 与 T5 v1.1 的实际倍率怎样；T5 11B 的 64× 和 Gemma 等例外说明什么；Kaplan 的“宽盆地”能与不能推出什么。<br>
+    <strong>先修连接：</strong>先在 <a href="module_03.html">模块 3</a> 掌握 GLU 的三矩阵结构，再用 <a href="../site_l2/module_05.html">Lecture 2 模块 5</a> 的 \(2BDK\) 矩阵乘口径复算 FLOPs。本文所有派生数字均按整数或有理数脚本独立复核，不冒充训练实验或硬件实测。
+  </div>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-baseline">从问题到基线：普通 FFN 的 4× 规则</a></li>
+      <li><a href="#sec-equal-params">普通 FFN vs GLU：等参与等 FLOPs 推导</a></li>
+      <li><a href="#sec-model-table">模型配置统一核算表与 config 命名陷阱</a></li>
+      <li><a href="#sec-outliers">T5 11B 的 64×、Gemma 例外与证据边界</a></li>
+      <li><a href="#sec-scaling">论文深读：Kaplan 宽盆地与 Tay 的下游修正</a></li>
+      <li><a href="#sec-fixed-budget">固定 block 参数预算：四种深度/宽度配置</a></li>
+      <li><a href="#sec-systems">系统权衡、易混点与一页纸回顾</a></li>
+      <li><a href="#sec-quiz">恰好 5 道分层自测与完整答案</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-baseline">1 · 从问题到基线：普通 FFN 的 4× 规则</h2>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=36">PDF p.36</a> 把本讲后半段的问题集中抛出：FFN 要比隐藏层宽多少、头数与隐藏维是否必须整除、词表多大、模型该深还是宽、巨型 LM 是否还要正则化。本模块先处理第一项。记残差流宽度为 \(d=d_{\mathrm{model}}\)，FFN 中间宽度为 \(d_{\mathrm{ff}}=rd\)。<a class="chip" href="../../lecture_03.pdf#page=37">PDF p.37</a> 给出的常见基线是 <strong>\(r=4\)</strong>；它是跨许多 Transformer 复用的经验默认值，不是由“表达力最优”定理唯一确定的常数。</p>
+
+  <div class="formula">
+    \[
+      \FFN(x)=\phi(xW_1)W_2,\qquad
+      W_1\in\mathbb{R}^{d\times d_{\mathrm{ff}}},\quad
+      W_2\in\mathbb{R}^{d_{\mathrm{ff}}\times d},\quad
+      d_{\mathrm{ff}}=4d
+    \]
+    <small>这里 \(\phi\) 可以是 ReLU 或 GeLU。为隔离主项，忽略 bias、归一化、激活逐元素运算与注意力；下文所有模型系数都使用同一口径。</small>
+  </div>
+
+  <p>4× 的直观作用是让每个 token 先进入更高维空间做非线性变换，再投影回残差流。它同时扩大可学习矩阵和中间激活，不等于“信息被永久扩成四份”：最终输出仍是 \(d\) 维， residual stream 的接口没有改变。倍率选择还受矩阵分块、硬件对齐和取整规则影响，所以实际模型常偏离恰好 4 或 \(8/3\)。</p>
+
+  <h2 id="sec-equal-params">2 · 普通 FFN vs GLU：等参与等 FLOPs 推导</h2>
+
+  <p>SwiGLU/GeGLU 不是把普通激活函数原地换掉，而是增加一条门控支路。以 SwiGLU 为例：</p>
+
+  <div class="formula">
+    \[
+      \operatorname{SwiGLU}(x)=\big(\operatorname{Swish}(xW_g)\odot xW_u\big)W_d,
+      \qquad W_g,W_u\in\mathbb{R}^{d\times d_{\mathrm{ff}}},\quad
+      W_d\in\mathbb{R}^{d_{\mathrm{ff}}\times d}
+    \]
+  </div>
+
+  <p>令 \(k\) 表示 FFN 中“大矩阵”的数量：普通 FFN 有 \(k=2\)，GLU 有 \(k=3\)。每个矩阵都有 \(d\cdot d_{\mathrm{ff}}\) 个参数；一个 token 经过一次矩阵乘的主项为 \(2d d_{\mathrm{ff}}\) FLOPs。因此单个 FFN、单个 token 的口径完全统一为：</p>
+
+  <div class="formula">
+    \[
+      \boxed{P_{\mathrm{FFN}}=k\,d d_{\mathrm{ff}}=kr d^2},
+      \qquad
+      \boxed{C_{\mathrm{fwd}}=2k\,d d_{\mathrm{ff}}=2kr d^2}
+    \]
+    <small>\(P\) 单位为参数，\(C_{\mathrm{fwd}}\) 单位为 FLOPs/token/FFN，且一次乘加计 2 FLOPs。反向传播的常见矩阵主项约为前向的 2 倍，所以前向加反向约为 \(3C_{\mathrm{fwd}}\)；重计算、激活和通信另计。</small>
+  </div>
+
+  <p>普通 4× FFN 的参数是 \(2\times4d^2=8d^2\)。若 GLU 要保持同样的矩阵参数与线性层前向 FLOPs，就必须解 \(3r=8\)，得到 <strong>\(r=8/3\)</strong>。这就是 <a href="module_03.html">模块 3</a> 的“缩小 \(2/3\)”在资源账上的来源：</p>
+
+  <table class="kv">
+    <thead><tr><th>配置</th><th>矩阵数 \(k\)</th><th>倍率 \(r\)</th><th>\(P_{\mathrm{FFN}}/d^2\)</th><th>\(C_{\mathrm{fwd}}/d^2\)</th><th>相对普通 4×</th></tr></thead>
+    <tbody>
+      <tr><td>普通 ReLU/GeLU FFN</td><td>2</td><td>4</td><td>8</td><td>16</td><td>1×</td></tr>
+      <tr><td><strong>等参 SwiGLU/GeGLU</strong></td><td>3</td><td><strong>8/3 ≈ 2.6667</strong></td><td><strong>8</strong></td><td><strong>16</strong></td><td>矩阵主项相同</td></tr>
+      <tr><td>不缩宽的 SwiGLU/GeGLU</td><td>3</td><td>4</td><td>12</td><td>24</td><td><strong>1.5×</strong> 参数与主项 FLOPs</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note"><span class="tag">易混点 · 等参不等于逐算子开销完全相同</span>等式只覆盖三/两块矩阵。GLU 还包含门控乘法与不同的激活函数，实际显存、kernel 融合、反向保存张量和吞吐可能不同。反过来，参数或 FLOPs 略高也不代表质量必然更好；Shazeer 与 PaLM 的讨论是特定实验中的经验证据，不是数学保证。</div>
+
+  <h2 id="sec-model-table">3 · 模型配置统一核算表与 config 命名陷阱</h2>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=38">PDF p.38</a> 汇总了多类 GLU 模型的 \(d_{\mathrm{ff}}/d\)。下表保留幻灯片覆盖的模型，同时把<strong>有效中间宽度</strong>、精确倍率和统一资源系数放在一起。\(C_{\mathrm{fwd}}\) 仍只含 FFN 矩阵乘。精确倍率来自所列公开 config/实现或原论文；仅由 PDF 给出的行会明确标注。</p>
+
+  <table class="kv">
+    <thead><tr><th>模型</th><th>FFN 类型</th><th>\(d\ /\ d_{\mathrm{ff}}\)（有效值）</th><th>精确 \(r\)</th><th>\(P_{\mathrm{FFN}}/d^2\)</th><th>\(C_{\mathrm{fwd}}/d^2\)</th></tr></thead>
+    <tbody>
+      <tr><td>PaLM 540B</td><td>SwiGLU，\(k=3\)</td><td>18,432 / 73,728</td><td>4</td><td>12</td><td>24</td></tr>
+      <tr><td>Mistral 7B</td><td>SwiGLU，\(k=3\)</td><td>4,096 / 14,336</td><td>3.5</td><td>10.5</td><td>21</td></tr>
+      <tr><td>LLaMA-2 70B</td><td>SwiGLU，\(k=3\)</td><td>PDF 仅列倍率</td><td>3.5（PDF）</td><td>10.5</td><td>21</td></tr>
+      <tr><td>LLaMA-1 65B<br><small>PDF 写作“70B”</small></td><td>SwiGLU，\(k=3\)</td><td>8,192 / 22,016</td><td>2.6875<br><small>PDF 印 2.68</small></td><td>8.0625</td><td>16.125</td></tr>
+      <tr><td>Qwen-14B</td><td>SwiGLU，\(k=3\)</td><td>5,120 / 13,696</td><td>2.675<br><small>PDF 印 2.67</small></td><td>8.025</td><td>16.05</td></tr>
+      <tr><td>DeepSeek 67B</td><td>SwiGLU，\(k=3\)</td><td>8,192 / 22,016</td><td>2.6875<br><small>PDF 印 2.68</small></td><td>8.0625</td><td>16.125</td></tr>
+      <tr><td>Yi 34B</td><td>SwiGLU，\(k=3\)</td><td>7,168 / 20,480</td><td>20/7 ≈ 2.85714<br><small>PDF 印 2.85</small></td><td>8.57143</td><td>17.14286</td></tr>
+      <tr><td>T5 v1.1 XXL</td><td>GeGLU，\(k=3\)</td><td>4,096 / 10,240</td><td>2.5</td><td>7.5</td><td>15</td></tr>
+      <tr><td>T5 11B（原版）</td><td>ReLU，\(k=2\)</td><td>1,024 / 65,536</td><td><strong>64</strong></td><td><strong>128</strong></td><td><strong>256</strong></td></tr>
+    </tbody>
+  </table>
+
+  <p><small><strong>来源核对：</strong><a href="https://arxiv.org/html/2204.02311#S2.T1">PaLM 原论文 Table 1</a>；<a href="https://huggingface.co/mistralai/Mistral-7B-v0.1/blob/main/config.json">Mistral 7B config</a>；<a href="https://arxiv.org/abs/2302.13971">LLaMA 原论文</a>与明确标为第三方镜像的 <a href="https://huggingface.co/huggyllama/llama-65b/blob/main/config.json">65B config</a>；<a href="https://huggingface.co/Qwen/Qwen-14B/blob/main/config.json">Qwen-14B config</a>及其<a href="https://huggingface.co/Qwen/Qwen-14B/blob/main/modeling_qwen.py">公开实现</a>；<a href="https://huggingface.co/deepseek-ai/deepseek-llm-67b-base/blob/main/config.json">DeepSeek 67B config</a>；<a href="https://huggingface.co/01-ai/Yi-34B/blob/main/config.json">Yi 34B config</a>；<a href="https://huggingface.co/google/t5-v1_1-xxl/blob/main/config.json">T5 v1.1 XXL config</a>；<a href="https://arxiv.org/abs/1910.10683">T5 原论文</a>。LLaMA-2 的 3.5 在此仅按 PDF 口径使用。</small></p>
+
+  <div class="warn">
+    <span class="tag">config 排错 · Qwen 的 27,392 为什么不能直接代入</span>
+    Qwen-14B 公开 config 印着 <code>hidden_size=5120</code>、<code>intermediate_size=27392</code>；若只相除会得到 5.35，似乎与 PDF 的 2.67 冲突。但同一仓库的 <code>QWenMLP</code> 将 <code>w1</code>、<code>w2</code> 的输出都设为 <code>intermediate_size // 2 = 13696</code>，投影回隐藏维时也使用这个宽度。因此真正的每支路中间宽度是 13,696，\(r=13696/5120=2.675\)，三矩阵系数仍为 \(3r=8.025\)。<strong>读配置必须读消费者代码：同一字段名不保证同一语义。</strong>
+  </div>
+
+  <div class="note"><span class="tag">命名与取整</span>LLaMA-1 原论文最大规格为 65B（表中更精确写 65.2B），不是 PDF 的“LLaMA 70B”；本页保留两者以便对照，不静默篡改原表。\(8/3\) 是等参目标，工程实现还会向 64、128、256 等粒度取整，所以 2.675、2.6875、2.85714 都是正常结果，不应为了贴近口诀而四舍五入成“完全一致”。</div>
+
+  <h2 id="sec-outliers">4 · T5 11B 的 64×、Gemma 例外与证据边界</h2>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=39">PDF p.39</a> 引用 T5 原论文：11B 模型设置 \(d_{\mathrm{ff}}=65{,}536\)、\(d=1{,}024\)，所以宽度倍率确实是 <strong>\(65536/1024=64\)</strong>。原论文给出的动机是当时 TPU 对大规模稠密矩阵乘很高效，因此扩大 FFN 是可行 scaling 方向。这是历史系统背景下的设计理由，不是“越宽越好”的普适结论。</p>
+
+  <div class="formula">
+    \[
+      \begin{aligned}
+        P_{\mathrm{T5\ FFN}}&=2\times1024\times65536=\mathbf{134{,}217{,}728},\\
+        C_{\mathrm{T5\ FFN,fwd}}&=4\times1024\times65536=\mathbf{268{,}435{,}456\ FLOPs/token}.
+      \end{aligned}
+    \]
+    <small>若同一 \(d=1024\) 改成普通 4× FFN，则参数为 \(8{,}388{,}608\)，前向主项为 \(16{,}777{,}216\) FLOPs/token；T5 的单个 FFN 是它的 <strong>16×</strong>，因为 \(64/4=16\)。</small>
+  </div>
+
+  <p><strong>64× 是 \(d_{\mathrm{ff}}/d\)，不是总参数扩大 64×。</strong>在 \(d\) 不变时，FFN 参数相对普通 4× 增加 16×；若比较完整模型，还取决于层数、注意力、embedding 以及 encoder/decoder 是否同时计入。用“64× 模型”描述 T5 会把宽度、参数量和计算量三个概念混在一起。</p>
+
+  <p>同页还列出 Gemma 2（8×）以及 SmolLM/Gemma 3/Gemma 4（4×、GLU）等例外。这些名称与倍率在此<strong>仅按 PDF 陈述</strong>，不能外推为每个 Gemma 尺寸或后续新型号的官方统一配置；尤其 Gemma 4 不在本页另行伪造官方出处。真正的设计审查仍需定位到具体型号与 config。</p>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=41">PDF p.41</a> 的正确启示是“默认规则不是物理定律”：T5 证明极端配置能够训练并工作，而 T5 v1.1 改用 2.5× GeGLU，说明后续设计回到了较常见区域。但幻灯片中“64× likely suboptimal”只能视为基于后续选择的谨慎推断；<strong>没有同数据、同训练、同系统、只改倍率的对照，就不能宣称已证明 64× 必然劣化</strong>。</p>
+
+  <h2 id="sec-scaling">5 · 论文深读：Kaplan 宽盆地与 Tay 的下游修正</h2>
+
+  <div class="paper-card">
+    <h3>Kaplan et al. (2020)：固定非 embedding 参数时，形状影响可以很弱</h3>
+    <div class="paper-meta"><span class="org">OpenAI</span> · <em>Scaling Laws for Neural Language Models</em> · §3.1、Figure 5 · <a href="https://arxiv.org/abs/2001.08361">arXiv:2001.08361</a> · 对应 <a class="chip" href="../../lecture_03.pdf#page=40">PDF p.40</a></div>
+    <div class="tldr">幻灯片把图中约 1–10 的 FFN 倍率称作近最优“盆地”。原论文更一般的结论是：在其实验范围与固定非 embedding 参数 \(N\) 的条件下，测试 loss 对深度、宽度、头数和 \(d_{\mathrm{ff}}\) 的依赖弱于对规模的依赖；极端形状仍会偏离。</div>
+    <h4>方法与关键限制</h4>
+    <p>Kaplan 等人为隔离形状，不只是保持层数不变后机械加宽。变化 \(d_{\mathrm{ff}}\) 时会同时调整 \(d_{\mathrm{model}}\)，变化深度时也联动调整宽度，使 \(N\) 近似固定；\(N\) 明确排除 vocabulary/position embedding。原论文 Figure 5 报告“固定参数下，很宽范围内 loss 只差几个百分点”，并给出深宽 aspect ratio 可变化约 40 倍而性能变化很小的例子。</p>
+    <p>因此，<a class="chip" href="../../lecture_03.pdf#page=40">PDF p.40</a> 的 50M 参数 FFN 图可以支持“常见倍率附近存在较平坦区域”，但不能支持“1–10 对每个模型尺寸、数据量、下游任务与硬件都同样最优”。图中 loss increase 还是相对拟合趋势的实验指标，不是延迟、吞吐或下游分数。</p>
+  </div>
+
+  <div class="paper-card">
+    <h3>Tay et al. (2021)：上游 loss 的宽盆地不保证下游迁移也平坦</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · <em>Scale Efficiently: Insights from Pre-training and Fine-tuning Transformers</em> · §4 · <a href="https://arxiv.org/abs/2109.10686">arXiv:2109.10686</a></div>
+    <div class="tldr">Tay 等人在其 T5 配置、预训练与 SuperGLUE 微调实验中复现了上游性能主要随规模变化的现象，却发现下游性能明显依赖形状；某些 DeepNarrow 配置更有效率，但极端深度仍有串行与系统限制。</div>
+    <p>这与 Kaplan 不是简单互相否定：二者强调的<strong>评价指标和实验设置不同</strong>。上游 perplexity 平坦，不等于下游质量、推理延迟或分布式效率也平坦。Tay 论文还明确指出，不同 compute region 的 Pareto 边界会变化，小规模得到的配方不能无条件外推。本模块只借用这套证据建立“宽盆地但非任意形状同优”的边界；更完整的深宽与延迟讨论见 <a href="module_06.html#sec-aspect">模块 6</a>。</p>
+  </div>
+
+  <h2 id="sec-fixed-budget">6 · 固定 block 参数预算：四种深度/宽度配置</h2>
+
+  <p>现在做一个完全可复算的<strong>条件算例</strong>。四个配置都采用无 bias SwiGLU，\(d_{\mathrm{ff}}=8d/3\)，注意力 Q/K/V/O 采用常见 \(4d^2\) 参数近似，因此每层 attention + FFN 参数为 \(4d^2+8d^2=12d^2\)。固定 \(Ld^2=339{,}738{,}624\)，其中 \(L\) 是层数：</p>
+
+  <table class="kv">
+    <thead><tr><th>配置</th><th>\(L\)</th><th>\(d\)</th><th>\(d_{\mathrm{ff}}=8d/3\)</th><th>\(d/L\)</th><th>block 参数 \(12Ld^2\)</th><th>线性层前向 \(24Ld^2\)</th></tr></thead>
+    <tbody>
+      <tr><td>A · 极深较窄</td><td>144</td><td>1,536</td><td>4,096</td><td>10.667</td><td rowspan="4"><strong>4,076,863,488</strong><br>约 4.077B（四者相同）</td><td rowspan="4"><strong>8,153,726,976</strong><br>约 8.154 GFLOPs/token（四者相同）</td></tr>
+      <tr><td>B · 深窄</td><td>64</td><td>2,304</td><td>6,144</td><td>36</td></tr>
+      <tr><td>C · 中间点</td><td>36</td><td>3,072</td><td>8,192</td><td>85.333</td></tr>
+      <tr><td>D · 浅宽</td><td>16</td><td>4,608</td><td>12,288</td><td>288</td></tr>
+    </tbody>
+  </table>
+
+  <p>每个配置的 attention 参数都是 \(4Ld^2=1{,}359{,}454{,}416\)，FFN 参数都是 \(8Ld^2=2{,}717{,}908{,}992\)。这里的“固定预算”<strong>只固定 attention + FFN 的非 embedding block 参数</strong>；不包含词表、位置、归一化参数，也不包含序列相关 attention score FLOPs、激活、通信或优化器状态。若固定同一词表，较宽模型的 embedding/LM Head 还会增加，所以不能把该表称为完整模型总参数严格相同。</p>
+
+  <div class="insight"><span class="tag">如何读这个算例</span>相同参数和相同线性层主项 FLOPs，只能排除“纸面矩阵账不同”，不能推出 loss 相同、吞吐相同或延迟相同。A 有 144 个串行 block，D 只有 16 个但单层矩阵更大；二者会落在不同的 kernel 效率、激活显存、流水线 bubble 和通信区域。这里没有任何硬件计时，也不声称 A–D 是推荐模型。</div>
+
+  <h2 id="sec-systems">7 · 系统权衡、易混点与一页纸回顾</h2>
+
+  <h3>从倍率走向真实系统时，至少再查五本账</h3>
+  <ol>
+    <li><strong>参数与优化器：</strong>在固定 \(d\) 下，普通或 GLU 的 FFN 参数都随 \(r\) 线性增长；Adam 类优化器还会放大权重、梯度与状态的显存占用。</li>
+    <li><strong>前向/反向矩阵主项：</strong>每 token 前向同样随 \(r\) 线性增长；反向、重计算与 batch/序列长度要另行计入。等参的 \(8/3\) 规则只在相同 \(k\) 口径下成立。</li>
+    <li><strong>激活与数据搬运：</strong>中间张量含有 \(d_{\mathrm{ff}}\) 维，门控结构还需处理多条支路；融合实现可以改变实际 HBM 流量。FLOPs 相同不表示字节相同。</li>
+    <li><strong>深度与并行：</strong>更多层增加依赖链和可能的流水线通信；更宽矩阵可拆分、可提高单个 GEMM 的规模，但张量并行集合同步与显存占用也会变化。</li>
+    <li><strong>证据与目标：</strong>预训练 loss、下游微调、训练吞吐、单请求 decode 延迟是不同目标。Kaplan/Tay 的图不能被转换成无条件的最优倍率区间。</li>
+  </ol>
+
+  <div class="note"><span class="tag">易混点清单</span>① \(4d\) 与 \(8d/3\) 的等参比较必须先统一矩阵数；② GLU 的 4× 不等于普通 FFN 的 4×；③ 64× 是宽度比，不是总参数比；④ config 字段要结合实现解释；⑤ 取整后的 2.6875 不是“算错 8/3”；⑥ 后续模型改用常见倍率不是受控反证；⑦ 固定 block 参数不等于固定完整模型成本。</div>
+
+  <div class="formula left no-mathjax">
+    <strong>一页纸回顾</strong>：先定 <code>k=2/3</code> 与 <code>r=d_ff/d</code>，再用 <code>P=krd²</code>、<code>C_fwd=2krd²</code><br>
+    &nbsp;&nbsp;├─ 普通 4×：<code>P=8d², C=16d²</code>；GLU 8/3×：同样 <code>8d²,16d²</code>；GLU 4×：则是 <code>12d²,24d²</code><br>
+    &nbsp;&nbsp;├─ 模型表：PaLM 4×；Mistral/LLaMA-2 3.5×；LLaMA-1/DeepSeek 2.6875×；Qwen 2.675×；Yi 20/7×；T5 v1.1 2.5×<br>
+    &nbsp;&nbsp;├─ 例外：T5 11B <code>65536/1024=64×</code>，单 FFN 相对同 d 的普通 4× 为 16×；Gemma 等新型号仅按 PDF 口径，不补造官方证据<br>
+    &nbsp;&nbsp;└─ Scaling：Kaplan 支持特定固定非 embedding 参数实验中的宽盆地；Tay 提醒下游形状效应与系统约束；固定 <code>Ld²</code> 只保证指定矩阵账相同
+  </div>
+
+  <h2 id="sec-quiz">8 · 分层自测与完整答案</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 概念辨析：把普通 GeLU FFN 的激活直接换成 SwiGLU，同时保留 \(d_{\mathrm{ff}}=4d\)，为什么不能说“只是换了激活，参数与计算基本不变”？PaLM 540B 的哪一行资源系数体现了这一点？</summary>
+      <div class="answer"><span class="tag">参考答案</span>SwiGLU 有 \(W_g,W_u,W_d\) 三块大矩阵，而普通 FFN 只有两块。保留 \(d\) 与 \(d_{\mathrm{ff}}=4d\) 后，参数从 \(8d^2\) 增为 \(12d^2\)，每 token 前向矩阵主项从 \(16d^2\) 增为 \(24d^2\)，均为 <strong>1.5×</strong>，还不含门控与激活差异。模型表中的 PaLM 540B 正是 \(k=3,r=4\)，所以系数为 <strong>12 与 24</strong>，不是等参 GLU 的 8 与 16。</div>
+    </details>
+    <details>
+      <summary>Q2 · 公式推导：从单个矩阵的参数与 \(2DD_{\text{out}}\) FLOPs 出发，推导普通 FFN 与 GLU 的统一公式；再要求二者矩阵参数相同，解出 GLU 的倍率，并说明为什么它也给出相同的前向矩阵主项。</summary>
+      <div class="answer"><span class="tag">参考答案</span>每块 \(d\times d_{\mathrm{ff}}\) 矩阵含 \(dd_{\mathrm{ff}}\) 参数；\(k\) 块矩阵故 \(P=kdd_{\mathrm{ff}}\)。单个 token 乘一块矩阵需约 \(2dd_{\mathrm{ff}}\) FLOPs，故 \(C_{\mathrm{fwd}}=2kdd_{\mathrm{ff}}\)。普通 4× 时 \(P=2\cdot4d^2=8d^2\)。GLU 若 \(d_{\mathrm{ff}}=rd\)，则 \(P=3rd^2\)；令 \(3r=8\)，得 <strong>\(r=8/3\)</strong>。因为 \(C_{\mathrm{fwd}}=2P\) 在同一矩阵主项口径下恒成立，等参数也自动给出等前向 FLOPs；该等式不包括激活、门控、归一化与通信。</div>
+    </details>
+    <details>
+      <summary>Q3 · 定量计算：T5 11B 的 \(d=1024,d_{\mathrm{ff}}=65536\)，普通两矩阵 FFN 的单个实例有多少参数、每 token 前向主项多少 FLOPs？它与同 \(d\) 的普通 4× FFN 相差多少倍？为什么不能称“总模型扩大 64×”？</summary>
+      <div class="answer"><span class="tag">参考答案</span>宽度比为 \(65536/1024=\)<strong>64</strong>。参数 \(P=2\times1024\times65536=\)<strong>134,217,728</strong>；前向 \(C=2P=\)<strong>268,435,456 FLOPs/token</strong>。普通 4× 时 \(d_{\mathrm{ff}}=4096\)，\(P=8,388,608\)、\(C=16,777,216\)，所以单个 FFN 的参数与主项均为 <strong>16×</strong>（\(64/4\)）。完整模型还包含层数、attention、embedding 及 encoder/decoder 等，64 只是中间层宽度相对隐藏维的比值。</div>
+    </details>
+    <details>
+      <summary>Q4 · 架构权衡：固定预算算例中的 A（144 层、\(d=1536\)）与 D（16 层、\(d=4608\)）为何有相同的 block 参数和线性层前向 FLOPs？若目标是降低单请求 decode 延迟，能否只凭这张表选择 D？</summary>
+      <div class="answer"><span class="tag">参考答案</span>两者都满足 \(Ld^2=339,738,624\)，且都使用 \(4d^2\) attention 与 \(8d^2\) SwiGLU FFN 近似，因此 \(12Ld^2=\)<strong>4,076,863,488</strong> 参数，\(24Ld^2=\)<strong>8,153,726,976 FLOPs/token</strong>。但不能仅凭此选 D：A 有更长串行依赖与更多层边界，D 有更大的单层 GEMM、激活和张量并行通信；真实结果还受 batch、序列、KV cache、kernel、流水线 bubble 和互联影响。必须给出系统配置并测量，本表没有延迟实测。</div>
+    </details>
+    <details>
+      <summary>Q5 · 错误诊断：同学只读 Qwen-14B config 的 <code>intermediate_size=27392</code>，断言其 SwiGLU 是 5.35×、PDF 的 2.67 必然错误；随后又断言 Kaplan 已证明 1–10 在所有任务上都是最优区间。请分别诊断。</summary>
+      <div class="answer"><span class="tag">参考答案</span>第一处忽略实现语义：Qwen 公开 <code>QWenMLP</code> 对两个上行支路都使用 <code>intermediate_size // 2</code>，有效 \(d_{\mathrm{ff}}=13696\)，所以 \(r=13696/5120=\)<strong>2.675</strong>；config 字段不能脱离消费者代码解释。第二处夸大证据：Kaplan 的结论依赖固定非 embedding 参数、所测模型范围与上游 loss；它不支持所有数据、规模、下游任务和系统目标共享同一最优区间。Tay 的下游实验还显示形状可以显著影响迁移。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_04.html"><span class="dir">← 上一模块</span>4 · 位置编码与 RoPE</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>6 · 头维、词表与正则化</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 1 · 从原始 Transformer 到现代 LLaMA-like 架构 · CS336 L3</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L3</a><span>架构与超参数深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 架构全景</div>
+    <a href="module_01.html" class="active">1 · 从 Transformer 到现代 LM</a>
+    <div class="nav-group">第二部分 · 核心部件</div>
+    <a href="module_02.html">2 · 残差流与归一化</a>
+    <a href="module_03.html">3 · 门控 FFN 与并行层</a>
+    <a href="module_04.html">4 · 位置编码与 RoPE</a>
+    <div class="nav-group">第三部分 · 形状与稳定训练</div>
+    <a href="module_05.html">5 · FFN 宽度与模型形状</a>
+    <a href="module_06.html">6 · 头维、词表与正则化</a>
+    <a href="module_07.html">7 · 数值与训练稳定性</a>
+    <div class="nav-group">第四部分 · 注意力效率</div>
+    <a href="module_08a.html">8a · KV Cache、MQA/GQA/MLA</a>
+    <a href="module_08b.html">8b · 稀疏与混合注意力</a>
+    <div class="nav-group">第五部分 · 综合设计</div>
+    <a href="module_09.html">9 · 全讲复盘与设计工作坊</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 3<br><a href="../site/index.html">Lecture 1 讲义</a> · <a href="../site_l2/index.html">Lecture 2 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 1 · PDF 1–9 · 架构全景</div>
+  <h1>从原始 Transformer 到现代 LLaMA-like：先看计算图，再谈架构潮流</h1>
+  <p class="lede">2017 年的 Transformer 与今天作业中的 decoder-only 语言模型，共享注意力、逐位置 FFN 和残差连接，却不是把几个流行名词互换那么简单。归一化移动会改变梯度路径，RoPE 改变位置进入注意力的方式，SwiGLU 改变 FFN 的参数化，去 bias 改变参数与数据搬运。这个模块要求你完成一次视角升级：不再背“现代配方”，而是能把任意 config 还原成计算图，并用 <strong>expressivity / stability / efficiency / systems</strong> 四个坐标解释每项选择。</p>
+
+  <div class="note">
+    <span class="tag">核心问题</span>
+    <ol>
+      <li>原始 Transformer 的 post-norm、LayerNorm、正弦位置编码、ReLU 与 bias，分别被现代作业实现改成了什么？</li>
+      <li>为什么“某个部件更新”不能直接推出“模型一定更好”？四个评价坐标各自需要什么证据？</li>
+      <li>面对密集发布的新模型，怎样从品牌名单提炼共同骨架、真正的变体与暂时未核实的口径？</li>
+      <li>Assignment 1 的合格产出不只是能跑：你能否从配置逐项写出张量形状、公式与参数量？</li>
+    </ol>
+  </div>
+
+  <p><strong>先修连接：</strong>先复习 Lecture 1 的 <a href="../site/module_02.html#transformer">Transformer 原始论文卡片</a>、<a href="../site/module_06a.html#card-rope">RoPE 机制</a> 与 <a href="../site/module_06a.html#card-swiglu">GLU/SwiGLU</a>；资源评价可回看 Lecture 2 的 <a href="../site_l2/module_06.html#sec-roofline">Roofline 与算术强度</a>。本页是全景图，下一页再把 pre/post-norm 的梯度与 RMSNorm 算清。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-map">PDF 1–9 逐页导航：标题、目标、发布墙与数据表</a></li>
+      <li><a href="#sec-compare">两套计算图：post-norm 原始 block 与 pre-norm 现代 block</a></li>
+      <li><a href="#sec-framework">四角框架：表达力、稳定性、效率与系统实现</a></li>
+      <li><a href="#sec-components">四组部件深拆：Norm、位置、FFN 与去 bias</a></li>
+      <li><a href="#sec-lineage">模型谱系：从发布名单回到可检验的架构字段</a></li>
+      <li><a href="#sec-roadmap">全讲问题地图：共同骨架之外还要决定什么</a></li>
+      <li><a href="#sec-assignment">Assignment 1 学习产出：从 config 写出完整计算图</a></li>
+      <li><a href="#sec-recap">一页回顾与易混点</a></li>
+      <li><a href="#sec-quiz">5 道分层自测与完整答案</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-map">1 · PDF 1–9 逐页导航：这九页究竟在搭建什么问题</h2>
+  <p>开场并不是马上给出“最佳架构”，而是建立一种学习方法：先复原你亲手实现的现代 Transformer，再横向观察许多模型，最后寻找共同选择与少数变体。<a class="chip" href="../../lecture_03.pdf#page=2">PDF p.2</a> 特别强调，最好的学习来自亲手实践，其次是借鉴他人的经验；因此下面的表格不是替你背结论，而是告诉你每一页应当提出什么问题。</p>
+
+  <table class="kv">
+    <thead><tr><th>原始页</th><th>页面信息</th><th>导师拆解：阅读时要回答的问题</th></tr></thead>
+    <tbody>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=1">PDF p.1</a></td><td>标题：LM architecture and hyperparameters</td><td>本讲同时讨论“算什么”（计算图）与“取多大/怎样训练”（超参数）；不要把两者混成一张名词表。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=2">PDF p.2</a></td><td>现代 Transformer 回顾、共同点和常见变体</td><td>先能独立实现，再利用别人的实验；论文结论是证据，不是免除复现与推导的口令。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=3">PDF p.3</a></td><td>原始 Transformer：sinusoidal、ReLU、post-norm + LayerNorm</td><td>建立 2017 年参照系，尤其保留原式中的 \(b_1,b_2\)，否则“去 bias”的比较没有起点。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=4">PDF p.4</a></td><td>作业中的简单现代变体</td><td>四项差异是 norm 前置、RoPE、SwiGLU、线性层与归一化去 bias；注意末端仍有 Norm。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=5">PDF p.5</a></td><td>2024–2025 发布墙；PDF 口径为“超过 19 个新 dense 模型”</td><td>发布数量说明实验材料丰富，不说明架构都发生了根本创新；很多变化只是局部调整。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=6">PDF p.6</a></td><td>更多新模型封面与发布页</td><td>封面墙可能混合 dense、MoE、多模态或不同时间版本；不能拿封面推断内部结构，更不能自行补配置。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=7">PDF p.7</a></td><td>把 dense 架构整理成数据表</td><td>真正可比较的是 norm、位置、激活、并行 block、宽度、头配置等字段，而不是品牌名。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=8">PDF p.8</a></td><td>本讲范围：核心变体、形状超参数与稳定技巧</td><td>把 FFN、attention、位置、head dim、vocab 和稳定性连成一张设计问题地图。</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=9">PDF p.9</a></td><td>高层观察：LLaMA-like 占主导；QK-norm、hybrid attention 等趋势</td><td>“占主导”是 PDF 对其模型表的概括，不是“所有模型完全相同”；趋势也要逐模型、逐版本核验。</td></tr>
+    </tbody>
+  </table>
+
+  <div class="warn"><span class="tag">证据边界</span>本页把 2017 Transformer、2020 GLU、2021 RoFormer、2023 LLaMA 的论文事实链接到原文；“2024–2025 超过 19 个 dense 模型”“LLaMA-like 占主导”“QK-norm / hybrid attention 是趋势”等概括均明确视为 <strong>PDF p.5–9 的课程口径</strong>。除非另附官方论文或配置，不把某个新品牌的具体架构写成已核实事实。</div>
+
+  <h2 id="sec-compare">2 · 两套计算图：变化发生在数据流，而不只是模块名称</h2>
+
+  <h3>2.1 原始参照系：post-norm + LayerNorm + sinusoidal + ReLU</h3>
+  <p><a class="chip" href="../../lecture_03.pdf#page=3">PDF p.3</a> 左图是原始 encoder–decoder Transformer：encoder 有 self-attention 与 FFN，decoder 还有 masked self-attention 和到 encoder 的 cross-attention；今天常见的生成式 LM 通常只保留 decoder-only 主干。<strong>“原始到现代”同时包含任务范式与部件配方的变化，不能把所有差异都归因于 RMSNorm 或 SwiGLU。</strong>对任意一个子层 \(\Sublayer\)，原式的残差计算是：</p>
+  <div class="formula">
+    \[y=\LN\bigl(x+\Sublayer(x)\bigr)\]
+    <small>先算子层并与输入相加，再在残差主干上做 LayerNorm；这就是 post-norm。</small>
+  </div>
+  <p>原始正弦位置编码直接加到输入 embedding。对位置 \(pos\) 与维度下标 \(i\)，PDF 给出的形式是：</p>
+  <div class="formula">
+    \[\operatorname{PE}(pos,2i)=\sin\!\left(\frac{pos}{10000^{2i/d_{\mathrm{model}}}}\right),\qquad \operatorname{PE}(pos,2i+1)=\cos\!\left(\frac{pos}{10000^{2i/d_{\mathrm{model}}}}\right)\]
+    <small>不同维度使用不同频率；位置以确定性的加性向量进入网络，不需要一张随训练学习的绝对位置表。</small>
+  </div>
+  <p>原始 FFN 在每个 token 上独立作用，两个线性层都带 bias：</p>
+  <div class="formula">
+    \[\FFN(x)=\ReLU(xW_1+b_1)W_2+b_2,\qquad \ReLU(z)=\max(0,z)\]
+    <small>\(W_1\) 把 \(d_{\mathrm{model}}\) 维升到 \(d_{\mathrm{ff}}\)，\(W_2\) 再投影回去；这里的 bias 是 \(b_1,b_2\)，不只是 LayerNorm 的 \(\beta\)。</small>
+  </div>
+
+  <h3>2.2 作业中的现代变体：pre-norm + RMSNorm + RoPE + SwiGLU + 去 bias</h3>
+  <p><a class="chip" href="../../lecture_03.pdf#page=4">PDF p.4</a> 的 block 把 Norm 移到子层之前。用 \(\operatorname{MHA}_{\operatorname{RoPE}}\) 表示“在注意力内部对 Q/K 施加旋转位置编码”的因果多头注意力，一个 decoder block 可写为：</p>
+  <div class="formula">
+    \[\begin{aligned}
+    a&amp;=x+\operatorname{MHA}_{\operatorname{RoPE}}\bigl(\RMSNorm(x)\bigr),\\
+    y&amp;=a+\operatorname{SwiGLU}\bigl(\RMSNorm(a)\bigr).
+    \end{aligned}\]
+    <small>两条残差加法保留恒等通道；堆完所有 block 后，PDF 左图还有一个最终 Norm，再经输出 Linear 与 Softmax。pre-norm 不等于取消最终归一化。</small>
+  </div>
+  <p>这四项修改中，只有 norm 的移动直接改变残差主干的结构。RoPE 改的是 Q/K 的几何变换，SwiGLU 改的是 FFN 内部三支矩阵的组合，去 bias 则删去若干加性常数向量。把它们并列记忆很方便，分析时却必须回到各自所在的计算位置。</p>
+
+  <figure class="diagram">
+    <svg viewBox="0 0 780 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="自绘原始 post-norm Transformer 子层与现代 pre-norm LLaMA-like 子层对照，含位置、FFN 和 bias 差异">
+      <defs>
+        <marker id="m1-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#78705d"/></marker>
+        <style>
+          .ttl { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 16px; font-weight: 700; fill: #2a251d; }
+          .txt { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 12.5px; fill: #2a251d; }
+          .sub { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 11.5px; fill: #78705d; }
+          .acc { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 12px; font-weight: 700; fill: #1f5a4c; }
+          .wrn { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 12px; font-weight: 700; fill: #a1522c; }
+        </style>
+      </defs>
+      <rect x="18" y="14" width="354" height="472" rx="10" fill="#fff" stroke="#e5dfd0"/>
+      <rect x="408" y="14" width="354" height="472" rx="10" fill="#fff" stroke="#b5d3c7"/>
+      <text x="195" y="43" text-anchor="middle" class="ttl">原始：post-norm 子层</text>
+      <text x="585" y="43" text-anchor="middle" class="ttl">现代：pre-norm 子层</text>
+      <text x="195" y="65" text-anchor="middle" class="sub">2017 参照；对每个 Attention / FFN 子层</text>
+      <text x="585" y="65" text-anchor="middle" class="sub">PDF p.4 作业骨架；末端另有最终 Norm</text>
+
+      <rect x="85" y="83" width="220" height="38" rx="6" fill="#f6f3ea" stroke="#c8bfa9"/>
+      <text x="195" y="107" text-anchor="middle" class="txt">输入 x</text>
+      <line x1="195" y1="121" x2="195" y2="140" stroke="#78705d" marker-end="url(#m1-arrow)"/>
+      <rect x="65" y="145" width="260" height="44" rx="6" fill="#f6f3ea" stroke="#c8bfa9"/>
+      <text x="195" y="172" text-anchor="middle" class="txt">Sublayer(x)</text>
+      <line x1="195" y1="189" x2="195" y2="208" stroke="#78705d" marker-end="url(#m1-arrow)"/>
+      <rect x="55" y="213" width="280" height="44" rx="6" fill="#f6f3ea" stroke="#c8bfa9"/>
+      <text x="195" y="240" text-anchor="middle" class="txt">残差相加：x + Sublayer(x)</text>
+      <line x1="195" y1="257" x2="195" y2="276" stroke="#78705d" marker-end="url(#m1-arrow)"/>
+      <rect x="85" y="281" width="220" height="44" rx="6" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="195" y="308" text-anchor="middle" class="wrn">LayerNorm：Norm 在主干上</text>
+
+      <rect x="475" y="83" width="220" height="38" rx="6" fill="#f6f3ea" stroke="#c8bfa9"/>
+      <text x="585" y="107" text-anchor="middle" class="txt">输入 x</text>
+      <line x1="585" y1="121" x2="585" y2="140" stroke="#78705d" marker-end="url(#m1-arrow)"/>
+      <rect x="475" y="145" width="220" height="44" rx="6" fill="#edf4f1" stroke="#1f5a4c"/>
+      <text x="585" y="172" text-anchor="middle" class="acc">RMSNorm：只归一化支路输入</text>
+      <line x1="585" y1="189" x2="585" y2="208" stroke="#78705d" marker-end="url(#m1-arrow)"/>
+      <rect x="455" y="213" width="260" height="44" rx="6" fill="#f6f3ea" stroke="#c8bfa9"/>
+      <text x="585" y="240" text-anchor="middle" class="txt">Sublayer(RMSNorm(x))</text>
+      <line x1="585" y1="257" x2="585" y2="276" stroke="#78705d" marker-end="url(#m1-arrow)"/>
+      <rect x="445" y="281" width="280" height="44" rx="6" fill="#edf4f1" stroke="#1f5a4c"/>
+      <text x="585" y="308" text-anchor="middle" class="acc">残差相加：x + 支路输出</text>
+
+      <line x1="48" y1="345" x2="342" y2="345" stroke="#e5dfd0"/>
+      <line x1="438" y1="345" x2="732" y2="345" stroke="#e5dfd0"/>
+      <text x="48" y="371" class="txt">位置：正弦向量加到输入 embedding</text>
+      <text x="48" y="400" class="txt">FFN：ReLU，两个矩阵，含 b₁ / b₂</text>
+      <text x="48" y="429" class="txt">Norm：减均值、除标准差，γ 与 β</text>
+      <text x="48" y="461" class="sub">核心顺序：子层 → Add → Norm</text>
+      <text x="438" y="371" class="txt">位置：每层 attention 内旋转 Q / K</text>
+      <text x="438" y="400" class="txt">FFN：SwiGLU，三个矩阵，无 bias</text>
+      <text x="438" y="429" class="txt">Norm：不减均值，通常仅 γ</text>
+      <text x="438" y="461" class="sub">核心顺序：Norm → 子层 → Add</text>
+    </svg>
+    <figcaption>本页自绘对照图，不是 Lecture 3 原图。每个 Sublayer 可分别实例化为 attention 或 FFN；图中把“Norm 是否在残差主干上”作为主线，底部再列其余三项独立变化。</figcaption>
+  </figure>
+
+  <table class="kv">
+    <thead><tr><th>设计轴</th><th>原始参照</th><th>PDF p.4 现代变体</th><th>不能直接推出的结论</th></tr></thead>
+    <tbody>
+      <tr><td>归一化位置</td><td>post-norm</td><td>pre-norm</td><td>pre-norm 并非在所有任务上质量都更好；首先买到的是更易优化的残差/梯度路径。</td></tr>
+      <tr><td>归一化统计量</td><td>LayerNorm：均值与方差</td><td>作业图称 Norm；现代 LLaMA-like 常用 RMSNorm</td><td>RMSNorm 不保证零均值，也不等于“少做一步所以任何实现都更快”。</td></tr>
+      <tr><td>位置</td><td>输入端加 sinusoidal</td><td>每层 attention 的 Q/K 上施加 RoPE</td><td>RoPE 不是把同一个位置向量在 embedding 后加一次。</td></tr>
+      <tr><td>FFN</td><td>ReLU 两矩阵</td><td>SwiGLU 三矩阵门控</td><td>SwiGLU 的收益是实验结论；若 hidden width 不变，参数和矩阵乘主项会增加。</td></tr>
+      <tr><td>加性常数</td><td>线性层 bias、LayerNorm \(\beta\)</td><td>线性层与归一化去 bias</td><td>“无 bias”不等于没有可学习参数、没有 \(\varepsilon\) 或没有 RoPE 频率常数。</td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="sec-framework">3 · 四角框架：任何架构主张都要拆成四类证据</h2>
+  <p>面对“RMSNorm 更好”“SwiGLU 更强”“RoPE 更长上下文”这样的句子，先问“好”在哪个坐标。一个改动可以在一个角得分、在另一个角付费；一个角的理论优势也不能自动兑换成另一个角的保证。</p>
+
+  <table class="kv">
+    <thead><tr><th>坐标</th><th>核心问题</th><th>合理证据</th><th>常见误证</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Expressivity<br>表达力</strong></td><td>函数族能否表示所需依赖？门控、相对位置或额外参数是否增加有效计算能力？</td><td>机制推导、受控质量实验、同参数/同算力比较、目标任务泛化</td><td>参数更多就叫表达力更强；单任务分数提升就称普遍更强</td></tr>
+      <tr><td><strong>Stability<br>稳定性</strong></td><td>前向尺度、反向梯度、优化更新是否可训练？深度或学习率增大后是否仍稳？</td><td>梯度路径推导、初始化理论、跨种子/深度/学习率训练曲线</td><td>一次没有 loss spike 就证明稳定；把 warmup 当成万能修复</td></tr>
+      <tr><td><strong>Efficiency<br>资源效率</strong></td><td>为同等质量支付多少参数、FLOPs、激活显存、KV Cache、数据搬运与训练 token？</td><td>形状与字节核算、同预算质量、算术强度、端到端资源曲线</td><td>只数 FLOPs；只数权重；把渐进复杂度当实际加速比</td></tr>
+      <tr><td><strong>Systems<br>系统实现</strong></td><td>是否有成熟 kernel？布局、融合、并行、通信与硬件取整是否友好？</td><td>目标硬件与软件栈上的实现分析、 profiling、可复现端到端对照</td><td>少一个算子就断定更快；忽略 kernel launch、精度转换和通信</td></tr>
+    </tbody>
+  </table>
+
+  <div class="insight"><span class="tag">导师点评 · efficiency 与 systems 为什么要分开</span>efficiency 先问“逻辑上需要多少资源”，systems 再问“真实机器能否低成本兑现”。RMSNorm 少一次均值统计、少一个 \(d\) 维 \(\beta\)，是逻辑资源差异；融合后是否减少 HBM 往返、特定 kernel 是否比 LayerNorm 快，则属于系统实现。反之，一个理论 FLOPs 稍高的结构若更利于矩阵融合，也可能在端到端吞吐上胜出。四角框架防止用单一排行榜掩盖这些因果关系。</div>
+
+  <p>四角也会互相耦合。例如 pre-norm 的恒等残差通道首先是 stability 设计，但若能容忍更大学习率、减少失败运行，也会影响有效效率；RoPE 的相对位置内积属于表达机制，其无需巨大位置表又影响参数效率；SwiGLU 的门控属于表达力，三矩阵的参数补偿和硬件取整则把问题带回 efficiency 与 systems。</p>
+
+  <h2 id="sec-components">4 · 四组部件深拆：现代配方各自改变了什么</h2>
+
+  <h3>4.1 LayerNorm → RMSNorm：删掉 re-centering，不是删掉“归一化”</h3>
+  <p>对单个 token 的 \(x\in\mathbb{R}^d\)，LayerNorm 先求 \(\mu=\frac1d\sum_jx_j\) 与 \(\sigma^2=\frac1d\sum_j(x_j-\mu)^2\)，再仿射变换；RMSNorm 直接用均方根 \(\operatorname{RMS}(x)=\sqrt{\frac1d\sum_jx_j^2}\)：</p>
+  <div class="formula">
+    \[\LN(x)=\gamma\odot\frac{x-\mu}{\sqrt{\sigma^2+\varepsilon}}+\beta,\qquad \RMSNorm(x)=\gamma\odot\frac{x}{\sqrt{\operatorname{RMS}(x)^2+\varepsilon}}\]
+    <small>标准 RMSNorm 没有减均值与加 \(\beta\)；因此 \(\LN(cx+\mathbf{1}b)\) 在正缩放和平移下具有相应不变性（忽略 \(\varepsilon\)），RMSNorm 只保留正缩放不变性，对整体平移并不不变。</small>
+  </div>
+  <p>原论文 <a href="https://arxiv.org/abs/1910.07467">Zhang &amp; Sennrich, 2019</a> 的假设是 re-scaling invariance 已能解释 LayerNorm 的大部分收益，re-centering 可以舍弃。这是一个可实验检验的假设，不是说均值信息在所有任务中都无用。两者每个归一化的仿射参数通常为 \(2d\) 与 \(d\)；真正的运行时差异还取决于归约次数、融合与访存，下一页会用代码和字节账展开。</p>
+
+  <h3>4.2 Sinusoidal → RoPE：从“加位置”到“旋转 Q/K”</h3>
+  <p>正弦编码把位置作为加性特征交给后续层自行利用；RoPE 则在每次 attention 计算前，把一对维度看成二维向量并旋转。位置 \(m\) 的一个二维平面可写为：</p>
+  <div class="formula">
+    \[R(m\theta)=\begin{bmatrix}\cos(m\theta)&amp;-\sin(m\theta)\\\sin(m\theta)&amp;\cos(m\theta)\end{bmatrix},\qquad q_m=R(m\theta)q,\quad k_n=R(n\theta)k\]
+    <small>旋转矩阵正交，\(R(m\theta)^\top R(n\theta)=R((n-m)\theta)\)，所以 \(q_m^\top k_n=q^\top R((n-m)\theta)k\) 显式依赖相对距离 \(n-m\)。</small>
+  </div>
+  <p>这就是 <a href="https://arxiv.org/abs/2104.09864">RoFormer（Su 等，arXiv 2021）</a> 的核心：用绝对位置旋转，却在 attention 内积中获得相对位置依赖。不同二维平面使用不同频率，与 sinusoidal 的多频率思想相呼应。但 RoPE 的旋转发生在<strong>每一层、每一个 attention 的 Q/K</strong>，不是输入端的一次性操作；长上下文外推也不是无条件保证，而要看频率缩放、训练长度与评测设置。</p>
+
+  <h3>4.3 ReLU → SwiGLU：门控结构与参数补偿必须一起读</h3>
+  <p><a href="https://arxiv.org/abs/2002.05202">Shazeer, 2020</a> 研究的是 GLU 变体，而非只把 ReLU 这个名字换成 Swish。一个常用的无 bias SwiGLU 形式为：</p>
+  <div class="formula">
+    \[\operatorname{SwiGLU}(x)=\bigl(\Swish(xW_g)\odot xW_u\bigr)W_d,\qquad \Swish(z)=z\odot\sigmoid(z)\]
+    <small>\(W_g,W_u\) 都从 \(d_{\mathrm{model}}\) 投影到 \(d_{\mathrm{ff}}\)，逐元素门控后由 \(W_d\) 投回；所以共有三个矩阵，而不是两个。</small>
+  </div>
+  <p>若普通 ReLU FFN 取 \(d_{\mathrm{ff}}=4d\)，两矩阵权重为 \(d(4d)+(4d)d=8d^2\)。SwiGLU 若仍取 \(4d\)，三矩阵变为 \(12d^2\)，主项增加 50%。取 \(d_{\mathrm{ff}}=\frac83d\) 后，三矩阵恰为 \(3d(\frac83d)=8d^2\)，这就是“\(\frac83\) 倍隐藏宽”的来源。它是<strong>等权重主项的设计规则</strong>，不是质量定理；具体实现还可能向硬件友好的整数倍取整。</p>
+
+  <div class="note"><span class="tag">易混淆点</span>Swish/SiLU 是标量非线性，SwiGLU 是由两个投影、逐元素乘与输出投影构成的门控结构。把 \(\operatorname{SwiGLU}(x)\) 误写为 \(\Swish(xW_1)W_2\) 会漏掉整条门控支路，也会漏算一个矩阵。</div>
+
+  <h3>4.4 去 bias：小幅参数账之外，更重要的是统一数据流</h3>
+  <p>一个 \(d_{\mathrm{in}}\to d_{\mathrm{out}}\) 线性层若有 bias，权重与 bias 共 \(d_{\mathrm{in}}d_{\mathrm{out}}+d_{\mathrm{out}}\) 个参数；去 bias 后为 \(d_{\mathrm{in}}d_{\mathrm{out}}\)。LayerNorm 去掉 \(\beta\) 也再省 \(d\) 个参数。相对于大矩阵，这些通常不是主要参数来源，但删去 bias 还能减少偏置读写、加法与部分 kernel 分支，使大批线性层的实现更一致。</p>
+  <p><strong>表达力并非严格不变。</strong>有 bias 的仿射函数族包含无 bias 的线性函数族；前置归一化、下一层矩阵和已学习的表示常能补偿许多常数项，是经验与优化问题，而不是代数上“bias 永远冗余”。PDF 把去 bias 作为现代实现的共同选择，本页不把它夸大成所有网络层的禁令，输出层、特定门控或研究模型仍应逐项核查。</p>
+
+  <h2 id="sec-lineage">5 · 模型谱系：从发布名单回到可检验的架构字段</h2>
+  <p><a class="chip" href="../../lecture_03.pdf#page=5">PDF p.5</a> 与 <a class="chip" href="../../lecture_03.pdf#page=6">PDF p.6</a> 用发布墙制造一个有意的认知冲突：新模型名字远多于我们能逐个死记的配置。<a class="chip" href="../../lecture_03.pdf#page=7">PDF p.7</a> 随即给出解法——把 dense 模型整理成表格，问三者：共同点是什么、哪些字段变化、这些变化能教会我们什么。封面墙中还可能出现 MoE、多模态或后续版本，所以“同一场发布潮”不等于“全部属于 dense 架构样本”。</p>
+
+  <table class="kv">
+    <thead><tr><th>谱系层级</th><th>可安全保留的结论</th><th>需要继续核查的字段</th><th>证据口径</th></tr></thead>
+    <tbody>
+      <tr><td>2017 原始 Transformer</td><td>attention + FFN + residual；post-LN、sinusoidal、ReLU、带 bias</td><td>encoder–decoder 与 decoder-only 的任务差异不可省略</td><td><a href="https://arxiv.org/abs/1706.03762">Vaswani 等，NeurIPS 2017</a></td></tr>
+      <tr><td>2023 LLaMA 参照</td><td>论文明确采用 pre-normalization、RMSNorm、SwiGLU、RoPE</td><td>具体尺寸、训练设置及后续 Llama 版本不能由首代论文外推</td><td><a href="https://arxiv.org/abs/2302.13971">Touvron 等，arXiv 2023</a></td></tr>
+      <tr><td>PDF 所称 LLaMA-like 主流</td><td>用共同骨架快速读懂模型表，而不是为每个品牌重学一套名词</td><td>norm 类型与位置、QK-norm、double norm、GQA/MQA、hybrid attention、FFN 宽度、词表、bias</td><td><strong>PDF p.7–9 的课程概括</strong>；单模型结论须查官方资料</td></tr>
+      <tr><td>趋势与例外</td><td>QK-norm 和 hybrid attention 是 PDF 点名的趋势；后文还会讲 double norm 等例外</td><td>“趋势”不是“全系标配”，同一系列不同代也可能改变</td><td>PDF p.9；本页不补未核实的型号配置</td></tr>
+    </tbody>
+  </table>
+
+  <p>读一份新模型资料时，建议按下面的顺序抽取字段，而不是先看宣传标题：</p>
+  <ol>
+    <li><strong>拓扑：</strong>decoder-only 还是 encoder–decoder？dense 还是 MoE？attention 与 FFN 串行还是并行？</li>
+    <li><strong>残差与归一化：</strong>pre、post、non-residual post 或 double norm？LayerNorm 还是 RMSNorm？有无 \(\gamma,\beta\)？末端是否还有 Norm？</li>
+    <li><strong>子层内部：</strong>位置如何进入 Q/K？FFN 是 ReLU、GeLU、GLU 的哪一族？线性层是否有 bias？</li>
+    <li><strong>形状与系统：</strong>\(d_{\mathrm{model}},d_{\mathrm{ff}},L,H,d_{\mathrm{head}},V\) 各是多少？KV heads、并行布局、硬件取整与稳定性附加项是什么？</li>
+  </ol>
+  <p>这样得到的“谱系”是计算图之间的亲缘关系，而非公司或产品之间的族谱。一个模型即使名字全新，只要这些字段一致，对你的实现与资源核算就几乎没有秘密；反之，同一家族改一个 norm 位置，也可能改变训练稳定性。</p>
+
+  <h2 id="sec-roadmap">6 · 全讲问题地图：共同骨架之外还要决定什么</h2>
+  <p><a class="chip" href="../../lecture_03.pdf#page=8">PDF p.8</a> 把后续内容分成三类，<a class="chip" href="../../lecture_03.pdf#page=9">PDF p.9</a> 再提醒核心 block 仍存在趋势性变化。将它们转成可执行的学习清单：</p>
+  <table class="kv">
+    <thead><tr><th>问题组</th><th>必须掌握的机制</th><th>对应后续模块</th></tr></thead>
+    <tbody>
+      <tr><td>残差与归一化</td><td>pre/post 的前向与梯度路径、warmup、double norm、RMSNorm、去 bias</td><td><a href="module_02.html">模块 2</a></td></tr>
+      <tr><td>Activations / FFN</td><td>ReLU、GeLU、GLU、SwiGLU、三矩阵参数补偿、parallel block</td><td><a href="module_03.html">模块 3</a></td></tr>
+      <tr><td>Position embeddings</td><td>绝对与相对位置、RoPE 的旋转和每层 Q/K 实现</td><td><a href="module_04.html">模块 4</a></td></tr>
+      <tr><td>形状超参数</td><td>\(d_{\mathrm{ff}}\)、\(H\times d_{\mathrm{head}}\) 是否必等于 \(d_{\mathrm{model}}\)、深宽比、vocab、正则化</td><td><a href="module_05.html">模块 5</a>、<a href="module_06.html">模块 6</a></td></tr>
+      <tr><td>训练稳定性</td><td>logits、QK-norm、z-loss、soft-capping 等数值与优化技巧</td><td><a href="module_07.html">模块 7</a></td></tr>
+      <tr><td>Attention variants</td><td>KV Cache、MQA/GQA/MLA、sparse/sliding-window 与 hybrid attention</td><td><a href="module_08a.html">模块 8a</a>、<a href="module_08b.html">模块 8b</a></td></tr>
+    </tbody>
+  </table>
+  <p>这张地图也暴露“现代 Transformer”这个词的不足：pre-norm + RMSNorm + RoPE + SwiGLU 只固定了主干的一部分，尚未决定注意力头与 KV Cache、层数与宽度、词表与正则化、上下文模式和训练稳定技巧。两个模型都可自称 LLaMA-like，却可能有非常不同的质量、显存与延迟。</p>
+
+  <h2 id="sec-assignment">7 · Assignment 1 学习产出：看到 config 就能还原完整计算图</h2>
+  <p><a href="https://github.com/stanford-cs336/assignment1-basics">Assignment 1 官方仓库</a>要求从零实现现代语言模型的关键部件；Lecture 1 的<a href="../site/module_06b.html#assignment1">作业导览</a>也把 RMSNorm、RoPE、SwiGLU、multi-head attention 与训练循环列为核心产出。本模块的检验标准不是复述 PDF p.4，而是给你一组概念配置后，能无歧义写出数据流：</p>
+
+  <pre class="code-block"><code>d_model = 3072
+n_layers = 24
+n_heads = 24
+d_ff = 8192          # 本页等参数算例；真实作业以给定 config 为准
+vocab_size = 32000
+# 概念骨架：token embedding
+#   → 24 × [pre-RMSNorm causal MHA + RoPE → residual
+#           pre-RMSNorm SwiGLU → residual]
+#   → final RMSNorm → LM head → cross-entropy</code></pre>
+
+  <ol>
+    <li><strong>形状：</strong>embedding 后隐藏态为 \((B,S,d_{\mathrm{model}})\)；attention 内部拆成 heads，Q/K 施加 RoPE 后做因果注意力；FFN 在最后的 hidden 维工作，不改变 \((B,S)\)。</li>
+    <li><strong>顺序：</strong>每个子层都是 Norm → 子层 → 残差 Add；最后一个 block 之后仍有 final Norm。不能把 post-norm 的 Add → Norm 顺序误抄进来。</li>
+    <li><strong>参数：</strong>无 bias 的线性层只含矩阵；SwiGLU 必须有三矩阵；每个 RMSNorm 通常只有 \(d_{\mathrm{model}}\) 维缩放向量。embedding、LM head 是否共享必须看具体作业定义。</li>
+    <li><strong>机制测试：</strong>除了 shape，还应检查因果掩码、RoPE 的相对位置内积、RMSNorm 的缩放性质和 SwiGLU 参数量；“前向不报错”远不足以证明实现正确。</li>
+    <li><strong>设计解释：</strong>若改一个配置，能指出它主要影响四角中的哪一角、需要怎样验证。例如 \(d_{\mathrm{ff}}\) 改变不仅是质量旋钮，也改变矩阵参数、FLOPs、激活和硬件取整。</li>
+  </ol>
+
+  <div class="insight"><span class="tag">导师验收法</span>合上讲义，拿一张空白纸画出 token 到 loss 的全部箭头和形状。任何只能写“经过 Transformer block”而无法展开的位置，都是尚未掌握的知识。随后再用最小张量验证，不要一开始就用大模型训练掩盖结构错误。</div>
+
+  <h2 id="sec-recap">8 · 一页回顾与易混点</h2>
+  <div class="formula left no-mathjax">
+    <strong>参照系</strong>：原始 post-LN + LayerNorm + sinusoidal + ReLU + bias<br>
+    &nbsp;&nbsp;└─ <strong>现代作业骨架</strong>：pre-norm + RMSNorm + RoPE + SwiGLU + 去 bias，堆叠后仍有 final Norm<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ <strong>Norm</strong>：移动位置改变残差/梯度路径；RMSNorm 不减均值<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ <strong>位置</strong>：RoPE 在每次 attention 内旋转 Q/K，内积出现相对距离<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ <strong>FFN</strong>：SwiGLU 是三矩阵门控；4d → 8/3 d 是等权重主项规则<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ <strong>评价</strong>：expressivity / stability / efficiency / systems 分别举证<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;└─ <strong>产出</strong>：从 config 还原拓扑、形状、参数与验证方法，而非背品牌名单
+  </div>
+
+  <div class="warn"><span class="tag">六个高频误区</span><strong>①</strong> pre-norm 不是“全模型没有 post-processing”；<strong>②</strong> RMSNorm 输出不保证零均值；<strong>③</strong> RoPE 不是输入端加一次；<strong>④</strong> SwiGLU 不是单矩阵激活替换；<strong>⑤</strong> 去 bias 不等于去全部可学习常数；<strong>⑥</strong> LLaMA-like 是共同骨架，不是所有型号逐字段相同。模型表中的“多数”“趋势”“超过 19 个”均按 PDF 口径，单模型断言仍需官方来源。</div>
+
+  <h2 id="sec-quiz">9 · 自测：先独立作答，再展开完整答案</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 概念辨析：把“原始 Transformer → 现代 LLaMA-like”概括成“把 LayerNorm 换成 RMSNorm”遗漏了哪些独立变化？为什么不能把 encoder–decoder 到 decoder-only 的变化也归功于 RMSNorm？</summary>
+      <div class="answer"><span class="tag">参考答案</span>至少遗漏四条独立轴线：<strong>归一化位置</strong>由 post-norm 变为 pre-norm，改变残差主干；<strong>位置机制</strong>由输入端 sinusoidal 变为每层 Q/K 的 RoPE；<strong>FFN</strong>由两矩阵 ReLU 变为三矩阵 SwiGLU；<strong>加性参数</strong>由线性层 bias 与 LayerNorm \(\beta\) 变为通常无 bias。此外，原始图是 encoder–decoder，作业是 decoder-only，这决定 masked self-attention、cross-attention 和任务拓扑，与 RMSNorm 使用何种统计量完全正交。把全部差异压缩成一次 Norm 替换，会同时画错计算图和参数账。</div>
+    </details>
+    <details>
+      <summary>Q2 · 机制推导：在一个二维平面上，\(q_m=R(m\theta)q\)、\(k_n=R(n\theta)k\)。证明 \(q_m^\top k_n\) 只通过旋转角 \(n-m\) 依赖位置，并说明为何该性质不能被解释为“RoPE 没有编码绝对位置”。</summary>
+      <div class="answer"><span class="tag">参考答案</span>旋转矩阵满足 \(R(m\theta)^\top=R(-m\theta)\)，且同角旋转可复合，因此
+        \[q_m^\top k_n=q^\top R(m\theta)^\top R(n\theta)k=q^\top R(-m\theta)R(n\theta)k=q^\top R((n-m)\theta)k.\]
+        所以<strong>注意力内积</strong>中的位置作用由相对距离 \(n-m\) 决定。但构造 \(q_m,k_n\) 时分别用了绝对位置 \(m,n\) 的旋转角；绝对位置先进入表示，内积再消去共同的绝对旋转。正确说法是“绝对位置旋转产生相对位置注意力”，而不是“没有绝对位置编码”。</div>
+    </details>
+    <details>
+      <summary>Q3 · 定量计算：令 \(d=3072\)。普通 ReLU FFN 取 \(d_{\mathrm{ff}}=4d\)，线性层含 bias；SwiGLU 取 \(d_{\mathrm{ff}}=\frac83d\) 且无 bias。分别计算权重数、bias 数和总参数量，并验证两者权重主项相等。</summary>
+      <div class="answer"><span class="tag">参考答案</span>ReLU 的 \(d_{\mathrm{ff}}=12288\)，两矩阵权重为 \(2\times3072\times12288=75{,}497{,}472\)；两个 bias 为 \(12288+3072=15{,}360\)，总计 <strong>75,512,832</strong>。SwiGLU 的 \(d_{\mathrm{ff}}=8192\)，三矩阵权重为 \(3\times3072\times8192=75{,}497{,}472\)，无 bias，总计也是 <strong>75,497,472</strong>。因此理想未取整时权重主项完全相同；相对“含 bias 的 ReLU 版”，SwiGLU 总数少 15,360，但这只是 bias 口径差，不应误认为三矩阵本身更少。</div>
+    </details>
+    <details>
+      <summary>Q4 · 架构权衡：某团队声称“pre-norm + RMSNorm + RoPE + SwiGLU + 去 bias 已经在四角全面最优，因此无需实验”。请按四角逐项反驳，并给出最低限度的验证计划。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>Expressivity：</strong>门控与相对位置是否改善目标任务，需要同参数或同算力质量对照，不能由配方名称保证。<strong>Stability：</strong>pre-norm 的恒等通道有机制依据，但仍须在目标深度、初始化、学习率与数据设置下检查梯度、loss 曲线和多个种子。<strong>Efficiency：</strong>要核算三矩阵、\(d_{\mathrm{ff}}\)、参数、FLOPs、激活与数据搬运，并比较同预算质量，而非只数某个 bias。<strong>Systems：</strong>在实际硬件/框架上检查 RMSNorm 与 RoPE kernel、融合、布局、取整及端到端吞吐。最低计划是固定数据与预算的基线对照、逐项消融、资源和字节账、目标栈 profiling；任何单角证据都不能推出“全面最优”。</div>
+    </details>
+    <details>
+      <summary>Q5 · 错误诊断：一份实现写着 <code>y = RMSNorm(x + Attention(x))</code>，只在 token embedding 后做一次 RoPE，SwiGLU 只有两个矩阵，并在最后一个 block 后直接去 LM head。请指出四处结构错误及修复方式。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>①</strong> <code>RMSNorm(x + Attention(x))</code> 是 post-norm，不是 PDF p.4 的 pre-norm；应改为 <code>x + Attention(RMSNorm(x))</code>，FFN 同理。<strong>②</strong> RoPE 应在每层 attention 内对当层 Q/K 旋转，而不是只处理输入 embedding。<strong>③</strong> SwiGLU 需要 gate、up 两个同形投影及 down 输出矩阵，共三个矩阵；两个矩阵会漏掉门控支路。<strong>④</strong> PDF p.4 的堆叠主干末端还有最终 Norm，再接输出 Linear；若按该作业骨架实现，不能无依据删除。修复后还应检查因果掩码、输出形状和参数量，而不是只看能否前向运行。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="index.html"><span class="dir">← 上一页</span>⌂ 总览与学习路线</a>
+    <a class="next" href="module_02.html"><span class="dir">下一模块 →</span>2 · 残差流与归一化</a>
+  </div>
+
+</div></main>
+</body>
+</html>

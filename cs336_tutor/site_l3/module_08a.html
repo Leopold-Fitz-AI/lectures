@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8a · Attention 资源核算与 KV Cache · CS336 L3</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L3</a><span>架构与超参数深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 架构全景</div>
+    <a href="module_01.html">1 · 从 Transformer 到现代 LM</a>
+    <div class="nav-group">第二部分 · 核心部件</div>
+    <a href="module_02.html">2 · 残差流与归一化</a>
+    <a href="module_03.html">3 · 门控 FFN 与并行层</a>
+    <a href="module_04.html">4 · 位置编码与 RoPE</a>
+    <div class="nav-group">第三部分 · 形状与稳定训练</div>
+    <a href="module_05.html">5 · FFN 宽度与模型形状</a>
+    <a href="module_06.html">6 · 头维、词表与正则化</a>
+    <a href="module_07.html">7 · 数值与训练稳定性</a>
+    <div class="nav-group">第四部分 · 注意力效率</div>
+    <a href="module_08a.html" class="active">8a · KV Cache、MQA/GQA/MLA</a>
+    <a href="module_08b.html">8b · 稀疏与混合注意力</a>
+    <div class="nav-group">第五部分 · 综合设计</div>
+    <a href="module_09.html">9 · 全讲复盘与设计工作坊</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 3<br><a href="../site/index.html">Lecture 1 讲义</a> · <a href="../site_l2/index.html">Lecture 2 讲义</a></div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 8A · 第四部分 · 注意力效率</div>
+  <h1>Attention 资源核算：Prefill、Decode、KV Cache 与 MQA/GQA/MLA</h1>
+  <p class="lede">同一个 attention，在训练/预填充和逐 token 生成中拥有完全不同的瓶颈。前者可以把整段序列并行送入 GPU，后者却必须逐步骤行，并反复读取不断增长的 KV Cache。本模块把 PDF 第 57–62 页还原成一张可复算的张量账：先分清计算量与访存量，再理解 MQA/GQA 为什么能省带宽、MLA 又为什么不是简单的“删头”。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-map">问题地图与符号约定</a></li>
+      <li><a href="#sec-prefill">Prefill：为什么算术强度通常较高</a></li>
+      <li><a href="#sec-kv">KV Cache：增量生成的状态</a></li>
+      <li><a href="#sec-decode">Decode：权重与历史 KV 的重复搬运</a></li>
+      <li><a href="#sec-mqa-gqa">MQA/GQA：减少 KV 头而不是减少 Q 头</a></li>
+      <li><a href="#sec-code">可验证实现：分组广播与 Cache 字节</a></li>
+      <li><a href="#sec-evidence">论文卡片：MQA 与 GQA 的质量/速度证据</a></li>
+      <li><a href="#sec-mla">MLA：从共享头到低秩潜在状态</a></li>
+      <li><a href="#sec-recap">总结与自测</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-map">1 · 问题地图与符号约定</h2>
+  <p>沿用 PDF 的记号：批大小为 \(b\)，序列长度为 \(n\)，隐藏维为 \(d\)，Query 头数为 \(h\)，每个头的维度为 \(k=d/h\)。讨论 GQA 时再引入 KV 头数 \(h_{kv}\)：MHA 有 \(h_{kv}=h\)，MQA 有 \(h_{kv}=1\)，一般 GQA 有 \(1<h_{kv}<h\)。</p>
+  <table class="kv">
+    <thead><tr><th>量</th><th>典型形状</th><th>必须回答的资源问题</th></tr></thead>
+    <tbody>
+      <tr><td>输入与输出激活</td><td><code>(b,n,d)</code></td><td>读写作业各需要多少元素搬运？</td></tr>
+      <tr><td>Q/K/V 权重</td><td><code>(d,h·k)</code>、<code>(d,hkv·k)</code></td><td>权重在每个 decode step 是否被重读？</td></tr>
+      <tr><td>注意力分数/概率</td><td><code>(b,h,n,n)</code></td><td>是否把 \(n\times n\) 矩阵物化到 HBM？</td></tr>
+      <tr><td>K/V Cache</td><td><code>(b,hkv,n,k)</code>，各一份</td><td>每写一个 token 增加多少，每读一步又搬运多少？</td></tr>
+    </tbody>
+  </table>
+  <div class="note"><span class="tag">先修连接</span>本页只使用 Lecture 2 已建立的 <a href="../site_l2/module_06.html">算术强度与 Roofline</a>：\(\AI=\text{FLOPs}/\text{HBM bytes}\)。PDF 为突出量级常省略常数 2、4 以及部分小项，所以下列公式首先是<strong>渐近模型</strong>；做真实容量规划时再恢复 dtype、K 与 V 两份、层数和具体 kernel 生命周期。</div>
+  <div class="steps-line">对照原文：<a class="chip" href="../../lecture_03.pdf#page=57">PDF p.57</a><a class="chip" href="../../lecture_03.pdf#page=58">PDF p.58</a></div>
+
+  <h2 id="sec-prefill">2 · Prefill：为什么算术强度通常较高</h2>
+  <p>一次 prefill 同时处理 \(n\) 个位置。QKV 与输出投影的主要矩阵乘计算量为 \(O(bnd^2)\)，attention 核心的 \(QK^\top\) 与 \(PV\) 合计为 \(O(bn^2d)\)。在原页强调的区域 \(n<d\) 中，投影项 \(bnd^2\) 大于核心项 \(bn^2d\)，GPU 的大型 GEMM 容易保持较高利用率。</p>
+  <div class="formula">
+    \[C_{\text{prefill}}\approx bnd^2+bn^2d\;\xrightarrow[n<d]{\text{投影主导}}\;O(bnd^2)\]
+    <small>这里保留的是主导项，不是逐指令精确 FLOPs；实际矩阵乘还可用 \(2bd(d_{\text{out}})\) 等式恢复常数。</small>
+  </div>
+  <p>原页把主要访存元素概括为：输入/输出 \(bnd\)、注意力矩阵 \(bhn^2\)、投影权重 \(d^2\)。如果只把投影主导计算量 \(bnd^2\) 放在分子，并利用 \(d=hk\)，直接相除得到：</p>
+  <div class="formula">
+    \[\AI_{\text{prefill}}\approx\frac{bnd^2}{bnd+bhn^2+d^2}
+    =\left(\frac1d+\frac{n}{hk^2}+\frac1{bn}\right)^{-1}\]
+    <small>这是把原页三项<strong>直接归一化</strong>后的结果；分母实际是元素数，换算字节还要乘每元素字节并补齐 K/V 等具体张量。</small>
+  </div>
+  <p>PDF p.58 随后写出 \(O((1/k+1/(bn))^{-1})\)。两者不是代数恒等式：在 \(n<d=hk\) 且 \(h>1\) 时，\(1/d<1/k\)，且 \(n/(hk^2)<1/k\)，所以原页是在用 \(1/k\) 概括这些小项、突出“头维 \(k\) 与批量 token 数 \(bn\) 越大越有利”的教学结论。严格复算时应使用上一式的完整分母，而不是把幻灯片中的 \(O(\cdot)\) 当作等号。</p>
+  <div class="warn"><span class="tag">勘误与边界 · 渐近公式不是精确字节账</span>p.58 的 <code>arithmetric</code> 应拼作 <strong>arithmetic</strong>。更重要的是，原页省略了 softmax 的其他读写出、Q/K/V 输出、多个投影矩阵及常数因子。这些省略适合建立直觉，但不能直接用来证明某个模型在特定 GPU 上必然 compute-bound；最终仍需结合实际 kernel 与 Roofline。</div>
+
+  <h2 id="sec-kv">3 · KV Cache：增量生成的状态</h2>
+  <p>生成第 \(t\) 个 token 时，只有当前位置的 Q 需要计算；但当前位置要与所有历史位置做注意力。如果没有 Cache，就要为每个新 token 重新投影全部历史 K/V，造成大量重复计算。Cache 把每一层、每个历史位置的 K/V 保留下来，把“重复投影”换成“保存并读取状态”。</p>
+  <div class="formula">
+    \[K_{1:t}=[K_1,\ldots,K_{t-1},K_t],\qquad V_{1:t}=[V_1,\ldots,V_{t-1},V_t]\]
+    \[A_t=\softmax\!\left(\frac{q_tK_{1:t}^{\top}}{\sqrt{k}}\right),\qquad o_t=A_tV_{1:t}\]
+    <small>每步只追加当前 K/V，不重新计算历史投影；但 \(K_{1:t},V_{1:t}\) 的读取随 \(t\) 线性增长。</small>
+  </div>
+  <p>这就是 decode 的核心交换：<strong>用显存容量与 HBM 带宽换取更少的重复计算</strong>。Cache 不是免费的优化，也不是单纯的临时 buffer；它是跨 decode step 存活的模型状态。</p>
+  <div class="steps-line">对照原文：<a class="chip" href="../../lecture_03.pdf#page=59">PDF p.59</a>（原页动画来自 Joao Lages 的 KV caching 图解）</div>
+
+  <h2 id="sec-decode">4 · Decode：权重与历史 KV 的重复搬运</h2>
+  <p>考虑连续生成 \(n\) 步的总量。每步都要读取模型权重，因此 \(n\) 步仅权重复读就是 \(O(nd^2)\)。第 \(t\) 步读取 \(O(btd)\) 的 MHA K/V 历史，对 \(t=1\ldots n\) 求和得到 \(O(bn^2d)\)。若 \(n<d\)，投影计算的主导项仍写作 \(O(bnd^2)\)，于是原页得到：</p>
+  <div class="formula">
+    \[C_{\text{decode,total}}\approx bnd^2,\qquad M_{\text{decode,total}}\approx bn^2d+nd^2\]
+    \[\AI_{\text{decode,total}}\approx\frac{bnd^2}{bn^2d+nd^2}
+    =\left(\frac nd+\frac1b\right)^{-1}\]
+    <small>这个归一化与原页一致：大 \(b\) 分摊权重复读；较小 \(n/d\) 减少 KV 项。它描述的是连续 \(n\) 步的总量模型，不是某一个单独 step 的完整账本。</small>
+  </div>
+  <p>为什么短序列反而改善这个特定比值？因为这里衡量的是“固定连续生成 \(n\) 步”的累计 KV 读取与权重复读之比，而不是说长上下文没有价值。真实服务还要看首 token 延迟、后续每 token 延迟、并发、显存容量和调度，不能只优化一个渐近比值。</p>
+  <div class="note"><span class="tag">易混淆点</span>Prefill 的 \(O(bn^2d)\) attention 核心在序列维度上并行；decode 则按时间步串行。两者都可能出现 \(n^2\) 项，但一个主要面对大 GEMM 与矩阵物化，另一个还面对每步权重/KV 搬运。不要把“训练 FLOPs 相同量级”误推成“训练与推理由同一瓶颈主导”。</div>
+  <div class="steps-line">对照原文：<a class="chip" href="../../lecture_03.pdf#page=60">PDF p.60</a></div>
+
+  <h2 id="sec-mqa-gqa">5 · MQA/GQA：减少 KV 头而不是减少 Q 头</h2>
+  <p>MHA 为每个 Query 头各保留一组 K/V；MQA 让全部 \(h\) 个 Query 头共享唯一一组 K/V；GQA 则保留 \(h_{kv}\) 组 K/V，每组服务 \(h/h_{kv}\) 个 Query 头。减少的是 Cache 的头数，不是 Query 的多样性全部消失。</p>
+  <div class="formula">
+    \[M_{\text{MQA,total}}\approx bnd+bn^2k+nd^2\]
+    \[\AI_{\text{MQA,total}}\approx\left(\frac1d+\frac{n}{dh}+\frac1b\right)^{-1}\]
+    <small>与 p.61 原页一致。注意它比 p.60 多保留了 \(bnd\) 项，所以出现了 \(1/d\)；两页的保留项并不完全相同。</small>
+  </div>
+  <p>推广到 GQA，若沿用 p.61 的保留项，KV 访存由 \(bn^2k\) 变为 \(bn^2h_{kv}k\)，对应：</p>
+  <div class="formula">
+    \[\AI_{\text{GQA,total}}\approx\left(\frac1d+\frac{n h_{kv}}{dh}+\frac1b\right)^{-1}\]
+    <small>\(h_{kv}=1\) 回到 MQA，\(h_{kv}=h\) 回到 MHA 的 KV 项。这是统一比较口径，不代表所有框架都按同一顺序读写张量。</small>
+  </div>
+  <table class="kv">
+    <thead><tr><th>机制</th><th>Q 头</th><th>KV 头</th><th>K/V 投影参数</th><th>Cache</th><th>Attention 核心 FLOPs</th></tr></thead>
+    <tbody>
+      <tr><td>MHA</td><td>\(h\)</td><td>\(h\)</td><td>\(2d^2\)/层</td><td>基准</td><td>基准</td></tr>
+      <tr><td>GQA</td><td>\(h\)</td><td>\(h_{kv}\)</td><td>\(2dh_{kv}k\)/层</td><td>降至 \(h_{kv}/h\)</td><td>相同 Q 头与形状下基本不变</td></tr>
+      <tr><td>MQA</td><td>\(h\)</td><td>1</td><td>\(2dk\)/层</td><td>降至 \(1/h\)</td><td>相同 Q 头与形状下基本不变</td></tr>
+    </tbody>
+  </table>
+  <div class="steps-line">对照原文：<a class="chip" href="../../lecture_03.pdf#page=61">PDF p.61</a><a class="chip" href="../../lecture_03.pdf#page=62">PDF p.62</a></div>
+
+  <h2 id="sec-code">6 · 可验证实现：分组广播与 Cache 字节</h2>
+  <p>下面的最小实现不依赖 KV 的物理复制：先把 Q 分组，再让组内 Query 与共享 K/V 做缩并。参考实现则显式 <code>repeat_interleave</code>。两者数学结果应一致，但前者不需要生成一份 \(G\) 倍大的 K/V 副本。为专注验证分组语义，示例省略 causal mask。</p>
+  <pre class="code-block"><code>import torch
+
+# q: (b,h,s,k); k_g/v_g: (b,h_kv,s,k)
+def gqa_attention(q, k_g, v_g):
+    b, h, s, k = q.shape
+    h_kv = k_g.shape[1]
+    assert h % h_kv == 0 and k_g.shape == v_g.shape
+    groups = h // h_kv
+    q_g = q.reshape(b, h_kv, groups, s, k)
+    scores = torch.einsum("bgrsd,bgtd-&gt;bgrst", q_g, k_g) / k**0.5
+    probs = torch.softmax(scores, dim=-1)
+    return torch.einsum("bgrst,bgtd-&gt;bgrsd", probs, v_g).reshape(b, h, s, k)
+
+def gqa_reference_with_copies(q, k_g, v_g):
+    groups = q.shape[1] // k_g.shape[1]
+    k = k_g.repeat_interleave(groups, dim=1)
+    v = v_g.repeat_interleave(groups, dim=1)
+    probs = torch.softmax(q @ k.transpose(-1, -2) / q.shape[-1]**0.5, dim=-1)
+    return probs @ v
+
+# BF16 Cache：K 与 V 各一份，L 层，b 条长度为 n 的序列
+def kv_cache_bytes(batch, length, layers, h_kv, head_dim, dtype_bytes=2):
+    return 2 * batch * length * layers * h_kv * head_dim * dtype_bytes</code></pre>
+  <p>取 \(b=32,n=4096,L=32,d=4096,h=32,k=128\)，仅 BF16 KV Cache 就有：</p>
+  <table class="kv">
+    <thead><tr><th>配置</th><th>\(h_{kv}\)</th><th>每 token、每层</th><th>整批全层 Cache</th></tr></thead>
+    <tbody>
+      <tr><td>MHA</td><td>32</td><td>16 KiB</td><td>64 GiB</td></tr>
+      <tr><td>GQA-8</td><td>8</td><td>4 KiB</td><td>16 GiB</td></tr>
+      <tr><td>MQA</td><td>1</td><td>0.5 KiB</td><td>2 GiB</td></tr>
+    </tbody>
+  </table>
+  <p>这些数字由 <code>kv_cache_bytes</code> 直接计算，尚未计权重、当前激活、临时 logits、分配器碎片或推理框架缓冲。因此“Cache 缩小 4×”不等于“整台服务的所有显存或用户数都精确缩小/扩大 4×”。</p>
+
+  <h2 id="sec-evidence">7 · 论文卡片：MQA 与 GQA 的质量/速度证据</h2>
+  <div class="paper-card">
+    <h3>Fast Transformer Decoding: One Write-Head is All You Need</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Noam Shazeer · 2019 · <a href="https://arxiv.org/abs/1911.02150">arXiv:1911.02150</a></div>
+    <div class="tldr">MQA 把所有 Query 头共享到同一组 K/V，直接削减增量解码的状态容量与带宽。</div>
+    <h4>背景与核心方法</h4>
+    <p>自回归解码需要不断读取历史 K/V。MQA 保留多组 Query 投影，却让 K/V 各只有一份头，将 Cache 从 \(h\) 份降为 1 份。原论文报告速度收益同时伴随一定质量折损，这正是后续 GQA 试图改善的平衡点。</p>
+    <h4>易混淆点</h4>
+    <p>“One Write-Head”不是整个模型只有一个注意力头，也不是 Q 只有一个；它指 K/V 写入头只有一个。</p>
+  </div>
+
+  <div class="paper-card">
+    <h3>GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Joshua Ainslie 等 · 2023 · <a href="https://arxiv.org/abs/2305.13245">arXiv:2305.13245</a></div>
+    <div class="tldr">在 MHA 与 MQA 之间增加 KV 组数旋钮，并用 MHA checkpoint 的分组汇聚与继续训练降低成本。</div>
+    <h4>关键实验数字</h4>
+    <p>论文表格中，MHA-XXL 的推理时间为 1.51 s、平均分 47.2；MQA-XXL 为 0.24 s、46.6；GQA-8-XXL 为 0.28 s、47.1。它们说明这组实验中 GQA 接近 MQA 的速度、接近 MHA 的质量，但不能外推为所有模型与硬件上的固定比例。</p>
+    <figure class="diagram">
+      <img src="../../images/gqa-accuracy.png" alt="GQA 论文中 MHA、MQA、GQA 的推理时间与任务质量对照表" style="max-width:100%;height:auto;display:block;margin:0 auto;">
+      <figcaption>GQA 原论文结果表。本地图片来自仓库 Lecture 10 所用资源，原始来源为 Ainslie et al. 2023，不是 Lecture 3 的本地实测。</figcaption>
+    </figure>
+    <figure class="diagram">
+      <img src="../../images/gqa-speed.png" alt="GQA 组数从 1 增至 64 时每样本推理时间逐渐接近 MHA" style="max-width:100%;height:auto;display:block;margin:0 auto;">
+      <figcaption>组数增加使 GQA 从 MQA 的低位延迟逐渐靠近 MHA；图源同样为 GQA 论文。</figcaption>
+    </figure>
+    <div class="note"><span class="tag">读图方法</span>先看同一行内的质量，再看不同模型的推理时间，最后检查任务与模型规模。不要只凭“平均 47.1 vs 47.2”就声称任何 GQA 都无质量损失；原表还包含多个任务、模型尺寸与训练配置。</div>
+  </div>
+
+  <h2 id="sec-mla">8 · MLA：从共享头到低秩潜在状态</h2>
+  <div class="paper-card">
+    <h3>DeepSeek-V2：Multi-head Latent Attention（MLA）</h3>
+    <div class="paper-meta"><span class="org">DeepSeek-AI</span> · 2024 · <a href="https://arxiv.org/abs/2405.04434">arXiv:2405.04434</a> · <a href="../site/module_06a.html#card-mla">Lecture 1 复习卡</a></div>
+    <div class="tldr">不是让多个头机械共享同一份 K/V，而是学习一个低秩潜在表示，让 Cache 保存更有信息密度的状态。</div>
+    <h4>核心机制</h4>
+    <p>标准 GQA 的选择是保留多少组 K/V 头。MLA 则把多头 K/V 的信息联合压缩为潜在向量，并在需要时通过可学习投影恢复各头所需表示。Cache 因而可以低于同模型 MHA 的完整 K/V，同时保留比简单共享更灵活的信息组织。RoPE 与低秩投影的结合需要专门处理，DeepSeek-V2 使用单独的位置相关支路，而不是假设旋转可以无条件穿过压缩矩阵。</p>
+    <h4>资源核算边界</h4>
+    <p>MLA 的真实账必须包含潜在 Cache、位置支路、压缩/解压矩阵以及相应计算。只说“Cache 更小”不能推出端到端延迟必然更低，也不能推出压缩完全没有质量或算力代价。它与 GQA 的共同点是对 KV 状态做压缩，不同点是 MLA 的压缩映射本身可学习。</p>
+  </div>
+
+  <h2 id="sec-recap">9 · 总结与自测</h2>
+  <div class="formula left no-mathjax">
+    <strong>一张图记住本模块</strong>：Prefill 并行处理整段序列；Decode 逐步骤行并读取历史状态<br>
+    &nbsp;&nbsp;├─ Prefill：投影与 attention 核心共同决定计算；完整分母还含输入、注意力矩阵与权重<br>
+    &nbsp;&nbsp;├─ Decode：大 batch 分摊权重复读，长历史增加 KV 搬运；渐近式不是单步精确字节数<br>
+    &nbsp;&nbsp;├─ MQA/GQA：Q 头保持多组，KV 头减少；Cache 与 KV 投影缩小，attention 核心计算量不自动消失<br>
+    &nbsp;&nbsp;└─ MLA：以可学习低秩潜在状态压缩 KV；需要同时核算位置支路与解压开销
+  </div>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 为什么“MQA 只有一个头”是错误说法？它保留了哪些多头结构，又压缩了什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>MQA 仍有 \(h\) 个 Query 头，各头可以学习不同的查询模式；它只保留一组 K/V 头，让所有 Query 共享。压缩的是 K/V 投影参数、Cache 容量与相应读取带宽，而不是把所有 Query 压成一个头。</div>
+    </details>
+    <details>
+      <summary>Q2 · 从 \(C\approx bnd^2\) 与 \(M\approx bn^2d+nd^2\) 推导 PDF p.60 的 decode 算术强度，并解释 \(b,n,d\) 的影响。</summary>
+      <div class="answer"><span class="tag">参考答案</span>\(\AI=C/M=bnd^2/(bn^2d+nd^2)\)。分子分母同除以 \(bnd^2\)，得到 \((n/d+1/b)^{-1}\)。增大 \(b\) 会减小权重复读项 \(1/b\)；增大 \(d\) 会减小 \(n/d\)；在这套固定生成 \(n\) 步的模型中，增大 \(n\) 会增加累计 KV 访存项。它不是任何场景的单调性能定律。</div>
+    </details>
+    <details>
+      <summary>Q3 · 设 \(b=8,n=2048,L=16,h=32,h_{kv}=4,k=64\)，BF16 的 GQA Cache 是多少 GiB？若改 MQA 又是多少？</summary>
+      <div class="answer"><span class="tag">参考答案</span>公式为 \(2bnLh_{kv}k\times2\) 字节。GQA：\(2\times8\times2048\times16\times4\times64\times2=268{,}435{,}456\) 字节，即 <strong>0.25 GiB</strong>。MQA 将 \(h_{kv}=4\) 改为 1，得到 <strong>0.0625 GiB（64 MiB）</strong>。若改 MHA 则再乘 8，为 2 GiB。</div>
+    </details>
+    <details>
+      <summary>Q4 · 为什么 GQA 缩减 KV Cache，却不按同一比例缩减 \(QK^\top\) 与 \(PV\) 的核心 FLOPs？</summary>
+      <div class="answer"><span class="tag">参考答案</span>Query 头数仍是 \(h\)。每组 K/V 虽被共享，但仍要与组内 \(h/h_{kv}\) 个 Query 头分别计算 \(n\times n\) 分数并加权求和。广播省去的是物理复制与 Cache 容量，不是这些 Query 头各自的数学运算。若要降低序列二次项，应另用 sparse/sliding/其他序列机制。</div>
+    </details>
+    <details>
+      <summary>Q5 · 有同学把 p.58 的 \(O((1/k+1/(bn))^{-1})\) 当成 \(bnd^2/(bnd+bhn^2+d^2)\) 的逐符号等号。请指出问题并给出正确学习姿势。</summary>
+      <div class="answer"><span class="tag">参考答案</span>直接归一化应得 \((1/d+n/(hk^2)+1/(bn))^{-1}\)。原页表达式是在 \(n<d=hk\) 等条件下对数量级的概括，省略了小项和常数，不能与完整分母画等号。学习时先恢复张量形状与主导项，再判断哪些省略合理；做容量或性能决策时使用完整模型并以实测校验。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_07.html"><span class="dir">← 上一模块</span>7 · 数值与训练稳定性</a>
+    <a class="next" href="module_08b.html"><span class="dir">下一模块 →</span>8b · 稀疏与混合注意力</a>
+  </div>
+
+</div></main>
+</body>
+</html>

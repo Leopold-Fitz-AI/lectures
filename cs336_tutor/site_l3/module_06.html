@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · 头维、深宽比、词表与正则化 · CS336 L3 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L3</a><span>架构与超参数深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 架构全景</div>
+    <a href="module_01.html">1 · 从 Transformer 到现代 LM</a>
+    <div class="nav-group">第二部分 · 核心部件</div>
+    <a href="module_02.html">2 · 残差流与归一化</a>
+    <a href="module_03.html">3 · 门控 FFN 与并行层</a>
+    <a href="module_04.html">4 · 位置编码与 RoPE</a>
+    <div class="nav-group">第三部分 · 形状与稳定训练</div>
+    <a href="module_05.html">5 · FFN 宽度与模型形状</a>
+    <a href="module_06.html" class="active">6 · 头维、词表与正则化</a>
+    <a href="module_07.html">7 · 数值与训练稳定性</a>
+    <div class="nav-group">第四部分 · 注意力效率</div>
+    <a href="module_08a.html">8a · KV Cache、MQA/GQA/MLA</a>
+    <a href="module_08b.html">8b · 稀疏与混合注意力</a>
+    <div class="nav-group">第五部分 · 综合设计</div>
+    <a href="module_09.html">9 · 全讲复盘与设计工作坊</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 3<br><a href="../site/index.html">Lecture 1 讲义</a> · <a href="../site_l2/index.html">Lecture 2 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 6 · 第三部分 · 形状与稳定训练 · PDF 42–51</div>
+  <h1>头维、深宽比、词表与正则化：约定、反例和优化动态</h1>
+  <p class="lede">模型 config 里的 <code>num_heads</code>、<code>head_dim</code>、<code>vocab_size</code>、<code>dropout</code> 与 <code>weight_decay</code> 看似独立，实际上都连接着矩阵形状、串行依赖、参数分配与优化轨迹。本模块覆盖 <a class="chip" href="../../lecture_03.pdf#page=42">PDF p.42</a> 至 <a class="chip" href="../../lecture_03.pdf#page=51">PDF p.51</a>，并对 PaLM 头维行做视觉复核和原论文对照：不把惯例当约束，不把幻灯片或第三方数字包装成官方披露。</p>
+
+  <div class="note">
+    <span class="tag">核心问题与先修</span>
+    <strong>核心问题：</strong>\(\text{head dim}\times\text{heads}=d_{\mathrm{model}}\) 何时成立；T5、LaMDA、PaLM 为什么能成为反例；深宽比怎样影响延迟与并行；词表扩大要付出多少 embedding/LM Head 成本；dropout 和 weight decay 在近一次 epoch 预训练中分别解决什么问题。<br>
+    <strong>先修连接：</strong><a href="module_05.html">模块 5</a> 的统一参数/FLOPs 口径，<a href="../site_l2/module_05.html">Lecture 2 模块 5</a> 的矩阵乘计算，以及 <a href="../site_l2/module_06.html">Lecture 2 模块 6</a> 的带宽与 Roofline 思维。本页派生数字均经脚本复核；未做训练或延迟实测。
+  </div>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-head-constraint">头维 × 头数：常见 reshape 约定，不是代数定律</a></li>
+      <li><a href="#sec-palm-erratum">PDF p.43 全表复算与 PaLM 原论文勘误</a></li>
+      <li><a href="#sec-aspect">深宽比：串行延迟、并行效率与 scaling 证据</a></li>
+      <li><a href="#sec-vocab">词表：参数、LM Head FLOPs 与多语权衡</a></li>
+      <li><a href="#sec-dropout">Dropout：预训练为什么常减少，以及 PDF 表的证据边界</a></li>
+      <li><a href="#sec-weight-decay">Weight decay：学习率日程与优化动态</a></li>
+      <li><a href="#sec-recap">易混点与一页纸回顾</a></li>
+      <li><a href="#sec-quiz">恰好 5 道分层自测与完整答案</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-head-constraint">1 · 头维 × 头数：常见 reshape 约定，不是代数定律</h2>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=42">PDF p.42</a> 先给出常见经验：多数模型的 \(H d_h=d_{\mathrm{model}}\)，其中 \(H\) 是 query 头数、\(d_h\) 是每头维度；随后立刻提醒这不是必要条件。关键是区分<strong>残差流宽度</strong>与<strong>注意力内部投影宽度</strong>。只要输出投影把结果送回 \(d_{\mathrm{model}}\)，内部拼接宽度完全可以不同。</p>
+
+  <div class="formula">
+    \[
+      \begin{aligned}
+        W_Q&\in\mathbb{R}^{d_{\mathrm{model}}\times H_qd_h},&
+        W_K&\in\mathbb{R}^{d_{\mathrm{model}}\times H_{kv}d_h},\\
+        W_V&\in\mathbb{R}^{d_{\mathrm{model}}\times H_{kv}d_v},&
+        W_O&\in\mathbb{R}^{H_qd_v\times d_{\mathrm{model}}}.
+      \end{aligned}
+    \]
+    <small>通常取 \(d_v=d_h\)。MHA 有 \(H_q=H_{kv}=H\)；GQA/MQA 则允许 \(H_{kv}\lt H_q\)。真正必需的是 Q/K 的点积维度相容、输出投影维度相容，以及实现支持的 GQA 分组关系，而不是 \(H_qd_h\) 必须等于残差宽度。</small>
+  </div>
+
+  <p>常见等式来自一种方便的实现：Q/K/V 先投影到 \(d_{\mathrm{model}}\)，再 reshape 成 \(H\) 个 \(d_h\) 维头，最后拼接并乘一个 \(d_{\mathrm{model}}\times d_{\mathrm{model}}\) 的 \(W_O\)。此时 \(d_{\mathrm{model}}\) 能被 \(H\) 整除是自然要求。但若显式让投影输出 \(H d_h\neq d_{\mathrm{model}}\)，只改变矩阵形状即可；并不需要“head dim 大于还是小于 \(d_{\mathrm{model}}/H\)”被数学禁止。</p>
+
+  <div class="insight"><span class="tag">同一等式在不同条件下含义不同</span>若固定 \(d_{\mathrm{model}}\) 且要求 \(H d_h=d_{\mathrm{model}}\)，增加头数会减小 \(d_h\)，常见 MHA 的 Q/K/V/O 参数主项仍约为 \(4d_{\mathrm{model}}^2\)。若固定 \(d_h\) 而增加 \(H\)，内部总宽度、投影参数和计算都会增长。PaLM 还采用 MQA，K/V 是共享投影，不能套用完整 MHA 的 \(4H d_h d_{\mathrm{model}}\) 参数账。</div>
+
+  <div class="note"><span class="tag">易混点 · 头数、KV 头数、头维与缩放因子</span><code>num_attention_heads</code> 往往指 query 头数，<code>num_key_value_heads</code> 才决定 K/V 头数。点积 attention 的 \(1/\sqrt{d_h}\) 缩放看的是每头 Q/K 维度，不是 \(d_{\mathrm{model}}\)。这些字段不能由某一个整除关系互相替代。</div>
+
+  <h2 id="sec-palm-erratum">2 · PDF p.43 全表复算与 PaLM 原论文勘误</h2>
+
+  <p>为统一方向，定义 <strong>\(R=H d_h/d_{\mathrm{model}}\)</strong>。下表先逐项重算 <a class="chip" href="../../lecture_03.pdf#page=43">PDF p.43</a>；除特别说明外，输入数字都是幻灯片口径，而不是本页为每个型号重新颁发的官方认证。</p>
+
+  <table class="kv">
+    <thead><tr><th>PDF 行</th><th>\(H\)</th><th>印刷 \(d_h\)</th><th>\(d_{\mathrm{model}}\)</th><th>PDF “Ratio”</th><th>统一复算 \(R=H d_h/d_{\mathrm{model}}\)</th></tr></thead>
+    <tbody>
+      <tr><td>GPT3</td><td>96</td><td>128</td><td>12,288</td><td>1</td><td>1</td></tr>
+      <tr><td>T5</td><td>128</td><td>128</td><td>1,024</td><td>16</td><td>16（PDF 数字）</td></tr>
+      <tr><td>T5 v1.1</td><td>64</td><td>64</td><td>4,096</td><td>1</td><td>1</td></tr>
+      <tr><td>LaMDA</td><td>128</td><td>128</td><td>8,192</td><td>2</td><td>2</td></tr>
+      <tr><td><strong>PaLM</strong></td><td><strong>48</strong></td><td><strong>258</strong></td><td><strong>18,432</strong></td><td><strong>1.48</strong></td><td><strong>0.671875，不一致</strong></td></tr>
+      <tr><td>LLaMA2</td><td>64</td><td>128</td><td>8,192</td><td>1</td><td>1</td></tr>
+      <tr><td>Qwen 3.5 (27B)</td><td>24</td><td>256</td><td>5,120</td><td>1.2</td><td>1.2（仅复算 PDF）</td></tr>
+    </tbody>
+  </table>
+
+  <p>T5 与 LaMDA 的 PDF 行直观展示了反例：若 \(R=16\) 或 \(2\)，内部拼接宽度分别是残差宽度的 16 倍或 2 倍，代数上仍可由 \(W_O\) 投影回来。Qwen 3.5 (27B) 这一型号和配置在本页<strong>仅按 PDF/未核实口径</strong>列出，不为其补造官方 config。</p>
+
+  <div class="warn">
+    <span class="tag">PaLM 勘误 · 原文 → 计算 → 证据 → 正确口径</span>
+    <ol>
+      <li><strong>原文（已视觉复核）：</strong><a class="chip" href="../../lecture_03.pdf#page=43">PDF p.43</a> 的 PaLM 行确实印刷为 <code>48 heads / head dim 258 / model dim 18432 / ratio 1.48</code>，不是文本抽取把 256 误读成 258。</li>
+      <li><strong>计算：</strong>\(48\times258=12{,}384\)，所以 \(R=12384/18432=43/64=\)<strong>0.671875</strong>。其倒数 \(18432/12384=64/43\approx\)<strong>1.488372</strong>，与 1.48 接近，但不是同一个方向的 \(R\)。仅凭表格不能猜定作者究竟在哪一步写错。</li>
+      <li><strong>证据：</strong><a href="https://arxiv.org/html/2204.02311#S2.T1">PaLM 原论文 Table 1 及表注</a>给出 PaLM 540B 的 118 层、48 heads、\(d_{\mathrm{model}}=18432\)，并明确写明三种规模的 <strong>attention head size always 256</strong>。这同时核查了“258”与常见“256”的差异。</li>
+      <li><strong>正确口径：</strong>按原论文配置，\(48\times256=12{,}288\)，故 <strong>\(R=12288/18432=2/3\)</strong>；若采用倒数口径则为 \(3/2=1.5\)。因此 PaLM 仍是 \(H d_h\neq d_{\mathrm{model}}\) 的反例，但正确 head dim 是 <strong>256</strong>，不是 258；PDF 的 1.48 也不能作为统一 \(R\) 使用。</li>
+    </ol>
+  </div>
+
+  <p>这里不修改原 PDF，也不把 258 擅自替换后假装原页无误。可复用的审查方法是：先定义比例方向，再检查每一行，最后回到原论文的配置表；不能看到一个接近倒数的值就猜一个“最像答案”的修正。</p>
+
+  <h2 id="sec-aspect">3 · 深宽比：串行延迟、并行效率与 scaling 证据</h2>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=44">PDF p.44</a> 用 <strong>\(A=d_{\mathrm{model}}/n_{\mathrm{layer}}\)</strong> 表示模型“每层摊到多少隐藏宽度”。A 小通常意味着相对更深更窄，A 大则相对更浅更宽；它不是 <a href="module_05.html">模块 5</a> 的 \(d_{\mathrm{ff}}/d\)，两者不能混称“宽高比”。幻灯片摘录如下，数值首先属于 PDF 口径：</p>
+
+  <table class="kv">
+    <thead><tr><th>PDF p.44 模型或分组</th><th>印刷 \(d_{\mathrm{model}}/n_{\mathrm{layer}}\)</th><th>可复核例子 / 证据边界</th></tr></thead>
+    <tbody>
+      <tr><td>BLOOM</td><td>205</td><td>PDF 摘录</td></tr>
+      <tr><td>T5 v1.1</td><td>171</td><td>XXL：\(4096/24=170.667\)，公开 config 支持该几何尺寸</td></tr>
+      <tr><td>PaLM 540B</td><td>156</td><td>原论文：\(18432/118\approx156.203\)</td></tr>
+      <tr><td>GPT3 / OPT / Mistral / Qwen / OLMo 3</td><td>128</td><td>分组为 PDF 口径；Mistral 7B \(4096/32=128\)，Qwen-14B \(5120/40=128\)</td></tr>
+      <tr><td>LLaMA / LLaMA2</td><td>102</td><td>LLaMA-1 65B：\(8192/80=102.4\)</td></tr>
+      <tr><td>Gemma 3</td><td>87</td><td>PDF 摘录</td></tr>
+      <tr><td>Gemma 4</td><td>61</td><td><strong>仅 PDF/未核实型号配置</strong>，不伪造官方来源</td></tr>
+      <tr><td>T5 11B</td><td>33</td><td>保留 PDF 原数，不在此擅自改写</td></tr>
+    </tbody>
+  </table>
+
+  <h3>为什么“极深更难并行、延迟更高”有机制基础</h3>
+  <p><a class="chip" href="../../lecture_03.pdf#page=45">PDF p.45</a> 引用 Tay et al. 的限制说明：第 \(\ell+1\) 层依赖第 \(\ell\) 层输出，深度方向存在不可避免的串行链。单请求 decode 无法因为还有很多空闲设备就把这层依赖消掉。pipeline parallel 可以把不同层放到不同设备，却引入阶段间通信、bubble 与 microbatch 调度；它改善的是系统组织，不会把单层序列依赖变成完全并行。</p>
+
+  <p>宽度方向通常能在层内做 tensor parallel，把大矩阵切到多个设备，并获得更大的 GEMM；但每层又可能增加 all-reduce/all-gather、激活搬运和同步。故“深必定慢、宽必定快”仍然过强：batch、sequence、kernel、设备数量、互联与流水线实现都会改变结果。此处只做机制推导，没有给出虚构的延迟百分比。</p>
+
+  <h3>两篇 scaling 论文应放在一起读，而不是各取一句口号</h3>
+  <div class="paper-card">
+    <h3>Kaplan 与 Tay：上游宽盆地、下游形状效应和 Pareto 边界</h3>
+    <div class="paper-meta"><a href="https://arxiv.org/abs/2001.08361">Kaplan et al. 2020</a> · <a href="https://arxiv.org/abs/2109.10686">Tay et al. 2021</a> · 对应 <a class="chip" href="../../lecture_03.pdf#page=46">PDF p.46</a></div>
+    <p><strong>Kaplan：</strong>在固定非 embedding 参数及所测范围内，许多形状的上游 loss 很接近，极端形状会变差；<a class="chip" href="../../lecture_03.pdf#page=46">PDF p.46</a> 左图展示 50M、274M、1.5B 参数的 aspect-ratio 实验。它支持“存在宽盆地”，不支持“所有 100–200 之外都失败”或“形状完全不重要”。</p>
+    <p><strong>Tay：</strong>在其 T5 预训练与 SuperGLUE 微调设置中，上游负 log-perplexity 与规模关系较强，而下游分数更明显地依赖形状。论文的 DeepNarrow 配置在一些比较中改善参数/FLOPs/速度 Pareto 权衡，但也明确讨论深度串行、硬件范围和潜在稳定性限制。<strong>这不是“永远更深更窄”或“永远更浅更宽”的普遍定律。</strong></p>
+    <p><strong>正确综合：</strong>质量上先用相同训练与评价协议做形状扫描；系统上同时报告参数、FLOPs、吞吐和目标延迟。PDF p.51 把 100–200 称为常见良好区域并强调 systems concerns，应理解为课程经验总结，而不是跨模型最优证明。</p>
+  </div>
+
+  <h2 id="sec-vocab">4 · 词表：参数、LM Head FLOPs 与多语权衡</h2>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=47">PDF p.47</a> 给出经验范围：单语模型常见约 30–50K，多语/生产系统约 100–250K，并列出模型示例。表中的 “Token count” 指<strong>词表条目数</strong>，不是预训练 token 总数。以下保留全表，同时把关键证据边界写清楚：</p>
+
+  <table class="kv">
+    <thead><tr><th>PDF 模型名</th><th>PDF 词表数</th><th>本页证据口径</th></tr></thead>
+    <tbody>
+      <tr><td>Original Transformer</td><td>37,000</td><td>PDF 示例；具体原始任务词表需随论文设置理解</td></tr>
+      <tr><td>GPT</td><td>40,257</td><td>PDF 口径</td></tr>
+      <tr><td>GPT2/3</td><td>50,257</td><td>PDF 示例</td></tr>
+      <tr><td>T5 / T5 v1.1</td><td>32,128</td><td><a href="https://huggingface.co/google/t5-v1_1-xxl/blob/main/config.json">T5 v1.1 XXL 公开 config</a>亦为 32,128</td></tr>
+      <tr><td>LLaMA</td><td>32,000</td><td>PDF 示例；LLaMA 原论文使用 SentencePiece BPE</td></tr>
+      <tr><td>mT5</td><td>250,000</td><td>PDF 示例</td></tr>
+      <tr><td>PaLM</td><td>256,000</td><td><a href="https://arxiv.org/html/2204.02311#S2">PaLM 原论文 §2</a>：256k SentencePiece，用于多语并减少过度切分</td></tr>
+      <tr><td><strong>GPT-4</strong></td><td><strong>100,276</strong></td><td><strong>仅 PDF/第三方常见口径</strong>；本页没有 OpenAI 官方 vocab 披露，不能把 tokenizer 名称或编码表当成模型官方配置证明</td></tr>
+      <tr><td>Gemma 4</td><td>262,144</td><td><strong>仅 PDF/未核实型号配置</strong></td></tr>
+      <tr><td>DeepSeek</td><td>100,000</td><td>PDF 约数；<a href="https://huggingface.co/deepseek-ai/deepseek-llm-67b-base/blob/main/config.json">DeepSeek 67B 公开 config</a>为 102,400，二者不可无说明混写</td></tr>
+      <tr><td><strong>Qwen 15B</strong></td><td><strong>152,064</strong></td><td><strong>PDF 名称与数值口径</strong>；未据此认证“15B”。<a href="https://huggingface.co/Qwen/Qwen-14B/blob/main/config.json">Qwen-14B 公开 config</a>确有 152,064，但这不能证明 PDF 的 15B 指代</td></tr>
+      <tr><td>Yi</td><td>64,000</td><td><a href="https://huggingface.co/01-ai/Yi-34B/blob/main/config.json">Yi-34B 公开 config</a>为 64,000</td></tr>
+    </tbody>
+  </table>
+
+  <h3>embedding 与 LM Head：参数共享不消灭输出计算</h3>
+  <p>设词表大小为 \(V\)、隐藏维为 \(d\)。输入 embedding \(E\) 含 \(Vd\) 参数；若 LM Head 不共享，另有 \(Vd\) 参数。输入查表是 gather，不是对每个 token 做完整 \(Vd\) GEMM；输出 logits 的主项则约为 \(2Vd\) FLOPs/token，<strong>无论权重是否 tying 都要算</strong>。</p>
+
+  <div class="formula">
+    \[
+      P_{\mathrm{vocab}}=
+      \begin{cases}
+        Vd, & \text{tied embedding / LM Head},\\
+        2Vd, & \text{untied},
+      \end{cases}
+      \qquad
+      C_{\mathrm{LM\ Head,fwd}}\approx2Vd\ \text{FLOPs/token}
+    \]
+    <small>未计 softmax、embedding 查找、padding 与次主导项。权重绑定减少参数及相应状态，不把 logits GEMM 也删除。</small>
+  </div>
+
+  <p>下面固定 \(d=4096\) 做纯算例；它不是任何具体模型的完整参数重建：</p>
+  <table class="kv">
+    <thead><tr><th>\(V\)</th><th>单个 \(V\times d\) 矩阵参数</th><th>untied 两矩阵参数</th><th>LM Head 前向主项</th></tr></thead>
+    <tbody>
+      <tr><td>32,000</td><td>131,072,000（0.131072B）</td><td>262,144,000（0.262144B）</td><td>0.262144 GFLOPs/token</td></tr>
+      <tr><td>152,064</td><td>622,854,144（0.622854B）</td><td>1,245,708,288（1.245708B）</td><td>1.245708 GFLOPs/token</td></tr>
+      <tr><td>256,000</td><td>1,048,576,000（1.048576B）</td><td>2,097,152,000（2.097152B）</td><td>2.097152 GFLOPs/token</td></tr>
+    </tbody>
+  </table>
+  <p>从 32,000 增到 152,064 时，untied 两矩阵增加 <strong>983,564,288</strong> 个参数（约 0.984B）；词表倍率 \(152064/32000=4.752\)。若改为 tying，新增参数减半，但每 token 输出主项仍随 \(V\) 线性增加。</p>
+
+  <div class="insight"><span class="tag">多语权衡不是“大词表免费提质”</span>更大的多语词表往往能减少稀有文字、代码与多语文本被拆成过多碎片，从而缩短 token 序列，降低相同文本所需的 block 计算、注意力长度和自回归步数；代价是 embedding/LM Head 参数、输出 GEMM/softmax、显存与低频 token 学习压力。更小词表则相反。最终质量还取决于 tokenizer 训练、数据混合、语言覆盖、对齐 padding 和评价协议，不能由 \(V\) 单独决定。</div>
+
+  <h2 id="sec-dropout">5 · Dropout：预训练为什么常减少，以及 PDF 表的证据边界</h2>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=48">PDF p.48</a> 给出的反对预训练 dropout 的理由是：数据量极大，许多训练接近单遍遍历，过拟合与逐样本记忆的压力相对多 epoch 小数据训练不同。这个动机合理，但“单遍”不等于绝对无法记忆，也不适用于重复数据、继续训练或多 epoch 小语料。</p>
+
+  <div class="formula">
+    \[
+      \operatorname{Dropout}_p(x)=\frac{m\odot x}{1-p},\qquad m_i\sim\operatorname{Bernoulli}(1-p)
+    \]
+    <small>训练时以 inverted dropout 保持期望不变，推理时通常关闭。它注入的是随机遮蔽噪声；weight decay 则改变参数更新，两者不是可互换的同一种机制。</small>
+  </div>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=49">PDF p.49</a> 的原表如下。<strong>它是幻灯片内容转录，不是本页逐模型完成的官方训练配方审计：</strong></p>
+  <table class="kv">
+    <thead><tr><th>PDF 模型</th><th>Dropout（PDF）</th><th>Weight decay（PDF）</th><th>阅读提示</th></tr></thead>
+    <tbody>
+      <tr><td>Original Transformer</td><td>0.1</td><td>0</td><td>较老模型常用 dropout</td></tr>
+      <tr><td>GPT2</td><td>0.1</td><td>0.1</td><td>PDF 口径</td></tr>
+      <tr><td>T5</td><td>0.1</td><td>0</td><td>PDF 口径</td></tr>
+      <tr><td>GPT3</td><td>0.1</td><td>0.1</td><td>PDF 口径</td></tr>
+      <tr><td>T5 v1.1</td><td>0</td><td>0</td><td>PDF 口径；公开 config 字段不能自动证明预训练配方</td></tr>
+      <tr><td>PaLM</td><td>0</td><td>(variable)</td><td><a href="https://arxiv.org/html/2204.02311#S5">PaLM 原论文 §5</a>明确写预训练无 dropout，微调常用 0.1</td></tr>
+      <tr><td>OPT</td><td>0.1</td><td>0.1</td><td>PDF 口径</td></tr>
+      <tr><td>LLaMA</td><td>0</td><td>0.1</td><td>PDF 口径；未报告不等于可从任意 artifact 推断</td></tr>
+      <tr><td>Qwen 14B</td><td>0.1</td><td>0.1</td><td><strong>仅 PDF 口径</strong>，本页不伪造官方训练证据</td></tr>
+    </tbody>
+  </table>
+
+  <div class="warn"><span class="tag">证据警示 · 论文、训练代码与发布 config 不是同一层</span>PDF 原脚注已提醒：论文经常不讨论 dropout，开放模型中“没有对应计算”常近似表示不用，但封闭模型不能这样推断。反过来，发布 config 里的 <code>dropout_rate</code> 可能是默认或微调设置，也不必然还原预训练。T5 v1.1 公开 config 的 <code>dropout_rate=0.1</code> 与 PDF 的 0 不应被草率拼成单一“官方事实”；Qwen-14B 的表格值同样只保留为 PDF 陈述。核查时要写明版本、训练阶段与来源。</div>
+
+  <p>因此，“新模型都只靠 weight decay”不是可靠全称命题。更稳妥的工程结论是：在大数据、近一次 epoch 的现代预训练中，dropout 往往减少或关闭；是否使用必须逐模型核查，微调配方也不能反推预训练。</p>
+
+  <h2 id="sec-weight-decay">6 · Weight decay：学习率日程与优化动态</h2>
+
+  <p><a class="chip" href="../../lecture_03.pdf#page=50">PDF p.50</a> 引用 Andriushchenko et al. (2023)，强调 LLM 中 weight decay 的作用不应只解释为“防止过拟合”，它还会与学习率日程共同改变优化动态。先区分两种更新：</p>
+
+  <div class="formula">
+    \[
+      \begin{aligned}
+        \text{SGD + }L_2:\quad &w_{t+1}=w_t-\eta_t\big(\nabla\mathcal L(w_t)+\lambda w_t\big),\\
+        \text{AdamW（解耦）}:\quad &w_{t+1}=(1-\eta_t\lambda)w_t-\eta_t\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}.
+      \end{aligned}
+    \]
+    <small>Adam 自适应缩放使“把 \(L_2\) 加进梯度”与 AdamW 的解耦衰减一般不等价。bias、norm 等参数是否排除 decay 取决于具体实现。</small>
+  </div>
+
+  <p> cosine schedule 让 \(\eta_t\) 随训练改变，因此相同 \(\lambda\) 对应的实际收缩系数 \(1-\eta_t\lambda\) 也在变化。更重要的是，参数更新的相对尺度与参数范数有关；在尺度不变或近似尺度不变的方向上，weight decay 控制范数，会改变参数方向旋转和有效学习率。Andriushchenko 等人的 sign-SGD 分析给出 \(\eta_{\mathrm{eff}}\) 与 \(\eta_t/\lVert w_t\rVert_2\) 相关的机制解释，但不能把完整 Transformer 当成全局严格尺度不变系统。</p>
+
+  <div class="paper-card">
+    <h3>Why Do We Need Weight Decay in Modern Deep Learning?</h3>
+    <div class="paper-meta"><span class="org">EPFL</span> · Andriushchenko, D’Angelo, Varre, Flammarion · PDF 引用 2023 preprint · <a href="https://arxiv.org/abs/2310.04415">arXiv:2310.04415</a> · <a class="chip" href="../../lecture_03.pdf#page=50">PDF p.50</a></div>
+    <div class="tldr">在近一次 epoch 的 under-training 设置中，论文把 weight decay 的关键作用与训练 loss、有效学习率和 BF16 稳定性联系起来，而不是把它仅当成缩小 train–validation gap 的显式正则器。</div>
+    <h4>背景、方法与结果</h4>
+    <p>论文区分多 epoch 的 over-training 与 LLM 常见的 under-training；LLM 实验使用 NanoGPT 的 GPT-2 124M、OpenWebText、AdamW 和 cosine LR decay 等学术规模设置。作者报告 \(\lambda=0.1,0.3\) 在其设置下相对 0 可改善最终训练 loss，并用有效学习率与 bias–variance 视角解释训练曲线；另有 BF16 稳定性实验。</p>
+    <h4>能与不能推出什么</h4>
+    <p>这些结果支持“weight decay 可以是优化与稳定性工具”，并解释为何近单遍训练即使泛化 gap 很小也仍可能受益。它们不是“所有前沿 LLM 都必须用 0.1”的证明，也不保证任意 cosine/模型/精度下都稳定。诊断 loss spike 时仍要联合检查峰值学习率、日程、参数范数、精度、梯度裁剪与实现。</p>
+  </div>
+
+  <h2 id="sec-recap">7 · 易混点与一页纸回顾</h2>
+
+  <div class="note"><span class="tag">易混点清单</span>① \(H d_h=d_{\mathrm{model}}\) 是常见约定而非必要条件；② query heads 不等于 KV heads；③ p.43 的 Ratio 必须先定方向；④ \(d_{\mathrm{model}}/L\) 不等于 \(d_{\mathrm{ff}}/d\)；⑤ 参数与 FLOPs 相同不等于延迟相同；⑥ 词表条目数不是训练 token 数；⑦ tying 省参数但不省 logits GEMM；⑧ 发布 config 不自动等于预训练配方；⑨ weight decay 不只是防过拟合，也不是无条件稳定保险。</div>
+
+  <div class="formula left no-mathjax">
+    <strong>一页纸回顾（对应 PDF p.51）</strong><br>
+    &nbsp;&nbsp;├─ <strong>Head</strong>：常见 <code>H·d_h=d_model</code>，但输出投影允许内部宽度不同；PaLM 原论文是 <code>48×256=12288</code>，<code>R=2/3</code>，PDF 的 258/1.48 已勘误<br>
+    &nbsp;&nbsp;├─ <strong>深宽比</strong>：<code>A=d_model/L</code>；PDF 汇总常见约 100–200 与系统主导，但 Kaplan 是上游宽盆地、Tay 提醒下游形状和串行深度限制<br>
+    &nbsp;&nbsp;├─ <strong>词表</strong>：单语 30–50K、多语/生产 100–250K 是 PDF 经验范围；<code>P_vocab=Vd</code>（tied）或 <code>2Vd</code>（untied），<code>C_LMHead≈2Vd</code><br>
+    &nbsp;&nbsp;├─ <strong>Dropout</strong>：大数据近一次 epoch 降低传统过拟合动机，但不消灭记忆；表格需区分 PDF、论文、训练代码与发布 config<br>
+    &nbsp;&nbsp;└─ <strong>Weight decay</strong>：通过 <code>ηλ</code>、参数范数与有效学习率参与优化动态；特定小规模实验的训练 loss/BF16 稳定性收益不能夸大为普适保证
+  </div>
+
+  <h2 id="sec-quiz">8 · 分层自测与完整答案</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 概念辨析：为什么 \(H d_h=d_{\mathrm{model}}\) 不是多头注意力的必要条件？请写出允许 \(H d_h\gt d_{\mathrm{model}}\) 时的关键投影形状，并指出真正必须满足的限制。</summary>
+      <div class="answer"><span class="tag">参考答案</span>等式只对应“投影到 \(d_{\mathrm{model}}\) 后完整 reshape 为 \(H\) 头”的常见实现。一般情况下可有 \(W_Q\in\mathbb R^{d_{\mathrm{model}}\times H d_h}\)，\(W_K\) 有相同每头 Q/K 点积维，\(W_V\) 产生相应 value 头，拼接后用 \(W_O\in\mathbb R^{H d_v\times d_{\mathrm{model}}}\) 投回残差流，因此 \(H d_h\) 可以大于或小于 \(d_{\mathrm{model}}\)。真正约束是矩阵形状相容、Q/K 头维一致；若使用 GQA，还要满足实现的分组关系。残差输出维必须是 \(d_{\mathrm{model}}\)，内部总宽不必如此。</div>
+    </details>
+    <details>
+      <summary>Q2 · 定量与勘误：按 PDF 印刷的 PaLM \(H=48,d_h=258,d_{\mathrm{model}}=18432\) 计算 \(R=H d_h/d_{\mathrm{model}}\) 及其倒数；再按原论文 \(d_h=256\) 给出正确口径。为什么不能只把 1.48 当成正常的 Ratio？</summary>
+      <div class="answer"><span class="tag">参考答案</span>印刷数字给出 \(48\times258=12384\)，所以 <strong>\(R=12384/18432=0.671875\)</strong>，不是 1.48；倒数为 <strong>\(64/43\approx1.488372\)</strong>，只与 1.48 接近且方向相反。PaLM 原论文 Table 1 表注明确 head size 为 256，故正确 \(48\times256=12288\)，<strong>\(R=12288/18432=2/3\)</strong>，倒数为 <strong>1.5</strong>。其他 PDF 行的 Ratio 与 \(R\) 同向，因此 PaLM 的 1.48 不能在未定义方向时混入同一列。</div>
+    </details>
+    <details>
+      <summary>Q3 · 词表参数账：固定 \(d=4096\)，比较 \(V=32000\) 与 \(V=152064\)。分别给出单个 embedding、untied embedding+LM Head 的总参数及 LM Head 每 token 前向主项；若改成 tying，哪些量改变、哪些不变？</summary>
+      <div class="answer"><span class="tag">参考答案</span>\(V=32000\)：单矩阵 <strong>131,072,000</strong> 参数；untied 总共 <strong>262,144,000</strong>；输出主项 <strong>0.262144 GFLOPs/token</strong>。\(V=152064\)：单矩阵 <strong>622,854,144</strong>；untied 总共 <strong>1,245,708,288</strong>；输出主项约 <strong>1.245708 GFLOPs/token</strong>。后者相对前者 untied 增加 <strong>983,564,288</strong> 参数。tying 后只保留一个 \(Vd\) 矩阵，参数及对应优化器状态减少；logits 仍需 \(XW^\top\)，所以 <strong>\(2Vd\) 的输出 GEMM 不因 tying 消失</strong>。</div>
+    </details>
+    <details>
+      <summary>Q4 · 架构权衡：两个模型在指定近似下具有相同非 embedding 参数和线性层 FLOPs，A 更深厚窄，B 更浅更宽。为什么 A 可能有更高串行延迟，而 B 仍不保证端到端更快？Kaplan/Tay 能否替你直接选出最优者？</summary>
+      <div class="answer"><span class="tag">参考答案</span>A 的层间依赖链更长，单请求尤其 decode 难以把不同层同时算完；pipeline 虽可跨设备分层，却有 bubble、通信和调度成本。B 的大 GEMM 可在层内切分并提高并行规模，但也可能增加每层 all-reduce、激活搬运、显存压力和同步；因此不保证端到端更快。Kaplan 的上游宽盆地与 Tay 的下游/Pareto 实验提供先验，不替代相同模型规模、数据、batch、硬件、kernel 和目标指标下的对照测量。</div>
+    </details>
+    <details>
+      <summary>Q5 · 优化诊断：一个近一次 epoch 的 LM 几乎没有 train–validation gap，却在 BF16 训练后段出现 loss spike。有人建议“过拟合不明显，所以删掉 weight decay，直接加 0.3 dropout”。请给出更完整的诊断思路，并说明证据边界。</summary>
+      <div class="answer"><span class="tag">参考答案</span>泛化 gap 小不能推出 weight decay 无用，因为 Andriushchenko 等人在其 under-training 实验中把它与训练 loss、有效学习率及 BF16 稳定性联系起来；随意删除可能改变参数范数和有效学习率。也不应先靠更大的 dropout 碰运气：它注入不同噪声，并未直接诊断后段失稳。应记录参数/梯度范数、逐组件更新、峰值 LR 与 cosine 位置、精度与溢出、梯度裁剪，再对照 weight decay/LR schedule/FP32 master weights 等单变量实验。论文的 GPT-2 124M 结果不是该模型必然修复的保证；若证据不足，只能形成待验证假设。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_05.html"><span class="dir">← 上一模块</span>5 · FFN 宽度与模型形状</a>
+    <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · 数值与训练稳定性</a>
+  </div>
+
+</div></main>
+</body>
+</html>

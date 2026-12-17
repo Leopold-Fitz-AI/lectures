@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8b · 稀疏、滑窗与混合注意力 · CS336 L3 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L3</a><span>架构与超参数深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 架构全景</div>
+    <a href="module_01.html">1 · 从 Transformer 到现代 LM</a>
+    <div class="nav-group">第二部分 · 核心部件</div>
+    <a href="module_02.html">2 · 残差流与归一化</a>
+    <a href="module_03.html">3 · 门控 FFN 与并行层</a>
+    <a href="module_04.html">4 · 位置编码与 RoPE</a>
+    <div class="nav-group">第三部分 · 形状与稳定训练</div>
+    <a href="module_05.html">5 · FFN 宽度与模型形状</a>
+    <a href="module_06.html">6 · 头维、词表与正则化</a>
+    <a href="module_07.html">7 · 数值与训练稳定性</a>
+    <div class="nav-group">第四部分 · 注意力效率</div>
+    <a href="module_08a.html">8a · KV Cache、MQA/GQA/MLA</a>
+    <a href="module_08b.html" class="active">8b · 稀疏与混合注意力</a>
+    <div class="nav-group">第五部分 · 综合设计</div>
+    <a href="module_09.html">9 · 全讲复盘与设计工作坊</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 3<br><a href="../site/index.html">Lecture 1 讲义</a> · <a href="../site_l2/index.html">Lecture 2 讲义</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 8B · 第四部分 · 注意力效率</div>
+  <h1>稀疏、滑窗与混合注意力：从可见矩阵到信息传播</h1>
+  <p class="lede"><a class="chip" href="../../lecture_03.pdf#page=63">PDF p.63</a> 先追问 MQA/GQA 是否损害质量，<a class="chip" href="../../lecture_03.pdf#page=64">PDF p.64</a> 再把问题转向序列长度：full attention 的可见位置数随 \(S^2\) 增长，能否只保留有用的连接？最后两页用 full/local 交替与新型号截图提示一条现代路线：<strong>不要只在“全部注意力”和“全部局部注意力”之间二选一</strong>。本页把这条路线拆成可复算的矩阵、复杂度、感受野和证据边界。</p>
+
+  <div class="insight">
+    <span class="tag">核心问题</span>
+    <ol>
+      <li>MQA/GQA 的“低/无损”到底有什么实验依据？它省的是 KV 带宽，还是 \(S^2\) 注意力计算？</li>
+      <li>full、sliding window、local + global 的注意力矩阵分别长什么样，可见 token-pair 数如何精确计算？</li>
+      <li>Sparse Transformer 的 strided/fixed 模式和 Longformer 的 global token 如何恢复长程信息通路？</li>
+      <li>为什么纯 local 的感受野随层数扩张，而 full/local 交替能提供更直接的跨层捷径？</li>
+      <li>Command A 的 3:1、RoPE/NoPE 与 GQA 如何分工？SSM/attention 混合、MLA 与 kernel 又应放在哪条优化轴上？</li>
+    </ol>
+  </div>
+
+  <div class="note">
+    <span class="tag">先修连接</span>
+    先完成 <a href="module_08a.html#sec-mqa-gqa">模块 8a 的 MQA/GQA 与 KV Cache</a> 和 <a href="module_08a.html#sec-mla">MLA 低秩状态</a>；用 <a href="../site_l2/module_05.html">Lecture 2 的 FLOPs 核算</a> 与 <a href="../site_l2/module_06.html">Roofline</a> 区分“操作数”和“实际时间”。位置分工默认你已理解 <a href="module_04.html#sec-layer">RoPE 在每层 Q/K 上的作用</a>。本页数值都是论文报告或页面中显式假设下的代数计算，不是本站硬件实测。
+  </div>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-axes">先分四条优化轴：KV、序列、低秩状态与 SSM</a></li>
+      <li><a href="#sec-quality">MQA/GQA 的质量证据：原表数字与适用边界</a></li>
+      <li><a href="#sec-matrices">Full / Sliding / Local + Global 矩阵与复杂度</a></li>
+      <li><a href="#sec-sparse">Sparse Transformer：把完整矩阵分解为结构化通路</a></li>
+      <li><a href="#sec-longformer">Longformer：局部上下文、global token 与感受野</a></li>
+      <li><a href="#sec-interleave">Full/local 交替与 Command A 的 3:1 设计</a></li>
+      <li><a href="#sec-hybrid">SSM/attention 混合与 kernel 落地边界</a></li>
+      <li><a href="#sec-recap">一页式 Recap</a></li>
+      <li><a href="#sec-quiz">恰好 5 道分层自测与完整答案</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-axes">1 · 先分四条优化轴：它们相关，但不是同一个旋钮</h2>
+  <p>“注意力优化”至少包含四种不同动作。判断一个方案时，先问它改变了<strong>哪些张量、哪些可见位置、哪些跨层算子</strong>，再谈速度。把不同轴混为一谈，会得到“GQA 把 \(O(S^2)\) 变成 \(O(Sw)\)”这类错误结论。</p>
+
+  <table class="kv">
+    <thead><tr><th>方向</th><th>直接改变什么</th><th>主要资源收益</th><th>不会自动解决什么</th></tr></thead>
+    <tbody>
+      <tr><td><strong>MQA / GQA</strong></td><td>K/V 头数 \(H_{kv}\)，Q 头数仍可保持 \(H_q\)</td><td>KV Cache 容量、每步 KV 读取带宽、K/V 投影参数</td><td>可见 query-key pair 数不变；full attention 核心仍有 \(S^2\) 项</td></tr>
+      <tr><td><strong>Sparse / SWA</strong></td><td>每个 query 的可见集合 \(\mathcal A_i\)</td><td>理想 kernel 下的序列计算与注意力矩阵存储；SWA 淘汰旧 KV 时还可省 Cache</td><td>Q/K/V/O 投影与 FFN 仍按 token 数收费；只加 mask 不等于省去计算</td></tr>
+      <tr><td><strong>MLA</strong></td><td>K/V 的可学习低秩 latent 表示及位置支路</td><td>以更紧凑的缓存状态替代完整多头 K/V</td><td>不直接规定 full/local 可见集合，也不能省略解压与位置支路成本</td></tr>
+      <tr><td><strong>SSM + attention 混合</strong></td><td>某些层的序列混合算子：递归状态更新替代或补充显式注意力</td><td>SSM 层可随 \(S\) 线性更新并维持固定大小状态；保留的 attention 层提供内容寻址</td><td>不是把 attention mask 换一种写法；状态压缩的表达能力与质量需独立验证</td></tr>
+    </tbody>
+  </table>
+
+  <div class="insight"><span class="tag">“正交”究竟是什么意思</span>这些方向针对不同的资源或表达问题，因此分析上应分开，许多设计也确实能组合，例如 <strong>GQA + SWA</strong> 同时减少 KV 头与可见位置。正交不等于任意两者无需修改即可堆叠：GQA 与 MLA 都触及 K/V 表示，具体组合必须重新定义缓存与投影；SSM 层是否保留 attention 的位置编码也要看完整架构。最后，<strong>kernel 是实现轴</strong>：FlashAttention 可以在不改变 full 可见集合的前提下避免物化完整分数矩阵，它与上述架构选择同样不能混为一谈。</div>
+
+  <h2 id="sec-quality">2 · MQA/GQA 的质量证据：不是一句“无损” <a class="chip" href="../../lecture_03.pdf#page=63">PDF p.63</a></h2>
+  <p>原页的标题是 <em>Does MQA hurt? Sometimes..</em>，这比“有损/无损”的二元口号更准确。质量变化必须与<strong>模型规模、是否等参、checkpoint 转换、继续训练比例、任务和指标</strong>一起阅读。</p>
+
+  <div class="paper-card">
+    <h3>MQA：Billion-Word LM 上“小幅变差”的具体含义</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Noam Shazeer · 2019 · <a href="https://arxiv.org/abs/1911.02150">arXiv:1911.02150</a> · Table 3</div>
+    <div class="tldr">MQA 保留多个 Q 头，却让所有 Q 头共享一组 K/V；原论文的动机正是降低增量解码反复加载 K/V 的内存带宽。</div>
+    <h4>背景与等参对照</h4>
+    <p>原论文的 Billion-Word 语言模型使用 6 层、\(d_{model}=1024\) 的 decoder；基线与变体均为约 192M 参数。MQA 省下的 K/V 投影参数通过把 \(d_{ff}\) 从 8192 增至 9088 补回，因此下表不是“MQA 用更少总参数换质量”的实验，而是<strong>近似等参下的结构对照</strong>。指标是 dev set 的 <strong>per-word perplexity</strong>，越低越好。</p>
+    <table class="kv">
+      <thead><tr><th>Attention</th><th>\(h\)</th><th>\(d_k,d_v\)</th><th>\(d_{ff}\)</th><th>dev-PPL</th></tr></thead>
+      <tbody>
+        <tr><td>multi-head 基线</td><td>8</td><td>128</td><td>8192</td><td><strong>29.9</strong></td></tr>
+        <tr><td><strong>multi-query</strong></td><td>8</td><td>128</td><td>9088</td><td><strong>30.2</strong></td></tr>
+        <tr><td>multi-head（减少头数）</td><td>1</td><td>128</td><td>9984</td><td>31.2</td></tr>
+        <tr><td>multi-head（减少头数/头维）</td><td>2</td><td>64</td><td>9984</td><td>31.1</td></tr>
+        <tr><td>multi-head（减少头数/头维）</td><td>4</td><td>32</td><td>9984</td><td>31.0</td></tr>
+        <tr><td>multi-head（只缩头维）</td><td>8</td><td>16</td><td>9984</td><td>30.9</td></tr>
+      </tbody>
+    </table>
+    <h4>关键数字、影响与边界</h4>
+    <p>MQA 相对基线的 dev-PPL 从 <strong>29.9 到 30.2，绝对增加 0.3</strong>；但表中其他直接删头或缩头维的方案为 30.9–31.2。这支持“在这组实验中 MQA 只有较小质量折损，并优于这些等参替代压缩法”，不支持“MQA 在任何模型上都接近无损”。原论文也报告了其他翻译与速度实验；不能用这一张表替代全部证据。</p>
+    <div class="note"><span class="tag">易混淆点 · PPL 与平均分方向相反</span>这里 perplexity 上升 0.3 表示略差；下一组 GQA 表的 average performance 则越高越好。比较质量数字前先读指标方向、单位和数据划分。</div>
+  </div>
+
+  <div class="paper-card">
+    <h3>GQA：用中间数量的 KV 组换取更接近 MHA 的质量</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Joshua Ainslie 等 · 2023 · <a href="https://arxiv.org/abs/2305.13245">arXiv:2305.13245</a> · Table 1 / Figure 3</div>
+    <div class="tldr">GQA 位于 MHA 与 MQA 之间：每个 Q 子组共享一组 K/V。论文还把已有 MHA checkpoint 转换并 uptrain，避免从头训练一个专门用于推理的模型。</div>
+    <h4>核心实验与数字</h4>
+    <p>下表抄录原论文 Table 1 的模型级结果。MQA-XXL 与 GQA-8-XXL 都从 MHA-XXL 转换，并使用相当于原始预训练计算量 <strong>5%</strong> 的 uptraining。Average 是论文对多项摘要、翻译与问答 dev 指标的汇总；时间是原论文在 8 个 TPUv4 芯片、各自优化并行与批量的设置下报告的每样本推理时间。</p>
+    <table class="kv">
+      <thead><tr><th>模型</th><th>推理时间（秒/样本）</th><th>Average dev performance</th><th>读法</th></tr></thead>
+      <tbody>
+        <tr><td>MHA-Large</td><td>0.37</td><td>46.0</td><td>较小 MHA 参照</td></tr>
+        <tr><td>MHA-XXL</td><td>1.51</td><td><strong>47.2</strong></td><td>同尺寸质量参照</td></tr>
+        <tr><td>MQA-XXL（5% uptrained）</td><td>0.24</td><td>46.6</td><td>最快，但低于 MHA-XXL</td></tr>
+        <tr><td><strong>GQA-8-XXL（5% uptrained）</strong></td><td>0.28</td><td><strong>47.1</strong></td><td>质量接近 MHA-XXL，时间接近 MQA</td></tr>
+      </tbody>
+    </table>
+    <h4>为什么“low/no hit”仍不是定理</h4>
+    <p>GQA-8 的 47.1 与 MHA 的 47.2 只差 0.1 个汇总分，但这不是所有任务逐项相同，也不是零训练成本：结果依赖 checkpoint 转换和 5% uptraining。原论文还指出 MQA 可能出现质量下降与训练不稳定。正确结论是<strong>GQA 提供一个经验上很有吸引力的 Pareto 点</strong>，而不是对任意任务、上下文长度与实现给出无损保证。</p>
+    <div class="warn"><span class="tag">证据边界 · 不把论文时间当成本页实测</span>0.24、0.28、1.51 秒属于 GQA 原论文的特定 TPUv4 测试环境。本站没有重跑该实验，也不从这些数字推定 GPU 上的固定加速比。模块 8a 的 Cache 字节公式与本页的质量表回答的是两个不同问题。</div>
+  </div>
+
+  <h2 id="sec-matrices">3 · 从可见矩阵推导 full 与 sliding window 成本 <a class="chip" href="../../lecture_03.pdf#page=64">PDF p.64</a></h2>
+  <p>设第 \(i\) 个 query 只能读取集合 \(\mathcal A_i\) 中的 key。注意力不再默认是完整的 \(S\times S\) 矩阵，而是：</p>
+  <div class="formula">
+    \[
+      y_i=\sum_{j\in\mathcal A_i}\alpha_{ij}v_j,\qquad
+      \alpha_{ij}=\frac{\exp(q_i^\top k_j/\sqrt{d_h})}{\sum_{\ell\in\mathcal A_i}\exp(q_i^\top k_\ell/\sqrt{d_h})}.
+    \]
+    <small>架构首先决定 \(\mathcal A_i\)。mask 只是把集合外 logit 置为 \(-\infty\) 的一种实现；如果程序仍先计算完整 \(QK^\top\)，逻辑稀疏并不会自动变成真实节省。</small>
+  </div>
+
+  <figure class="diagram">
+    <svg viewBox="0 0 1080 360" width="1080" height="360" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="m8b-svg-title m8b-svg-desc">
+      <title id="m8b-svg-title">Full、sliding window 与 local 加 global 的非因果注意力矩阵比较</title>
+      <desc id="m8b-svg-desc">三个十二乘十二矩阵，行是查询位置，列是键位置。Full 的所有格子为蓝色；sliding window 只保留对角线附近宽度三的蓝色带；local 加 global 在蓝色带之外把第二个和第六个全局位置对应的行与列标为橙色。</desc>
+      <defs>
+        <pattern id="m8b-grid" width="15" height="15" patternUnits="userSpaceOnUse">
+          <path d="M15 0H0V15" fill="none" stroke="#d8d3c8" stroke-width="1"/>
+        </pattern>
+        <g id="m8b-local-band" fill="#86b7cf">
+          <rect x="0" y="0" width="30" height="15"/>
+          <rect x="0" y="15" width="45" height="15"/>
+          <rect x="15" y="30" width="45" height="15"/>
+          <rect x="30" y="45" width="45" height="15"/>
+          <rect x="45" y="60" width="45" height="15"/>
+          <rect x="60" y="75" width="45" height="15"/>
+          <rect x="75" y="90" width="45" height="15"/>
+          <rect x="90" y="105" width="45" height="15"/>
+          <rect x="105" y="120" width="45" height="15"/>
+          <rect x="120" y="135" width="45" height="15"/>
+          <rect x="135" y="150" width="45" height="15"/>
+          <rect x="150" y="165" width="30" height="15"/>
+        </g>
+      </defs>
+      <rect x="1" y="1" width="1078" height="358" rx="10" fill="#fbfaf6" stroke="#ded8ca"/>
+      <g font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" fill="#3d3a34">
+        <text x="145" y="37" text-anchor="middle" font-size="17" font-weight="700">Full attention</text>
+        <text x="510" y="37" text-anchor="middle" font-size="17" font-weight="700">Sliding window（w = 3）</text>
+        <text x="875" y="37" text-anchor="middle" font-size="17" font-weight="700">Local + global</text>
+        <text x="145" y="61" text-anchor="middle" font-size="12" fill="#78705d">列 = key j · 行 = query i</text>
+        <text x="510" y="61" text-anchor="middle" font-size="12" fill="#78705d">|i − j| ≤ 1</text>
+        <text x="875" y="61" text-anchor="middle" font-size="12" fill="#78705d">global 位置：2、6（从 0 计）</text>
+      </g>
+
+      <rect x="55" y="75" width="180" height="180" fill="#86b7cf"/>
+      <rect x="55" y="75" width="180" height="180" fill="url(#m8b-grid)" stroke="#bcb5a7"/>
+
+      <rect x="420" y="75" width="180" height="180" fill="#ffffff"/>
+      <use href="#m8b-local-band" x="420" y="75"/>
+      <rect x="420" y="75" width="180" height="180" fill="url(#m8b-grid)" stroke="#bcb5a7"/>
+
+      <rect x="785" y="75" width="180" height="180" fill="#ffffff"/>
+      <use href="#m8b-local-band" x="785" y="75"/>
+      <g fill="#dfa052">
+        <rect x="815" y="75" width="15" height="180"/>
+        <rect x="875" y="75" width="15" height="180"/>
+        <rect x="785" y="105" width="180" height="15"/>
+        <rect x="785" y="165" width="180" height="15"/>
+      </g>
+      <rect x="785" y="75" width="180" height="180" fill="url(#m8b-grid)" stroke="#bcb5a7"/>
+
+      <g font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" text-anchor="middle">
+        <text x="145" y="282" font-size="14" font-weight="700" fill="#315f74">非因果可见对 = S²</text>
+        <text x="145" y="305" font-size="12.5" fill="#6d675c">任意两点同层直连</text>
+        <text x="510" y="282" font-size="14" font-weight="700" fill="#315f74">固定 w：O(Sw) = O(S)</text>
+        <text x="510" y="305" font-size="12.5" fill="#6d675c">只保留局部对角带</text>
+        <text x="875" y="282" font-size="14" font-weight="700" fill="#9a5d24">局部带 + 少量全局行/列</text>
+        <text x="875" y="305" font-size="12.5" fill="#6d675c">global token 成为信息枢纽</text>
+      </g>
+      <g font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" fill="#6d675c">
+        <rect x="190" y="326" width="14" height="14" fill="#86b7cf" stroke="#bcb5a7"/><text x="212" y="338">普通可见位置</text>
+        <rect x="370" y="326" width="14" height="14" fill="#dfa052" stroke="#bcb5a7"/><text x="392" y="338">global 可见位置</text>
+        <text x="655" y="338">非因果示意；causal decoder 还需只保留 j ≤ i</text>
+      </g>
+    </svg>
+    <figcaption>自绘矩阵图，不是原 PDF 截图。为对应 Longformer 原论文的<strong>对称 global attention</strong>，本图先画非因果版本；在因果 LM 中，local、global 与 full 的可见集合都必须再与 \(j\le i\) 相交。</figcaption>
+  </figure>
+
+  <h3>3.1 Full attention：非因果 \(S^2\)，因果也仍是 \(O(S^2)\)</h3>
+  <p>非因果 full attention 有 \(S^2\) 个可见位置。causal full attention 只保留下三角（含对角线），精确 pair 数为：</p>
+  <div class="formula">
+    \[
+      P_{\text{full}}(S)=\sum_{i=0}^{S-1}(i+1)=\frac{S(S+1)}2=\Theta(S^2).
+    \]
+    <small>约一半常数不改变渐进阶。若每个 head 的 \(QK^\top\) 与概率乘 V 都按乘加合计 2 FLOPs，单个 head 的 attention 核心约为 \(4d_hP\) FLOPs；跨 \(H_q\) 个 Q 头为 \(4H_qd_hP\)。GQA 不改变这个式子里的 \(H_q\)。</small>
+  </div>
+
+  <h3>3.2 Causal SWA：窗口含自己时，精确式不是简单 \(Sw\)</h3>
+  <p>约定窗口 \(w\) <strong>包含当前位置</strong>，即 \(\mathcal A_i=\{j:\max(0,i-w+1)\le j\le i\}\)。序列开头不足 \(w\) 个位置，所以当 \(S\ge w\) 时：</p>
+  <div class="formula">
+    \[
+    \begin{aligned}
+      P_{\text{SWA}}(S,w)
+      &=\sum_{i=0}^{S-1}\min(i+1,w)\\
+      &=\frac{w(w+1)}2+(S-w)w
+       =Sw-\frac{w(w-1)}2.
+    \end{aligned}
+    \]
+    <small>固定 \(w\) 时 \(P_{\text{SWA}}=\Theta(Sw)=\Theta(S)\)。若 \(w\) 随 \(S\) 增长，则不能只说“线性”；极端地 \(w=S\) 就回到 causal full。</small>
+  </div>
+  <p><strong>定量直觉：</strong>取 \(S=4096,w=128\)，每个 head 有 \(P_{\text{full}}=8{,}390{,}656\)，而 \(P_{\text{SWA}}=516{,}160\)。后者约为前者的 <strong>6.15%</strong>，即理想可见 pair 数约减少 <strong>16.26×</strong>。这只比较 attention 核心，不包含投影、FFN、通信或 kernel 开销。</p>
+
+  <div class="note"><span class="tag">易混淆点 · “SWA 省序列计算”不等于“SWA 自动省 KV Cache”</span>若实现仍保留所有历史 K/V，只在 query 时应用窗口 mask，Cache 容量仍随 \(S\) 增长。只有推理实现确实淘汰或覆盖窗口外旧 KV，才会把相应 local 层的稳态 Cache 限到窗口量级。full 层若仍存在，仍需保存它所需的历史状态。</div>
+
+  <h2 id="sec-sparse">4 · Sparse Transformer：不只是把窗口缩小 <a class="chip" href="../../lecture_03.pdf#page=64">PDF p.64</a></h2>
+  <div class="paper-card">
+    <h3>Generating Long Sequences with Sparse Transformers</h3>
+    <div class="paper-meta"><span class="org">OpenAI</span> · Rewon Child、Scott Gray、Alec Radford、Ilya Sutskever · 2019 · <a href="https://arxiv.org/abs/1904.10509">arXiv:1904.10509</a></div>
+    <div class="tldr">把 full attention 分解为若干结构化可见集合，在控制计算量的同时，显式设计跨位置的短路径。</div>
+    <h4>背景：删掉连接之后，信息怎样仍然到达？</h4>
+    <p>单纯 local attention 把每层传播距离限制在窗口内；Sparse Transformer 更进一步，把“稀疏模式”当成图结构设计。论文要求不同输入与未来输出之间能通过少量 attention 步骤连通，而不是只看每张矩阵有多少非零格。</p>
+    <h4>核心方法：strided 与 fixed 两种二维分解</h4>
+    <ul>
+      <li><strong>Strided attention：</strong>一个 head 看前 \(l\) 个局部位置，另一个 head 看每隔 \(l\) 个位置的历史。取 \(l\) 接近 \(\sqrt S\) 时，每个 query 的两类集合都约为 \(O(\sqrt S)\)，总量从 \(O(S^2)\) 降为 <strong>\(O(S\sqrt S)\)</strong>。</li>
+      <li><strong>Fixed attention：</strong>按块组织局部可见位置，并让特定单元汇总先前块、再传播给后续位置。它适合缺少天然周期结构的数据；块长、摘要列数等超参数会改变成本和表达。</li>
+      <li><strong>更一般的分解：</strong>论文以 \(p\) 个结构化步骤描述 \(O(S\sqrt[p]{S})\) 的缩放；本页重点对应原幻灯片展示的 \(p=2\)、strided/fixed 图。</li>
+    </ul>
+    <h4>工程与质量证据的正确读法</h4>
+    <p>原论文不仅提出 mask，还讨论了注意力重计算和面向稀疏模式的快速 kernel。论文报告在长图像、音频和文本建模上的强结果，但这些结果不等于任意稀疏模式都“不牺牲性能”。模式是否与数据结构匹配、路径是否有效、kernel 是否真正利用稀疏性，都是结论成立的条件。</p>
+    <div class="note"><span class="tag">易混淆点 · Sparse、sliding 与 global 不是同义词</span>SWA 是一种局部稀疏模式；Sparse Transformer 的 strided/fixed 通过跨步或摘要位置建立更长路径；Longformer 则用 local + global 显式加入枢纽。三者都“稀疏”，但图结构和信息传播性质不同。</div>
+  </div>
+  <div class="warn"><span class="tag">PDF 型号口径</span><a class="chip" href="../../lecture_03.pdf#page=64">PDF p.64</a> 在括号中列出 GPT3、GPT-OSS、Gemma 4 作为 sparse/structured attention 的例子。本页未逐一用对应版本的官方 config 核实其具体模式，因此只保留为<strong>幻灯片中的型号陈述</strong>，不补写窗口、stride、层比或论文链接。</div>
+
+  <h2 id="sec-longformer">5 · Longformer：local 负责上下文，global 负责全序列通路</h2>
+  <div class="paper-card">
+    <h3>Longformer: The Long-Document Transformer</h3>
+    <div class="paper-meta"><span class="org">Allen Institute for AI</span> · Iz Beltagy、Matthew E. Peters、Arman Cohan · 2020 · <a href="https://arxiv.org/abs/2004.05150">arXiv:2004.05150</a> · §3.1 / Figure 2</div>
+    <div class="tldr">用 sliding window 建局部表示，再在少量任务相关位置加入对称 global attention；固定窗口与固定 global 数量时，总成本随序列长度线性增长。</div>
+    <h4>局部、膨胀与全局三种原语</h4>
+    <p>Longformer 的普通窗口在非因果设置下让每个 token 看左右各 \(w/2\) 个位置，复杂度为 \(O(Sw)\)。<strong>Dilated sliding window</strong> 在窗口中留间隔，用 dilation \(d\) 扩大单层覆盖而不增加同样多的可见点；不同 head 还可以采用不同 dilation。</p>
+    <p>仅有局部窗口不利于某些任务的全序列表示，因此论文在少数预选位置加入 <strong>global attention</strong>：global token 能注意全序列，全序列也能注意该 token，因而是<strong>对称</strong>的。分类可把 [CLS] 设为 global，问答可把问题 token 设为 global。原论文还为 sliding 与 global 使用两套独立 Q/K/V 投影，以增加两类计算的灵活性。</p>
+    <div class="formula">
+      \[
+        C_{\text{local+global}}=O\big(Sw+SG\big)=O\big(S(w+G)\big),
+      \]
+      <small>\(G\) 为 global 位置数；这里忽略行列重叠的常数项。若 \(w,G\) 都固定，复杂度对 \(S\) 为线性。若 \(G\) 随 \(S\) 增长，就不能沿用“固定 global 数量”的线性结论。</small>
+    </div>
+    <div class="note"><span class="tag">因果 LM 的必要修正</span>Longformer 的对称 global 描述面向其非因果编码器场景。causal decoder 不能让位置 \(i\) 读取未来 \(j&gt;i\)，所以 global 行列必须再套 causal mask。此时“任意两点经 global 两跳互达”也要改写成满足时间方向的传播路径。</div>
+  </div>
+
+  <h3>5.1 感受野：一层看见谁，与多层后能收到谁</h3>
+  <p>把 \(j\in\mathcal A_i\) 画成信息边 \(j\to i\)。在本页 causal SWA 约定下，一层最多把信息向前传播 \(w-1\) 个位置；堆叠 \(\ell\) 个纯 local 层，最远历史覆盖至多为：</p>
+  <div class="formula">
+    \[
+      R_{\text{causal}}(\ell,w)\le \ell(w-1),\qquad
+      \ell_{\min}\ge \left\lceil\frac{D}{w-1}\right\rceil
+    \]
+    <small>第二式是跨过距离 \(D\) 所需的层数下界，忽略边界。它说明“高层感受野很大”依赖足够层数；并不表示第一层就能直接读取远端 token。</small>
+  </div>
+  <p>Longformer 原论文采用非因果窗口总宽 \(w\)、左右各 \(w/2\) 的约定，因此写顶层感受野约为 \(\ell w\)；加入 dilation 后约为 \(\ell dw\)。这与上面的 \(w-1\) 不矛盾，只是<strong>窗口计数与因果方向约定不同</strong>。</p>
+  <div class="insight"><span class="tag">为什么 full/global 是“捷径”</span>full 层让当前位置在同一层直接读取所有允许的历史；非因果 global token 则能让两个普通位置经 “位置 → global → 位置” 在两步内交换信息。它们省去了逐窗口多跳传播，但捷径也有代价：full 恢复二次可见对，global 需要选择哪些位置承担全序列汇聚，而且经过少数 hub 的信息可能形成带宽瓶颈。感受野覆盖不等于每个远端细节都能无损保留。</div>
+
+  <h2 id="sec-interleave">6 · Full/local 交替：降低二次项系数，而不是消灭 full 层 <a class="chip" href="../../lecture_03.pdf#page=65">PDF p.65</a></h2>
+  <p>设每 \(r\) 个 local 层后放 1 个 full 层，重复 \(m\) 组，总层数 \(L=(r+1)m\)。每个 head 的总可见 pair 数为：</p>
+  <div class="formula">
+    \[
+      P_{\text{mix}}=m\left(rP_{\text{SWA}}+P_{\text{full}}\right),\qquad
+      \frac{P_{\text{mix}}}{P_{\text{all-full}}}
+      =\frac{r}{r+1}\frac{P_{\text{SWA}}}{P_{\text{full}}}+\frac1{r+1}.
+    \]
+    <small>只要 full 层比例 \(1/(r+1)\) 固定且为正，总 attention 核心仍含 \(O(LS^2)\)，所以严格说交替没有消除二次渐进阶；它显著降低 full 项的系数，并加上 \(O(LSw)\) 的 local 项。</small>
+  </div>
+  <p>继续用 \(S=4096,w=128\)，取 Command A 的 \(r=3\)：四层一组有 3 个 local + 1 个 full，相对全 full 的 attention pair 比例为 \(\tfrac34(516160/8390656)+\tfrac14\approx\)<strong>29.61%</strong>。这不是 4× 的端到端加速，也不是总模型 FLOPs 只剩 29.61%；QKVO、FFN、embedding 与其他系统成本另算。</p>
+
+  <div class="paper-card">
+    <h3>Command A：SWA 与 full 的 3:1 官方证据</h3>
+    <div class="paper-meta"><span class="org">Cohere</span> · 2025 · <a href="https://arxiv.org/abs/2504.00698">arXiv:2504.00698</a> · §2.3 / Figure 2</div>
+    <div class="tldr">三类机制同时出现，但分工清楚：SWA/full 控制可见集合，RoPE/NoPE 是位置方案，GQA 压缩 K/V 头。</div>
+    <h4>已核实的配置</h4>
+    <ul>
+      <li><strong>Interleaved SWA : full = 3:1</strong>；按 Figure 2 的重复顺序，可以准确表述为<strong>每 4 层一个 full attention 层</strong>。</li>
+      <li>每个 <strong>SWA 层使用 RoPE</strong>；每个 <strong>full 层使用 NoPE</strong>（No Positional Embeddings）。</li>
+      <li>SWA 与 full 两类层都使用 <strong>GQA</strong>；所以不能把 full 层误写成 MHA，也不能把 GQA 当成 SWA 的替代品。</li>
+    </ul>
+    <p>本页不填写 Command A 的窗口大小：所核对的 §2.3 与 Figure 2 没有为这里的公式提供该数值，不能凭其他模型或第三方图解补猜。</p>
+    <div class="note"><span class="tag">易混淆点 · NoPE 本身不是“长程注意力”</span>full 层提供直接长程可见性；NoPE 是该 full 层不加入显式位置嵌入的选择。原页“Long-range info via NoPE, short-range info via RoPE + SWA”应结合整层配置理解，不能拆成“只要去掉位置编码就获得长程能力”。RoPE/NoPE 与 full/SWA 是两个相互关联但不同的设计字段。</div>
+  </div>
+
+  <h3>6.1 其他型号：保留 PDF 口径，不把截图升级成官方事实</h3>
+  <table class="kv">
+    <thead><tr><th>原页内容</th><th>本页可以说的</th><th>本页不猜的</th></tr></thead>
+    <tbody>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=65">PDF p.65</a> 列出 LLaMA 4、Gemma 3、Gemma 4、OLMo 3，并概括为 “SWA + Full RoPE”</td><td>这些是<strong>PDF 对当时型号的概括</strong>；需按具体 checkpoint 的官方论文/config 再核验</td><td>不推定 full 周期、窗口、每层位置编码，也不生成未核实的型号链接</td></tr>
+      <tr><td><a class="chip" href="../../lecture_03.pdf#page=66">PDF p.66</a> 展示 Gemma 4、OLMo 3、Qwen 3.5 / Qwen 3 Next 的 interleaved attention 图</td><td>可用于引出 full/local 与 SSM/attention 混合问题；图中细节仍属 PDF 口径</td><td>不把截图中的块比例、窗口或模块命名当作本站独立核验结论</td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="sec-hybrid">7 · SSM/attention 混合：另一种“局部成本、全局表达”分工 <a class="chip" href="../../lecture_03.pdf#page=66">PDF p.66</a></h2>
+  <p><a class="chip" href="../../lecture_03.pdf#page=66">PDF p.66</a> 的部分示意图不再只是 full/local 交替，而出现了不同序列混合块的交替。一般性的 SSM 路线可抽象为：</p>
+  <div class="formula">
+    \[
+      h_t=A_t h_{t-1}+B_t x_t,\qquad y_t=C_t h_t.
+    \]
+    <small>这是用于理解资源结构的通用递归形式，不指定某一型号的离散化、卷积实现或门控细节。固定状态维时，序列处理可随 \(S\) 线性增长；状态 \(h_t\) 是对历史的压缩，而不是保留所有 token 的 K/V。</small>
+  </div>
+
+  <table class="kv">
+    <thead><tr><th>性质</th><th>Full attention</th><th>SWA / sparse attention</th><th>SSM 序列块</th></tr></thead>
+    <tbody>
+      <tr><td>历史表示</td><td>显式保留并读取历史 K/V</td><td>只计算允许的历史子集；是否保留全部 Cache 看实现</td><td>递归压缩到状态；不形成显式 \(S\times S\) 注意力矩阵</td></tr>
+      <tr><td>长程访问</td><td>同层直接内容寻址</td><td>多跳传播，或由 stride/global/full 层提供捷径</td><td>通过状态逐 token 传播；远端细节的保留依赖状态更新</td></tr>
+      <tr><td>理想序列成本</td><td>attention 核心 \(O(S^2)\)</td><td>固定 \(w\) 的 SWA 为 \(O(Sw)\)；其他 sparse 模式按集合大小计算</td><td>固定状态维下对 \(S\) 线性</td></tr>
+      <tr><td>典型混合动机</td><td colspan="3">让 SSM 层承担高效序列压缩，让保留的 full/local attention 层承担显式内容检索；比例、位置方案和质量必须由具体模型与实验确定</td></tr>
+    </tbody>
+  </table>
+
+  <div class="insight"><span class="tag">综合设计不是四选一</span>一个模型可以在 attention 层使用 GQA 或 MLA 来压缩 KV，再用 SWA/full 排布控制可见集合，并把部分层换成 SSM。每条轴都可能改变质量与系统账：GQA/MLA 改变状态表示，SWA 改变图连接，full 层恢复直连，SSM 改变序列算子。最终架构必须逐层写出，而不能只贴一个“hybrid”标签。</div>
+
+  <h3>7.1 为什么渐进复杂度下降不等于同比例加速</h3>
+  <ol>
+    <li><strong>Dense mask 可能照算全矩阵：</strong>先生成 \(S\times S\) score 再加 sliding mask，数学可见对减少，实际 GEMM 仍接近 full。</li>
+    <li><strong>稀疏 kernel 有自己的成本：</strong>block-sparse 调度、gather/scatter、非连续布局、小矩阵利用率与 launch 开销，可能吞掉理论收益。</li>
+    <li><strong>Attention 核心不是全网：</strong>Q/K/V/O、FFN、LM head、归一化、残差、通信与内存分配不会按 \(P_{\text{SWA}}/P_{\text{full}}\) 同步缩小。</li>
+    <li><strong>Prefill 与 decode 瓶颈不同：</strong>前者重视并行矩阵计算和物化，后者还受 KV/权重带宽与串行步数限制；GQA、SWA、MLA 对两阶段的影响不能共用一张加速比。</li>
+    <li><strong>优化可能改变瓶颈：</strong>当 attention 核心缩短后，FFN 或内存带宽会成为新瓶颈。必须在目标序列、batch、硬件和实现上 profile，不能把渐进式直接改写成墙钟时间。</li>
+  </ol>
+  <div class="warn"><span class="tag">性能结论的最低证据要求</span>至少报告模型与 dtype、batch、输入/输出长度、prefill/decode 阶段、kernel 与硬件，并分别测量延迟、吞吐和峰值显存。没有这些数据时，只写“理论可见对减少多少”或“Cache 公式缩小多少”，不写“实测快多少”。</div>
+
+  <h2 id="sec-recap">8 · 一页式 Recap</h2>
+  <div class="formula left no-mathjax">
+    <strong>先问优化轴</strong>：MQA/GQA 改 KV 头与带宽 · Sparse/SWA 改可见集合 · MLA 改低秩缓存状态 · SSM 改序列混合算子<br>
+    &nbsp;&nbsp;├─ <strong>质量证据</strong>：MQA 原表 dev-PPL 29.9 → 30.2；GQA-8 在 5% uptraining 的 T5-XXL 实验中平均 47.1，接近 MHA 47.2，但都不是普遍无损保证<br>
+    &nbsp;&nbsp;├─ <strong>序列账</strong>：causal full = S(S+1)/2；SWA（含自己）= Sw − w(w−1)/2；固定 w 才是对 S 线性<br>
+    &nbsp;&nbsp;├─ <strong>连通性</strong>：Sparse Transformer 用 strided/fixed 建立短路径；Longformer 用 local + 对称 global；纯 causal local 每层最多推进 w−1<br>
+    &nbsp;&nbsp;├─ <strong>交替</strong>：3 个 local + 1 个 full 降低 full 项系数，但固定比例 full 使总成本仍含 O(LS²)；Command A 为 SWA+RoPE、full+NoPE、两者均 GQA<br>
+    &nbsp;&nbsp;└─ <strong>落地</strong>：dense mask 未必省 FLOPs，SWA 未必省 Cache，理论 pair 比不是端到端加速比；其他新型号细节无官方证据时只保留 PDF 口径
+  </div>
+
+  <h2 id="sec-quiz">9 · 分层自测：先推导，再展开完整答案</h2>
+  <div class="quiz">
+    <details>
+      <summary>Q1 · 概念与证据：原页说 MQA 有 “small PPL hit”、GQA “low/no hit”。这是否足以证明二者在实际部署中无损？请写出两组关键数字，并说明它们优化的是哪条轴。</summary>
+      <div class="answer"><span class="tag">参考答案</span>不足以。MQA 原论文 Billion-Word LM Table 3 中，等参 MHA 的 dev-PPL 为 <strong>29.9</strong>，MQA 为 <strong>30.2</strong>，越高越差，因此是明确的小幅折损而非零损失。GQA 原论文 Table 1 中，MHA-XXL 平均 dev 分为 <strong>47.2</strong>、每样本 1.51 秒；5% uptrained MQA-XXL 为 <strong>46.6</strong>、0.24 秒；GQA-8-XXL 为 <strong>47.1</strong>、0.28 秒。后者支持“该实验设置下接近 MHA 质量、接近 MQA 速度”，但依赖模型、任务、转换与 uptraining，时间也绑定原论文 TPUv4 环境。两者直接优化的是 <strong>KV 头数、Cache 容量与 KV 读取带宽</strong>，不是把 full 的 \(O(S^2)\) 可见对改成 \(O(Sw)\)。</div>
+    </details>
+    <details>
+      <summary>Q2 · 公式推导：causal SWA 的窗口包含当前位置，大小为 \(w\)，且 \(S\ge w\)。从逐行可见数推导 \(P_{\text{SWA}}\)，并与 causal full 比较。为什么“SWA 是线性的”必须附带条件？</summary>
+      <div class="answer"><span class="tag">参考答案</span>第 \(i\) 行（从 0 计）有 \(\min(i+1,w)\) 个 key。前 \(w\) 行贡献 \(1+2+\cdots+w=w(w+1)/2\)，余下 \(S-w\) 行各贡献 \(w\)，故
+        \[
+          P_{\text{SWA}}=\frac{w(w+1)}2+(S-w)w=Sw-\frac{w(w-1)}2.
+        \]
+        causal full 为 \(P_{\text{full}}=S(S+1)/2\)。固定 \(w\) 时，\(P_{\text{SWA}}=\Theta(Sw)=\Theta(S)\)，而 full 为 \(\Theta(S^2)\)。若 \(w\) 随 \(S\) 增长，则不能声称对 \(S\) 线性；例如 \(w=S\) 时公式退化为 \(S(S+1)/2\)。此外，这个公式描述理想可见对，不证明 dense-mask kernel 已省去相应计算。</div>
+    </details>
+    <details>
+      <summary>Q3 · 定量计算：一个 4 层 causal 模型按 3 个 SWA + 1 个 full 排列，\(S=128,w=16,H_q=4,d_h=32\)。求每个 head 的总可见 pair 数；按每 pair 跨所有 Q 头为 \(4H_qd_h\) FLOPs，求 attention 核心前向 FLOPs，并与 4 层全 full 比较。</summary>
+      <div class="answer"><span class="tag">参考答案</span>先算单行集合总量：
+        \[
+          P_{\text{full}}=128\times129/2=8256,\qquad
+          P_{\text{SWA}}=16\times17/2+(128-16)\times16=136+1792=1928.
+        \]
+        因而混合模型每个 head 的总 pair 数为 \(3\times1928+8256=\)<strong>14,040</strong>；全 full 为 \(4\times8256=\)<strong>33,024</strong>。每 pair 跨所有 Q 头为 \(4H_qd_h=4\times4\times32=512\) FLOPs，所以混合 attention 核心为 \(512\times14040=\)<strong>7,188,480 FLOPs</strong>，全 full 为 \(512\times33024=\)<strong>16,908,288 FLOPs</strong>。混合量约为全 full 的 <strong>42.51%</strong>。这里还没算 QKVO、FFN 或其他算子，更不是 2.35× 的实测端到端加速承诺。</div>
+    </details>
+    <details>
+      <summary>Q4 · 架构权衡：为长文档模型设计序列混合方案。纯 SWA 很省，但担心跨文档检索与全局汇总。请比较“加深纯 local”“local + global”“full/local 交替”“SSM + attention”四条路线，并指出 Command A 中位置与 KV 机制怎样分工。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>加深纯 local：</strong>感受野约随层数乘 \(w-1\)（本页 causal 约定）扩张，但远距离信息需多跳，层数与串行延迟增加，且经过多步未必保留细节。<strong>local + global：</strong>少量 hub 提供短路径，固定 \(w,G\) 时成本为 \(O(S(w+G))\)；但需选择 global 位置，并处理 causal mask 与 hub 信息瓶颈。<strong>full/local 交替：</strong>full 层直接恢复内容寻址，local 层降低平均成本；固定 full 比例仍保留二次项。<strong>SSM + attention：</strong>SSM 层用固定状态线性压缩历史，attention 层保留显式检索，但状态容量、块排布和质量必须实测。Command A 的官方设计是 <strong>3 个 SWA + 1 个 full</strong>，即每 4 层一个 full；SWA 用 <strong>RoPE</strong>，full 用 <strong>NoPE</strong>，两者都用 <strong>GQA</strong>。SWA/full 管可见集合，RoPE/NoPE 管位置方案，GQA 管 KV 头与带宽，三者不能互相替代。</div>
+    </details>
+    <details>
+      <summary>Q5 · 错误诊断：某团队把 MHA 改成 GQA，并在 attention 后加 sliding mask，于是宣称“同时把 KV Cache 降为原来的 \(H_{kv}/H_q\)，把训练变成 \(O(Sw)\)，端到端必然按 pair 比加速”。代码仍物化完整 \(S\times S\) scores，local 层也从不淘汰旧 KV。请逐项诊断并给出验证方案。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>① GQA：</strong>在所有层、dtype 与保留长度相同的前提下，KV 元素数确实按 \(H_{kv}/H_q\) 缩小；但整服务显存还含权重、激活和缓冲，不能同比例外推。<strong>② 序列计算：</strong>逻辑可见集合是 SWA，但完整 scores 的 dense GEMM 仍可能执行 \(O(S^2)\) 工作，所以不能宣称实现已达 \(O(Sw)\)；需要能只计算窗口块的 kernel。<strong>③ Cache：</strong>不淘汰旧 KV 时，sliding mask 本身不会把 local 层的 Cache 限到 \(w\)；必须检查环形缓冲/淘汰实现及 full 层仍需的历史。<strong>④ 墙钟：</strong>pair 比只覆盖 attention 核心，QKVO、FFN、通信与 launch 不随它缩小。<strong>验证：</strong>先用小矩阵逐元素检查 causal + SWA + global（若有）的 mask 语义，再独立计算可见对与 Cache 字节；随后检查 kernel 是否真正跳过窗口外块、profiler 中的 score shape/FLOPs/HBM 流量和显存峰值，最后在固定硬件、batch、长度上分别测 prefill/decode。若要进一步压缩状态，可评估 MLA；若替换部分序列层，可评估 SSM + attention，但二者都需单独质量和系统实验。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_08a.html"><span class="dir">← 上一模块</span>8a · KV Cache、MQA/GQA/MLA</a>
+    <a class="next" href="module_09.html"><span class="dir">下一模块 →</span>9 · 全讲复盘与设计工作坊</a>
+  </div>
+
+</div></main>
+</body>
+</html>

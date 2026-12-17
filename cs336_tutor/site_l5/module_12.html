@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 12 · FlashAttention 完整走查与总复盘 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html" class="active">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+<main><div class="content">
+
+<div class="kicker">MODULE 12 · 第三部分 · 集大成：FlashAttention</div>
+<h1>FlashAttention 完整走查与总复盘</h1>
+<p class="lede">在模块 11 里，我们已经用 Online Softmax 拆除了阻碍分块的最后一道数学路障。现在，我们将所有零件装配到一起，完整走通 <strong>FlashAttention-1 / FlashAttention-2 的前向传播与反向重计算全流程</strong>：既忠实剖析幻灯片第 54 页的两块分块图解，也补全生产级数值稳定版与延迟除法优化；接着手算一个完整的 \(N=4, d=2, B_r=2, B_c=2\) 矩阵算例并落到可直接对接 Assignment 2 的 Triton 内核代码；最后站在幻灯片第 55 页的终点回望，把整个 Lecture 5 的十二个模块熔铸成一张系统工程师随身携带的 <strong>GPU 性能大统一地图</strong>。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#card-flashattention">论文深读卡片：FlashAttention (2022) &amp; FlashAttention-2 (2023)</a></li>
+    <li><a href="#sec-forward-anatomy">前向算法逐行解剖：从 p.54 直观版到生产级数值稳定版</a></li>
+    <li><a href="#sec-hand-walk">完整数值手算走查：\(N=4, d=2, B_r=2, B_c=2\) 逐块验证</a></li>
+    <li><a href="#sec-triton-code">工程落点：逐行注释的 Triton FlashAttention-2 前向内核</a></li>
+    <li><a href="#sec-backward-recomp">反向传播揭秘：为什么只需存 \(O(N)\) 的 \(L_i\) 就能逐块重算？</a></li>
+    <li><a href="#sec-grand-recap">Lecture 5 全讲大统一总复盘与 6 步性能诊断表</a></li>
+    <li><a href="#sec-quiz">自测题</a></li>
+  </ol>
+</div>
+
+<h2 id="card-flashattention">1 · 论文深读卡片：FlashAttention 与 FlashAttention-2</h2>
+
+<div class="paper-card" id="paper-fa-series">
+  <h3>FlashAttention (2022) &amp; FlashAttention-2 (2023)：IO-Aware 精确注意力演进史</h3>
+  <div class="paper-meta"><span class="org">Stanford / Princeton / Together AI</span> · Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, Christopher Ré（FA-1, NeurIPS 2022）· Tri Dao（FA-2, ICLR 2024）· <a href="https://arxiv.org/abs/2205.14135">arXiv:2205.14135</a> · <a href="https://arxiv.org/abs/2307.08691">arXiv:2307.08691</a></div>
+  <div class="tldr">一句话定位：不近似、不稀疏、零精度损失——仅仅按照 GPU 存储层级（HBM vs SRAM）重新组织矩阵乘与 Online Softmax 的调度顺序，就把 Attention 的 HBM 读写复杂度从 \(\Theta(N^2)\) 压缩至 \(\Theta(N^2 d^2 / M)\)，并借 FA-2 的循环对调与并行重构将实际算力利用率推升至 A100 峰值的 50%–73%。</div>
+
+  <h4>背景与动机</h4>
+  <p>Transformer 的自注意力机制在长序列下既是显存黑洞（需保存 \(N \times N\) 的 \(S, P\)），也是速度瓶颈（\(O(N^2)\) HBM 往返让 SM 大量空转）。在 FlashAttention 之前，绝大多数长上下文研究都在试图发明“近似 Attention”（如 Reformer、Linformer、Performer），牺牲建模质量来削减 FLOPs，却往往连墙钟加速都拿不到。Tri Dao 等人提出了一项直击系统本质的范式转向——<strong>IO-Awareness（访存层级感知）</strong>：与其盲目削减早已过剩的 FLOPs，不如把慢速 HBM 与高速片上 SRAM 之间的字节搬运量作为一等数学复杂度来优化！</p>
+
+  <h4>核心方法与两代关键跃升</h4>
+  <ul>
+    <li><strong>IO 复杂度推导直觉（\(\Theta(N^2 d^2 / M)\)）</strong>：设单个 SM 片上 SRAM 容量为 \(M\) 元素。为了把 \(Q_i(B_r \times d)\)、\(K_j(B_c \times d)\)、\(V_j(B_c \times d)\) 和 \(O_i(B_r \times d)\) 装进 SRAM，可取块高 \(B_c = \Theta(M / d)\)，块宽 \(B_r = \min(\Theta(M/d), d)\)。外循环共遍历 \(T_c = \lceil N / B_c \rceil = \Theta(Nd / M)\) 次；每一轮外循环都从 HBM 读一遍 \(Q\)（及写回 \(O\)），单轮流量 \(\Theta(Nd)\)。相乘得总 HBM 访存量为：
+      <div class="formula">\[\text{HBM IO}_{\text{FlashAttention}} = \Theta\!\left(\frac{Nd}{M} \cdot Nd\right) = \Theta\!\left(\frac{N^2 d^2}{M}\right)\]<small>代入 A100 典型值：\(d = 64\)，可用 SRAM \(M \approx 100\text{ KB} \approx 5 \times 10^4\) 个 FP16 元素，则 \(d^2 / M = 4096 / 50000 \approx \mathbf{0.08}\)！相比标准 Attention 的 \(\Theta(N^2)\)，HBM 读写直接暴降一个数量级！论文定理 3 更证明，对所有 \(M \in [d^2, Nd]\)，不存在任何精确 Attention 算法能突破此 IO 下界。</small></div>
+    </li>
+    <li><strong>FA-1 → FA-2 的三大神级工程升级（2023，再提速 ~2×）</strong>：
+      <ol>
+        <li><strong>内外循环对调（消除 \(O_i\) 的 HBM 反复读写）</strong>：FA-1 把 \(K, V\) 放外循环、\(Q, O\) 放内循环，导致每个 \(Q_i, O_i\) 块都要在每个外循环迭代里从 HBM 读出再写回；<strong>FA-2 把 \(Q_i\) 放到外循环、\(K_j, V_j\) 放到内循环</strong>！于是 \(Q_i\) 与累加器 \(\tilde{O}_i\) 全程常驻高速寄存器/SRAM，直到扫完所有 \((K_j, V_j)\) 才把最终 \(O_i\) 一次性写回 HBM！</li>
+        <li><strong>减少非矩阵乘（Non-Matmul）FLOPs</strong>：回忆模块 3——Tensor Core 比普通 CUDA Core 快 10–16 倍！FA-1 在每次内循环末尾都要除以 \(\ell_i^{(j)}\) 并同时重标定新旧两项；FA-2 改为全程维护<strong>未归一化输出 \(\tilde{O}_i\)</strong>，只在内循环彻底结束后的 Epilogue 里做<strong>唯一一次除法</strong>，大幅降低拖后腿的非矩阵乘指令占比。</li>
+        <li><strong>沿序列长度 \(N\) 维并行 + 改进 Warp 分工</strong>：FA-1 只在 <code>batch × num_heads</code> 维度切分 Thread Block，当 batch 小、序列长时（如 1 条 16K 上下文、12 个 head）连 108 个 SM 都喂不饱；FA-2 在外循环的 \(Q\) 行块维度（即序列维度 \(T_r = \lceil N / B_r \rceil\)）并行派发 Block，彻底打满全部 SM，并采用 Split-Q（而非 Split-K）的 Warp 划分避免了 Warp 间通过共享内存反复同步归约的开销。</li>
+      </ol>
+    </li>
+  </ul>
+
+  <h4>代际演进对照表（FA-1 → FA-2 → FA-3）</h4>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>代际与年份</th><th>目标架构</th><th>核心硬件/算法突破</th><th>典型算力利用率（相对理论峰值）</th></tr></thead>
+    <tbody>
+      <tr><td><strong>FlashAttention-1</strong> (2022)</td><td>Ampere (A100)</td><td>Tiling + Online Softmax + 反向重计算，首次消灭 \(O(N^2)\) HBM 物化</td><td>~25%–40% A100 峰值（比 PyTorch 快 2–4×）</td></tr>
+      <tr><td><strong>FlashAttention-2</strong> (2023)</td><td>Ampere / Ada</td><td>外循环换 \(Q\)、延迟除法维护 \(\tilde{O}\)、沿序列维并行 + Split-Q Warp 分工</td><td><strong>50%–73% A100 峰值</strong>（逼近 cuBLAS GEMM！）</td></tr>
+      <tr><td><strong>FlashAttention-3</strong> (2024)</td><td>Hopper (H100)</td><td>Warp Specialization（生产者/消费者分工）、异步 <strong>TMA</strong> 与 <strong>WGMMA</strong> 流水重叠、原生 <strong>FP8</strong> 块量化非相干处理</td><td><strong>~75% H100 FP16 峰值</strong>（740 TFLOP/s），FP8 逼近 1.2 PFLOP/s</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h4>影响与传承</h4>
+  <p>FlashAttention 已经从一篇系统论文演变成了现代 AI 基础设施的“空气与水”——PyTorch 2.0 的 <code>F.scaled_dot_product_attention</code>、vLLM、SGLang、Megatron-LM、DeepSeek-V3 等全部将其（或其变体）设为默认底层引擎。更重要的是，它向全世界证明了：<strong>只要摸透硅片的存储层级与执行模型，不改一行模型数学也能跑出接近硬件理论极限的奇迹。</strong></p>
+</div>
+
+<h2 id="sec-forward-anatomy">2 · 前向算法逐行解剖：从 p.54 直观版到生产级数值稳定版</h2>
+
+<p>现在请对照幻灯片第 54 页那幅来自 Tri Dao (2023) 的经典两块示意图（“Putting it all together – the forward pass of flash attention”）。图里非常清晰地用<strong>淡蓝阴影虚线框</strong>标出驻留在 HBM 中的张量（\(Q\)、\((K^{(1)})^\top\)、\((K^{(2)})^\top\)、\(V^{(1)}\)、\(V^{(2)}\) 与最终 Output），用<strong>橙色虚线框</strong>标出仅在片上 SRAM 中短暂停留、绝不写回 HBM 的瞬态张量（\(S^{(1)}, S^{(2)}, A^{(1)}, A^{(2)}\)）。</p>
+
+<h3>2.1 先读懂幻灯片 p.54 原图的直观两块公式</h3>
+
+<p>假设 \(Q\) 固定驻留在片上（对应 FA-2 的外循环思路），而键和值被切成了两块：\((K^{(1)}, V^{(1)})\) 与 \((K^{(2)}, V^{(2)})\)。按时间先后流式处理两块：</p>
+<ol>
+  <li><strong>第 1 块到来（红色支路）</strong>：从 HBM 读入 \((K^{(1)})^\top\) 与 \(V^{(1)}\) 到 SRAM；
+    <ul>
+      <li>片上矩阵乘得局部内积：\(S^{(1)} = Q (K^{(1)})^\top\)；</li>
+      <li>算子融合直接片上取指数：\(A^{(1)} = \exp(S^{(1)})\)，并求行和 \(\ell^{(1)} = \sum_c \exp(S^{(1)})_{:,c}\)；</li>
+      <li>乘以 \(V^{(1)}\) 并暂按当前分母归一化，得临时输出：\(O^{(1)} = \dfrac{A^{(1)}}{\ell^{(1)}}\, V^{(1)}\)。</li>
+    </ul>
+  </li>
+  <li><strong>第 2 块到来（蓝色支路）</strong>：丢弃 \(S^{(1)}, A^{(1)}\)，复用同一块 SRAM 读入 \((K^{(2)})^\top\) 与 \(V^{(2)}\)；
+    <ul>
+      <li>片上算 \(S^{(2)} = Q (K^{(2)})^\top\)、\(A^{(2)} = \exp(S^{(2)})\)，并更新累计分母 \(\ell^{(2)} = \ell^{(1)} + \sum_c \exp(S^{(2)})_{:,c}\)；</li>
+      <li><strong>核心魔法（图中箭头标注 “Rescaling to correct denominator”）</strong>：如何修正已经算好的 \(O^{(1)}\)？只需把 \(O^{(1)}\) 乘上 \(\dfrac{\ell^{(1)}}{\ell^{(2)}}\)——分子里的 \(\ell^{(1)}\) 恰好把旧分母消掉，换上新分母 \(\ell^{(2)}\)！再加上第 2 块的贡献：
+        <div class="formula">\[O^{(2)} = \frac{\ell^{(1)}}{\ell^{(2)}}\, O^{(1)} + \frac{A^{(2)}}{\ell^{(2)}}\, V^{(2)} = \frac{A^{(1)} V^{(1)} + A^{(2)} V^{(2)}}{\ell^{(1)} + \sum \exp(S^{(2)})} = \softmax\!\big(Q [K^{(1)}; K^{(2)}]^\top\big)\begin{bmatrix} V^{(1)} \\ V^{(2)} \end{bmatrix}\]<small>与标准全量 Attention 在代数上严丝合缝！</small></div>
+      </li>
+    </ul>
+  </li>
+</ol>
+
+<div class="warn"><span class="tag">关键补全（幻灯片 p.54 简化说明）</span>仔细看幻灯片第 54 页的公式 \(A^{(1)} = \exp(S^{(1)})\)：为了让学生一眼看懂“分母重标定（\(\ell^{(1)}/\ell^{(2)}\)）”的主干思想，原图刻意省略了<strong>减去行最大值 \(m\)</strong> 的安全平移项！在真实的 FP16/BF16 GPU 硬件上，直接算 \(\exp(S)\) 只要 \(S &gt; 11.09\) 就会瞬间上溢为 <code>inf</code> 导致 <code>NaN</code>。因此，在生产级代码和 CS336 Assignment 2 中，<strong>必须</strong>将模块 11 推导的滑动最大值 \(m_i^{(j)}\) 与望远镜缩放因子 \(\alpha = e^{m_i^{(j-1)} - m_i^{(j)}}\) 完整合入！</div>
+
+<h3>2.2 生产级完整数值稳定版：FA-1 每步归一 vs FA-2 延迟归一</h3>
+
+<p>把滑动最大值 \(m_i^{(j)}\) 正式放回后，对于固定的一行 Query 块 \(Q_i \in \mathbb{R}^{B_r \times d}\)，初始化 \(m_i^{(0)} = -\infty\)、\(\ell_i^{(0)} = 0\)、\(\tilde{O}_i^{(0)} = \mathbf{0}\)。当第 \(j\) 块 \((K_j, V_j)\) 载入 SRAM 时（\(j = 1, \dots, T_c\)）：</p>
+
+<div class="formula">\[\begin{aligned}
+  S_{ij} &= Q_i K_j^\top \in \mathbb{R}^{B_r \times B_c} \qquad\text{（可在此处融合乘 } 1/\sqrt{d} \text{ 与 Causal Mask）} \\
+  m_i^{(j)} &= \max\!\big(m_i^{(j-1)},\; \rowmax(S_{ij})\big), \qquad \alpha_{ij} = \exp\!\big(m_i^{(j-1)} - m_i^{(j)}\big) \\
+  \tilde{P}_{ij} &= \exp\!\big(S_{ij} - m_i^{(j)}\big), \qquad \ell_i^{(j)} = \alpha_{ij}\, \ell_i^{(j-1)} + \rowsum(\tilde{P}_{ij}) \\
+  \textbf{【FA-2 延迟归一】}\quad \tilde{O}_i^{(j)} &= \diag(\alpha_{ij})\, \tilde{O}_i^{(j-1)} + \tilde{P}_{ij} V_j
+\end{aligned}\]<small>在全部 \(T_c\) 个 KV 块遍历结束后，仅执行<strong>唯一一次 Epilogue 除法</strong>并写回 HBM：\(O_i = \diag(\ell_i^{(T_c)})^{-1}\, \tilde{O}_i^{(T_c)}\)，同时保存标量 \(L_i = m_i^{(T_c)} + \ln \ell_i^{(T_c)} \in \mathbb{R}^{B_r}\) 供反向传播重计算使用！</small></div>
+
+<p>请对比一下 <strong>FA-1 的每步归一版</strong> \(O_i^{(j)} = \frac{\alpha_{ij} \ell_i^{(j-1)} O_i^{(j-1)} + \tilde{P}_{ij} V_j}{\ell_i^{(j)}}\) 和上面 <strong>FA-2 的延迟归一版</strong>：你会惊喜地发现 \(\tilde{O}_i^{(j)} \equiv \ell_i^{(j)} O_i^{(j)}\) 恒成立！因为每一步里分子 \(\tilde{O}_i\) 和分母 \(\ell_i\) 乘的是<strong>一模一样的望远镜缩放因子 \(\alpha_{ij} = e^{m_i^{(j-1)} - m_i^{(j)}}\)</strong>，所以内循环里压根没必要每一步先除以 \(\ell_i^{(j-1)}\) 下一轮再把 \(\ell_i^{(j-1)}\) 乘回来！FA-2 把这份来回折腾彻底删掉，既省下了大量昂贵的非矩阵乘浮点除法指令，还降低了舍入误差，可谓“少写代码反而更快更准”的巅峰典范。</p>
+
+<h3>2.3 细算两代循环顺序的 HBM 账本与 Warp 分工（Split-K vs Split-Q）</h3>
+
+<p>既然我们刚刚盛赞了 FA-2 的两项底层重构，不妨用精确的字节账本和微观 Warp 视角，看透它为什么能在同样的 A100 芯片上比 FA-1 再暴涨将近 <strong>2 倍</strong>：</p>
+<ul>
+  <li><strong>HBM 流量细账对比</strong>：设序列分成 \(T_r = N/B_r\) 个 Query 块和 \(T_c = N/B_c\) 个 KV 块。
+    <ul>
+      <li>在 <strong>FA-1（外循环 \(K, V\)，内循环 \(Q, O\)）</strong> 中：\(K, V\) 全程只从 HBM 读 <strong>1 遍</strong>（\(2Nd\)）；但每个外循环步骤里，内循环都要把全部 \(Q\) 读 1 遍、把中间 \(O\) 读 1 遍再写回 1 遍（每步 \(3Nd\)，共 \(T_c\) 步）。总 HBM 访问量为 \(2Nd + 3 T_c Nd\)——其中最贵的是对 \(O\) 的 <strong>\(T_c\) 次反复读写</strong>（写 HBM 往往比读更慢且更易引发缓存一致性冲刷）！</li>
+      <li>在 <strong>FA-2（外循环 \(Q\)，内循环 \(K, V\)）</strong> 中：每个 \(Q_i\) 只读 <strong>1 遍</strong>，最终 \(O_i\) 只写 <strong>1 遍</strong>（合计 \(2Nd\)）；而 \(K, V\) 被每个外循环块各读 1 遍（\(2 T_r Nd\)）。总 HBM 访问量为 \(2Nd + 2 T_r Nd\)——不仅把昂贵的 \(O\) 写操作从 \(T_c\) 次彻底降到了 <strong>1 次</strong>，而且 \(K, V\) 作为只读张量还能被所有并发运行在不同 SM 上的 Query Block 高概率命中 <strong>L2 缓存</strong>（模块 2）！</li>
+    </ul>
+  </li>
+  <li><strong>Thread Block 内部的 Warp 分工革命（Split-K → Split-Q）</strong>：在一个负责 \(128 \times 64\) 块的 Thread Block 里，通常配了 4 个 Warp（共 128 个线程）协同喂饱 4 个 Warp Scheduler。
+    <ul>
+      <li><strong>FA-1 采用 Split-K</strong>：4 个 Warp 沿着 \(K_j, V_j\) 切分，每个 Warp 只算出一部分列对同一块 \(O_i\) 的贡献。结果算完 \(\tilde{P}_{ij} V_j\) 后，4 个 Warp 必须把各自的结果写进共享内存、停下来执行 <code>__syncthreads()</code> 屏障同步、再把四份局部和加到一起——每一轮内循环都要付一次昂贵的共享内存往返与同步停顿！</li>
+      <li><strong>FA-2 改为 Split-Q</strong>：直接把 \(Q_i\)（比如 128 行）均分给 4 个 Warp，<strong>每个 Warp 独占 32 行 \(Q\)</strong>，而 4 个 Warp 共同读取完整的 \(K_j, V_j\)。如此一来，每个 Warp 独立算完自己那 32 行的 \(S_{ij}\)、独立做 Online Softmax、独立更新自己寄存器里的 32 行 \(\tilde{O}_i\)——<strong>4 个 Warp 之间全程零通信、零共享内存归约！</strong>仅凭这一招，Tensor Core 流水线就被喂得严严实实，一举把 A100 算力利用率从 30% 拉上了 70%！</li>
+    </ul>
+  </li>
+</ul>
+
+<!-- 原创高清 SVG 1：FlashAttention-2 两块前向 SRAM 流水与延迟重标定数据流图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 365" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="FlashAttention-2 两块前向传播完整数据流与数值稳定望远镜重标定图">
+    <rect x="0" y="0" width="820" height="365" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">FlashAttention-2 前向完整流水线（带安全 Max-Shift 与延迟除法）</text>
+
+    <!-- 图例 -->
+    <rect x="24" y="38" width="14" height="12" rx="2" fill="#f3efe5" stroke="#78705d"/>
+    <text x="44" y="48" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#78705d">HBM 常驻输入/输出</text>
+    <rect x="165" y="38" width="14" height="12" rx="2" fill="#faf4e1" stroke="#9c7a2a" stroke-dasharray="3,2"/>
+    <text x="185" y="48" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#9c7a2a">片上 SRAM / 寄存器瞬态（不落盘 HBM）</text>
+    <rect x="412" y="38" width="14" height="12" rx="2" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="432" y="48" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#1f5a4c">FP32 寄存器持久状态（mᵢ, lᵢ, Õᵢ）</text>
+
+    <!-- 左侧 Q_i 常驻外循环 -->
+    <rect x="24" y="72" width="82" height="268" rx="7" fill="#f3efe5" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="65" y="102" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">外循环固定</text>
+    <rect x="36" y="118" width="58" height="120" rx="5" fill="#ffffff" stroke="#1f5a4c"/>
+    <text x="65" y="172" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="14" font-weight="700" fill="#1f5a4c">Qᵢ</text>
+    <text x="65" y="192" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">Bᵣ × d</text>
+    <text x="65" y="212" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#1f5a4c">仅读 1 次</text>
+    <text x="65" y="268" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#4c4636">初始化:</text>
+    <text x="65" y="286" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#605690">m = -∞</text>
+    <text x="65" y="303" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#605690">l = 0</text>
+    <text x="65" y="320" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#605690">Õ = 0</text>
+
+    <!-- Tile 1 (红色/赭红边框表示第1步) -->
+    <rect x="130" y="68" width="234" height="130" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.3"/>
+    <rect x="130" y="68" width="234" height="24" rx="8" fill="#fbf0e5"/>
+    <text x="247" y="84" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">内循环 Step j = 1：载入 K⁽¹⁾, V⁽¹⁾</text>
+
+    <rect x="142" y="102" width="100" height="40" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-dasharray="3,2"/>
+    <text x="192" y="119" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#2a251d">S⁽¹⁾ = Qᵢ(K⁽¹⁾)ᵀ</text>
+    <text x="192" y="134" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#9c7a2a">Tensor Core GEMM</text>
+
+    <rect x="252" y="102" width="102" height="40" rx="5" fill="#f0edf8" stroke="#605690" stroke-dasharray="3,2"/>
+    <text x="303" y="119" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#605690">m⁽¹⁾ = rowmax</text>
+    <text x="303" y="134" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#605690">P̃⁽¹⁾ = e^(S⁽¹⁾-m⁽¹⁾)</text>
+
+    <rect x="142" y="150" width="212" height="38" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="248" y="166" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#1f5a4c">l⁽¹⁾ = rowsum(P̃⁽¹⁾)</text>
+    <text x="248" y="181" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#1f5a4c">Õ⁽¹⁾ = P̃⁽¹⁾ V⁽¹⁾  （暂不除法！）</text>
+
+    <!-- Tile 2 (墨绿/绛紫边框表示第2步) -->
+    <rect x="130" y="212" width="234" height="134" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.3"/>
+    <rect x="130" y="212" width="234" height="24" rx="8" fill="#f0edf8"/>
+    <text x="247" y="228" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#605690">内循环 Step j = 2：载入 K⁽²⁾, V⁽²⁾</text>
+
+    <rect x="142" y="244" width="100" height="40" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-dasharray="3,2"/>
+    <text x="192" y="261" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#2a251d">S⁽²⁾ = Qᵢ(K⁽²⁾)ᵀ</text>
+    <text x="192" y="276" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#9c7a2a">复用同块 SRAM</text>
+
+    <rect x="252" y="244" width="102" height="40" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/>
+    <text x="303" y="260" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" font-weight="700" fill="#a1522c">m⁽²⁾ = max(m⁽¹⁾,·)</text>
+    <text x="303" y="276" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" font-weight="700" fill="#a1522c">α = e^(m⁽¹⁾-m⁽²⁾)</text>
+
+    <rect x="142" y="292" width="212" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="248" y="309" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#1f5a4c">l⁽²⁾ = α·l⁽¹⁾ + rowsum(P̃⁽²⁾)</text>
+    <text x="248" y="326" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#1f5a4c">Õ⁽²⁾ = α·Õ⁽¹⁾ + P̃⁽²⁾ V⁽²⁾</text>
+
+    <!-- Q_i 连线至 Tile 1 & Tile 2 -->
+    <line x1="106" y1="130" x2="128" y2="130" stroke="#1f5a4c" stroke-width="1.8"/>
+    <polygon points="126,126 132,130 126,134" fill="#1f5a4c"/>
+    <line x1="106" y1="265" x2="128" y2="265" stroke="#1f5a4c" stroke-width="1.8"/>
+    <polygon points="126,261 132,265 126,269" fill="#1f5a4c"/>
+
+    <!-- Step 1 -> Step 2 状态流转箭头 -->
+    <line x1="247" y1="198" x2="247" y2="210" stroke="#a1522c" stroke-width="1.8"/>
+    <polygon points="243,208 247,214 251,208" fill="#a1522c"/>
+
+    <!-- 右侧望远镜校正说明与 Epilogue 写回框 -->
+    <line x1="364" y1="314" x2="404" y2="314" stroke="#1f5a4c" stroke-width="2"/>
+    <path d="M 404 314 L 404 205 L 434 205" fill="none" stroke="#1f5a4c" stroke-width="2"/>
+    <polygon points="432,201 439,205 432,209" fill="#1f5a4c"/>
+
+    <!-- 望远镜重标定核心面板 -->
+    <rect x="440" y="72" width="192" height="268" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.5"/>
+    <rect x="440" y="72" width="192" height="26" rx="8" fill="#faf4e1"/>
+    <text x="536" y="89" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">Epilogue：唯一一次除法</text>
+
+    <text x="536" y="122" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#2a251d">1. 最终输出归一化</text>
+    <rect x="454" y="132" width="164" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="536" y="152" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#1f5a4c">Oᵢ = Õ⁽²⁾ / l⁽²⁾</text>
+    <text x="536" y="168" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#1f5a4c">转型 BF16/FP16 写回</text>
+
+    <text x="536" y="202" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#2a251d">2. 保存反向重算锚点</text>
+    <rect x="454" y="212" width="164" height="46" rx="5" fill="#f0edf8" stroke="#605690"/>
+    <text x="536" y="232" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#605690">Lᵢ = m⁽²⁾ + ln(l⁽²⁾)</text>
+    <text x="536" y="249" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#605690">每行仅 1 个 FP32 标量!</text>
+
+    <text x="536" y="284" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#9c7a2a">为什么比 FA-1 快？</text>
+    <text x="536" y="302" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">Õᵢ 全程留在寄存器，HBM 零往返；</text>
+    <text x="536" y="318" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">内循环省掉除 l，极大削减非矩阵乘</text>
+
+    <!-- 写回 HBM -->
+    <line x1="632" y1="205" x2="660" y2="205" stroke="#1f5a4c" stroke-width="2"/>
+    <polygon points="658,201 665,205 658,209" fill="#1f5a4c"/>
+
+    <rect x="666" y="106" width="130" height="198" rx="8" fill="#f3efe5" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="731" y="130" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">HBM 最终成品</text>
+    <rect x="682" y="146" width="98" height="62" rx="5" fill="#ffffff" stroke="#1f5a4c"/>
+    <text x="731" y="174" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#1f5a4c">Oᵢ</text>
+    <text x="731" y="194" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">Bᵣ × d（1次写）</text>
+    <rect x="682" y="222" width="98" height="58" rx="5" fill="#ffffff" stroke="#605690"/>
+    <text x="731" y="249" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#605690">Lᵢ</text>
+    <text x="731" y="268" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">Bᵣ × 1（logsumexp）</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 12-1</strong> · 生产级 FlashAttention-2 两块前向传播完整数据流（将幻灯片 p.54 的直观分母重标定补全为带安全 <code>max-shift</code> 与延迟除法的工业标准版）。整个内循环内没有任何 \(N \times N\) 矩阵落盘到 HBM。</div>
+</div>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=54">PDF p.54</a></div>
+
+<h2 id="sec-hand-walk">3 · 完整数值手算走查：\(N=4, d=2, B_r=2, B_c=2\) 逐块验证</h2>
+
+<p>就像在 Lecture 1 模块 12 里逐行手算 BPE 合并那样，下面我们用一个精心设计的微型完整算例，把 FlashAttention-2 的每一个数字算到小数点后六位，亲眼见证“分块流式 + 望远镜缩放”如何与标准全量 \(\softmax(QK^\top)V\) 精确严丝合缝！</p>
+
+<h3>3.1 问题设定与标准 Attention 基准真值</h3>
+
+<p>取序列长度 \(N = 4\)，头维度 \(d = 2\)，行/列分块大小 \(B_r = 2,\; B_c = 2\)（为聚焦算术过程，与幻灯片 p.54 一致令 \(S = Q K^\top\)，即将缩放系数吸收进 \(Q\)）。给定三个整数输入矩阵：</p>
+
+<div class="formula">\[
+Q = \begin{bmatrix} 1 &amp; 0 \\ 0 &amp; 1 \\ \hline 1 &amp; 1 \\ 1 &amp; -1 \end{bmatrix}
+  = \begin{bmatrix} Q^{(1)} \\ \hline Q^{(2)} \end{bmatrix}, \quad
+K = \begin{bmatrix} 1 &amp; 0 \\ 2 &amp; 0 \\ \hline 0 &amp; 2 \\ 2 &amp; 1 \end{bmatrix}
+  = \begin{bmatrix} K^{(1)} \\ \hline K^{(2)} \end{bmatrix}, \quad
+V = \begin{bmatrix} 1 &amp; 0 \\ 0 &amp; 2 \\ \hline 3 &amp; 1 \\ 2 &amp; 4 \end{bmatrix}
+  = \begin{bmatrix} V^{(1)} \\ \hline V^{(2)} \end{bmatrix}
+\]<small>水平横线标出分块切分位置：\(Q\) 被分为两个行块（Block 1 含行 0–1，Block 2 含行 2–3），\(K, V\) 同样分为两块。</small></div>
+
+<p>先用<strong>标准全量 Attention</strong> 算出“上帝视角”的标准答案以供对照：完整分数矩阵 \(S = QK^\top\)、完整概率矩阵 \(P = \softmax(S)\) 以及最终输出 \(O_{\text{exact}} = PV\) 为：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>全局行 \(i\)</th><th>完整分数行 \(S_{i,:} = Q_i K^\top\)</th><th>全局最大 \(m_i\)</th><th>精确概率行 \(P_{i,:} = \softmax(S_{i,:})\)</th><th>精确输出行 \(O_{\text{exact}}[i] = P_{i,:} V\)</th></tr></thead>
+  <tbody>
+    <tr><td>行 0</td><td>\([1,\; 2,\; 0,\; 2]\)</td><td>2</td><td>\([0.146963,\; 0.399486,\; 0.054065,\; 0.399486]\)</td><td><strong>\([1.108129,\; 2.450982]\)</strong></td></tr>
+    <tr><td>行 1</td><td>\([0,\; 0,\; 2,\; 1]\)</td><td>2</td><td>\([0.082595,\; 0.082595,\; 0.610296,\; 0.224515]\)</td><td><strong>\([2.362512,\; 1.673546]\)</strong></td></tr>
+    <tr><td>行 2</td><td>\([1,\; 2,\; 2,\; 3]\)</td><td>3</td><td>\([0.072329,\; 0.196612,\; 0.196612,\; 0.534447]\)</td><td><strong>\([1.731059,\; 2.727622]\)</strong></td></tr>
+    <tr><td>行 3</td><td>\([1,\; 2,\; -2,\; 1]\)</td><td>2</td><td>\([0.209729,\; 0.570101,\; 0.010442,\; 0.209729]\)</td><td><strong>\([0.660511,\; 1.989558]\)</strong></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3>3.2 Thread Block 1 走查：处理 \(Q^{(1)}\)（全局行 0 与行 1）</h3>
+
+<p>在 FlashAttention-2 中，<strong>Thread Block 1</strong> 独占 \(Q^{(1)} = \begin{bmatrix}1 &amp; 0 \\ 0 &amp; 1\end{bmatrix}\)，在寄存器初始化 \(m = [-\infty, -\infty]^\top\)、\(\ell = [0, 0]^\top\)、\(\tilde{O} = \begin{bmatrix}0 &amp; 0 \\ 0 &amp; 0\end{bmatrix}\)。下面逐块流式吸收 KV：</p>
+
+<ul>
+  <li><strong>内循环 Step 1（载入 \(K^{(1)}, V^{(1)}\) 到 SRAM）</strong>：
+    <ul>
+      <li>片上算分数块：\(S^{(1,1)} = Q^{(1)} (K^{(1)})^\top = \begin{bmatrix}1 &amp; 0 \\ 0 &amp; 1\end{bmatrix} \begin{bmatrix}1 &amp; 2 \\ 0 &amp; 0\end{bmatrix} = \begin{bmatrix}1 &amp; 2 \\ 0 &amp; 0\end{bmatrix}\)。</li>
+      <li>更新行最大与未归一权重：
+        <ul>
+          <li>行 0：\(m_0^{(1)} = 2\)，\(\tilde{P}_{0,:}^{(1)} = [e^{1-2}, e^{2-2}] = [0.367879,\; 1.000000]\)，\(\ell_0^{(1)} = \mathbf{1.367879}\)；</li>
+          <li>行 1：\(m_1^{(1)} = 0\)，\(\tilde{P}_{1,:}^{(1)} = [e^{0-0}, e^{0-0}] = [1.000000,\; 1.000000]\)，\(\ell_1^{(1)} = \mathbf{2.000000}\)。</li>
+        </ul>
+      </li>
+      <li>累加未归一输出 \(\tilde{O}^{(1)} = \tilde{P}^{(1)} V^{(1)} = \begin{bmatrix}0.367879 &amp; 1 \\ 1 &amp; 1\end{bmatrix}\begin{bmatrix}1 &amp; 0 \\ 0 &amp; 2\end{bmatrix} = \begin{bmatrix}\mathbf{0.367879} &amp; \mathbf{2.000000} \\ \mathbf{1.000000} &amp; \mathbf{2.000000}\end{bmatrix}\)。（注意：此时若按 FA-1 立刻除以 \(\ell^{(1)}\)，临时输出为 \([0.268941, 1.462117]\) 与 \([0.5, 1.0]\)，离真值还很远，因为还没见过后两列！）</li>
+    </ul>
+  </li>
+  <li><strong>内循环 Step 2（丢弃 \(S^{(1,1)}\)，复用 SRAM 载入 \(K^{(2)}, V^{(2)}\)）</strong>：
+    <ul>
+      <li>片上算第二块分数：\(S^{(1,2)} = Q^{(1)} (K^{(2)})^\top = \begin{bmatrix}1 &amp; 0 \\ 0 &amp; 1\end{bmatrix} \begin{bmatrix}0 &amp; 2 \\ 2 &amp; 1\end{bmatrix} = \begin{bmatrix}0 &amp; 2 \\ 2 &amp; 1\end{bmatrix}\)。</li>
+      <li><strong>行 0（最大值未变，\(\alpha_0 = 1\)）</strong>：\(m_0^{(2)} = \max(2, 2) = 2\)，\(\alpha_0 = e^{2-2} = 1\)；新块权重 \(\tilde{P}_{0,:}^{(2)} = [e^{0-2}, e^{2-2}] = [0.135335,\; 1.000000]\)；
+        <ul>
+          <li>更新分母：\(\ell_0^{(2)} = 1 \times 1.367879 + (0.135335 + 1.0) = \mathbf{2.503215}\)；</li>
+          <li>新块值贡献：\(0.135335 \times [3, 1] + 1.0 \times [2, 4] = [2.406006,\; 4.135335]\)；</li>
+          <li>更新未归一输出：\(\tilde{O}_0^{(2)} = 1 \times [0.367879, 2.0] + [2.406006, 4.135335] = \mathbf{[2.773885,\; 6.135335]}\)。</li>
+        </ul>
+      </li>
+      <li><strong>行 1（最大值从 \(0\) 猛跳到 \(2\)！触发望远镜缩放 \(\alpha_1 = e^{-2}\)！）</strong>：\(m_1^{(2)} = \max(0, 2) = 2\)，\(\alpha_1 = e^{0-2} = \mathbf{0.135335}\)；新块权重 \(\tilde{P}_{1,:}^{(2)} = [e^{2-2}, e^{1-2}] = [1.000000,\; 0.367879]\)；
+        <ul>
+          <li>望远镜更新分母：\(\ell_1^{(2)} = 0.135335 \times 2.0 + (1.0 + 0.367879) = 0.270671 + 1.367879 = \mathbf{1.638550}\)；</li>
+          <li>新块值贡献：\(1.0 \times [3, 1] + 0.367879 \times [2, 4] = [3.735759,\; 2.471518]\)；</li>
+          <li>望远镜更新未归一输出：\(\tilde{O}_1^{(2)} = 0.135335 \times [1.0, 2.0] + [3.735759, 2.471518] = \mathbf{[3.871094,\; 2.742188]}\)。</li>
+        </ul>
+      </li>
+    </ul>
+  </li>
+  <li><strong>Epilogue（唯一一次除法，写回 HBM）</strong>：
+    <ul>
+      <li>行 0：\(O_0 = [2.773885, 6.135335] / 2.503215 = \mathbf{[1.108129,\; 2.450982]}\)（误差 <strong><code>0.00e+00</code></strong>！），保存 \(L_0 = 2 + \ln(2.503215) = \mathbf{2.917576}\)；</li>
+      <li>行 1：\(O_1 = [3.871094, 2.742188] / 1.638550 = \mathbf{[2.362512,\; 1.673546]}\)（误差 <strong><code>0.00e+00</code></strong>！），保存 \(L_1 = 2 + \ln(1.638550) = \mathbf{2.493812}\)。</li>
+    </ul>
+  </li>
+</ul>
+
+<h3>3.3 Thread Block 2 同步走查：处理 \(Q^{(2)}\)（全局行 2 与行 3）</h3>
+
+<p>在另一个 SM 上完全独立并发执行的 <strong>Thread Block 2</strong> 负责 \(Q^{(2)} = \begin{bmatrix}1 &amp; 1 \\ 1 &amp; -1\end{bmatrix}\)：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>步骤</th><th>全局行</th><th>SRAM 局部分数 \(S_{ij}\)</th><th>\(m_{\text{new}}\) 与缩放 \(\alpha\)</th><th>累计 \(\ell\)</th><th>未归一输出 \(\tilde{O}\)</th></tr></thead>
+  <tbody>
+    <tr><td rowspan="2"><strong>KV Tile 1</strong></td><td>行 2</td><td>\([1,\; 2]\)</td><td>\(m=2,\; \alpha=0\)</td><td>\(1.367879\)</td><td>\([0.367879,\; 2.000000]\)</td></tr>
+    <tr><td>行 3</td><td>\([1,\; 2]\)</td><td>\(m=2,\; \alpha=0\)</td><td>\(1.367879\)</td><td>\([0.367879,\; 2.000000]\)</td></tr>
+    <tr><td rowspan="2"><strong>KV Tile 2</strong></td><td>行 2</td><td>\([2,\; 3]\)</td><td><strong>\(m=3,\; \alpha=e^{-1}=0.367879\)</strong></td><td>\(1.871094\)</td><td>\([3.238974,\; 5.103638]\)</td></tr>
+    <tr><td>行 3</td><td>\([-2,\; 1]\)</td><td>\(m=2,\; \alpha=1.000000\)</td><td>\(1.754075\)</td><td>\([1.158585,\; 3.489833]\)</td></tr>
+    <tr><td rowspan="2"><strong>Epilogue 写回</strong></td><td>行 2</td><td colspan="4">\(O_2 = \tilde{O}_2 / 1.871094 = \mathbf{[1.731059,\; 2.727622]}\)（误差 <code>4.44e-16</code>），保存 \(L_2 = 3 + \ln(1.871094) = \mathbf{3.626523}\)</td></tr>
+    <tr><td>行 3</td><td colspan="4">\(O_3 = \tilde{O}_3 / 1.754075 = \mathbf{[0.660511,\; 1.989558]}\)（误差 <code>2.22e-16</code>），保存 \(L_3 = 2 + \ln(1.754075) = \mathbf{2.561941}\)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>把四行输出拼起来，与前面标准全量 Attention 的真值表逐位对照：<strong>全部 8 个输出数字与标准 Attention 精确相等至小数点后 15 位！</strong>而在整个执行过程中，没有任何一个 SM 见过完整的 \(4 \times 4\) 矩阵 \(S\) 或 \(P\)——每个 SM 只在片上 SRAM 中短暂握过 \(2 \times 2\) 的小碎片！</p>
+
+<h2 id="sec-triton-code">4 · 工程落点：逐行注释的 Triton FlashAttention-2 前向内核</h2>
+
+<p>在 CS336 接下来的 Lecture 6 与 <strong>Assignment 2</strong> 中，你将亲手用 <strong>Triton</strong> 实现 FlashAttention-2。下面这段不到 45 行的精炼 Triton 风格伪代码，把上面手算的每一行公式直接翻译成真实的 GPU Tile 编程指令（留意它如何同时落实了合并加载、Tensor Core <code>tl.dot</code>、FP32 累加器、延迟除法与因果掩码跳块）：</p>
+
+<pre class="code-block"><code>@triton.jit
+def flash_attn_fwd_kernel(
+    Q_ptr, K_ptr, V_ptr, O_ptr, L_ptr,
+    N, scale,                           # scale = 1 / sqrt(d)
+    BLOCK_M: tl.constexpr,              # B_r, 例如 64 或 128
+    BLOCK_N: tl.constexpr,              # B_c, 例如 64
+    HEAD_DIM: tl.constexpr,             # d,   例如 64 或 128
+    IS_CAUSAL: tl.constexpr,
+):
+    # 1. 外循环并行化（FA-2 精髓）：每个 Program(Block) 独占一个 Q 行块
+    pid_m = tl.program_id(0)            # 第 pid_m 个 Query 块（行偏移 offs_m）
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+
+    # 从 HBM 仅加载 1 次 Q_i 到片上 SRAM/寄存器（合并访问）
+    q = tl.load(Q_ptr + offs_m[:, None] * HEAD_DIM + offs_d[None, :])
+
+    # 2. 在 FP32 寄存器中初始化持久状态（绝不放 FP16 防精度漂移！）
+    m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    o_tilde = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+    # Causal Mask 极致优化：上三角全被掩码的 KV 块直接跳过，算力立省 50%！
+    hi = (pid_m + 1) * BLOCK_M if IS_CAUSAL else N
+
+    # 3. 内循环：流式扫描 KV 块（复用同一片 SRAM）
+    for start_n in range(0, hi, BLOCK_N):
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        k = tl.load(K_ptr + offs_n[:, None] * HEAD_DIM + offs_d[None, :])
+        v = tl.load(V_ptr + offs_n[:, None] * HEAD_DIM + offs_d[None, :])
+
+        # (a) Tensor Core 矩阵乘：S_ij = (Q_i @ K_j^T) * scale
+        s_ij = tl.dot(q, tl.trans(k)) * scale
+        if IS_CAUSAL and start_n + BLOCK_N &gt; pid_m * BLOCK_M:
+            # 仅在对角线边界块内施加因果掩码（避免其余块的控制分化！）
+            mask = offs_m[:, None] &gt;= offs_n[None, :]
+            s_ij = tl.where(mask, s_ij, float("-inf"))
+
+        # (b) Online Softmax：更新滑动最大与望远镜缩放因子 alpha
+        m_new = tl.maximum(m_i, tl.max(s_ij, axis=1))
+        alpha = tl.exp(m_i - m_new)
+        p_tilde = tl.exp(s_ij - m_new[:, None])
+        l_i = alpha * l_i + tl.sum(p_tilde, axis=1)
+
+        # (c) 延迟归一更新未归一输出：先重标定旧累加器，再 Tensor Core 累加 P̃ V
+        o_tilde = o_tilde * alpha[:, None]
+        o_tilde += tl.dot(p_tilde.to(v.dtype), v)
+        m_i = m_new
+
+    # 4. Epilogue：全场唯一一次除法，一次性写回 O_i 和 logsumexp L_i 到 HBM
+    o_out = o_tilde / l_i[:, None]
+    l_logsumexp = m_i + tl.log(l_i)
+    tl.store(O_ptr + offs_m[:, None] * HEAD_DIM + offs_d[None, :], o_out.to(q.dtype))
+    tl.store(L_ptr + offs_m, l_logsumexp)</code></pre>
+
+<div class="insight"><span class="tag">工程细节彩蛋</span>在真正的生产级 Triton / CUTLASS FlashAttention-2 中，还会顺手做一个基于硬件指令集的小巧优化：把自然指数 \(e^{x}\) 改写成 \(2^{x \cdot \log_2 e}\)（提前把 <code>scale</code> 乘上 \(\log_2 e \approx 1.44269504\)），因为 NVIDIA GPU 的特殊函数单元（SFU）直接提供单周期原生指令 <code>ex2.approx.ftz.f32</code>（以 2 为底的指数），比先乘再算 <code>exp</code> 更省指令周期！</div>
+
+<h3>4.2 前沿演进速览：FlashAttention-3（Hopper）与 FlashDecoding（长上下文推理）</h3>
+
+<p>读懂了上面 40 行 Triton 内核，你就已经拥有了读懂 2024–2026 年最前沿注意力内核的全部密码。两个最重要的大模型工程变体，本质上只是把本讲学过的硬件机制推向了极致：</p>
+
+<ul>
+  <li><strong>FlashAttention-3（Shah et al., 2024，针对 Hopper H100）</strong>：在 H100 上，单靠 FA-2 只能吃到约 35% 的理论峰值算力（约 350 TFLOP/s），因为 H100 的 Tensor Core 实在太快了，夹在两次矩阵乘之间的 Softmax 指数计算与数据加载成了新的同步停顿点。FA-3 祭出了两张 Hopper 专属王牌：
+    <ol>
+      <li><strong>Warp Specialization + 异步流水线重叠</strong>：在一个线程块内打破“所有 Warp 干同一件事”的旧习，专门指派 <strong>Producer Warp</strong> 调用硬件 <strong>TMA（Tensor Memory Accelerator）</strong> 异步把下一块 \(K_{j+1}, V_{j+1}\) 直接搬进共享内存；同时让 <strong>Consumer Warps</strong> 借异步 <strong>WGMMA</strong> 矩阵乘指令，把“第 \(j\) 块的 Softmax 指数计算”和“第 \(j+1\) 块的 \(QK^\top\) 矩阵乘”交错并行——用 Tensor Core 跑矩阵乘的时间完美掩盖掉慢速 SFU 算 \(\exp\) 的延迟！</li>
+      <li><strong>FP8 低精度 + 块量化与非相干处理（Incoherent Processing）</strong>：把模块 5 的 FP8 带进 Attention，并对 \(Q, K\) 施加轻量的随机正交旋转（Hadamard 变换）抹平离群异常值（outliers），在不掉精度的前提下将 H100 吞吐飙升至 <strong>1.2 PFLOP/s</strong>（FP16 下也达 <strong>740 TFLOP/s，75% 峰值利用率</strong>）。</li>
+    </ol>
+  </li>
+  <li><strong>FlashDecoding（Dao et al., 2023，破解推理 Decode 阶段的 SM 饥饿）</strong>：把 FA-2 直接拿去跑自回归推理的 <strong>Decode 阶段</strong>时，会出现一个棘手的新问题——此时每次只生成一个新 token，Query 长度 \(N_q = 1\)，而 KV Cache 长度高达 \(N_{kv} = 128\text{K}\)！按照 FA-2 的外循环切法，Query 方向根本切不出多个块（\(T_r = 1\)），如果 <code>batch = 1, heads = 32</code>，整个 GPU 只启动了 32 个 Thread Block，H100 上整整 <strong>100 个 SM 在干等空转</strong>（典型的波量化极端饥饿！）。解法正是把我们在模块 11 严格证明过的 <strong>Online Softmax 结合律</strong> 派上大用场：采用 <strong>Split-KV</strong> 策略，把 128K 长的 KV Cache 切成几十段并行派发给空闲 SM，每个 SM 独立算出局部 \((m^{(s)}, \ell^{(s)}, O^{(s)})\)，最后再用一个耗时微不足道的归约内核按望远镜公式合并——立刻把长序列解码带宽吃满，拿下最高 <strong>8×</strong> 推理加速！</li>
+</ul>
+
+<h2 id="sec-backward-recomp">5 · 反向传播揭秘：为什么只需存 \(O(N)\) 的 \(L_i\) 就能逐块重算？</h2>
+
+<p>幻灯片第 54 页最底部留了一句括号注：“<code>(We won't cover the backward pass – but they recompute tile-by-tile..)</code>”。千万别轻飘飘掠过这句话——它恰恰把 <strong>模块 7（激活重计算）</strong> 与 FlashAttention 严丝合缝地闭合了起来！</p>
+
+<p>试想一下：如果前向传播好不容易靠 Tiling 躲过了在 HBM 中保存 \(N \times N\) 的 \(S\) 和 \(P\)，结果反向传播为了算梯度 \(dQ, dK, dV\) 却跳出来说“请把 \(P\) 存下来交给我”，那前向省下的 \(O(N^2)\) 显存岂不是前功尽弃？</p>
+
+<p>FlashAttention 的绝妙解法是：前向传播<strong>只额外存一个长度为 \(N\) 的一维向量 \(L\)</strong>（每行一个 FP32 标量，即 <strong>logsumexp</strong>）：</p>
+
+<div class="formula">\[L_i = m_i + \ln \ell_i = \ln\!\left(\sum_{k=1}^{N} e^{S_{ik}}\right) \quad \Longrightarrow \quad \text{反向时只需按块重算 } S_{ij} = Q_i K_j^\top\text{，立得 } P_{ij} = \exp\!\big(S_{ij} - L_i\big)\!\]<small>验证恒等式：\(\exp(S_{ij} - L_i) = \exp(S_{ij} - m_i - \ln \ell_i) = \dfrac{\exp(S_{ij} - m_i)}{\ell_i} \equiv P_{ij}\)！注意：虽然写成 \(S_{ij} - L_i\)，但因为 \(L_i = m_i + \ln \ell_i \ge m_i \ge S_{ij}\)，所以 \(S_{ij} - L_i \le 0\) 依然绝对数值安全、永不上溢！</small></div>
+
+<p>让我们立刻用第 3 节手算过的 <strong>行 0</strong> 来验算这条惊艳的恒等式！回忆行 0 的 \(S_{0,:} = [1, 2, 0, 2]\)，我们存下的唯一标量是 \(L_0 = 2.917576\)。反向传播时只靠这一个数和重新乘出来的 \(S_{0,1} = 2\)：</p>
+<div class="formula">\[P_{0,1} = \exp(2 - 2.917576) = \exp(-0.917576) = \mathbf{0.399486}\]<small>回头对照 §3.1 的精确概率表——行 0 第 1 列的真值不多不少正是 <code>0.399486</code>！哪怕把 \(N \times N\) 的 \(P\) 扔得干干净净，只凭每行 4 字节的 \(L_i\) 就能在片上 SRAM 里无损瞬间复原任意一块 \(P_{ij}\)！</small></div>
+
+<p>有了复原出来的片上块 \(P_{ij}\)，反向传播的五个梯度方程全都可以直接按块锁在 SRAM 里一气呵成（先预处理一次 \(O(Nd)\) 内存的标量向量 \(D_i = \rowsum(dO_i \odot O_i) = \langle dO_i, O_i \rangle\)）：</p>
+<ol>
+  <li><strong>重算局部概率块</strong>：\(S_{ij} = Q_i K_j^\top\)，\(P_{ij} = \exp(S_{ij} - L_i)\)（不写 HBM！）；</li>
+  <li><strong>累加值梯度</strong>：\(dV_j \mathrel{+}= P_{ij}^\top\, dO_i\)；</li>
+  <li><strong>求概率梯度与 Softmax 反向雅可比</strong>：\(dP_{ij} = dO_i V_j^\top\)，\(dS_{ij} = P_{ij} \odot \big(dP_{ij} - D_i\big)\)；</li>
+  <li><strong>累加键、查询梯度</strong>：\(dK_j \mathrel{+}= dS_{ij}^\top\, Q_i\)，\(dQ_i \mathrel{+}= dS_{ij}\, K_j\)。</li>
+</ol>
+
+<p>算一笔总账：反向重算确实多做了一次 \(S_{ij} = Q_i K_j^\top\) 矩阵乘（这就是幻灯片 p.50 表格里 FlashAttention 总 GFLOPs 从 66.6 涨到 75.2 的核心来源之一！），但它把训练期 Attention 的激活显存从 <strong>\(O(N^2)\)</strong> 狠狠压成了 <strong>\(O(N)\)</strong>，并把反向的 HBM 读写同样压降了一个数量级——正如模块 7 教我们的最高准则：<strong>在算力过剩而显存带宽稀缺的 GPU 上，丢掉庞大中间激活、用廉价 Tensor Core 算力就地重算，反而是墙钟时间最快的全局最优解！</strong></p>
+
+<h3>5.1 亲手走查：用 §3 的行 0 数值验算反向重计算梯度</h3>
+
+<p>为了确认上述五个反向方程绝非纸上谈兵，我们延续 §3 的微型算例（\(Q, K, V\) 不变），假设上游传回给行 0 的输出梯度为最简洁的单位向量 \(dO_0 = [1,\; 0]\)，看看仅凭前向存下的 \(L_0 = 2.917576\) 和输出 \(O_0 = [1.108129,\; 2.450982]\) 如何分块算出精确的 \(dQ_0\)：</p>
+<ol>
+  <li><strong>预计算行内积标量 \(D_0\)</strong>：\(D_0 = \langle dO_0, O_0 \rangle = 1 \times 1.108129 + 0 \times 2.450982 = \mathbf{1.108129}\)。</li>
+  <li><strong>块 1（\(K^{(1)}, V^{(1)}\)）片上重算</strong>：
+    <ul>
+      <li>重算分数 \(S_0^{(1)} = [1, 2]\)，立刻复原概率 \(P_0^{(1)} = [e^{1 - 2.917576},\; e^{2 - 2.917576}] = [\mathbf{0.146963},\; \mathbf{0.399486}]\)；</li>
+      <li>算局部概率梯度 \(dP_0^{(1)} = dO_0 (V^{(1)})^\top = [1, 0]\begin{bmatrix}1 &amp; 0 \\ 0 &amp; 2\end{bmatrix} = [1,\; 0]\)；</li>
+      <li>代 Softmax 雅可比得分数梯度 \(dS_0^{(1)} = P_0^{(1)} \odot (dP_0^{(1)} - D_0) = [0.146963 \times (-0.108129),\; 0.399486 \times (-1.108129)] = [\mathbf{-0.015891},\; \mathbf{-0.442682}]\)；</li>
+      <li>累加对 \(Q_0\) 的部分梯度：\(dQ_0^{(1)} = dS_0^{(1)} K^{(1)} = -0.015891[1,0] - 0.442682[2,0] = [\mathbf{-0.901255},\; \mathbf{0}]\)。</li>
+    </ul>
+  </li>
+  <li><strong>块 2（\(K^{(2)}, V^{(2)}\)）片上重算并累加</strong>：
+    <ul>
+      <li>重算 \(S_0^{(2)} = [0, 2]\)，复原 \(P_0^{(2)} = [\mathbf{0.054065},\; \mathbf{0.399486}]\)；</li>
+      <li>算 \(dP_0^{(2)} = dO_0 (V^{(2)})^\top = [3,\; 2]\)，得 \(dS_0^{(2)} = [0.054065 \times 1.891871,\; 0.399486 \times 0.891871] = [\mathbf{+0.102283},\; \mathbf{+0.356290}]\)；</li>
+      <li>（顺手检查 Softmax 梯度守恒不变量：整行四项 \(dS_0\) 之和 \(-0.015891 - 0.442682 + 0.102283 + 0.356290 = \mathbf{0.000000}\)！完美归零！）</li>
+      <li>累加得最终 \(dQ_0 = dQ_0^{(1)} + dS_0^{(2)} K^{(2)} = [-0.901255, 0] + [0.712580,\; 0.560857] = \mathbf{[-0.188675,\; 0.560857]}\)——与标准 PyTorch 自动微分全量反向结果小数点后 15 位完全一致！</li>
+    </ul>
+  </li>
+</ol>
+
+<h3>5.2 反向传播的循环顺序奥秘：为什么反向又把 \(K_j, V_j\) 放回外循环？</h3>
+
+<p>在写 Assignment 2 的 FlashAttention-2 反向内核时，几乎每个学生都会遇到一个精彩的系统设计题：<strong>前向我们刚刚把 \(Q_i\) 放到外循环，为什么官方 FlashAttention-2 反向传播又把 \((K_j, V_j)\) 放回了外循环、让 \((Q_i, O_i, dO_i)\) 跑内循环？</strong></p>
+<p>答案藏在三个待写出的梯度张量 \(dQ, dK, dV\) 的写竞争（Write Contention）里：如果把 \(Q_i\) 放外循环，每个 Block 就能把 \(dQ_i\) 留在寄存器里写一次，却必须对<strong>两张</strong>跨 Block 共享的梯度表 \(dK\) 和 \(dV\) 频繁执行慢速全局 <code>atomicAdd</code>；反过来，如果把 \((K_j, V_j)\) 放外循环，每个 Block 就能同时把 <strong>\(dK_j\) 和 \(dV_j\) 两张梯度表</strong>全留在高速片上寄存器里安全累加、只在最后写回 HBM 一次，需要跨 Block 合并的就只剩下 <strong>\(dQ_i\) 这一张表</strong>（通过 FP32 <code>atomicAdd</code> 写回，或者在追求极致确定性时再加一个轻量的反向双循环单独算 \(dQ\)）——一举砍掉了一半的全局原子加同步开销！</p>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=54">PDF p.54</a>（呼应 <a class="chip" href="../../lecture_05.pdf#page=35">PDF p.35</a> <a class="chip" href="../../lecture_05.pdf#page=36">PDF p.36</a>）</div>
+
+<h2 id="sec-grand-recap">6 · Lecture 5 全讲大统一总复盘与 6 步性能诊断表</h2>
+
+<p>翻到幻灯片最后一页（PDF p.55），讲师用三句话和三张微缩核心图表，为整堂 55 页的 GPU 硬核之旅画上了圆满的句号：</p>
+
+<ol>
+  <li><strong>“Hardware powers scale, and low-level details determine what scales or doesn't.”</strong>（硬件驱动规模化，而底层物理细节决定了哪些算法能真正扩展、哪些会在半路撞墙）——呼应右侧第一张微缩图：从 K80 → P100 → V100 → A100 → H100，<strong>Matmul（Tensor Core）算力呈指数级一飞冲天，而 Non-Matmul 标量算力几乎原地踏步</strong>，二者撕开了一个数量级以上的剪刀差（模块 1–3）。</li>
+  <li><strong>“Current GPU-based compute strongly encourages thinking about matmul + data movement.”</strong>（当代 GPU 架构强烈倒逼我们围绕「大矩阵乘 + 数据搬运最小化」思考一切算法设计）——呼应右侧第二张微缩图（Gholami et al., <em>AI and Memory Wall</em>）：过去 20 年间，<strong>硬件峰值 FLOPs 暴涨 60,000×（每两年 3.0×）</strong>，而 <strong>DRAM 带宽仅涨 100×（每两年 1.6×）</strong>、<strong>互联带宽仅涨 30×（每两年 1.4×）</strong>。这场不可逆转的剪刀差，是 Roofline 模型与六大优化术共同的物理原点（模块 3–10）。</li>
+  <li><strong>“Thinking carefully about the GPU (coalescing, tiling, fusion) leads us to good performance.”</strong>（认真尊重 GPU 的内存合并、分块复用、算子融合与重计算纪律，才能收获惊人的真实性能）——呼应右侧第三张微缩图：<strong>FlashAttention Figure 1</strong>（模块 11–12）。</li>
+</ol>
+
+<!-- 原创高清 SVG 2：CS336 Lecture 5 全讲 12 模块大统一因果架构图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CS336 Lecture 5 全讲 12 模块大统一因果架构图">
+    <rect x="0" y="0" width="820" height="390" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">CS336 Lecture 5 全讲总图：从硅片物理定律到 FlashAttention 的大统一因果链</text>
+
+    <!-- 第一层：Part 1 硬件第一性原理 (M1-M3) -->
+    <rect x="20" y="42" width="780" height="86" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+    <rect x="20" y="42" width="114" height="86" rx="8" fill="#1f5a4c"/>
+    <text x="77" y="76" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#ffffff">Part 1</text>
+    <text x="77" y="95" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#e9f2ee">硬件现实</text>
+    <text x="77" y="112" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#e9f2ee">M1 · M2 · M3</text>
+
+    <rect x="148" y="54" width="198" height="62" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-opacity="0.4"/>
+    <text x="247" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#1f5a4c">丹纳德终止 → 并行算力爆发</text>
+    <text x="247" y="92" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">Grid/Block/Warp(32) · SIMT 模型</text>
+    <text x="247" y="107" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">高吞吐、轻控制、海量并行 SM</text>
+
+    <rect x="360" y="54" width="206" height="62" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.5"/>
+    <text x="463" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#9c7a2a">Tensor Core 剪刀差（&gt;10×）</text>
+    <text x="463" y="92" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">Matmul 算力指数飙升 vs 标量停滞</text>
+    <text x="463" y="107" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">GPU 与 TPU 共性：大矩阵乘核心</text>
+
+    <rect x="580" y="54" width="206" height="62" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-opacity="0.5"/>
+    <text x="683" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#a1522c">内存墙（60,000× vs 100×）</text>
+    <text x="683" y="92" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">SRAM 19 TB/s (20MB) ≫ HBM 1.5 TB/s</text>
+    <text x="683" y="107" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">数据搬运远比浮点运算稀缺！</text>
+
+    <!-- 向下因果箭头 1 -->
+    <line x1="410" y1="128" x2="410" y2="146" stroke="#2a251d" stroke-width="1.8"/>
+    <polygon points="406,144 410,151 414,144" fill="#2a251d"/>
+
+    <!-- 第二层：Part 2 性能模型与六大优化术 (M4-M10) -->
+    <rect x="20" y="152" width="780" height="110" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.3"/>
+    <rect x="20" y="152" width="114" height="110" rx="8" fill="#9c7a2a"/>
+    <text x="77" y="192" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#ffffff">Part 2</text>
+    <text x="77" y="211" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#faf4e1">六大武器</text>
+    <text x="77" y="228" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#faf4e1">M4 — M10</text>
+
+    <!-- Roofline 标尺 -->
+    <rect x="148" y="162" width="638" height="24" rx="4" fill="#f3efe5" stroke="#e5dfd0"/>
+    <text x="467" y="178" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">统一标尺：Roofline 模型（M4）—— 提高算术强度 AI，避开 SIMT 控制分化与离散量化悬崖</text>
+
+    <!-- 六张武器小卡 -->
+    <rect x="148" y="194" width="100" height="58" rx="5" fill="#faf8f3" stroke="#605690" stroke-opacity="0.5"/>
+    <text x="198" y="213" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#605690">低精度 (M5)</text>
+    <text x="198" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">BF16 / FP8</text>
+    <text x="198" y="244" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">MXFP8/MXFP4</text>
+
+    <rect x="255" y="194" width="100" height="58" rx="5" fill="#faf8f3" stroke="#1f5a4c" stroke-opacity="0.5"/>
+    <text x="305" y="213" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">算子融合 (M6)</text>
+    <text x="305" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">消灭中间落盘</text>
+    <text x="305" y="244" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">torch.compile</text>
+
+    <rect x="362" y="194" width="100" height="58" rx="5" fill="#faf8f3" stroke="#605690" stroke-opacity="0.5"/>
+    <text x="412" y="213" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#605690">重计算 (M7)</text>
+    <text x="412" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">算力换 HBM</text>
+    <text x="412" y="244" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">最小割自动微分</text>
+
+    <rect x="469" y="194" width="100" height="58" rx="5" fill="#faf8f3" stroke="#1f5a4c" stroke-opacity="0.5"/>
+    <text x="519" y="213" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">内存合并 (M8)</text>
+    <text x="519" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">DRAM 突发模式</text>
+    <text x="519" y="244" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">Warp 连续访问</text>
+
+    <rect x="576" y="194" width="100" height="58" rx="5" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="626" y="213" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">分块复用 (M9)</text>
+    <text x="626" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">SRAM 复用 T×</text>
+    <text x="626" y="244" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">全局读骤降</text>
+
+    <rect x="683" y="194" width="103" height="58" rx="5" fill="#fbf0e5" stroke="#a1522c"/>
+    <text x="734" y="213" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">形状/波量化(M10)</text>
+    <text x="734" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">16B/64B 对齐</text>
+    <text x="734" y="244" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">108 SM 波次满载</text>
+
+    <!-- 向下因果箭头 2 -->
+    <line x1="410" y1="262" x2="410" y2="280" stroke="#2a251d" stroke-width="1.8"/>
+    <polygon points="406,278 410,285 414,278" fill="#2a251d"/>
+
+    <!-- 第三层：Part 3 集大成 FlashAttention (M11-M12) -->
+    <rect x="20" y="286" width="780" height="88" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+    <rect x="20" y="286" width="114" height="88" rx="8" fill="#605690"/>
+    <text x="77" y="320" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#ffffff">Part 3</text>
+    <text x="77" y="339" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#f0edf8">集大成范例</text>
+    <text x="77" y="356" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#f0edf8">M11 · M12</text>
+
+    <rect x="148" y="298" width="210" height="64" rx="6" fill="#f0edf8" stroke="#605690" stroke-opacity="0.45"/>
+    <text x="253" y="317" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#605690">Online Softmax 数学破壁 (M11)</text>
+    <text x="253" y="335" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">滑动最大 m + 望远镜缩放 α=e^(m_old-m_new)</text>
+    <text x="253" y="350" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">满足结合律 → 解锁分块流式归约</text>
+
+    <rect x="372" y="298" width="204" height="64" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-opacity="0.45"/>
+    <text x="474" y="317" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#1f5a4c">FlashAttention 前向融合 (M12)</text>
+    <text x="474" y="335" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">HBM IO: Θ(N²) → Θ(N²d²/M)</text>
+    <text x="474" y="350" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">延迟除法 + 零 N×N 落盘</text>
+
+    <rect x="590" y="298" width="196" height="64" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.5"/>
+    <text x="688" y="317" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#9c7a2a">反向重计算闭合 (M12)</text>
+    <text x="688" y="335" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">仅存 O(N) 标量 Lᵢ = mᵢ + ln(lᵢ)</text>
+    <text x="688" y="350" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">显存 O(N²)→O(N)，提速 3–7×</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 12-2</strong> · CS336 Lecture 5 全讲十二模块大统一因果地图。所有表面看似零散的技巧，都从最顶层的「Tensor Core 算力过剩 + 内存墙带宽稀缺」这一条硬物理定律生长出来，最终汇流于 FlashAttention。</div>
+</div>
+
+<h3>6.1 系统工程师随身携带：面对任何“慢 GPU 程序”的 6 步诊断法</h3>
+
+<p>学完 Lecture 5，当你今后在科研或生产线上遇到一个跑不满卡的 PyTorch 模型或自定义 kernel，请按以下顺序像外科医生一样逐层排查：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>排查步序</th><th>要问的灵魂问题</th><th>对应观测工具 / 指标</th><th>首选工程处方</th></tr></thead>
+  <tbody>
+    <tr><td><strong>第 1 步</strong></td><td>GPU 在干活，还是在等 CPU 发指令？</td><td><code>nsys</code> 时间线上的 kernel 间隙气泡</td><td>增大 batch、<code>torch.compile</code>、CUDA Graphs 消灭 Python/CPU launch 开销。</td></tr>
+    <tr><td><strong>第 2 步</strong></td><td>瓶颈算子是 Compute-bound 还是 Memory-bound？</td><td>Roofline 计算 \(\AI\) + <code>ncu</code> SOL（Speed of Light）</td><td>若 Memory-bound，立刻主攻第 3–4 步；若 Compute-bound，查第 5–6 步。</td></tr>
+    <tr><td><strong>第 3 步</strong></td><td>有没有多余的 HBM 往返与激活存储？</td><td>PyTorch Profiler 算子占比（小逐元素算子过多）</td><td><strong>Operator Fusion</strong>（<code>torch.compile</code> / Triton）+ <strong>Activation Recomputation</strong>。</td></tr>
+    <tr><td><strong>第 4 步</strong></td><td>有效 HBM 带宽吃满了吗？数据够紧凑吗？</td><td><code>ncu</code> Global Load Efficiency / 数据精度</td><td>检查 <strong>Memory Coalescing</strong>、维度对齐 16B/64B、降精度至 BF16 / FP8 / MXFP4。</td></tr>
+    <tr><td><strong>第 5 步</strong></td><td>计算有没有跑在 Tensor Core 上？片上复用够高吗？</td><td><code>ncu</code> Tensor Core Active % / Shared Memory 复用</td><td>用 <strong>Tiling</strong> 重构为大块矩阵乘，削减非矩阵乘指令，避免 Warp 内控制分化。</td></tr>
+    <tr><td><strong>第 6 步</strong></td><td>全部 SM 都吃饱了吗？有没有撞上离散量化悬崖？</td><td><code>ncu</code> Achieved Occupancy / Grid Size vs SM 数</td><td>检查 <strong>Tile / Wave Quantization</strong>（如 108/132 SM 边界），调整维度或切分策略（Split-K / Stream-K）。</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3>6.2 通往 CS336 后续课程与 Assignment 2 的无缝衔接</h3>
+
+<p>Lecture 5 是整个 CS336 <strong>Unit 2（Systems）</strong>的硬件世界观地基。带着这堂课建立的直觉，你在接下来的几周将如鱼得水：</p>
+<ul>
+  <li><strong>下一讲（Lecture 6 · Kernels &amp; Triton）与 Assignment 2</strong>：你将把今天读懂的理论亲手写成真实运行的 <strong>Triton Fused Kernel</strong>（含 Fused RMSNorm、FlashAttention-2 前向与反向重计算），并用 <code>nsys</code> / <code>ncu</code> 实测验证 Roofline 与 Tiling 收益；</li>
+  <li><strong>多卡并行（Parallelism）</strong>：把“HBM vs SRAM 的带宽鸿沟”放大一个尺度，就得到了“单机 NVLink vs 跨机 InfiniBand 的带宽鸿沟”——DP、TP、PP、ZeRO/FSDP、Ring Attention 本质上是在集群尺度上重演今天的数据搬运最小化；</li>
+  <li><strong>大模型推理（Inference）</strong>：理解了 Decode 阶段“每生成一个 token 都要把全部权重过一遍 HBM、\(\AI \approx 1\)”的极端 memory-bound 物理本质，你就会瞬间明白为什么 KV Cache 量化、FlashDecoding（利用 Online Softmax 结合律跨 KV 维并行）、Speculative Decoding 与 PagedAttention 会成为推理引擎的四大支柱。</li>
+</ul>
+
+<h3>6.3 值得贴在工位上的八条 GPU 系统工程铁律（全讲金句浓缩）</h3>
+
+<ol>
+  <li><strong>算力便宜如水，带宽贵如黄金</strong>：一切优化的第一步永远是算清 FLOPs 与 HBM 字节账本，先用 Roofline 判断自己落在斜坡还是平台。</li>
+  <li><strong>能表达成大矩阵乘，绝不写成逐元素标量循环</strong>：Tensor Core 比普通 CUDA Core 快一个数量级以上，把非矩阵乘 FLOPs 压到最低（FA-2 延迟除法就是典范）。</li>
+  <li><strong>不要相信“中间张量很小”的直觉</strong>：未融合的 5 个小算子会造成 5 轮 HBM 往返，哪怕激活函数简单如 <code>sin²x + cos²x</code> 或 <code>ReLU</code>，不融合就是白白烧带宽。</li>
+  <li><strong>丢掉大激活、重算它往往更快</strong>：当中间激活占满 \(O(N^2)\) HBM 时（如 Attention 的 \(S, P\)），只存 \(O(N)\) 锚点并在反向用片上 Tensor Core 重算，显存和墙钟时间可以同时大赚。</li>
+  <li><strong>DRAM 爱连续突发，Warp 爱齐步走</strong>：让 32 个相邻线程访问连续对齐的内存地址（Coalescing），避免 Warp 内数据相关 <code>if/else</code> 分化（Control Divergence）。</li>
+  <li><strong>把数据请进片上 SRAM 反复榨干再送走</strong>：Tiling 是打破内存墙的核心架构手段，块大小 \(T\) 越大复用越高，但须严守单 SM SRAM 容量与 Occupancy 平衡。</li>
+  <li><strong>敬畏硅片的离散网格</strong>：维度永远向 <strong>16B / 64 / 128</strong> 对齐（张量并行下按单卡分片对齐），警惕 108/132 SM 边界上的 <strong>Wave Quantization</strong> 尾波悬崖。</li>
+  <li><strong>永远用真机 Profiler 说话</strong>：纸面算术强度给你方向，<code>nsys</code> 和 <code>ncu</code> 给你真相——养成「建模预测 → 实测剖面 → 定位瓶颈 → 重构验证」的闭环肌肉记忆。</li>
+</ol>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=55">PDF p.55</a></div>
+
+<h2 id="sec-quiz">7 · 自测题</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [概念辨析] FlashAttention-1 把 \(K, V\) 放在外循环、\(Q, O\) 放在内循环；而 FlashAttention-2 把 \(Q\) 放在外循环、\(K, V\) 放在内循环。请问这一对调带来了哪两项决定性的 HBM 访存与并行调度收益？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>消灭输出 \(O_i\) 的 HBM 反复读写</strong>：在 FA-1 中，外循环每推进一个 \((K_j, V_j)\) 块，内循环都要把所有 \(Q_i\) 和部分累积结果 \(O_i\) 从 HBM 读进 SRAM，更新完再写回 HBM，导致 \(O\) 被反复读写了 \(T_c\) 遍；FA-2 把 \(Q_i\) 放到外循环后，单个 Thread Block 全程把 \(Q_i\) 和未归一累加器 \(\tilde{O}_i\) 死死锁在高速片上寄存器/SRAM 中，直到内循环遍历完所有 \((K_j, V_j)\) 块后，才把最终成品 \(O_i\) <strong>一次性写回 HBM</strong>，大幅降低了 HBM 写流量。</li>
+        <li><strong>解锁沿序列维度的无锁完全并行</strong>：因为不同 \(Q_i\) 块对应的输出行完全互不重叠，FA-2 可以直接把 \(T_r = \lceil N / B_r \rceil\) 个 Query 块独立派发给不同的 Thread Block 并发执行，<strong>彼此之间零同步、零原子加冲突</strong>，即使在 <code>batch_size = 1</code> 的超长上下文场景下也能轻松喂饱 A100 的 108 个 SM 或 H100 的 132 个 SM。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [数学推导] 证明在 FlashAttention-2 的延迟归一递推 \(\tilde{O}_i^{(j)} = \alpha_{ij} \tilde{O}_i^{(j-1)} + \tilde{P}_{ij} V_j\)（其中 \(\alpha_{ij} = e^{m_i^{(j-1)} - m_i^{(j)}}\)、\(\tilde{P}_{ij} = e^{S_{ij} - m_i^{(j)}}\)）下，循环结束时 \(\tilde{O}_i^{(T_c)} / \ell_i^{(T_c)}\) 严格等于标准 Attention 输出 \(\softmax(Q_i K^\top) V\)。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>用数学归纳法证明循环不变量：对任意 \(j \in \{1, \dots, T_c\}\)，有</p>
+      <div class="formula">\[\ell_i^{(j)} = \sum_{t=1}^{j} \sum_{c \in \text{block } t} e^{S_{i,c} - m_i^{(j)}}, \qquad \tilde{O}_i^{(j)} = \sum_{t=1}^{j} \sum_{c \in \text{block } t} e^{S_{i,c} - m_i^{(j)}}\, V_c\]</div>
+      <ul>
+        <li><strong>基例（\(j=1\)）</strong>：由 \(\alpha_{i1} = 0\)，直接得 \(\tilde{O}_i^{(1)} = \tilde{P}_{i1} V_1 = \sum_{c \in \text{block } 1} e^{S_{i,c} - m_i^{(1)}} V_c\)，成立。</li>
+        <li><strong>归纳步（\(j-1 \to j\)）</strong>：将 \(\alpha_{ij} = e^{m_i^{(j-1)} - m_i^{(j)}}\) 乘入 \(\tilde{O}_i^{(j-1)}\)：
+          <div class="formula">\[\begin{aligned}
+            \tilde{O}_i^{(j)} &= e^{m_i^{(j-1)} - m_i^{(j)}} \sum_{t=1}^{j-1} \sum_{c \in \text{block } t} e^{S_{i,c} - m_i^{(j-1)}} V_c + \sum_{c \in \text{block } j} e^{S_{i,c} - m_i^{(j)}} V_c \\
+                              &= \sum_{t=1}^{j} \sum_{c \in \text{block } t} e^{S_{i,c} - m_i^{(j)}} V_c
+          \end{aligned}\]</div>
+        </li>
+      </ul>
+      <p>当 \(j = T_c\) 时，\(m_i^{(T_c)} = \max_{1 \le c \le N} S_{i,c}\) 为整行全局最大，两者相除即得 \(\dfrac{\tilde{O}_i^{(T_c)}}{\ell_i^{(T_c)}} = \sum_{c=1}^{N} \dfrac{e^{S_{i,c} - m_i^{(T_c)}}}{\sum_{k=1}^{N} e^{S_{i,k} - m_i^{(T_c)}}} V_c = \softmax(Q_i K^\top) V\)，证毕！</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [手算核算] 沿用正文 §3 的算例：某一行 Query 经过 Tile 1 处理后，片上状态为 \(m^{(1)} = 1.0,\; \ell^{(1)} = 2.0,\; \tilde{O}^{(1)} = [2.0,\; 4.0]\)。现在 Tile 2 到达，测得该行局部原始分数 \(S^{(2)} = [3.0,\; 1.0]\)，对应值块 \(V^{(2)} = \begin{bmatrix}1 &amp; 0 \\ 0 &amp; 2\end{bmatrix}\)。请手算更新后的 \(m^{(2)}, \alpha, \ell^{(2)}, \tilde{O}^{(2)}\)，以及 Epilogue 最终输出 \(O\) 和保存的 \(L\)（可取 \(e^{-2} \approx 0.1353\)）。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>更新行最大值与缩放因子</strong>：\(m^{(2)} = \max(1.0,\; \max(3.0, 1.0)) = \mathbf{3.0}\)；望远镜缩放因子 \(\alpha = e^{1.0 - 3.0} = e^{-2} \approx \mathbf{0.1353}\)。</li>
+        <li><strong>计算 Tile 2 未归一权重与新分母</strong>：\(\tilde{P}^{(2)} = [e^{3-3},\; e^{1-3}] = [1.0,\; 0.1353]\)；
+          \[\ell^{(2)} = \alpha \ell^{(1)} + (1.0 + 0.1353) = 0.1353 \times 2.0 + 1.1353 = 0.2706 + 1.1353 = \mathbf{1.4059}\]
+        </li>
+        <li><strong>更新未归一输出 \(\tilde{O}^{(2)}\)</strong>：
+          <ul>
+            <li>旧累加器缩放：\(\alpha \tilde{O}^{(1)} = 0.1353 \times [2.0,\; 4.0] = [0.2706,\; 0.5412]\)；</li>
+            <li>新块值贡献：\(\tilde{P}^{(2)} V^{(2)} = 1.0 \times [1, 0] + 0.1353 \times [0, 2] = [1.0000,\; 0.2706]\)；</li>
+            <li>相加得：\(\tilde{O}^{(2)} = [0.2706 + 1.0000,\; 0.5412 + 0.2706] = \mathbf{[1.2706,\; 0.8118]}\)。</li>
+          </ul>
+        </li>
+        <li><strong>Epilogue 最终输出与 \(L\)</strong>：
+          \[O = \frac{\tilde{O}^{(2)}}{\ell^{(2)}} = \left[\frac{1.2706}{1.4059},\; \frac{0.8118}{1.4059}\right] \approx \mathbf{[0.9038,\; 0.5774]}\]
+          \[L = m^{(2)} + \ln \ell^{(2)} = 3.0 + \ln(1.4059) \approx 3.0 + 0.3407 = \mathbf{3.3407}\]
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [系统权衡] 当模型开启因果掩码（Causal Mask，自回归语言模型标配）时，FlashAttention-2 相比全注意力（Full Attention）能获得接近 2× 的理论加速；但如果把所有 Thread Block 按简单的顺序派发给 SM，可能会出现什么负载不均衡问题？工业界怎么解决？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>负载不均衡陷阱</strong>：在因果注意力中，\(S = QK^\top\) 是一个<strong>下三角矩阵</strong>。处理序列最开头第 0 个 Query 块的 Thread Block 只需要跑 <strong>1 个 KV 块</strong>就立刻收工了，而处理序列最末尾第 \(T_r - 1\) 个 Query 块的 Thread Block 要跑满全部 <strong>\(T_c\) 个 KV 块</strong>！如果按 \(0, 1, \dots, T_r - 1\) 的自然顺序派发，最先收尾的轻块早早跑完，最后一批最重的末尾 Query 块全挤在最后一个波次里，造成严重的<strong>尾部木桶效应（Tail Latency / Wave Imbalance）</strong>，让大量 SM 在尾波空等！</p>
+      <p><strong>经典工业界解法</strong>：</p>
+      <ol>
+        <li><strong>逆序调度（Reverse-Order Launching）</strong>：优先派发序列末尾最重的 Query 块，把最轻的开头块留到最后填缝——经典最长作业优先（LPT）调度，瞬间抚平尾波！</li>
+        <li><strong>对称配对（Zig-Zag / Balanced Load Balancing，如 Ring Attention &amp; FA-2 变体）</strong>：把第 \(k\) 个轻块和第 \(T_r - 1 - k\) 个重块配成一对交给同一个 Worker/SM，保证每个计算单元分到的有效三角形面积严格相等，把负载均衡度拉到近 100%。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [工程诊断] 你在 Assignment 2 中完成了自己的 Triton FlashAttention-2 前向内核，精度通过了全部单元测试，但跑 <code>N = 4096, d = 64, batch = 1, heads = 8</code> 基准时，发现它只比标准 PyTorch 快 1.8×，远不如官方 FlashAttention-2 的 6×。结合本讲全部知识，列出你最应该优先排查的 4 个性能隐患。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>对照“6 步诊断法”和本讲关键细节，按排查收益从高到低检查以下 4 点：</p>
+      <ol>
+        <li><strong>Block 尺寸与 SRAM / Occupancy 失衡（模块 9–11）</strong>：检查 <code>BLOCK_M</code> 和 <code>BLOCK_N</code> 是否设得太小（如 \(16 \times 16\)，导致算术强度太低仍是 memory-bound，且 <code>tl.dot</code> 无法吃满 Tensor Core）或太大（如 \(256 \times 128\)，撑爆共享内存和寄存器引发 local memory spilling）。同时检查 <code>num_warps</code> 与 <code>num_stages</code>（软件流水线多缓冲），用 <code>@triton.autotune</code> 扫描 \((64/128, 32/64)\) 组合。</li>
+        <li><strong>非对称波量化与 Grid 并行度不足（模块 10）</strong>：当前 <code>batch=1, heads=8</code>，如果只按 <code>(batch * heads)</code> 启了 8 个 block，则 A100 上 100 个 SM 在发呆！必须像 FA-2 那样把 Grid 设为 <code>(cdiv(N, BLOCK_M), batch * heads)</code>（如 \(4096/64 \times 8 = 512\) 个 blocks），彻底喂饱全部 SM。</li>
+        <li><strong>内循环中混入了多余的 FP32 除法或全块 Mask 分支（模块 4、12）</strong>：检查是否误写成 FA-1 的每步除以 <code>l_i</code>，或者是否在因果掩码下没有跳过上三角空块（白算了一倍无效 <code>tl.dot</code> 与 <code>exp(-inf)</code>），以及是否把 <code>tl.exp</code> 换成了更快硬件指令 <code>tl.math.exp2</code>（配 \(\log_2 e\) 预缩放）。</li>
+        <li><strong>内存步长（Stride）不连续 / 未合并（模块 8）</strong>：确认传入内核的 \(Q, K, V\) 是否在 <code>HEAD_DIM</code> 维连续（<code>stride(-1) == 1</code>），且指针加载时 <code>HEAD_DIM=64</code> 对齐到了 128 字节边界；如果张量刚做过 <code>transpose</code> 没调 <code>.contiguous()</code> 或未用 Triton block pointer（<code>tl.make_block_ptr</code>）正确声明步长，合并访存会被彻底摧毁。</li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_11.html"><span class="dir">← 上一模块</span>11 · Online Softmax 与分块数学底座</a>
+  <a class="next" href="index.html"><span class="dir">完结回望 →</span>返回总览与路线</a>
+</div>
+
+</div></main>
+</body>
+</html>

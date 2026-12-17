@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8 · DRAM 突发模式与内存合并 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html" class="active">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 8 · 第二部分 · 性能模型与六大优化术</div>
+  <h1>DRAM 突发模式与内存合并（Burst Mode &amp; Memory Coalescing）</h1>
+  <p class="lede">前三个优化术（低精度、融合、重计算）都在回答“<strong>搬多少</strong>”：让需要搬运的字节数尽可能少。本模块对应幻灯片第 37–39 页，要回答一个更底层、也更容易被忽视的问题：“<strong>怎么搬</strong>”。同样是读 128 个字节，如果这 128 个字节在 DRAM 里紧挨在一起，硬件一次突发（burst）就能送到；如果它们散落在 32 个相距甚远的地址上，硬件可能要发起 32 次独立的 DRAM 事务，每次都把一整段 burst 搬过来却只用其中 4 个字节——<strong>有效带宽瞬间跌掉一个数量级</strong>。我们将从 DRAM 电容阵列的物理电路讲起，推导出 burst 模式为什么是不可避免的，再推导 warp 级内存合并（coalescing）的规则，最后用行主序矩阵乘法逐地址算清楚“哪种线程映射是合并的、哪种不是”。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-intro">导读：为什么讲师给 Trick 4 打了一个问号？</a></li>
+      <li><a href="#sec-dram">DRAM 物理微架构：从 1T1C 电容到行缓冲区与突发模式</a></li>
+      <li><a href="#sec-coalesce">Warp 级内存合并：32 个线程如何共享一次突发</a></li>
+      <li><a href="#sec-matmul">行主序矩阵乘法的访存合并解剖</a></li>
+      <li><a href="#sec-cards">深度卡片：PMPP 教材与 CUDA 最佳实践指南</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-intro">1 · 导读：为什么讲师给 Trick 4 打了一个问号？</h2>
+
+  <p>幻灯片第 37 页的标题是 <em>“Trick (?) 4: Memory coalescing and DRAM”</em>。注意那个括号里的问号——讲师在其他技巧（低精度、融合、重计算、分块）前面都没有加问号，唯独这一条加了。这个问号背后有很耐人寻味的含义：</p>
+  <ul>
+    <li><strong>它不是一个“可选的加速技巧”，而是一条“不遵守就会被严重惩罚”的硬件卫生规则。</strong>融合、重计算、分块都是你主动做了就能变快的事；而内存合并更像是交通规则：遵守它，你只是拿到了硬件标称的带宽；违反它，你会被硬件罚得很惨。</li>
+    <li><strong>它通常不是单独使用，而是其他技巧（尤其是 Tiling）的前提与组成部分。</strong>下一模块的分块矩阵乘法之所以快，一半功劳来自数据复用，另一半功劳正是来自它让全局内存访问变得可合并（幻灯片 p.41 原话：<em>“repeated reads now access shared, not global memory <strong>and memory access can be coalesced</strong>”</em>）。</li>
+    <li><strong>编译器和库往往已经替你做好了。</strong>当你调用 PyTorch 内置算子或 <code>torch.compile</code> 生成的 Triton kernel 时，访存模式大都已经合并好了；但一旦你开始手写 CUDA / Triton kernel（Assignment 2），或者在 PyTorch 里对张量做了 <code>.transpose()</code> / <code>.permute()</code> 而没有 <code>.contiguous()</code>，非合并访问就会悄悄冒出来。</li>
+  </ul>
+
+  <p>要真正理解这条规则，我们不能停留在“GPU 喜欢连续地址”这种口诀上，必须下沉到 DRAM 芯片内部看一看：<strong>为什么 DRAM 天生就不能高效地按单个字节随机访问？</strong></p>
+
+  <h2 id="sec-dram">2 · DRAM 物理微架构：从 1T1C 电容到行缓冲区与突发模式</h2>
+
+  <p>幻灯片 p.37 的第一句话是：<em>“DRAM (global memory) is read in ‘burst mode’ – each read gives you many bytes!”</em> 页面左下角是一张 DRAM 存储阵列的电路示意图（引自讲师给出的 YouTube 讲解视频），底部注释写着：<em>“Burst mode comes from the slow per-row copy to the sense amplifier.”</em> 这一句话就是整个模块的物理根源。我们分四步把它拆开。</p>
+
+  <h3>2.1 一个比特的物理形态：1T1C 存储单元</h3>
+
+  <p>GPU 的全局内存（HBM，High Bandwidth Memory）与 CPU 主存（DDR）在存储原理上是一样的：都是 DRAM（Dynamic Random-Access Memory，动态随机存取存储器）。DRAM 的每一个比特由<strong>一个晶体管加一个电容（1T1C）</strong>构成：</p>
+  <ul>
+    <li><strong>电容</strong>负责存储：充满电荷代表 1，放空代表 0。这个电容极其微小（几十飞法量级），储存的电荷量少得可怜；</li>
+    <li><strong>晶体管</strong>是一个开关：它的栅极连在一根横向的<strong>字线（Word Line）</strong>上，源/漏极一端连电容，另一端连在一根纵向的<strong>位线（Bit Line）</strong>上；</li>
+    <li>成千上万个这样的单元排成一个二维阵列：同一行的所有单元共享一根字线，同一列的所有单元共享一根位线。</li>
+  </ul>
+  <p>相比之下，片上 SRAM（寄存器、共享内存、L1/L2 缓存）的每个比特需要 6 个晶体管（6T）组成一个双稳态锁存器，读出时不会破坏数据，也不需要刷新，速度快得多，但面积和成本也大得多——这正是 p.10 所说的“SRAM 贵约 100 倍、快约 8 倍”的电路来源。DRAM 用一个电容存一个比特，换来了极高的存储密度（所以 H100 能有 80 GB HBM，却只有 50 MB L2），代价就是接下来要讲的那套缓慢的读出流程。</p>
+
+  <h3>2.2 读一次数据要经历的四个阶段</h3>
+
+  <p>请对照 p.37 左下角的电路图：左侧竖着的绿色长条是<strong>行地址解码器（Row Address Decoder）</strong>，中间是蓝色小方块组成的存储阵列，顶部被黄色框高亮的是被选中的那一行，底部一排方块是<strong>感应放大器（Sense Amplifier）</strong>，最下方梯形是<strong>列多路复用器（Column Multiplexer/Demultiplexer）</strong>。一次读操作依次经过：</p>
+  <ol>
+    <li><strong>预充电（Precharge）</strong>：先把所有位线充到中间电压 \(V_{dd}/2\)，为读出做准备。</li>
+    <li><strong>行激活（Row Activation, ACT）</strong>：行地址解码器根据行地址拉高某一根字线，这一行上<strong>所有</strong>单元的晶体管同时导通。每个电容把自己那一丁点电荷分享到位线上，让位线电压偏离 \(V_{dd}/2\) 极其微弱的一点点（毫伏量级）。感应放大器检测到这个微小偏差，把它放大成完整的 0 或 1，并<strong>锁存</strong>下来。此时整行数据（通常 1–2 KB 量级，导师补充）都被拷贝到了感应放大器这一排锁存器里——这一排锁存器因此也叫<strong>行缓冲区（Row Buffer）</strong>。这一步是整个流程中最慢的，它对应 p.37 所说的 <em>“slow per-row copy to the sense amplifier”</em>。</li>
+    <li><strong>列访问（Column Access, READ/CAS）</strong>：行缓冲区就绪之后，列地址通过列多路复用器选出其中一段连续的比特，送往芯片的 I/O 引脚。因为数据已经在高速锁存器里，这一步很快；而且<strong>只要行不关闭，就可以对同一行连续发起多次列访问</strong>（称为行缓冲命中，row buffer hit）。</li>
+    <li><strong>写回与关闭（Restore &amp; Precharge）</strong>：DRAM 的读是<strong>破坏性读出（destructive read）</strong>——电容在分享电荷的那一刻就已经失去了原有的状态。所以感应放大器必须把放大后的值重新写回这一整行电容，然后才能关闭这一行、预充电位线，准备激活另一行。</li>
+  </ol>
+
+  <p>用时序参数来表述（导师补充，DDR4/HBM 典型量级）：行激活到可以读列需要 \(t_{RCD}\)，列读到数据出现需要 \(t_{CL}\)，关闭一行再激活另一行需要 \(t_{RP}\)，它们各自都在 <strong>十几纳秒</strong>的量级；一次完整的“激活—读—关闭”周期 \(t_{RC}\) 约 <strong>40–50 纳秒</strong>。作为对比，GPU 的 SM 时钟约 1.5–2 GHz，一个时钟周期只有 0.5–0.7 纳秒。也就是说，<strong>打开一行 DRAM 的代价相当于 SM 上近百个时钟周期</strong>。</p>
+
+  <div class="formula">\[T_{\text{一次随机访问}} \approx t_{RP} + t_{RCD} + t_{CL} + T_{\text{burst}} \approx \underbrace{14 + 14 + 14}_{\text{ns，开销}} + \underbrace{\text{几 ns}}_{\text{真正传数据}}\]<small>（导师补充的量级估算。）打开一行的固定开销远大于真正传输数据的时间。既然已经花大代价把整行搬进了行缓冲区，如果每次只送出 4 个字节就关掉这一行，就太浪费了。工程上的理性选择只有一个：<strong>一次列访问就连续送出一大段相邻数据</strong>，这就是突发模式（Burst Mode）。</small></div>
+
+  <h3>2.3 更深一层：为什么 burst 是“不得不”而不是“为了省事”？</h3>
+
+  <p>这里有一个经常被忽略的第一性原理：<strong>DRAM 存储阵列本身的工作频率几十年来几乎没有提高</strong>。电容充放电、位线电荷分享、感应放大这些模拟过程受物理限制，阵列核心频率长期停留在几百 MHz 的量级。而 I/O 接口的数据速率却从 DDR 的几百 Mbps 一路提升到 HBM3 的每引脚 6.4 Gbps 以上。两者之间差了一个数量级以上，怎么弥合？</p>
+  <p>答案是<strong>预取（Prefetch）</strong>：阵列每个慢速核心周期并行地从行缓冲区取出 \(n\) 倍于接口宽度的数据，然后由 I/O 电路在 \(n\) 个快速节拍（beat）里串行送出。DDR4 是 8n 预取，所以一次读的最小突发长度（Burst Length）是 BL8：64 位通道 × 8 拍 = <strong>64 字节</strong>。HBM2 的伪通道是 64 位宽、BL4，HBM3 的伪通道是 32 位宽、BL8，两者一次突发都恰好是 <strong>32 字节</strong>（导师补充，依据 JEDEC 标准的典型配置）。换句话说：</p>
+
+  <div class="formula formula-quote no-mathjax">在 DRAM 上，“只读 4 个字节”这个操作在物理上根本不存在。<small>你请求 1 个 float，硬件也必须至少把一整个 burst（32 B 或 64 B）从阵列里取出来、通过总线送到 GPU 的内存控制器。没被用到的那些字节，带宽已经白白付出了。</small></div>
+
+  <h3>2.4 幻灯片的 burst section 抽象</h3>
+
+  <p>理解了物理机制，再看 p.37 右侧引自 CSDN 博客（内容源自 PMPP 教材）的抽象图就一目了然了：一条 0–15 的地址带被涂成黄、红、深蓝、绿四种颜色，每种颜色 4 个地址，上方标注 “Burst section”。旁边的文字是：</p>
+  <ul>
+    <li><em>Each address space is partitioned into burst sections.</em>——整个地址空间被切分成固定大小、<strong>对齐</strong>的突发段；</li>
+    <li><em>Whenever a location is accessed, all other locations in the same section are also delivered to the processor.</em>——只要访问段内任何一个位置，整段都会被送到处理器；</li>
+    <li><em>Basic example: a 16-byte address space, 4-byte burst sections.</em>——教学例子：16 字节地址空间、4 字节突发段；</li>
+    <li><em>In practice, we have at least 4GB address space, burst section sizes of 128-bytes or more.</em>——实际中地址空间至少 4 GB，突发段 128 字节或更大。</li>
+  </ul>
+
+  <p>这里的“128 字节”应理解为 GPU 访存子系统对外呈现的一次内存事务的典型粒度，而不是单颗 DRAM 芯片的电气 burst 长度。在现代 NVIDIA GPU 上，访存是分层组织的（导师补充）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>层级</th><th>最小传输粒度</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>DRAM 芯片电气 burst</td><td>DDR4：64 B；HBM2/HBM3 伪通道：32 B</td><td>由 I/O 宽度 × 突发长度决定，物理上不可再分</td></tr>
+        <tr><td>L2 缓存 ↔ HBM</td><td>32 B 扇区（sector）</td><td>L2 以 32 B 扇区为单位从 HBM 取数，恰好对齐一次 HBM burst</td></tr>
+        <tr><td>L1 缓存行 / 全局加载事务</td><td>128 B 缓存行 = 4 个 32 B 扇区</td><td>一个 warp 的一条加载指令按“触及多少个 32 B 扇区”计费</td></tr>
+        <tr><td>幻灯片教学抽象</td><td>“128 B 或更大的 burst section”</td><td>恰好等于 32 个线程 × 4 B（float32）——一个 warp 的理想请求量</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>请注意最后一行那个美妙的巧合：<strong>32 个线程 × 每线程 4 字节 = 128 字节 = 一个 L1 缓存行 = 4 个对齐的 32 B 扇区</strong>。这不是巧合，而是硬件设计者刻意为之：warp 的大小、float32 的大小、缓存行的大小被设计成正好契合，<strong>只要一个 warp 里的 32 个线程访问 32 个连续的 float32，这条加载指令就恰好吃满一个缓存行，零浪费</strong>。</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DRAM 存储阵列、行缓冲区与突发模式原理图，以及行激活与突发读的时序对比">
+      <defs>
+        <marker id="m8a-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/></marker>
+        <marker id="m8a-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/></marker>
+        <marker id="m8a-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/></marker>
+      </defs>
+      <rect x="6" y="6" width="808" height="408" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+
+      <!-- 左：阵列 -->
+      <text x="200" y="32" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">DRAM Bank 内部（对应 PDF p.37 左下图）</text>
+
+      <!-- 行解码器 -->
+      <rect x="28" y="54" width="34" height="232" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="45" y="170" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c" transform="rotate(-90 45 170)">行地址解码器</text>
+
+      <!-- 阵列 8 x 8 -->
+      <g>
+        <rect x="74" y="54" width="296" height="232" rx="4" fill="#ffffff" stroke="#78705d" stroke-width="1"/>
+        <!-- 被激活的行高亮 -->
+        <rect x="76" y="56" width="292" height="27" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="2"/>
+      </g>
+      <g fill="#f0edf8" stroke="#605690" stroke-width="0.8">
+        <rect x="84" y="61" width="26" height="17"/><rect x="120" y="61" width="26" height="17"/><rect x="156" y="61" width="26" height="17"/><rect x="192" y="61" width="26" height="17"/><rect x="228" y="61" width="26" height="17"/><rect x="264" y="61" width="26" height="17"/><rect x="300" y="61" width="26" height="17"/><rect x="336" y="61" width="26" height="17"/>
+        <rect x="84" y="90" width="26" height="17"/><rect x="120" y="90" width="26" height="17"/><rect x="156" y="90" width="26" height="17"/><rect x="192" y="90" width="26" height="17"/><rect x="228" y="90" width="26" height="17"/><rect x="264" y="90" width="26" height="17"/><rect x="300" y="90" width="26" height="17"/><rect x="336" y="90" width="26" height="17"/>
+        <rect x="84" y="118" width="26" height="17"/><rect x="120" y="118" width="26" height="17"/><rect x="156" y="118" width="26" height="17"/><rect x="192" y="118" width="26" height="17"/><rect x="228" y="118" width="26" height="17"/><rect x="264" y="118" width="26" height="17"/><rect x="300" y="118" width="26" height="17"/><rect x="336" y="118" width="26" height="17"/>
+        <rect x="84" y="146" width="26" height="17"/><rect x="120" y="146" width="26" height="17"/><rect x="156" y="146" width="26" height="17"/><rect x="192" y="146" width="26" height="17"/><rect x="228" y="146" width="26" height="17"/><rect x="264" y="146" width="26" height="17"/><rect x="300" y="146" width="26" height="17"/><rect x="336" y="146" width="26" height="17"/>
+        <rect x="84" y="174" width="26" height="17"/><rect x="120" y="174" width="26" height="17"/><rect x="156" y="174" width="26" height="17"/><rect x="192" y="174" width="26" height="17"/><rect x="228" y="174" width="26" height="17"/><rect x="264" y="174" width="26" height="17"/><rect x="300" y="174" width="26" height="17"/><rect x="336" y="174" width="26" height="17"/>
+        <rect x="84" y="202" width="26" height="17"/><rect x="120" y="202" width="26" height="17"/><rect x="156" y="202" width="26" height="17"/><rect x="192" y="202" width="26" height="17"/><rect x="228" y="202" width="26" height="17"/><rect x="264" y="202" width="26" height="17"/><rect x="300" y="202" width="26" height="17"/><rect x="336" y="202" width="26" height="17"/>
+        <rect x="84" y="230" width="26" height="17"/><rect x="120" y="230" width="26" height="17"/><rect x="156" y="230" width="26" height="17"/><rect x="192" y="230" width="26" height="17"/><rect x="228" y="230" width="26" height="17"/><rect x="264" y="230" width="26" height="17"/><rect x="300" y="230" width="26" height="17"/><rect x="336" y="230" width="26" height="17"/>
+        <rect x="84" y="258" width="26" height="17"/><rect x="120" y="258" width="26" height="17"/><rect x="156" y="258" width="26" height="17"/><rect x="192" y="258" width="26" height="17"/><rect x="228" y="258" width="26" height="17"/><rect x="264" y="258" width="26" height="17"/><rect x="300" y="258" width="26" height="17"/><rect x="336" y="258" width="26" height="17"/>
+      </g>
+      <!-- 字线箭头 -->
+      <line x1="62" y1="69" x2="80" y2="69" stroke="#9c7a2a" stroke-width="2" marker-end="url(#m8a-gold)"/>
+      <text x="380" y="74" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">① 激活整行</text>
+
+      <!-- 整行拷贝箭头 -->
+      <line x1="222" y1="84" x2="222" y2="292" stroke="#9c7a2a" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#m8a-gold)"/>
+
+      <!-- 感应放大器 / 行缓冲区 -->
+      <rect x="74" y="296" width="296" height="30" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="2"/>
+      <text x="222" y="316" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">感应放大器 = 行缓冲区（整行锁存）</text>
+      <text x="380" y="316" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">② 慢！</text>
+
+      <!-- 列多路复用器 梯形 -->
+      <polygon points="74,334 370,334 320,364 124,364" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="222" y="354" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">列多路复用器（选出连续一段）</text>
+
+      <!-- burst 输出 -->
+      <line x1="222" y1="364" x2="222" y2="384" stroke="#1f5a4c" stroke-width="2" marker-end="url(#m8a-acc)"/>
+      <text x="222" y="402" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">③ 一次突发连续送出 32 B / 64 B</text>
+
+      <!-- 右：burst section 与时序 -->
+      <text x="610" y="32" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">突发段（对应 PDF p.37 右图）</text>
+      <g font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" text-anchor="middle">
+        <rect x="430" y="52" width="88" height="28" fill="#faf4e1" stroke="#9c7a2a"/><text x="474" y="71" fill="#9c7a2a">0 1 2 3</text>
+        <rect x="520" y="52" width="88" height="28" fill="#fbf0e5" stroke="#a1522c"/><text x="564" y="71" fill="#a1522c">4 5 6 7</text>
+        <rect x="610" y="52" width="88" height="28" fill="#f0edf8" stroke="#605690"/><text x="654" y="71" fill="#605690">8 9 10 11</text>
+        <rect x="700" y="52" width="88" height="28" fill="#e9f2ee" stroke="#1f5a4c"/><text x="744" y="71" fill="#1f5a4c">12 13 14 15</text>
+      </g>
+      <text x="610" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">访问地址 9 → 整段 8–11 都被送出（教学例：16 B 空间、4 B 段）</text>
+      <line x1="654" y1="108" x2="654" y2="84" stroke="#605690" stroke-width="1.6" marker-end="url(#m8a-ink)"/>
+
+      <!-- 时序：行缓冲未命中 -->
+      <text x="430" y="146" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#2a251d">时序对比（导师补充，量级示意）</text>
+      <text x="430" y="174" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#a1522c" font-weight="700">行未命中：</text>
+      <rect x="500" y="160" width="80" height="22" fill="#fbf0e5" stroke="#a1522c"/><text x="540" y="175" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#a1522c">PRE tRP</text>
+      <rect x="580" y="160" width="80" height="22" fill="#faf4e1" stroke="#9c7a2a"/><text x="620" y="175" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#9c7a2a">ACT tRCD</text>
+      <rect x="660" y="160" width="80" height="22" fill="#f0edf8" stroke="#605690"/><text x="700" y="175" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#605690">RD tCL</text>
+      <rect x="740" y="160" width="30" height="22" fill="#e9f2ee" stroke="#1f5a4c"/><text x="755" y="175" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">数据</text>
+
+      <text x="430" y="214" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#1f5a4c" font-weight="700">行命中：</text>
+      <rect x="660" y="200" width="80" height="22" fill="#f0edf8" stroke="#605690"/><text x="700" y="215" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#605690">RD tCL</text>
+      <rect x="740" y="200" width="30" height="22" fill="#e9f2ee" stroke="#1f5a4c"/><text x="755" y="215" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">数据</text>
+      <line x1="500" y1="211" x2="656" y2="211" stroke="#e5dfd0" stroke-width="1.2" stroke-dasharray="3,3"/>
+
+      <rect x="430" y="246" width="370" height="150" rx="8" fill="#ffffff" stroke="#e5dfd0"/>
+      <text x="446" y="272" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">物理结论</text>
+      <text x="446" y="298" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 打开一行 ≈ 数十 ns，传 32 B ≈ 几 ns</text>
+      <text x="446" y="322" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 读是破坏性的，关行前必须整行写回</text>
+      <text x="446" y="346" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 阵列核心慢、I/O 快 → 必须预取 + 突发</text>
+      <text x="446" y="374" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">⇒ 相邻地址一起读几乎免费，随机读极贵</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 8-1 · DRAM 行缓冲区与突发模式原理</strong>：左侧还原 p.37 左下电路图，行解码器激活一整行，整行被缓慢拷贝进感应放大器（行缓冲区），再由列多路复用器选出一段连续数据，以突发方式送出；右上还原 p.37 的 burst section 抽象；右下为导师补充的行命中 / 未命中时序示意。</div>
+  </div>
+
+  <div class="insight"><span class="tag">导师点拨 · 把 DRAM 想象成一座图书馆的密集书库</span>书库（存储阵列）里的书架排得极密，管理员（感应放大器）每次只能把一整排书架推到阅览窗口（行缓冲区）前，这个推架的动作很慢；推过来以后，从这排书里连续取走几本几乎不花时间；可如果你要的下一本书在另一排，管理员必须先把当前这排推回去（写回 + 预充电），再推另一排过来。<strong>聪明的读者会把要借的书按书架排好顺序一次借完，这就是内存合并。</strong></div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=37">PDF p.37</a> <a class="chip" href="../../lecture_05.pdf#page=10">PDF p.10（回扣 SRAM vs DRAM）</a></div>
+
+  <h2 id="sec-coalesce">3 · Warp 级内存合并：32 个线程如何共享一次突发</h2>
+
+  <h3>3.1 回顾：warp 是一起发出访存请求的</h3>
+  <p>幻灯片 p.38 底部再次提醒我们（配图为 NVIDIA 的 Block → Warp → Warp Scheduler 调度示意图）：<em>“a warp is a set of 32 consecutively numbered threads that execute together in a block. Memory accesses happen together.”</em> 一个 warp 由线程块内编号连续的 32 个线程组成（\(\text{threadIdx.x} = 0\text{–}31\) 为 warp 0，32–63 为 warp 1，依此类推；二维线程块按 \(\text{threadIdx.x}\) 优先展平）。由于 SIMT 模型，这 32 个线程在同一个时钟周期执行同一条加载指令，各自给出一个地址。于是硬件面对的不是 32 个独立的请求，而是一次性到达的 <strong>32 个地址</strong>，它可以先看一眼这 32 个地址落在哪些突发段里，再决定发起多少次 DRAM 事务。</p>
+
+  <h3>3.2 合并的定义：所有线程落在同一个突发段</h3>
+  <p>p.38 的核心定义是：<em>“Memory accesses are coalesced if all the threads (in a warp) fall within the same burst.”</em> 图中给出了两个例子（教学简化版，每个 warp 只画 4 个线程 \(T_0\)–\(T_3\)）：</p>
+  <ul>
+    <li>左边一组 Coalesced Loads：\(T_0, T_1, T_2, T_3\) 分别访问地址 0, 1, 2, 3，全部落在黄色突发段内 → <strong>1 次 DRAM 请求</strong>；</li>
+    <li>右边一组 Coalesced Loads：\(T_0, T_1, T_2, T_3\) 分别访问地址 8, 9, 10, 11，全部落在深蓝突发段内 → 同样只需 <strong>1 次 DRAM 请求</strong>。</li>
+  </ul>
+  <p>图下方文字总结：<em>“When all threads of a warp execute a load instruction, if all accessed locations fall into the same burst section, only one DRAM request will be made and the access is fully coalesced.”</em> 反过来，如果 4 个线程分别访问 0, 4, 8, 12，它们落在 4 个不同的突发段，硬件就要发起 4 次请求，每次送来 4 个地址的数据却只用 1 个，<strong>有效带宽只剩 25%</strong>。</p>
+
+  <h3>3.3 在真实 GPU 上量化：按触及的扇区数计费</h3>
+  <p>把教学模型换成现代 NVIDIA GPU 的真实粒度（32 B 扇区，128 B 缓存行），可以定义一个精确的<strong>合并效率（coalescing efficiency）</strong>：</p>
+  <div class="formula">\[\eta = \frac{\text{warp 实际请求的有效字节数}}{\text{触及的扇区数} \times 32\;\text{B}}\]<small>一个 warp 的一条 32 位加载指令请求 \(32 \times 4 = 128\) B。最好情况：恰好触及 4 个对齐扇区，\(\eta = 100\%\)。最坏情况：32 个线程触及 32 个互不相同的扇区，传输 \(32 \times 32 = 1024\) B 只用 128 B，\(\eta = 12.5\%\)。</small></div>
+
+  <p>下面用一组典型访问模式逐个手算（float32，warp 内线程 \(t = 0, \dots, 31\)，基地址 128 B 对齐）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>访问模式</th><th>线程 \(t\) 访问的字节地址</th><th>触及扇区数</th><th>传输字节</th><th>效率 \(\eta\)</th></tr></thead>
+      <tbody>
+        <tr><td>连续且对齐 <code>a[t]</code></td><td>\(4t\)：0–127</td><td>4</td><td>128 B</td><td><strong>100%</strong></td></tr>
+        <tr><td>连续但错位 1 个元素 <code>a[t+1]</code></td><td>\(4t + 4\)：4–131</td><td>5</td><td>160 B</td><td>80%</td></tr>
+        <tr><td>全部线程同一地址 <code>a[0]</code></td><td>0（广播）</td><td>1</td><td>32 B</td><td>有效（硬件广播，见注）</td></tr>
+        <tr><td>步幅 2 <code>a[2t]</code></td><td>\(8t\)：0–255</td><td>8</td><td>256 B</td><td>50%</td></tr>
+        <tr><td>步幅 4 <code>a[4t]</code></td><td>\(16t\)：0–511</td><td>16</td><td>512 B</td><td>25%</td></tr>
+        <tr><td>步幅 \(\ge 8\) <code>a[8t]</code> 或 <code>a[1024t]</code></td><td>\(32t\) 或 \(4096t\)</td><td>32</td><td>1024 B</td><td><strong>12.5%</strong></td></tr>
+        <tr><td>完全随机 <code>a[idx[t]]</code></td><td>随机分布</td><td>≈ 32</td><td>≈ 1024 B</td><td>≈ 12.5%</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>如果按幻灯片的教学抽象（突发段 = 128 B）来算，最坏情况更夸张：32 个线程触发 32 次 128 B 的突发，每次只用 4 B，效率只有 \(4/128 = 3.125\%\)，即浪费 \(31/32 \approx 97\%\) 的带宽。现代 GPU 用 32 B 扇区粒度把最坏情况的损失缩小到了“只浪费 87.5%”——这已经是硬件设计者尽力挽回的结果，但依然意味着<strong>步幅访问能让一个 3.35 TB/s 的 H100 退化成一块 0.4 TB/s 的老卡</strong>。更糟的是，大步幅访问还会频繁跨越 DRAM 行，触发大量行未命中，实际效率往往比上表的理想计算还要低。</p>
+
+  <div class="note"><span class="tag">注 · 广播并不是非合并</span>warp 内所有线程读同一个地址（例如矩阵乘中同一行的线程都读 <code>M[row][k]</code>）只会触发一次扇区传输，然后由硬件广播给 32 个线程。从 DRAM 带宽的角度看它并不浪费；问题在于它只给 32 个线程提供了 1 个有用的数，<strong>数据复用率高但并行吞吐低</strong>。这一点在下面矩阵乘的分析中非常关键。</div>
+
+  <h3>3.4 代码对照：同一个拷贝，两种写法</h3>
+  <p>下面两个 kernel 做的事情完全相同：把一个 \(R \times C\) 的行主序矩阵从 <code>src</code> 拷贝到 <code>dst</code>。唯一的区别是线程编号映射到行还是列：</p>
+
+<pre class="code-block"><code>// 写法 A：threadIdx.x 映射到"行" —— 相邻线程地址相差 C 个元素（非合并）
+__global__ void copy_by_row(const float* src, float* dst, int R, int C) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;   // 相邻线程 → 相邻行
+    if (r &gt;= R) return;
+    for (int c = 0; c &lt; C; ++c)
+        dst[r * C + c] = src[r * C + c];             // warp 内地址步幅 = C * 4 字节
+}
+
+// 写法 B：threadIdx.x 映射到"列" —— 相邻线程地址相差 1 个元素（完全合并）
+__global__ void copy_by_col(const float* src, float* dst, int R, int C) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;   // 相邻线程 → 相邻列
+    if (c &gt;= C) return;
+    for (int r = 0; r &lt; R; ++r)
+        dst[r * C + c] = src[r * C + c];             // warp 内地址步幅 = 4 字节
+}</code></pre>
+
+  <p>直觉上写法 A 似乎更“自然”：每个线程负责一整行，在自己的行内顺序遍历，单个线程的视角看起来访问是连续的。可这恰恰是 CPU 思维的陷阱：<strong>在 GPU 上，合并与否看的是同一时刻 warp 内 32 个线程的地址是否相邻，而不是单个线程前后两次访问的地址是否相邻</strong>。写法 A 中，第 \(c\) 次循环时 32 个线程分别访问 \(rC + c\)，\(r = 0..31\)，地址相差 \(4C\) 字节；当 \(C = 1024\) 时，每个线程的地址相隔 4 KB，32 个线程触及 32 个不同扇区，甚至可能落在不同的 DRAM 行上。</p>
+
+  <div class="warn"><span class="tag">PyTorch 中的隐形陷阱</span>对张量调用 <code>x.t()</code>、<code>x.transpose(0, 1)</code> 或 <code>x.permute(...)</code> 并不会移动数据，只会修改步幅（stride）元数据。之后如果有 kernel 按逻辑上“最内层维度”去并行，物理上就变成了大步幅访问。这就是为什么在把转置后的张量喂给自定义 kernel 之前，往往需要先调用 <code>.contiguous()</code>——它付出一次合并良好的重排拷贝，换来后续所有 kernel 的合并访问。同理，数据结构设计上应优先使用 <strong>SoA（Structure of Arrays）</strong> 而不是 <strong>AoS（Array of Structures）</strong>：把 <code>x, y, z</code> 三个字段分别存成三个连续数组，而不是存成 <code>{x, y, z}</code> 结构体数组，后者会让 warp 读某一个字段时产生步幅为 3 的访问。</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=38">PDF p.38</a> <a class="chip" href="../../lecture_05.pdf#page=11">PDF p.11（回扣 warp 定义）</a></div>
+
+  <h2 id="sec-matmul">4 · 行主序矩阵乘法的访存合并解剖</h2>
+
+  <h3>4.1 行主序的地址公式</h3>
+  <p>C/C++、CUDA 和 PyTorch 默认都使用<strong>行主序（row-major）</strong>存储：一个 \(R \times W\) 的矩阵 \(M\)，元素 \(M[i][j]\) 的线性地址是</p>
+  <div class="formula">\[\mathrm{addr}(M[i][j]) = \mathrm{base} + (i \cdot W + j) \times \mathrm{sizeof(dtype)}\]<small>同一行内相邻元素（\(j\) 和 \(j+1\)）在内存中紧挨着，地址相差 1 个元素；同一列内相邻元素（\(i\) 和 \(i+1\)）在内存中相距一整行，地址相差 \(W\) 个元素。</small></div>
+
+  <p>p.39 右侧的图把这个公式画得非常直观：一个 \(4 \times 4\) 矩阵按行涂成黄（第 0 行）、红（第 1 行）、深蓝（第 2 行）、绿（第 3 行）四色，下方是它在内存中的线性排布 \(M_{0,0}, M_{0,1}, M_{0,2}, M_{0,3}, M_{1,0}, \dots, M_{3,3}\)，正好是 p.37 那条 0–15 的突发段地址带——<strong>每一行恰好占满一个突发段</strong>。</p>
+
+  <h3>4.2 解读 p.39 的三张图</h3>
+  <p>幻灯片标题是 <em>“Coalescing for matrix multiplication”</em>，底部结论是加粗的 <em>“For row-major matrices – threads that move along rows are not coalesced”</em>，以及一句 <em>“Note how the second diagram reads the entire vector at each step!”</em></p>
+  <ul>
+    <li><strong>图 (A) “not coalesced”</strong>：矩阵 <code>d_M</code>（宽度 WIDTH），Thread 1 和 Thread 2 各自负责一行（两条橙色横线），箭头 → 表示每个线程沿着自己的行向右移动。在同一时刻，Thread 1 和 Thread 2 访问的是同一列、相邻两行的元素，地址相差 WIDTH 个元素——落在不同的突发段里。</li>
+    <li><strong>图 (B) “coalesced”</strong>：矩阵 <code>d_N</code>，两个线程各自负责一列（两条橙色竖线），箭头 ↓ 表示每个线程沿着自己的列向下移动。在同一时刻，相邻线程访问的是同一行、相邻两列的元素，地址相差 1 个元素——落在同一个突发段里。每走一步，整个 warp 合起来正好读完 <code>d_N</code> 的一整行向量，这就是 “reads the entire vector at each step” 的含义。</li>
+    <li><strong>右图（访存时间线）</strong>：顶部箭头 “Access direction in Kernel code” 表示 kernel 代码中每个线程沿行方向前进。下方 “Load iteration 0” 中 \(T_0, T_1, T_2, T_3\) 分别指向 \(M_{0,0}, M_{1,0}, M_{2,0}, M_{3,0}\)，即线性地址 0, 4, 8, 12；“Load iteration 1” 中分别指向 \(M_{0,1}, M_{1,1}, M_{2,1}, M_{3,1}\)，即地址 1, 5, 9, 13。<strong>每一次迭代，4 个线程都分散在 4 个不同颜色（4 个不同突发段）里</strong>，需要 4 次 DRAM 请求；而每个突发段送来的 4 个数据里只有 1 个被当次使用。这正是图 (A) 模式在线性内存中的真实样貌。</li>
+  </ul>
+
+  <h3>4.3 朴素矩阵乘中的两种线程映射：逐地址核算</h3>
+  <p>考虑计算 \(P = M \times N\)，三者都是 \(W \times W\) 的 float32 行主序矩阵，每个线程负责一个输出元素 \(P[\text{row}][\text{col}]\)，内循环 \(k = 0 \dots W-1\) 累加 \(M[\text{row}][k] \cdot N[k][\text{col}]\)。warp 内 32 个线程的编号 \(t = \text{threadIdx.x}\) 连续，关键在于 \(t\) 被映射到 row 还是 col。取 \(W = 1024\)：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>第 \(k\) 次迭代</th><th>情形一：\(t \mapsto \text{row}\)（线程沿行走）</th><th>情形二：\(t \mapsto \text{col}\)（线程沿列排）</th></tr></thead>
+      <tbody>
+        <tr><td>读 \(M\)</td><td><code>M[t*W + k]</code>：字节偏移 \(4096t + 4k\)，32 个地址两两相隔 4 KB → <strong>32 个扇区</strong>，\(\eta = 12.5\%\)</td><td><code>M[row*W + k]</code>：32 线程同一地址 → <strong>1 个扇区，广播</strong></td></tr>
+        <tr><td>读 \(N\)</td><td><code>N[k*W + col]</code>：32 线程同一地址 → 1 个扇区，广播</td><td><code>N[k*W + t]</code>：字节偏移 \(4096k + 4t\)，128 B 连续 → <strong>4 个扇区</strong>，\(\eta = 100\%\)</td></tr>
+        <tr><td>写 \(P\)（循环结束后一次）</td><td><code>P[t*W + col]</code>：步幅 4 KB → 32 个扇区</td><td><code>P[row*W + t]</code>：连续 → 4 个扇区</td></tr>
+        <tr><td>每次迭代扇区总数</td><td>\(32 + 1 = \mathbf{33}\)</td><td>\(1 + 4 = \mathbf{5}\)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>两种映射做的是数学上完全相同的乘加，可情形一每次迭代要搬 33 个扇区（1056 B），情形二只要 5 个扇区（160 B），<strong>DRAM 流量相差约 6.6 倍</strong>。情形一中 \(M\) 的访问恰好就是 p.39 图 (A) 与右图的样子：每个线程沿着 \(M\) 的一行前进，同一时刻 32 个线程分散在 32 行上。</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 400" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="行主序 4x4 矩阵线性内存中，线程沿行走的非合并访问与线程沿列排的合并访问对比">
+      <defs>
+        <marker id="m8b-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/></marker>
+        <marker id="m8b-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/></marker>
+      </defs>
+      <rect x="6" y="6" width="808" height="388" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+
+      <!-- 上半：非合并 -->
+      <rect x="18" y="18" width="784" height="176" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="34" y="42" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#a1522c">情形一：threadIdx.x ↦ 行号，第 0 次迭代读 M[t][0]（对应 p.39 图 A 与右图 Load iteration 0）</text>
+
+      <g font-family="ui-monospace, monospace" font-size="12" font-weight="700" text-anchor="middle">
+        <text x="76" y="74" fill="#a1522c">T0</text><text x="252" y="74" fill="#a1522c">T1</text><text x="428" y="74" fill="#a1522c">T2</text><text x="604" y="74" fill="#a1522c">T3</text>
+      </g>
+      <line x1="76" y1="80" x2="76" y2="112" stroke="#a1522c" stroke-width="1.8" marker-end="url(#m8b-warn)"/>
+      <line x1="252" y1="80" x2="252" y2="112" stroke="#a1522c" stroke-width="1.8" marker-end="url(#m8b-warn)"/>
+      <line x1="428" y1="80" x2="428" y2="112" stroke="#a1522c" stroke-width="1.8" marker-end="url(#m8b-warn)"/>
+      <line x1="604" y1="80" x2="604" y2="112" stroke="#a1522c" stroke-width="1.8" marker-end="url(#m8b-warn)"/>
+
+      <g font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">
+        <rect x="54" y="116" width="44" height="30" fill="#faf4e1" stroke="#9c7a2a" stroke-width="2"/><text x="76" y="135" fill="#2a251d" font-weight="700">M0,0</text>
+        <rect x="98" y="116" width="44" height="30" fill="#faf4e1" stroke="#9c7a2a"/><text x="120" y="135" fill="#78705d">M0,1</text>
+        <rect x="142" y="116" width="44" height="30" fill="#faf4e1" stroke="#9c7a2a"/><text x="164" y="135" fill="#78705d">M0,2</text>
+        <rect x="186" y="116" width="44" height="30" fill="#faf4e1" stroke="#9c7a2a"/><text x="208" y="135" fill="#78705d">M0,3</text>
+        <rect x="230" y="116" width="44" height="30" fill="#fbf0e5" stroke="#a1522c" stroke-width="2"/><text x="252" y="135" fill="#2a251d" font-weight="700">M1,0</text>
+        <rect x="274" y="116" width="44" height="30" fill="#fbf0e5" stroke="#a1522c"/><text x="296" y="135" fill="#78705d">M1,1</text>
+        <rect x="318" y="116" width="44" height="30" fill="#fbf0e5" stroke="#a1522c"/><text x="340" y="135" fill="#78705d">M1,2</text>
+        <rect x="362" y="116" width="44" height="30" fill="#fbf0e5" stroke="#a1522c"/><text x="384" y="135" fill="#78705d">M1,3</text>
+        <rect x="406" y="116" width="44" height="30" fill="#f0edf8" stroke="#605690" stroke-width="2"/><text x="428" y="135" fill="#2a251d" font-weight="700">M2,0</text>
+        <rect x="450" y="116" width="44" height="30" fill="#f0edf8" stroke="#605690"/><text x="472" y="135" fill="#78705d">M2,1</text>
+        <rect x="494" y="116" width="44" height="30" fill="#f0edf8" stroke="#605690"/><text x="516" y="135" fill="#78705d">M2,2</text>
+        <rect x="538" y="116" width="44" height="30" fill="#f0edf8" stroke="#605690"/><text x="560" y="135" fill="#78705d">M2,3</text>
+        <rect x="582" y="116" width="44" height="30" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="2"/><text x="604" y="135" fill="#2a251d" font-weight="700">M3,0</text>
+        <rect x="626" y="116" width="44" height="30" fill="#e9f2ee" stroke="#1f5a4c"/><text x="648" y="135" fill="#78705d">M3,1</text>
+        <rect x="670" y="116" width="44" height="30" fill="#e9f2ee" stroke="#1f5a4c"/><text x="692" y="135" fill="#78705d">M3,2</text>
+        <rect x="714" y="116" width="44" height="30" fill="#e9f2ee" stroke="#1f5a4c"/><text x="736" y="135" fill="#78705d">M3,3</text>
+      </g>
+      <g font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d" text-anchor="middle">
+        <text x="142" y="162">突发段 0（addr 0–3）</text><text x="318" y="162">突发段 1（addr 4–7）</text><text x="494" y="162">突发段 2（addr 8–11）</text><text x="670" y="162">突发段 3（addr 12–15）</text>
+      </g>
+      <text x="410" y="184" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">地址 0, 4, 8, 12 → 触及 4 个突发段 → 4 次 DRAM 请求，每次只用 1/4（效率 25%）</text>
+
+      <!-- 下半：合并 -->
+      <rect x="18" y="206" width="784" height="176" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="34" y="230" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#1f5a4c">情形二：threadIdx.x ↦ 列号，第 0 次迭代读 N[0][t]（对应 p.39 图 B，“每步读完整一行向量”）</text>
+
+      <g font-family="ui-monospace, monospace" font-size="12" font-weight="700" text-anchor="middle">
+        <text x="76" y="262" fill="#1f5a4c">T0</text><text x="120" y="262" fill="#1f5a4c">T1</text><text x="164" y="262" fill="#1f5a4c">T2</text><text x="208" y="262" fill="#1f5a4c">T3</text>
+      </g>
+      <line x1="76" y1="268" x2="76" y2="300" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m8b-acc)"/>
+      <line x1="120" y1="268" x2="120" y2="300" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m8b-acc)"/>
+      <line x1="164" y1="268" x2="164" y2="300" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m8b-acc)"/>
+      <line x1="208" y1="268" x2="208" y2="300" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m8b-acc)"/>
+
+      <g font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">
+        <rect x="54" y="304" width="44" height="30" fill="#faf4e1" stroke="#9c7a2a" stroke-width="2"/><text x="76" y="323" fill="#2a251d" font-weight="700">N0,0</text>
+        <rect x="98" y="304" width="44" height="30" fill="#faf4e1" stroke="#9c7a2a" stroke-width="2"/><text x="120" y="323" fill="#2a251d" font-weight="700">N0,1</text>
+        <rect x="142" y="304" width="44" height="30" fill="#faf4e1" stroke="#9c7a2a" stroke-width="2"/><text x="164" y="323" fill="#2a251d" font-weight="700">N0,2</text>
+        <rect x="186" y="304" width="44" height="30" fill="#faf4e1" stroke="#9c7a2a" stroke-width="2"/><text x="208" y="323" fill="#2a251d" font-weight="700">N0,3</text>
+        <rect x="230" y="304" width="44" height="30" fill="#fbf0e5" stroke="#a1522c"/><text x="252" y="323" fill="#78705d">N1,0</text>
+        <rect x="274" y="304" width="44" height="30" fill="#fbf0e5" stroke="#a1522c"/><text x="296" y="323" fill="#78705d">N1,1</text>
+        <rect x="318" y="304" width="44" height="30" fill="#fbf0e5" stroke="#a1522c"/><text x="340" y="323" fill="#78705d">N1,2</text>
+        <rect x="362" y="304" width="44" height="30" fill="#fbf0e5" stroke="#a1522c"/><text x="384" y="323" fill="#78705d">N1,3</text>
+        <rect x="406" y="304" width="44" height="30" fill="#f0edf8" stroke="#605690"/><text x="428" y="323" fill="#78705d">N2,0</text>
+        <rect x="450" y="304" width="44" height="30" fill="#f0edf8" stroke="#605690"/><text x="472" y="323" fill="#78705d">N2,1</text>
+        <rect x="494" y="304" width="44" height="30" fill="#f0edf8" stroke="#605690"/><text x="516" y="323" fill="#78705d">N2,2</text>
+        <rect x="538" y="304" width="44" height="30" fill="#f0edf8" stroke="#605690"/><text x="560" y="323" fill="#78705d">N2,3</text>
+        <rect x="582" y="304" width="44" height="30" fill="#e9f2ee" stroke="#1f5a4c"/><text x="604" y="323" fill="#78705d">N3,0</text>
+        <rect x="626" y="304" width="44" height="30" fill="#e9f2ee" stroke="#1f5a4c"/><text x="648" y="323" fill="#78705d">N3,1</text>
+        <rect x="670" y="304" width="44" height="30" fill="#e9f2ee" stroke="#1f5a4c"/><text x="692" y="323" fill="#78705d">N3,2</text>
+        <rect x="714" y="304" width="44" height="30" fill="#e9f2ee" stroke="#1f5a4c"/><text x="736" y="323" fill="#78705d">N3,3</text>
+      </g>
+      <g font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d" text-anchor="middle">
+        <text x="142" y="350">突发段 0（addr 0–3）</text><text x="318" y="350">突发段 1</text><text x="494" y="350">突发段 2</text><text x="670" y="350">突发段 3</text>
+      </g>
+      <text x="410" y="372" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">地址 0, 1, 2, 3 → 全部落在突发段 0 → 1 次 DRAM 请求（效率 100%）；下一步读突发段 1</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 8-2 · 行主序矩阵的合并与非合并访问</strong>：4 × 4 矩阵在线性内存中按行排布，每行恰好占一个突发段（配色沿用 p.37–39 的黄 / 红 / 蓝 / 绿）。上图：线程沿行走时，同一时刻 4 个线程分散在 4 个突发段；下图：线程沿列排时，同一时刻 4 个线程挤在同一个突发段，一次突发即读完整行向量。</div>
+  </div>
+
+  <h3>4.4 两种 kernel 的代码对照</h3>
+
+<pre class="code-block"><code>// 情形一（非合并）：threadIdx.x 决定行号 —— 读 M 时相邻线程地址相差 W 个元素
+__global__ void matmul_rowmajor_bad(const float* M, const float* N, float* P, int W) {
+    int row = blockIdx.x * blockDim.x + threadIdx.x;   // 相邻线程 → 相邻行（危险！）
+    int col = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row &gt;= W || col &gt;= W) return;
+    float acc = 0.0f;
+    for (int k = 0; k &lt; W; ++k)
+        acc += M[row * W + k]      // warp 内步幅 W：32 个扇区（非合并）
+             * N[k * W + col];     // warp 内同一地址：广播
+    P[row * W + col] = acc;        // warp 内步幅 W：非合并写
+}
+
+// 情形二（合并）：threadIdx.x 决定列号 —— 读 N 时相邻线程地址相差 1 个元素
+__global__ void matmul_rowmajor_good(const float* M, const float* N, float* P, int W) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;   // 相邻线程 → 相邻列（正确）
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row &gt;= W || col &gt;= W) return;
+    float acc = 0.0f;
+    for (int k = 0; k &lt; W; ++k)
+        acc += M[row * W + k]      // warp 内同一地址：广播
+             * N[k * W + col];     // warp 内连续 128 B：4 个扇区（完全合并）
+    P[row * W + col] = acc;        // 连续写：完全合并
+}</code></pre>
+
+  <p>两段代码只交换了两行（<code>row</code> 与 <code>col</code> 由 <code>x</code> 还是 <code>y</code> 维决定），数学结果逐位相同，性能却可能相差数倍。这种“一行之差”的 bug 极难通过读代码发现，必须靠 Nsight Compute 中的 <code>Global Load Efficiency</code>、<code>Sectors/Request</code>（理想值为 4）等计数器来诊断。</p>
+
+  <h3>4.5 如果算法天然需要“沿行走”怎么办？</h3>
+  <p>情形二并没有解决所有问题：它对 \(N\) 的访问是合并的，但对 \(M\) 的访问是广播——warp 每步只从 \(M\) 拿到 1 个有用的数。并且无论哪种映射，<strong>每个元素依然要从全局内存被读 \(W\) 次</strong>（下一模块 p.40 会把这一点讲透）。工程上有三条出路：</p>
+  <ol>
+    <li><strong>改变数据布局</strong>：如果某个矩阵总是被按列访问，就把它预先转置成列主序存储（例如 cuBLAS 里的 <code>transa/transb</code> 参数、PyTorch 的 <code>.t().contiguous()</code>），让访问方向与内存方向一致；</li>
+    <li><strong>向量化加载</strong>：让每个线程一次读 <code>float4</code>（16 B，对应 <code>LDG.128</code> 指令），一个 warp 一条指令就能读 512 B，减少指令数并提高每次事务的有效载荷（前提是地址 16 B 对齐，见模块 9 的对齐讨论）；</li>
+    <li><strong>经共享内存中转（Tiling 的雏形）</strong>：先让 warp 以合并的方式把一整块数据从全局内存搬进共享内存，再在共享内存里以任意方向（行或列）读取。共享内存是片上 SRAM，没有 DRAM 突发的约束（只需注意 bank conflict），访问方向不再受行主序限制。这正是下一模块 Tiling 的核心手法之一。</li>
+  </ol>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=39">PDF p.39</a> <a class="chip" href="../../lecture_05.pdf#page=37">PDF p.37</a> <a class="chip" href="../../lecture_05.pdf#page=38">PDF p.38</a></div>
+
+  <h2 id="sec-cards">5 · 深度卡片：PMPP 教材与 CUDA 最佳实践指南</h2>
+
+  <div class="paper-card" id="card-pmpp">
+    <h3>Programming Massively Parallel Processors: A Hands-on Approach（PMPP）</h3>
+    <div class="paper-meta"><span class="org">UIUC / NVIDIA</span> · David B. Kirk, Wen-mei W. Hwu（第 4 版增加 Izzat El Hajj）· Morgan Kaufmann · 初版 2010，第 4 版 2022 · <a href="https://www.sciencedirect.com/book/9780323912310/programming-massively-parallel-processors">Elsevier 图书页</a></div>
+    <div class="tldr">一句话定位：GPU 并行编程的“标准教科书”。p.37–39 的 burst section 色带图、d_M / d_N 合并对比图、Load iteration 时间线，以及 p.40–41 的 2 × 2 分块矩阵乘图，都源自本书“内存架构与数据局部性”与“性能考量”两章的经典插图（幻灯片经由 CSDN 博客转引）。</div>
+
+    <h4>背景与动机</h4>
+    <p>2007 年 CUDA 发布后，Kirk（时任 NVIDIA 首席科学家）与 Hwu（UIUC 教授）在 UIUC 开设了最早的 GPU 编程课程 ECE 498AL，PMPP 就是这门课讲义的结晶。它的写作目标是让没有图形学背景的工程师理解：GPU 程序的性能不是由“你写了多少 FLOPs”决定的，而是由<strong>你如何组织线程与内存访问</strong>决定的。CS336 第 5 讲的整个 Part 2 几乎就是这本书核心章节的精华浓缩版。</p>
+
+    <h4>核心方法</h4>
+    <ul>
+      <li><strong>从 DRAM 物理讲合并</strong>：书中先解释 DRAM 单元读出为何慢（电容电荷分享、感应放大），推出“DRAM burst”与“burst section”的概念，再把 warp 的 SIMT 同步访存映射到 burst section 上，给出“同一 warp 的地址落在同一 burst section 才算合并”的判据——这正是 p.37–38 的逻辑链；</li>
+      <li><strong>矩阵乘作为贯穿案例</strong>：先给出每线程一个输出元素的朴素 kernel，指出其 \(M\) 方向非合并、且每个元素被重复读取；再引入 corner turning（经共享内存转角）与 tiled matmul，逐步把全局访存降为原来的 \(1/T\)；</li>
+      <li><strong>以“计算与全局内存访问比”（CGMA ratio）为度量</strong>：朴素 matmul 的比值为 1 FLOP / 4 B（即每次 4 字节读对应 1 次浮点运算，两次读对应一次乘加），分块后提高到 \(T\) 倍——这就是现代 Roofline 语言中算术强度的早期形式。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>书中概念</th><th>内容</th><th>在本讲中的位置</th></tr></thead>
+      <tbody>
+        <tr><td>教学 burst 模型</td><td>16 B 地址空间、4 B 突发段；实际 4 GB+ 空间、128 B+ 突发段</td><td>p.37、p.38、p.44</td></tr>
+        <tr><td>合并判据</td><td>warp 内所有访问落在同一 burst section → 1 次 DRAM 请求</td><td>p.38</td></tr>
+        <tr><td>矩阵合并分析</td><td>行主序下沿行移动的线程非合并，沿列排布的线程合并</td><td>p.39</td></tr>
+        <tr><td>分块矩阵乘</td><td>\(T \times T\) tile 使全局访存降为 \(1/T\)</td><td>p.40–42（模块 9）</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>PMPP 已出到第 4 版，内容覆盖到 Ampere 时代，是全球大学 GPU 课程最常用的教材。开源社区 GPU MODE（原 CUDA MODE，幻灯片 p.3 致谢的 “CUDA Mode group”）的讲座系列正是以逐章精读 PMPP 起家的。对 CS336 学生而言，如果想在 Assignment 2 之前系统补齐 CUDA 基础，PMPP 第 4–6 章（计算架构与调度、内存架构与数据局部性、性能考量）是性价比最高的读物。</p>
+    <div class="note"><span class="tag">易混淆点</span>书中与幻灯片使用的“burst section 128 B”是一个<strong>教学抽象</strong>，用于建立直觉。真实 GPU 的计费粒度是 32 B 扇区，DRAM 芯片的电气 burst 长度随 DDR/HBM 代际而变。写高性能 kernel 时，用“warp 一条指令触及多少个 32 B 扇区”来计算，比用“是否落在同一 burst section”更精确。</div>
+  </div>
+
+  <div class="paper-card" id="card-cuda-bpg">
+    <h3>CUDA C++ Best Practices Guide · Coalesced Access to Global Memory</h3>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · 官方开发者文档 · 随 CUDA Toolkit 持续更新 · <a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#coalesced-access-to-global-memory">docs.nvidia.com · Best Practices Guide</a></div>
+    <div class="tldr">一句话定位：NVIDIA 官方把“全局内存合并访问”列为最高优先级（High Priority）的性能建议，并用简单的步幅拷贝实验量化了步幅访问对有效带宽的毁灭性影响。</div>
+
+    <h4>背景与动机</h4>
+    <p>早期 GPU（计算能力 1.x）对合并的要求极其苛刻：warp 内线程必须按顺序访问对齐的连续段，否则直接退化为逐线程独立事务。后续架构引入 L1/L2 缓存，放宽了“顺序”的要求（线程可以以任意排列访问同一段），但“触及多少个段就付多少次钱”的本质从未改变。官方指南因此始终把合并放在优化清单的最前面。</p>
+
+    <h4>核心方法</h4>
+    <ul>
+      <li><strong>按 32 B 扇区计费</strong>：warp 的全局内存访问被合并为所需数量的 32 B 事务；线程的访问顺序在同一段内可以任意排列，不影响合并；</li>
+      <li><strong>对齐</strong>：如果起始地址没有对齐到段边界（例如偏移 1 个 float），连续访问也会多触及一个扇区；用 <code>cudaMalloc</code> 分配的内存保证至少 256 B 对齐，因此偏移主要来自程序自身的索引；</li>
+      <li><strong>步幅访问</strong>：指南用 <code>data[(blockIdx.x*blockDim.x + threadIdx.x) * stride]</code> 形式的 kernel 演示，随着步幅增大，有效带宽迅速下降，步幅达到 32 个 float 以上时，warp 内每个线程都落在不同的扇区上；</li>
+      <li><strong>对策</strong>：使用共享内存把非合并的全局访问转化为合并的全局访问加任意方向的片上访问，例如矩阵转置与矩阵乘的经典优化。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>访问模式（float32，一个 warp）</th><th>32 B 事务数</th><th>相对有效带宽</th></tr></thead>
+      <tbody>
+        <tr><td>连续对齐</td><td>4</td><td>100%</td></tr>
+        <tr><td>连续但错位</td><td>5</td><td>80%</td></tr>
+        <tr><td>步幅 2</td><td>8</td><td>50%</td></tr>
+        <tr><td>步幅 ≥ 8</td><td>32</td><td>12.5%（并伴随更多行未命中，实际更低）</td></tr>
+      </tbody>
+    </table>
+    <p>（上表按扇区计费规则推算，与指南中的定性结论一致；指南中带宽实测曲线的具体数值随 GPU 型号不同而不同，此处不引用。）</p>
+
+    <h4>影响与传承</h4>
+    <p>这一节是几乎所有 CUDA 优化教程的起点。Triton 之所以能让研究者用 Python 写出接近手写 CUDA 性能的 kernel，一个重要原因是它以“块”（block of elements）为编程单位，由编译器根据张量步幅自动安排线程到元素的映射与向量化加载，使访存默认就是合并的。但当你传入非连续（步幅异常）的张量指针时，Triton 也救不了你——这时依然需要回到本模块的地址分析。</p>
+    <div class="warn"><span class="tag">易混淆点</span>“合并”是针对<strong>全局内存（DRAM）</strong>的概念；共享内存的性能问题叫 <strong>bank conflict</strong>，规则完全不同：共享内存被分为 32 个 bank，每个 bank 宽 4 B，同一 warp 内多个线程访问同一 bank 的不同地址才会串行化。一个对全局内存合并友好的访问模式，在共享内存里可能恰好产生 32 路 bank conflict（例如按列读 \(32 \times 32\) 的 float 数组），常用的对策是把数组声明为 <code>[32][33]</code> 做一列 padding。</div>
+  </div>
+
+  <h2 id="sec-quiz">6 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1 ·【概念辨析】“只要每个线程自己的访问是顺序的（例如每个线程从头到尾遍历自己负责的那一行），GPU 访存就是高效的。”这句话错在哪里？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p>这是把 CPU 的缓存局部性思维搬到了 GPU 上。CPU 单线程顺序访问能利用缓存行和硬件预取，所以“每个线程顺序访问”是好的。但在 GPU 上，同一 warp 的 32 个线程在<strong>同一时刻</strong>执行同一条加载指令，硬件把这 32 个地址合在一起处理。是否合并取决于<strong>同一时刻 32 个线程的地址是否落在少数几个连续、对齐的扇区内</strong>，而不是单个线程前后两次访问是否相邻。</p>
+        <p>每个线程遍历自己的一行，意味着同一时刻 32 个线程分别在 32 行的同一列上，地址相差一整行（\(W\) 个元素），这恰恰是 p.39 图 (A) 所示的最坏模式：32 个扇区，效率 12.5%。正确的做法是让相邻线程处理相邻的列，使同一时刻的 32 个地址连续。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>2 ·【数学推导】设一个 warp 的 32 个线程访问 float32 数组的地址为 \(\mathrm{base} + 4(o + s\,t)\)，\(t = 0,\dots,31\)，其中 \(\mathrm{base}\) 128 B 对齐，\(o\) 为元素偏移，\(s \ge 1\) 为元素步幅。推导触及的 32 B 扇区数 \(n(s, o)\) 的一般表达式（至少给出 \(o = 0\) 时的闭式），并据此写出合并效率 \(\eta(s)\)。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p>每个扇区覆盖 8 个 float32。线程 \(t\) 访问的元素下标为 \(o + st\)，所在扇区编号为 \(\lfloor (o + st)/8 \rfloor\)。扇区数 = 集合 \(\{\lfloor (o+st)/8 \rfloor : t = 0..31\}\) 的大小。</p>
+        <ul>
+          <li>当 \(s \ge 8\) 时，相邻线程的下标相差至少 8，必然落在不同扇区：\(n = 32\)。</li>
+          <li>当 \(1 \le s \lt 8\) 且 \(o = 0\) 时，下标覆盖区间 \([0, 31s]\)，并且因为步幅小于 8，区间内每个扇区都至少被一个线程触及，所以 \(n = \lfloor 31s/8 \rfloor + 1\)。代入：\(s=1 \Rightarrow 4\)；\(s=2 \Rightarrow 8\)；\(s=4 \Rightarrow 16\)。</li>
+          <li>当 \(o \ne 0\) 时，区间整体平移，可能多跨一个扇区边界：\(n = \lfloor (o + 31s)/8 \rfloor - \lfloor o/8 \rfloor + 1\)（\(s \lt 8\)）。例如 \(s = 1, o = 1\)：\(\lfloor 32/8 \rfloor - 0 + 1 = 5\)。</li>
+        </ul>
+        <p>合并效率为 \(\eta = \dfrac{128}{32\,n}= \dfrac{4}{n}\)。因此 \(o = 0\) 时 \(\eta(s) = \dfrac{4}{\lfloor 31s/8 \rfloor + 1}\)（\(s \lt 8\)），\(\eta(s) = 1/8\)（\(s \ge 8\)）。结论：步幅每翻倍，效率大约减半，直到 \(s = 8\) 触底为 12.5%。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>3 ·【手算核算】在 H100（HBM 带宽 3.35 TB/s）上，用 p.39 情形一（\(t \mapsto\) row）与情形二（\(t \mapsto\) col）两种映射计算 \(W = 4096\) 的 float32 朴素矩阵乘。忽略 L1/L2 缓存复用，只按“每次迭代每个 warp 触及的扇区数”估算 DRAM 流量。分别算出两种情形下全部内循环的总 DRAM 读流量与对应的传输时间下界。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p>输出元素共 \(W^2 = 4096^2 \approx 1.68 \times 10^7\) 个，warp 数 \(= W^2/32 = 524{,}288\)，每个 warp 内循环 \(W = 4096\) 次。总“warp-迭代”数 \(= 524{,}288 \times 4096 \approx 2.15 \times 10^9\)。</p>
+        <ul>
+          <li><strong>情形一</strong>：每次迭代读 \(M\) 触及 32 个扇区，读 \(N\) 广播 1 个扇区，共 33 个扇区 = 1056 B。总流量 \(\approx 2.15 \times 10^9 \times 1056 \approx 2.27 \times 10^{12}\) B = 2.27 TB。时间下界 \(\approx 2.27 / 3.35 \approx 0.68\) s。</li>
+          <li><strong>情形二</strong>：每次迭代读 \(M\) 广播 1 个扇区，读 \(N\) 合并 4 个扇区，共 5 个扇区 = 160 B。总流量 \(\approx 2.15 \times 10^9 \times 160 \approx 3.44 \times 10^{11}\) B = 0.344 TB。时间下界 \(\approx 0.344 / 3.35 \approx 0.10\) s。</li>
+        </ul>
+        <p>两者相差 \(1056/160 = 6.6\) 倍。作为参照，该矩阵乘的 FLOPs 为 \(2W^3 \approx 1.37 \times 10^{11}\)，即使只用 FP32 CUDA Core（约 67 TFLOP/s）也只需约 2 ms。因此两种朴素 kernel 都是严重的 Memory-bound——合并只是把损失从约 340 倍降到了约 50 倍，真正的解药是下一模块的 Tiling（实际中 L2 缓存会吸收部分重复读取，真实耗时会低于此下界估算，但量级关系不变）。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>4 ·【系统权衡】既然 DRAM 的突发长度是由物理结构决定的，为什么 GPU 设计者没有选择把扇区做得更大（例如 128 B 甚至 256 B）来提高连续访问的效率，或者做得更小（例如 4 B）来消除步幅访问的浪费？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p>这是一个典型的粒度权衡：</p>
+        <ul>
+          <li><strong>扇区做大的代价</strong>：对于连续访问，扇区大小从 32 B 增至 128 B 几乎没有收益（4 个 32 B 扇区和 1 个 128 B 扇区传输的字节一样多），但对于不规则访问（稀疏、gather/scatter、embedding 查表、小步幅），每次未被利用的字节会从 28 B 暴增到 124 B，浪费成倍放大。早期 GPU 确实使用过更粗的粒度，后来逐步细化为 32 B 扇区。</li>
+          <li><strong>扇区做小的代价</strong>：DRAM 的物理最小传输单位就是一次电气 burst（HBM 伪通道约 32 B），小于这个粒度在物理上就无法节省 DRAM 带宽；同时，更细的粒度意味着更多的事务数、更大的标签存储与更复杂的内存控制器调度，增加面积与功耗。</li>
+        </ul>
+        <p>32 B 扇区恰好与 HBM 一次 burst 对齐，同时 128 B 缓存行（4 个扇区）恰好等于一个 warp 的 float32 请求量，这是“物理下限”和“编程模型理想请求量”两端之间的折中点。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>5 ·【工程诊断】你写了一个自定义 CUDA kernel，对形状为 <code>[batch, hidden, seq]</code> 的 float32 张量沿最后一维 <code>seq</code> 做逐元素变换：warp 内相邻线程负责相邻的 <code>seq</code> 位置，寻址时正确使用了 <code>x.stride()</code>。调用前，这个张量是由 <code>[batch, seq, hidden]</code>（\(\text{hidden} = 4096\)）的连续张量经 <code>x = x.transpose(1, 2)</code> 得到的。结果数值完全正确，但 Nsight Compute 报告 <code>Sectors/Request</code> 约为 30，带宽利用率只有 15%。请诊断原因并给出至少两种修复方案。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p><strong>诊断</strong>：<code>transpose</code> 只改变步幅元数据，不移动数据。转置后张量的逻辑形状是 <code>[batch, hidden, seq]</code>，但 <code>x.stride()</code> 为 <code>(seq*4096, 1, 4096)</code>：物理上最内层连续的维度依然是 <code>hidden</code>，而 <code>seq</code> 方向的步幅是 4096 个元素（16 KB）。kernel 让 warp 内相邻线程负责相邻的 <code>seq</code> 位置，因为使用了真实步幅所以结果正确，但同一时刻 32 个线程的地址两两相隔 16 KB——这正是 p.39 图 (A) 的大步幅模式：每条加载指令触及约 32 个扇区（理想值为 4），对应 <code>Sectors/Request ≈ 30</code>，效率约 4/30 ≈ 13%，与观测到的 15% 吻合（少量 L2 命中让它略好于理论值）。</p>
+        <p><strong>修复方案</strong>：</p>
+        <ol>
+          <li>在调用前执行 <code>x = x.transpose(1, 2).contiguous()</code>，付出一次合并良好的重排拷贝（PyTorch 的转置拷贝 kernel 内部用共享内存中转，读写都合并），换来 kernel 内部完全合并的访问；</li>
+          <li>不做拷贝，而是修改 kernel 的线程映射：既然逐元素变换与遍历顺序无关，就让 warp 内相邻线程沿 <code>hidden</code>（物理上最内层连续、步幅为 1 的维度）分布，每个线程再循环处理若干个 <code>seq</code> 位置；</li>
+          <li>如果算法必须沿 <code>seq</code> 方向做归约（例如沿 seq 的 softmax），就先以合并方式把一个 <code>[block_seq, block_hidden]</code> 的二维块搬进共享内存（Triton 中即 <code>tl.load</code> 一个二维块，由编译器安排合并），再在片上按需要的方向访问——这就是下一模块 Tiling 的思路。</li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_07.html"><span class="dir">← 上一模块</span>7 · 激活重计算与最小割自动微分</a>
+    <a class="next" href="module_09.html"><span class="dir">下一模块 →</span>9 · 分块 Tiling 与共享内存复用</a>
+  </div>
+</div></main>
+</body>
+</html>

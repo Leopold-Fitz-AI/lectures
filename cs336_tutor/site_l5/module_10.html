@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 10 · 矩阵乘法之谜与 Wave Quantization · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html" class="active">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+<main><div class="content">
+
+<div class="kicker">MODULE 10 · 第二部分 · 性能模型与六大优化术</div>
+<h1>矩阵乘法之谜与 Wave Quantization</h1>
+<p class="lede">在模块 4 的开篇，讲师曾抛出一张令人费解的实验散点图：哪怕只是最纯粹的方形矩阵乘法 \(C = A B\)（\(N \times N\)），其在 NVIDIA A100 上的实测吞吐既不是一条平滑上升的曲线，也不是单调递增的函数——把矩阵边长仅仅增大 1，性能可能瞬间腰斩；而反过来，刻意往模型里塞进几十个“毫无用处”的填充维度，训练速度反而暴涨 25%。本模块把前面六大优化武器全部收束到一起，彻底侦破这桩经典的 GPU 性能悬案，并为整个第二部分画上一份可执行的物理归因总图。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-mystery">悬案重启：为什么“更大的矩阵”反而算得更快？</a></li>
+    <li><a href="#card-horace">深度博文卡片：What Shapes Do Matrix Multiplications Like?</a></li>
+    <li><a href="#sec-three-layers">剥洋葱：方形 GEMM 吞吐曲线的三重物理结构</a></li>
+    <li><a href="#sec-tiling-align">第一重解码：Tiling 与内存对齐如何劈出五条性能阶梯</a></li>
+    <li><a href="#sec-wave-quant">第二重解码：Wave Quantization 与 108 SM 的锯齿悬崖</a></li>
+    <li><a href="#sec-part2-recap">Part 2 总复盘：六大优化术的三支柱归因与诊断树</a></li>
+    <li><a href="#sec-quiz">自测题</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-mystery">1 · 悬案重启：为什么“更大的矩阵”反而算得更快？</h2>
+
+<p>在传统的算法复杂度课堂上，我们从小被灌输了一条近乎公理的直觉：计算量越少，程序越快。两个 \(N \times N\) 矩阵相乘需要 \(2N^3\) 次浮点运算，按理说 \(N\) 哪怕只多出 1，工作量也会严格变大，耗时只应更长、绝无可能变短。然而，2023 年 2 月 3 日，Andrej Karpathy 在复现 GPT-2（<code>nanoGPT</code>）时发出了一条引发 120 万次围观的著名推文，讲师在幻灯片第 45 页把整条推文截屏摆在了正中央：</p>
+
+<div class="formula formula-quote no-mathjax">
+  "The most dramatic optimization to nanoGPT so far (~25% speedup) is to simply increase vocab size from 50257 to 50304 (nearest multiple of 64). This calculates added useless dimensions but goes down a different kernel path with much higher occupancy. Careful with your Powers of 2."
+  <small>—— Andrej Karpathy (@karpathy), 2023-02-03。他在 <code>nanoGPT</code> 中仅仅把 GPT-2 词表大小从 50,257 补齐到 50,304，就白捡了约 25% 的端到端训练加速。</small>
+</div>
+
+<p>请停下来算一笔精确的账。在 CS336 Lecture 1 中我们学过，GPT-2 的词表大小是极具历史渊源的 \(V = 50{,}257 = 256\text{（字节基元）} + 50{,}000\text{（BPE merges）} + 1\text{（}\texttt{&lt;|endoftext|&gt;}\text{）}\)。注意它是一个<strong>奇数</strong>（\(50{,}257 \bmod 64 = 17\)，甚至不能被 2 整除）。Karpathy 把它往上补齐到最近的 64 倍数：\(50{,}304 = 64 \times 786 = 128 \times 393\)。这仅仅多出了 \(47\) 个永远不会被分词器命中的“哑元（dummy tokens）”，令输出分类头（<code>lm_head</code>）以及反向传播的矩阵乘法只增加了区区 \(47 / 50{,}257 \approx 0.094\%\) 的 FLOPs——不到千分之一！可就是这多算的 0.094% 废话计算，换来了整个 Transformer 训练 <strong>~25% 的真实墙钟时间加速</strong>。</p>
+
+<p>为什么在 GPU 上，<strong>算得更多反而跑得更快</strong>？答案不在抽象的图灵机或大 \(O\) 记号里，而在我们在模块 2 到模块 9 亲手拆解过的硅片物理现实里：GPU 不是一台把标量指令逐条塞进单核 ALU 的机器，它是一座由 108 座并行工厂（SM）、固定宽度的 128-bit 传送带（向量化访存与 DRAM 突发模式）、固定尺寸的矩阵压机（Tensor Core）与固定容量的车间料仓（Shared Memory Tile）拼装起来的刚性流水线。只要输入张量的几何形状（shape）与这套硬件网格严丝合缝，cuBLAS / CUTLASS 就能派发最高效的快速路径 kernel；一旦差了哪怕 1 个元素（比如从 50,304 退回到 50,257，或者从 1,792 迈向 1,793），硬件就被迫切换低对齐 kernel、切出残缺的边缘 tile，甚至因为多出几个尾块而额外空跑一整轮全卡波次（Wave）。</p>
+
+<p>这正是讲师用 5 页幻灯片（p.45–49）为 Part 2 压轴的原因：把 Roofline、Memory Coalescing、Tiling 与硬件调度全部贯通后，模块 4（p.20）那张宛如“现代抽象画”的矩阵乘法性能图，每一根线条、每一条阶梯、每一处陡崖，都将变成清晰可读的物理方程。</p>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=45">PDF p.45</a>（回扣 <a class="chip" href="../../lecture_05.pdf#page=20">PDF p.20</a>）</div>
+
+<h2 id="card-horace">2 · 深度资源卡片：Horace He — What Shapes Do Matrix Multiplications Like?</h2>
+
+<div class="paper-card" id="paper-horace-shapes">
+  <h3>What Shapes Do Matrix Multiplications Like?</h3>
+  <div class="paper-meta"><span class="org">Thinking Machines / PyTorch 核心团队（原 Meta）</span> · Horace He · 2024 · <a href="https://www.thonking.ai/p/what-shapes-do-matrix-multiplications">thonking.ai 原文</a></div>
+  <div class="tldr">一句话定位：以实验物理学家的精神，在 A100 上逐点扫描 \(N = 1 \dots 4096\) 的方形矩阵乘法，把看似混沌的 TFLOP/s 散点图干净地拆解为「算术强度爬坡 + 内存对齐分层 + 波量化周期锯齿」三层结构，是当代深度学习系统工程必读的经典实战博文。</div>
+
+  <h4>背景与动机</h4>
+  <p>社区里流传着大量关于 GPU 矩阵形状的“玄学口诀”——“维度要设成 2 的幂”、“最好是 8 或 64 的倍数”、“vocab size 要 pad 到 128”。但很少有人能用一手实验数据说清楚：为什么同是偶数，8 的倍数就比 2 的倍数快 60%？为什么维度已经是 128 的倍数（如 2048），有时反而比略小一点的 1792 表现更差？Horace He（曾撰写另一篇名作 <em>Making Deep Learning Go Brrrr From First Principles</em>，也是讲师在 p.3 和 p.30 重点致谢的作者）决定不靠猜测，直接在 NVIDIA A100 上把半精度（FP16/BF16）方形 GEMM 从 \(N=1\) 到 \(4096\) 逐个尺寸跑满基准测试，用数据反推 cuBLAS 底层的每一层硬件约束。</p>
+
+  <h4>核心方法：三因子正交剥离</h4>
+  <p>面对一张初看杂乱无章的散点图（幻灯片 p.20 / p.46），Horace He 提出了清晰的诊断框架，把混合在一起的性能涨落逐层剥离：</p>
+  <ol>
+    <li><strong>宏观包络（Compute Intensity / Roofline）</strong>：当 \(N\) 较小时（\(N &lt; 1024\)），无论维度如何对齐，矩阵乘法的算术强度 \(\AI \propto N\) 都低于 GPU 的脊点，处于 memory-bound 区域，因此所有点都贴着同一条向右上爬升的斜坡上升；超过临界尺寸后，顶部点群才开始触碰 Tensor Core 的算力平台。</li>
+    <li><strong>离散水平分层（Alignment &amp; Vectorized Loads）</strong>：把所有散点按照“边长 \(N\) 能被 \(K \in \{1, 2, 8, 16, 32\}\) 中的哪一档整除”重新上色（幻灯片 p.47），原本混杂的云团立刻奇迹般地裂解成四到五条彼此平行、泾渭分明的水平能带——从底部的奇数带（~75 TF/s）一路跃升到顶部的 16/32 倍数带（~250 TF/s），差距高达 <strong>3.3×</strong>。</li>
+    <li><strong>带内周期锯齿（Tile Quantization &amp; Wave Quantization）</strong>：即使固定在同一条对齐带内，吞吐率依然每隔几百个维度就出现一次断崖式暴跌，随后缓慢爬升。通过代入 A100 的物理参数（108 个 SM、常见 tile 尺寸 \(256 \times 128\)），每个断崖的横坐标都精确对应于“所需输出 tile 总数刚好跨过 108 的整数倍”的临界点（幻灯片 p.48）。</li>
+  </ol>
+
+  <h4>关键数字与实验观察（A100 方形半精度 GEMM）</h4>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>观测维度</th><th>实测特征 / 典型数值（A100 基准）</th><th>主导物理机制</th></tr></thead>
+    <tbody>
+      <tr><td>奇数维度（\(N \bmod 2 \neq 0\)）</td><td>\(N \in [2048, 4096]\) 区间徘徊在 <strong>65–90 TFLOP/s</strong></td><td>无法使用 16-byte 向量化加载，被迫回退逐元素 2-byte 标量加载路径</td></tr>
+      <tr><td>2 的倍数（非 8 倍数）</td><td>同区间跃升至 <strong>100–145 TFLOP/s</strong></td><td>启用 4-byte 加载指令，带宽与指令发射开销减半，仍未吃满 128-bit 总线</td></tr>
+      <tr><td>8 的倍数（非 16/32 倍数）</td><td>同区间跃升至 <strong>170–235 TFLOP/s</strong></td><td>8 个 FP16 元素 = <strong>16 字节（128 bit）</strong>，解锁 <code>LDG.128</code> 满宽向量化加载与 Tensor Core 主力路径</td></tr>
+      <tr><td>16 / 32 / 128 的倍数</td><td>同区间触及 <strong>220–265 TFLOP/s</strong>（逼近 A100 312 TFLOP/s 理论峰值）</td><td>同时满足 128-bit 向量加载、L2 缓存行对齐及主循环完整 tile 零填充</td></tr>
+      <tr><td>Wave Quantization 首个主悬崖</td><td><strong>\(N = 1792 \to 1793\)</strong>：tiles 从 \(98 \to 120\)，跨过 <strong>108 SM</strong> 上限</td><td>执行波次从 1 Wave 翻倍为 2 Waves，第 2 波仅 12 个 SM 干活，96 个 SM 空转</td></tr>
+      <tr><td>Karpathy <code>nanoGPT</code> 案例</td><td>词表 \(50{,}257 \to 50{,}304\)（+47 维，+0.094% FLOPs）</td><td>实测端到端训练提速 <strong>~25%</strong>，因为彻底逃离了最底层的奇数慢速路径</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h4>影响与传承</h4>
+  <p>这篇文章把原本藏在 NVIDIA 性能文档深处（<em>Matrix Multiplication Background User's Guide</em> 中的 Tile Quantization 与 Wave Quantization 条目）的底层机制，用人人一眼就能看懂的彩色散点图普及给了整个 LLM 工程界。如今设计大模型超参数时——无论是隐藏维度 \(d_{\text{model}}\)、FFN 中间维度 \(d_{\text{ff}}\)、词表大小 \(V\)，还是 micro-batch size 与张量并行切分后的单卡分片维度——“对齐到 64 或 128 的倍数、留意目标芯片 SM 数量的波量化边界”已经成为所有前沿实验室（OpenAI、Meta、DeepSeek、Google）的铁律。</p>
+
+  <div class="note"><span class="tag">易混淆点</span>Karpathy 在推文末尾随口写了一句 “Careful with your Powers of 2”，但请不要机械理解成“必须严格等于 \(2^k\)（如 65,536）”！从 50,257 补齐到 50,304 并不是 2 的幂，而是 <strong>64（同时也是 128）的倍数</strong>。真正需要对齐的是硬件向量加载宽度（16 B = 8 × FP16）与 tile 边长（64 / 128 / 256），只要是这些基础块大小的整数倍即可，不必白白把词表膨胀到 65,536 浪费显存与算力。</div>
+</div>
+
+<h2 id="sec-three-layers">3 · 剥洋葱：方形 GEMM 吞吐曲线的三重物理结构</h2>
+
+<p>现在把目光拉回幻灯片第 46 页那张极具信息密度的总图（同时也是模块 4 第 20 页留下的悬念图）。横轴是方形矩阵乘 \(N \times N\) 的边长 \(N\)（从 \(0\) 到 \(4096\)，每条淡灰竖网格线间隔 \(128\)），纵轴是实测有效吞吐 <code>TF/s</code>（即 TFLOP/s，最高约 \(265\text{ TFLOP/s}\)，对应 NVIDIA A100 半精度 Tensor Core 的 \(312\text{ TFLOP/s}\) 理论峰值）。图上用三种颜色的手绘批注勾勒出了决定 GPU 矩阵乘性能的<strong>三重叠加物理效应</strong>：</p>
+
+<ol>
+  <li><strong>第一重（粉色斜箭头）：Compute Intensity（算术强度宏观爬坡）</strong>。回忆模块 4 的 Roofline 模型，两个 \(N \times N\) 的半精度（每元素 2 字节）矩阵相乘，总计算量为 \(2N^3\) FLOPs；在理想无限片上复用下，最少需要从 HBM 读取 \(A, B\) 各一次并写回 \(C\) 一次，总访存量为 \(3 \times 2N^2 = 6N^2\) 字节。因此理论算术强度上限为：
+    <div class="formula">\[\AI_{\text{GEMM}}(N) = \frac{2N^3\;\text{FLOPs}}{3 \cdot 2N^2\;\text{Bytes}} = \frac{N}{3}\;\text{FLOP/byte}\quad\text{（FP16/BF16，理想片上复用）}\]<small>实际分块 GEMM 中每个 tile 仍需沿 \(K\) 维多次读入 \(A, B\)，有效 \(\AI\) 与 tile 边长 \(T\) 及矩阵规模 \(N\) 的最小值 \(\min(N, T)\) 成正比；但当 \(N\) 远小于硬件平衡点时，\(\AI \propto N\) 决定了吞吐随 \(N\) 近似线性爬升。</small></div>
+    在 A100（FP16 峰值 \(312\text{ TFLOP/s}\)，HBM2e 带宽约 \(1.55\text{–}2.0\text{ TB/s}\)）上，硬件脊点约为 \(156\text{–}200\text{ FLOP/byte}\)。当 \(N \lesssim 512\) 时，即便矩阵完美对齐，整个问题规模太小——不仅算术强度偏低，而且切出来的总 tile 数还填不满 108 个 SM（比如 \(N=512\) 按 \(128\times 128\) 切也只有 \(16\) 个 tile，超过 85% 的 SM 处于闲置状态！）——因此所有点都挤在左下角缓缓爬坡。直到 \(N \ge 1024\) 以后，工作量才足以填满算力单元并越过脊点，各条曲线才真正拉开身位。
+  </li>
+  <li><strong>第二重（黄色双向箭头）：Tiling &amp; Alignment（分块与内存对齐导致的纵向分层）</strong>。在 \(N = 2048\) 附近画一条垂线向上看，同样大小的矩阵，有的点落在 \(60\text{ TF/s}\)，有的落在 \(105\text{ TF/s}\)，有的落在 \(175\text{ TF/s}\)，最高的落在 \(220\text{ TF/s}\)！横坐标只差 1 或 2，纵坐标却硬生生劈成了四五个平行的“能级”。这由下一节详述的内存对齐与向量化加载决定。</li>
+  <li><strong>第三重（绿色圆圈）：Wave Quantization（波量化导致的横向周期锯齿）</strong>。顺着任意一条能带向右追踪，你会发现曲线根本不是平的，而是呈规则的“缓坡上升 → 断崖暴跌 → 缓坡上升 → 再次暴跌”的锯齿形态，且在 \(N = 1792, 2560, 3072\) 等 128 的整数倍处反复出现剧烈下坠。这是由 SM 数量（108）与 tile 网格离散调度碰撞产生的宏观量子化效应。</li>
+</ol>
+
+<div class="insight"><span class="tag">系统直觉</span>看懂这张图以后，你对 GPU 性能的认知就完成了一次“范式跃迁”：<strong>Roofline 只画出了理想条件下的连续上界包络线</strong>，而真实的 GPU 是一个高度离散的量子化系统——微观上按 <strong>16 字节向量突发</strong>量子化（对齐分层），中观上按 <strong>Tile 尺寸（如 256×128）</strong>量子化（Tile Quantization），宏观上按 <strong>SM 总数（108）</strong>量子化（Wave Quantization）。性能暴跌几乎总是因为你的张量尺寸刚刚越过某一级量子化边界，触发了“多出一毫米、多付一整份代价”的阶跃惩罚。</div>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=46">PDF p.46</a></div>
+
+<h2 id="sec-tiling-align">4 · 第一重解码：Tiling 与内存对齐如何劈出五条性能阶梯</h2>
+
+<p>幻灯片第 47 页揭开了黄色双箭头（纵向分层）的谜底。左图把完全相同的实验数据按“矩阵边长 \(N\) 能否被 \(K\) 整除”着上了不同颜色（图例标注 <code>K=2</code> 橙色、<code>K=8</code> 绿色、<code>K=16</code> 紫红色、<code>K=32</code> 靛蓝色，以及最底层未被 2 整除的奇数蓝色曲线）。原本看似噪声的散点立刻自动“站队”成秩序井然的五级阶梯：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>曲线颜色与整除条件</th><th>FP16 每行字节数对齐粒度</th><th>\(N \approx 3072\) 附近典型吞吐</th><th>底层加载指令与硬件瓶颈剖析</th></tr></thead>
+  <tbody>
+    <tr><td><strong>蓝色</strong>：奇数（\(N \bmod 2 = 1\)）</td><td>仅 2 字节对齐</td><td><strong>~75 TFLOP/s</strong></td><td>行首地址奇偶交替，连 4 字节对齐都无法保证；cuBLAS 只能使用逐元素 <code>LDG.E.16</code>（16-bit 加载），指令发射次数暴增 8×，且每个 tile 跨越多个不对齐 DRAM 突发段。</td></tr>
+    <tr><td><strong>橙色</strong>：\(K = 2\)（\(2 \mid N,\; 8 \nmid N\)）</td><td>4 字节对齐（或 8 字节）</td><td><strong>~115 TFLOP/s</strong></td><td>可打包为 32-bit（<code>LDG.32</code>）或 64-bit（<code>LDG.64</code>）读取，指令压力减半，但依然无法使用 Ampere 架构最高效的 128-bit 异步拷贝指令。</td></tr>
+    <tr><td><strong>绿色</strong>：\(K = 8\)（\(8 \mid N,\; 16 \nmid N\)）</td><td><strong>16 字节（128-bit）对齐</strong></td><td><strong>~190 TFLOP/s</strong></td><td>跨越最关键的一道硬件门槛！\(8 \times 2\text{ B} = 16\text{ B} = 128\text{ bit}\)，恰好匹配 NVIDIA GPU 单条最宽内存加载指令 <code>LDG.128</code> 与 <code>cp.async.cg.shared.global</code>（16B 异步直拷，绕过 L1 直入共享内存）。性能直接飙升 65%！</td></tr>
+    <tr><td><strong>紫红 / 靛蓝</strong>：\(K = 16 / 32\)</td><td><strong>32 B / 64 B 对齐</strong></td><td><strong>~235–260 TFLOP/s</strong></td><td>完美契合 32 字节内存扇区（sector）、Tensor Core MMA 硬件矩阵指令形状（如 Ampere <code>mma.sync.m16n8k16</code>）以及共享内存 swizzle 无 bank conflict 布局，直逼物理算力天花板。</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>幻灯片第 47 页右侧那张简洁传神的手绘图——<strong>Aligned Layout（“One Nice Tile :)”）</strong> vs <strong>Unaligned Layout（“Two Bad Tiles :(”）</strong>——进一步把模块 8（DRAM 突发与内存合并）和模块 9（Tiling）串联到了同一张物理图景里：</p>
+
+<ul>
+  <li><strong>对齐布局（One Nice Tile）</strong>：图中用蓝、绿、黄、粉四条横向色带代表矩阵连续存储的 4 行，灰色竖线代表 GPU 全局内存的突发段 / 缓存行边界（例如每 128 字节为一段）。当行宽 \(N\) 是对齐粒度的整数倍时，每一行的起始地址都精准踩在突发边界上，因此一个矩形 tile 框住的数据恰好落入最少数量的完整突发段内。warp 内 32 个线程发出一次合并的 128-bit 向量加载，整块数据干脆利落地滑进共享内存，没有任何字节被浪费，也不需要额外越界判断分支。</li>
+  <li><strong>非对齐布局（Two Bad Tiles）</strong>：一旦行宽 \(N\) 错开了几个元素，行与行在内存中的起始相位就会逐行漂移（图中表现为蓝、绿、黄、粉块相对灰色竖线发生阶梯状错位）。结果原本一个 tile 就能装下的数据被撕裂到相邻两个突发段里（图中斜线阴影标出的“坏块”），不仅每个 tile 的 DRAM 事务数翻倍、有效合并带宽腰斩，cuBLAS 为了防止内存越界崩溃，还必须退回带有逐元素边界检查（predication）与标量加载的通用兜底 kernel——正如 Karpathy 所观察到的：“<em>goes down a different kernel path</em>”！</li>
+</ul>
+
+<p>顺带一提，这里还隐藏着一个常常与 Wave Quantization 一起出现的小兄弟——<strong>Tile Quantization（分块量化）</strong>（模块 9 p.43 已预告）。即便内存完美对齐，如果矩阵边长不是 tile 边长的整数倍，比如 tile 宽度是 128，而矩阵宽 \(N = 129\)，那么硬件为了算最后那 1 列有效数据，不得不额外派发一整个宽 128 的边缘 tile，其中 127 列全在做补零的无效乘加，浪费率高达 \(127/128\)。在 \(N\) 很大时，单条边缘的 Tile Quantization 浪费比例会随 \(O(T/N)\) 衰减；但真正让大型矩阵在 \(N=1793, 2561, 3073\) 处依然断崖暴跌的幕后主谋，是下一节的 <strong>Wave Quantization</strong>。</p>
+
+<h3>4.2 从方形矩阵走向真实 Transformer：\(M, N, K\) 三维的对齐实操清单</h3>
+
+<p>幻灯片为了便于画图，展示的是方形矩阵乘法 \(N \times N\)。但在真实大语言模型（例如 LLaMA、DeepSeek、GPT）中，几乎所有主力线性层都是高度非方形的矩阵乘法 \(C_{M \times N} = A_{M \times K} B_{K \times N}\)：其中 \(M = B \cdot L\) 是当前 micro-batch 的总 token 数，\(K\) 和 \(N\) 则是隐藏维 \(d_{\text{model}}\)、FFN 扩展维 \(d_{\text{ff}}\) 或词表大小 \(V\)。三条边在硬件上的角色截然不同，切忌一概而论：</p>
+
+<ul>
+  <li><strong>内积归约维 \(K\) 与矩阵领先维（Leading Dimension, <code>ld</code>）——必须死守 16 字节对齐（FP16/BF16 为 8 的倍数，FP8 为 16 的倍数）</strong>：在行主序存储下，\(K\) 直接决定每一行的跨距（stride）。一旦 \(K\) 是奇数或不能被 8 整除，哪怕 \(M\) 和 \(N\) 设成完美的 4096，每一行的起始地址仍会偏离 128-bit 突发边界，瞬间触发 p.47 蓝色/橙色慢速路径，还会让 Tensor Core 无法满载 <code>mma.sync</code> 的 \(K\) 方向步长（Ampere FP16 为 \(k=16\)，Hopper FP8 为 \(k=32\)）。</li>
+  <li><strong>输出矩阵维度 \(M, N\)——决定 Tile Quantization 与 Wave Quantization</strong>：输出块总数是 \(\lceil M / T_M \rceil \times \lceil N / T_N \rceil\)。因此训练时应让 \(M = B \cdot L\) 与 \(N\)（即各层输出通道数）尽量对齐到 <strong>64 或 128 的倍数</strong>，不仅消灭边缘填充浪费，也方便调度器匹配完整波次。</li>
+  <li><strong>张量并行（Tensor Parallelism, TP）下的隐藏陷阱</strong>：假设你在 8 卡 DGX 上开 <code>TP=8</code>，把 FFN 中间维 \(d_{\text{ff}}\) 均分到 8 张卡上，那么单卡真实看到的矩阵维度是 \(d_{\text{ff}} / 8\)！如果你原本把 \(d_{\text{ff}}\) 只对齐到 64（比如 5056），除以 8 以后每张卡上只剩 \(632\)（不能被 16 整除），性能立刻打折！这就是为什么主流开源模型在设计 SwiGLU 宽度（如 Llama-3 8B 取 \(d_{\text{ff}} = 14{,}336 = 128 \times 112 = 1024 \times 14\)）与词表大小（如 Llama-3 取 \(V = 128{,}256 = 256 \times 501\)，专门为 <code>TP=8</code> 预留了每卡 \(16{,}032 = 32 \times 501\) 的规整切分）时，都会把全局维度对齐到 <strong>\(128 \times \text{TP\_max}\)</strong> 的整数倍！</li>
+</ul>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=47">PDF p.47</a>（衔接 <a class="chip" href="../../lecture_05.pdf#page=43">PDF p.43</a> <a class="chip" href="../../lecture_05.pdf#page=44">PDF p.44</a>）</div>
+
+<h2 id="sec-wave-quant">5 · 第二重解码：Wave Quantization 与 108 SM 的锯齿悬崖</h2>
+
+<p>现在把放大镜对准幻灯片第 48 页左侧的局部特写：横坐标仅取 \(N \in [1536, 2048]\)，淡绿竖线每隔 128 画一条（即 1536、1664、1792、1920、2048）。你会看到一个令人触目惊心的现象：无论在橙色曲线（偶数）还是蓝色曲线（奇数）上，当 \(N\) 稳步爬升到 <strong>1792</strong> 达到局部最高峰后，只要把矩阵边长仅仅增大 1 变成 <strong>1793</strong>，有效吞吐率立刻垂直坠落近一半！随后从 1793 到 2048，曲线竟然又像没事一样开始稳步爬坡，越算越大却越算越快。</p>
+
+<h3>5.1 精确复算幻灯片经典数字：1792 vs 1793</h3>
+
+<p>让我们像幻灯片第 48 页那样，把 NVIDIA A100 的真实硬件账本摊开来一笔一笔核对：</p>
+<ul>
+  <li><strong>硬件资源</strong>：NVIDIA A100 拥有整整 <strong>\(108\) 个流式多处理器（SM）</strong>。在典型的超大矩阵乘 cuBLAS kernel（每个 Thread Block 负责计算输出矩阵 \(C\) 的一个 \(256 \times 128\) 块）下，由于单个超大 tile 消耗了大量寄存器与共享内存（通常接近单 SM 上限），每个 SM 在同一时刻只能常驻运行 <strong>1 个 Thread Block</strong>（occupancy = 1 block/SM）。</li>
+  <li><strong>临界点左侧（\(N = 1792\)）</strong>：注意 \(1792 = 7 \times 256 = 14 \times 128\)，两个方向都恰好被 tile 尺寸整除！输出矩阵 \(C \in \mathbb{R}^{1792 \times 1792}\) 需要切分成的输出 tile（即 Thread Block）总数为：
+    <div class="formula">\[N_{\text{tiles}}(1792) = \left\lceil \frac{1792}{256} \right\rceil \times \left\lceil \frac{1792}{128} \right\rceil = 7 \times 14 = 98\;\text{个 tiles} \le 108\;\text{个 SM}\]<small>全部 98 个 Thread Block 可以一次性同时派发到 108 个 SM 上并发执行——只需 <strong>1 个波次（1 Wave）</strong>，全卡 SM 利用率高达 \(98 / 108 \approx 90.7\%\)，且零边缘填充浪费！</small></div>
+  </li>
+  <li><strong>跨过悬崖（\(N = 1793\)）</strong>：边长仅仅多了 1 行、1 列！但这一像素之差，同时击穿了行方向的 \(7 \times 256 = 1792\) 边界和列方向的 \(14 \times 128 = 1792\) 边界，迫使两个方向的 tile 数各自加 1：
+    <div class="formula">\[N_{\text{tiles}}(1793) = \left\lceil \frac{1793}{256} \right\rceil \times \left\lceil \frac{1793}{128} \right\rceil = 8 \times 15 = 120\;\text{个 tiles} \gt 108\;\text{个 SM}\]<small>第 1 个波次（Wave 1）占满全部 108 个 SM 执行前 108 个 tiles；剩下区区 <strong>\(120 - 108 = 12\) 个尾块（tail tiles）</strong> 根本塞不进第一波，必须等第一波全部跑完空出 SM 后，再开启一整轮 <strong>第 2 个波次（Wave 2）</strong>！</small></div>
+  </li>
+</ul>
+
+<p>关键就在这里：在 Wave 2 期间，全卡只有 <strong>12 个 SM</strong> 在忙碌地沿着 \(K=1793\) 维做完整个内积循环，而其余 <strong>\(108 - 12 = 96\) 个 SM（高达 88.9% 的硅片算力！）全程干等空转</strong>！因为每个 tile 计算完整一条 \(K\) 维内积的时间基本相同（设为 \(t_{\text{wave}}\)），总执行时间就这样从 \(1 \cdot t_{\text{wave}}\) 瞬间跳变到了 \(2 \cdot t_{\text{wave}}\)——耗时直接<strong>翻倍</strong>！而总有效 FLOPs 几乎没变（\((1793/1792)^3 \approx 1.0017\)），于是表观有效吞吐 \(\text{TFLOP/s} = \text{FLOPs} / \text{Time}\) 就从山顶直接<strong>腰斩</strong>。如果再把那新增的一圈边缘 tile 的填充浪费一并计入，有效输出面积占“总分配 SM×Wave 计算容量”的综合效率更是从 <strong>90.7% 暴跌至 45.4%</strong>！</p>
+
+<h3>5.2 周期性锯齿的全景账本（\(N = 1024 \to 4096\)）</h3>
+
+<p>这个机制还能完美解释为什么过了 1793 之后曲线反而一路回升，以及为什么在 \(N = 2560 \to 2561\) 和 \(N = 3072 \to 3073\) 处又出现了新的断崖。请看下面用精确算术拉出来的 A100（108 SM，\(256 \times 128\) tile）全周期账本：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>矩阵边长 \(N\)</th><th>Tile 网格（\(\lceil N/256\rceil \times \lceil N/128\rceil\)）</th><th>Tile 总数</th><th>所需波次（Waves）</th><th>SM 波次利用率 \(\frac{\text{tiles}}{\text{waves}\times 108}\)</th><th>综合面积效率 \(\frac{N^2}{\text{waves}\times 108 \times 256 \times 128}\)</th><th>曲线形态解读</th></tr></thead>
+  <tbody>
+    <tr><td>1536</td><td>\(6 \times 12\)</td><td>72</td><td>1 Wave</td><td>66.7%</td><td>66.7%</td><td>Wave 1 爬坡中</td></tr>
+    <tr><td>1664</td><td>\(7 \times 13\)</td><td>91</td><td>1 Wave</td><td>84.3%</td><td>78.2%</td><td>Wave 1 接近满载（轻微 tile padding）</td></tr>
+    <tr><td><strong>1792</strong></td><td><strong>\(7 \times 14\)</strong></td><td><strong>98</strong></td><td><strong>1 Wave</strong></td><td><strong>90.7%</strong></td><td><strong>90.7%</strong></td><td><strong>Wave 1 局部巅峰！</strong></td></tr>
+    <tr><td><strong>1793</strong></td><td><strong>\(8 \times 15\)</strong></td><td><strong>120</strong></td><td><strong>2 Waves</strong></td><td><strong>55.6%</strong></td><td><strong>45.4%</strong></td><td><strong>主悬崖暴跌：96 SM 在 Wave 2 空转，吞吐腰斩！</strong></td></tr>
+    <tr><td>1920</td><td>\(8 \times 15\)</td><td>120</td><td>2 Waves</td><td>55.6%</td><td>52.1%</td><td>仍为 2 Waves，但边缘填充浪费减少，吞吐回升</td></tr>
+    <tr><td>2048</td><td>\(8 \times 16\)</td><td>128</td><td>2 Waves</td><td>59.3%</td><td>59.3%</td><td>Wave 2 多塞进 8 个有效 tile，吞吐继续上升</td></tr>
+    <tr><td>2304</td><td>\(9 \times 18\)</td><td>162</td><td>2 Waves</td><td>75.0%</td><td>75.0%</td><td>Wave 2 填充过半，性能快速恢复</td></tr>
+    <tr><td><strong>2560</strong></td><td><strong>\(10 \times 20\)</strong></td><td><strong>200</strong></td><td><strong>2 Waves</strong></td><td><strong>92.6%</strong></td><td><strong>92.6%</strong></td><td><strong>Wave 2 局部巅峰（逼近 \(2\times 108 = 216\) 上限）</strong></td></tr>
+    <tr><td><strong>2561</strong></td><td><strong>\(11 \times 21\)</strong></td><td><strong>231</strong></td><td><strong>3 Waves</strong></td><td><strong>71.3%</strong></td><td><strong>61.8%</strong></td><td><strong>第二个大悬崖：跨过 216，Wave 3 仅跑 15 个 tile（掉幅 ~33%）</strong></td></tr>
+    <tr><td><strong>3072</strong></td><td><strong>\(12 \times 24\)</strong></td><td><strong>288</strong></td><td><strong>3 Waves</strong></td><td><strong>88.9%</strong></td><td><strong>88.9%</strong></td><td><strong>Wave 3 局部巅峰（逼近 \(3\times 108 = 324\) 上限）</strong></td></tr>
+    <tr><td><strong>3073</strong></td><td><strong>\(13 \times 25\)</strong></td><td><strong>325</strong></td><td><strong>4 Waves</strong></td><td><strong>75.2%</strong></td><td><strong>66.7%</strong></td><td><strong>第三个大悬崖：仅仅多出 1 个 tile（325 vs 324）就多开一整波！（掉幅 ~25%）</strong></td></tr>
+    <tr><td>4096</td><td>\(16 \times 32\)</td><td>512</td><td>5 Waves</td><td>94.8%</td><td>94.8%</td><td>波次越多，尾波空转摊薄越轻，锯齿振幅自然衰减</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>请欣赏最后几行里隐藏的优美数学规律：当波次从 \(W\) 跳变到 \(W+1\) 时，最坏情况下的吞吐跌落比例近似为 \(\frac{W}{W+1}\)——从 1 波跌到 2 波掉 <strong>50%</strong>，从 2 波跌到 3 波掉 <strong>33%</strong>，从 3 波跌到 4 波掉 <strong>25%</strong>，随着 \(N\) 足够大（\(W \gg 1\)），波量化锯齿的振幅会按 \(O(1/W)\) 逐渐收敛抚平。而且你会惊叹于 3072 → 3073 这个巧合：\(3073\) 切出 \(13 \times 25 = 325\) 个 tile，比 \(3 \times 108 = 324\) 仅仅多出<strong>整整 1 个 tile</strong>——也就是说在 Wave 4 中，全卡 108 个 SM 里有 107 个在发呆，围观那唯一 1 个孤零零的 SM 跑完整个矩阵乘！</p>
+
+<!-- 原创高清 SVG 1：Wave Quantization 108 SM 阶梯与锯齿曲线图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A100 108 SM Wave Quantization 机制与周期锯齿图">
+    <rect x="0" y="0" width="820" height="370" rx="10" fill="#faf8f3"/>
+    <!-- 标题 -->
+    <text x="410" y="26" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">Wave Quantization 物理图解：A100（108 SM）+ 256×128 Tile 下的阶跃悬崖</text>
+
+    <!-- 左侧：1792 vs 1793 SM 调度对比 -->
+    <rect x="18" y="44" width="372" height="306" rx="8" fill="#ffffff" stroke="#e5dfd0"/>
+    <text x="204" y="66" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">A · SM 波次填充实况（1792 vs 1793）</text>
+
+    <!-- Case 1: N=1792 -->
+    <text x="34" y="92" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">N = 1792：7×14 = 98 tiles ≤ 108 SM（1 Wave 搞定）</text>
+    <rect x="34" y="102" width="336" height="40" rx="5" fill="#f3efe5" stroke="#e5dfd0"/>
+    <!-- 98/108 = 90.7% -> width = 305 -->
+    <rect x="34" y="102" width="305" height="40" rx="5" fill="#1f5a4c" opacity="0.88"/>
+    <text x="186" y="120" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">Wave 1：98 个 SM 满载运行（90.7%）</text>
+    <text x="186" y="135" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#e9f2ee">耗时 = 1 × t_wave · 零边缘填充浪费</text>
+    <text x="354" y="126" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">10空</text>
+
+    <!-- 分割线 -->
+    <line x1="34" y1="158" x2="370" y2="158" stroke="#e5dfd0" stroke-dasharray="4,3"/>
+
+    <!-- Case 2: N=1793 -->
+    <text x="34" y="178" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#a1522c">N = 1793：8×15 = 120 tiles &gt; 108 SM（被迫 2 Waves）</text>
+    <!-- Wave 1 full -->
+    <rect x="34" y="188" width="336" height="36" rx="5" fill="#1f5a4c" opacity="0.88"/>
+    <text x="202" y="210" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">Wave 1：108 个 SM 全部满载（100%）</text>
+    <!-- Wave 2 tail -->
+    <rect x="34" y="232" width="336" height="42" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="4,3"/>
+    <!-- 12/108 = 11.1% -> width = 37 -->
+    <rect x="34" y="232" width="40" height="42" rx="5" fill="#a1522c"/>
+    <text x="54" y="250" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#ffffff">12</text>
+    <text x="54" y="264" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#fbf0e5">SM</text>
+    <text x="222" y="250" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">Wave 2：96 个 SM 全程空转干等！（88.9% 闲置）</text>
+    <text x="222" y="266" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">总耗时跳变至 2 × t_wave → 综合效率骤降至 45.4%</text>
+
+    <!-- 底部结论卡 -->
+    <rect x="34" y="288" width="336" height="48" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.5"/>
+    <text x="202" y="307" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#9c7a2a">尺寸只增 +0.056%，为什么耗时翻倍？</text>
+    <text x="202" y="325" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" fill="#4c4636">因为第 2 波只干了 12 个尾块，却独占一整轮 t_wave 的墙钟时间</text>
+
+    <!-- 右侧：综合面积效率锯齿曲线 (N=1024..3328) -->
+    <rect x="406" y="44" width="396" height="306" rx="8" fill="#ffffff" stroke="#e5dfd0"/>
+    <text x="604" y="66" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12.5" font-weight="700" fill="#605690">B · 理论综合效率随 N 的周期性锯齿</text>
+
+    <!-- 坐标轴区域: x in [455, 780] (w=325 for N=1024..3328, span=2304 -> 0.141 px/N); y in [90, 295] (h=205 for 0..100%) -->
+    <!-- 网格线 -->
+    <line x1="455" y1="295" x2="782" y2="295" stroke="#2a251d" stroke-width="1.2"/>
+    <line x1="455" y1="88" x2="455" y2="295" stroke="#2a251d" stroke-width="1.2"/>
+    <!-- 水平参考线 50%, 100% -->
+    <line x1="455" y1="192.5" x2="780" y2="192.5" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+    <line x1="455" y1="90" x2="780" y2="90" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+    <text x="448" y="94" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">100%</text>
+    <text x="448" y="196" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">50%</text>
+    <text x="448" y="298" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">0%</text>
+
+    <!-- 竖向悬崖线 x = 455 + (N-1024)/2304 * 325 -->
+    <!-- N=1792 -> 455 + 768/2304*325 = 563.3 -->
+    <!-- N=2560 -> 455 + 1536/2304*325 = 671.7 -->
+    <!-- N=3072 -> 455 + 2048/2304*325 = 743.9 -->
+    <line x1="563" y1="88" x2="563" y2="295" stroke="#a1522c" stroke-dasharray="3,3" stroke-opacity="0.65"/>
+    <line x1="672" y1="88" x2="672" y2="295" stroke="#a1522c" stroke-dasharray="3,3" stroke-opacity="0.65"/>
+    <line x1="744" y1="88" x2="744" y2="295" stroke="#a1522c" stroke-dasharray="3,3" stroke-opacity="0.65"/>
+
+    <!-- X轴刻度标签 -->
+    <text x="455" y="311" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">1024</text>
+    <text x="527" y="311" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">1536</text>
+    <text x="563" y="311" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#a1522c">1792</text>
+    <text x="600" y="311" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">2048</text>
+    <text x="672" y="311" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#a1522c">2560</text>
+    <text x="744" y="311" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#a1522c">3072</text>
+    <text x="618" y="332" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" fill="#78705d">方形矩阵边长 N（N×N GEMM）</text>
+
+    <!-- 锯齿折线: y = 295 - eff*205 -->
+    <!-- Wave 1: (1024, 29.6%->234.3), (1280, 46.3%->200.1), (1536, 66.7%->158.3), (1792, 90.7%->109.1) -->
+    <polyline points="455,234 491,200 527,158 563,109" fill="none" stroke="#1f5a4c" stroke-width="2.6" stroke-linejoin="round"/>
+    <!-- 悬崖 1: 1792 -> 1793 (45.4%->201.9) -->
+    <line x1="563" y1="109" x2="564" y2="202" stroke="#a1522c" stroke-width="2.2" stroke-dasharray="2,2"/>
+    <!-- Wave 2: (1793, 45.4%->202), (1920, 52.1%->188), (2048, 59.3%->173), (2304, 75.0%->141), (2560, 92.6%->105) -->
+    <polyline points="564,202 581,188 600,173 636,141 672,105" fill="none" stroke="#1f5a4c" stroke-width="2.6" stroke-linejoin="round"/>
+    <!-- 悬崖 2: 2560 -> 2561 (61.8%->168) -->
+    <line x1="672" y1="105" x2="673" y2="168" stroke="#a1522c" stroke-width="2.2" stroke-dasharray="2,2"/>
+    <!-- Wave 3: (2561, 61.8%->168), (2816, 74.7%->142), (3072, 88.9%->113) -->
+    <polyline points="673,168 708,142 744,113" fill="none" stroke="#1f5a4c" stroke-width="2.6" stroke-linejoin="round"/>
+    <!-- 悬崖 3: 3072 -> 3073 (66.7%->158), (3328, ~78%->135) -->
+    <line x1="744" y1="113" x2="745" y2="158" stroke="#a1522c" stroke-width="2.2" stroke-dasharray="2,2"/>
+    <polyline points="745,158 780,136" fill="none" stroke="#1f5a4c" stroke-width="2.6" stroke-linejoin="round"/>
+
+    <!-- 关键点圆点与标注 -->
+    <circle cx="563" cy="109" r="4" fill="#1f5a4c"/>
+    <circle cx="564" cy="202" r="4" fill="#a1522c"/>
+    <circle cx="672" cy="105" r="4" fill="#1f5a4c"/>
+    <circle cx="673" cy="168" r="4" fill="#a1522c"/>
+    <circle cx="744" cy="113" r="4" fill="#1f5a4c"/>
+    <circle cx="745" cy="158" r="4" fill="#a1522c"/>
+
+    <!-- 波次文字标签 -->
+    <text x="515" y="128" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">1 Wave</text>
+    <text x="615" y="130" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">2 Waves</text>
+    <text x="706" y="124" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">3W</text>
+    <text x="580" y="218" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#a1522c">-50% 掉幅</text>
+    <text x="680" y="184" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#a1522c">-33%</text>
+    <text x="748" y="174" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#a1522c">-25%</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 10-1</strong> · A100（108 SM）上采用 \(256\times 128\) 分块时的 Wave Quantization 物理图解。左半部直观展示为什么 \(N=1792 \to 1793\) 仅增加 1 维却让总耗时翻倍；右半部绘制精确的综合面积效率曲线，完美复现了幻灯片 p.46 与 p.48 实测散点图中的周期锯齿与振幅衰减特征。</div>
+</div>
+
+<h3>5.3 工业界如何缓解 Wave Quantization？（导师拓展）</h3>
+
+<p>既然我们不能指望所有用户都把每个张量维度手工凑成 108 SM 的完美公倍数（更何况换到 H100 是 <strong>132 个 SM</strong>，换到 B200 又是另一套 SM 数量，而且真实模型还要面对动态 batch size 和变长序列），现代高性能矩阵乘库（CUTLASS 3.x、cuBLASLt、Triton）演化出了三类经典的工程对策：</p>
+<ul>
+  <li><strong>动态 Tile 选择（Heuristic Kernel Dispatch）</strong>：cuBLAS 内置了上百套不同 tile 尺寸（\(256\times 128\)、\(128\times 128\)、\(128\times 64\)、\(64\times 64\) 等）的预编译 kernel。面对 \(N=1793\) 时，如果调度器聪明地把 tile 缩小到 \(128\times 128\)，tile 数变成 \(15 \times 15 = 225\) 个（占 2.08 波，或者配合每 SM 常驻 2 blocks 达到高 occupancy），就能部分抹平悬崖——幻灯片 p.47 顶部绿色/紫色点在部分区间的跳变，正是 cuBLAS 在不同 tile 策略间切换的结果。但更小的 tile 会降低片上数据复用（\(\AI \propto T\)），因此永远存在“复用率 vs 波量化”的权衡。</li>
+  <li><strong>Split-K（沿内积维切分）</strong>：当输出矩阵 \(M \times N\) 很小、切不出足够多 tile 填满 108 个 SM（例如推理 decode 阶段 batch 很小、\(M=16, N=4096, K=4096\)）时，把原本由单个 block 串行跑完的 \(K\) 维切成 \(S\) 段并行派给不同 SM，最后再做一次归约相加，强行拉高 SM 利用率。</li>
+  <li><strong>Stream-K（流式工作窃取负载均衡）</strong>：由 NVIDIA / Osama et al.（2023）提出并在 CUTLASS 3.x 中大放异彩的现代方案。它不再死板地把“1 个完整输出 tile 绑定给 1 个 SM”，而是把整个 GEMM 的所有基础乘加工作单元（MAC tiles，横跨 \(M, N, K\) 三维）切匀成恰好 <strong>108 份等长工作流</strong>，让 108 个 SM 几乎同时开工、同时收工，仅对跨 SM 边界的极少数输出块做极轻量的尾部归约。Stream-K 从根源上消除了“96 个 SM 干等 12 个尾块”的 Wave Quantization 悬崖！</li>
+</ul>
+
+<h3>5.4 硬件代际演进备忘：A100 → H100 → B200 的 SM 网格变化</h3>
+
+<p>在真实工程部署中，千万不要把 A100 的“1792 魔数”当成放之四海而皆准的常量——Wave Quantization 悬崖的横坐标与目标 GPU 的物理 SM 数量、以及新一代架构引入的持久内核（Persistent Kernel）机制直接挂钩：</p>
+<ul>
+  <li><strong>NVIDIA A100（Ampere，108 SM）</strong>：第 1 波上限为 108 tiles（\(256\times 128\) tile 下临界点为 \(N = 1792 \to 1793\)），第 2 波上限 216 tiles（\(N = 2560 \to 2561\)）。</li>
+  <li><strong>NVIDIA H100 SXM5（Hopper，132 SM）</strong>：SM 数量增加 22%，第 1 波上限后移到 132 tiles（临界点后移至 \(N = 2048 \to 2049\)）。此外，Hopper 引入了 <strong>Thread Block Cluster（线程块簇，如 \(2\times 1\) 或 \(2\times 2\) 协同 SM 组播 TMA 加载）</strong>——当启用 Cluster 尺寸 \(2\times 2\) 时，调度粒度进一步变为 4 个 SM 一组，如果网格尺寸不是 Cluster 边长的整数倍，同样会出现新的 Cluster 级波量化台阶！</li>
+  <li><strong>NVIDIA B200（Blackwell，148+ SM / 双裸片封装）</strong>：配合第五代 Tensor Core（原生 MXFP8 / MXFP4，要求块缩放维对齐 32 或 16）以及 <code>tcgen05</code> 2-SM 协同矩阵乘指令，张量维度的 <strong>128 / 256 对齐</strong>以及基于 <strong>Persistent Kernel + Stream-K</strong> 的自适应负载均衡已从“进阶加分项”彻底变成了框架底层标配。</li>
+</ul>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=48">PDF p.48</a></div>
+
+<h2 id="sec-part2-recap">6 · Part 2 总复盘：六大优化术的三支柱归因与诊断树</h2>
+
+<p>至此，Lecture 5 第二部分（模块 4 到模块 10，PDF p.20–49）的全部拼图已经完整就位。幻灯片第 49 页用极其精炼的三大支柱，将我们学过的核心内存优化技术做了物理本质上的收束——再加上独立于内存墙之外的 SIMT 执行卫生（Control Divergence），构成了 GPU 性能优化的完整坐标系：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>物理支柱（对应 p.49 原文）</th><th>旗下核心技术</th><th>攻克哪一处硬件瓶颈？</th><th>代表量化收益（本讲案例）</th></tr></thead>
+  <tbody>
+    <tr><td><strong>支柱一：减少访存总量</strong><br><small>Reduce memory accesses</small></td><td><strong>内存合并（Coalescing）</strong>（模块 8）<br><strong>算子融合（Fusion）</strong>（模块 6）</td><td>消除 DRAM 突发浪费（未合并读取把有效带宽打折 4×–32×）与多余的 HBM 中间张量往返读写。</td><td><code>sin²x + cos²x</code> 从 5 个 kernel 融为 1 个，HBM 访存直降 <strong>5×</strong>；GEMM 对齐到 16B 后吞吐翻 <strong>3×</strong>。</td></tr>
+    <tr><td><strong>支柱二：把数据留在片上 SRAM</strong><br><small>Move memory to shared memory</small></td><td><strong>分块（Tiling）</strong>（模块 9–10）</td><td>利用片上 SRAM（~19 TB/s）比 HBM（~1.5–3 TB/s）快一个数量级的带宽剪刀差，把 \(O(N)\) 次全局重复读降为 \(O(N/T)\)。</td><td>Tiled GEMM 全局访存量按块大小 <strong>\(T\) 倍</strong> 锐减；配合对齐与波量化调度逼近 Tensor Core 峰值。</td></tr>
+    <tr><td><strong>支柱三：用算力/精度换内存带宽</strong><br><small>Trade memory for compute/accuracy</small></td><td><strong>低精度量化（Quantization）</strong>（模块 5）<br><strong>激活重计算（Recomputation）</strong>（模块 7）</td><td>顺应“算力远比带宽廉价”的物理趋势：要么用更少 bit 表示每个数，要么干脆丢掉中间激活、反向时用廉价 FLOPs 重算。</td><td>FP32 → FP16/BF16/FP8/MXFP4 带宽需求降 <strong>2×–8×</strong>；3-Sigmoid 重计算访存从 8 次降到 5 次（<strong>节省 37.5%</strong>）。</td></tr>
+    <tr><td><strong>独立执行卫生（非内存瓶颈）</strong><br><small>SIMT execution hygiene</small></td><td><strong>控制分化消除（Control Divergence）</strong>（模块 4）</td><td>同一 Warp 内 32 线程共享 PC，遇到数据相关 <code>if/else</code> 分支会被迫串行执行两条路径并屏蔽掩码。</td><td>避免在 warp 内部做细粒度分支，保证 SIMT 满宽度 32 线程齐步走。</td></tr>
+  </tbody>
+</table>
+</div>
+
+<!-- 原创高清 SVG 2：Part 2 六大优化术三维物理归因与诊断图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Part 2 六大 GPU 优化术物理归因与诊断决策图">
+    <rect x="0" y="0" width="820" height="350" rx="10" fill="#faf8f3"/>
+    <text x="410" y="26" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">Part 2 总图：GPU 性能诊断树与六大优化术的物理归因（PDF p.49）</text>
+
+    <!-- 根节点 -->
+    <rect x="275" y="42" width="270" height="44" rx="8" fill="#1f5a4c"/>
+    <text x="410" y="61" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">Step 0：用 Roofline + Nsight 定位瓶颈</text>
+    <text x="410" y="77" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" fill="#e9f2ee">AI = FLOPs / Bytes  vs  硬件脊点</text>
+
+    <!-- 分支连线 -->
+    <line x1="340" y1="86" x2="155" y2="116" stroke="#1f5a4c" stroke-width="1.6"/>
+    <line x1="410" y1="86" x2="410" y2="116" stroke="#9c7a2a" stroke-width="1.6"/>
+    <line x1="480" y1="86" x2="665" y2="116" stroke="#605690" stroke-width="1.6"/>
+
+    <!-- 左分支：Memory-bound（主导，占三大支柱） -->
+    <rect x="22" y="116" width="490" height="214" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <rect x="22" y="116" width="490" height="28" rx="8" fill="#e9f2ee"/>
+    <text x="267" y="135" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">路径 A · Memory-Bound（AI &lt; 脊点，或有效带宽偏低）——三大内存支柱</text>
+
+    <!-- 支柱1 -->
+    <rect x="34" y="156" width="146" height="160" rx="6" fill="#faf8f3" stroke="#e5dfd0"/>
+    <text x="107" y="175" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">① 减少 HBM 访存</text>
+    <rect x="44" y="188" width="126" height="52" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-opacity="0.4"/>
+    <text x="107" y="206" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">Coalescing 合并</text>
+    <text x="107" y="222" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">Warp 连续访问同突发</text>
+    <text x="107" y="234" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">维度对齐 16B/64B</text>
+    <rect x="44" y="250" width="126" height="54" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-opacity="0.4"/>
+    <text x="107" y="268" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">Fusion 算子融合</text>
+    <text x="107" y="284" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">消灭中间 HBM 往返</text>
+    <text x="107" y="297" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">torch.compile / Triton</text>
+
+    <!-- 支柱2 -->
+    <rect x="192" y="156" width="146" height="160" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.5"/>
+    <text x="265" y="175" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">② 搬入片上 SRAM</text>
+    <rect x="202" y="188" width="126" height="116" rx="5" fill="#ffffff" stroke="#9c7a2a" stroke-opacity="0.45"/>
+    <text x="265" y="210" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#2a251d">Tiling 分块复用</text>
+    <text x="265" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">HBM 读量骤降 T 倍</text>
+    <text x="265" y="246" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">共享内存反复命中</text>
+    <line x1="214" y1="258" x2="316" y2="258" stroke="#e5dfd0"/>
+    <text x="265" y="274" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#a1522c">警惕两类量化陷阱：</text>
+    <text x="265" y="289" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#78705d">Tile / Wave Quantization</text>
+
+    <!-- 支柱3 -->
+    <rect x="350" y="156" width="150" height="160" rx="6" fill="#f0edf8" stroke="#605690" stroke-opacity="0.45"/>
+    <text x="425" y="175" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#605690">③ 算力/精度换内存</text>
+    <rect x="360" y="188" width="130" height="52" rx="5" fill="#ffffff" stroke="#605690" stroke-opacity="0.4"/>
+    <text x="425" y="206" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">Quantization 低精度</text>
+    <text x="425" y="222" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">BF16 / FP8 / MXFP4</text>
+    <text x="425" y="234" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">字节减半 + 算力翻倍</text>
+    <rect x="360" y="250" width="130" height="54" rx="5" fill="#ffffff" stroke="#605690" stroke-opacity="0.4"/>
+    <text x="425" y="268" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">Recomputation 重算</text>
+    <text x="425" y="284" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">丢弃廉价激活、反向重算</text>
+    <text x="425" y="297" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">最小割自动微分</text>
+
+    <!-- 右分支：Compute / Execution Hygiene -->
+    <rect x="528" y="116" width="272" height="214" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.4"/>
+    <rect x="528" y="116" width="272" height="28" rx="8" fill="#fbf0e5"/>
+    <text x="664" y="135" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">路径 B · 计算与调度效率检查</text>
+
+    <rect x="542" y="156" width="244" height="72" rx="6" fill="#faf8f3" stroke="#e5dfd0"/>
+    <text x="664" y="176" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">Control Divergence 控制分化</text>
+    <text x="664" y="195" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#4c4636">检查 Warp 内是否有数据相关分支；</text>
+    <text x="664" y="211" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#4c4636">尽量按块级（Block/Warp）统一分支。</text>
+
+    <rect x="542" y="240" width="244" height="76" rx="6" fill="#faf8f3" stroke="#e5dfd0"/>
+    <text x="664" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#605690">Tensor Core + 满载 SM 调度</text>
+    <text x="664" y="279" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#4c4636">把算子表达为大 GEMM（&gt;10× 加速），</text>
+    <text x="664" y="295" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#4c4636">避开 Wave Quantization 尾波空转。</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 10-2</strong> · Part 2 六大 GPU 优化术的三支柱归因与诊断决策图。所有优化动作最终都服务于同一条铁律：<strong>喂饱 Tensor Core、榨干 HBM 带宽、避免 SM 空转</strong>。</div>
+</div>
+
+<p>请带着这份清单进入 Part 3（模块 11–12）：即将登场的 <strong>FlashAttention</strong> 并不是什么凭空降世的孤立魔法，它恰恰是把上图中几乎每一个方框——<strong>Tiling、Operator Fusion、Memory Coalescing、Recomputation、低精度 Tensor Core</strong>——严丝合缝地拧成一股绳，一举攻克 Transformer 心脏地带（Self-Attention）的巅峰范例！</p>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=49">PDF p.49</a></div>
+
+<h2 id="sec-quiz">7 · 自测题</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [概念辨析] 同样叫“量化（Quantization）”，模块 5 的低精度量化、模块 9 的 Tile Quantization 与本模块的 Wave Quantization 分别指什么？为什么后两者与浮点位宽毫无关系？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>英文 <em>quantization</em> 的本义是“把连续量离散化为固定步长的台阶”。三者恰好把这一概念用在了三个截然不同的维度上：</p>
+      <ul>
+        <li><strong>数值低精度量化（模块 5）</strong>：把连续实数映射到 FP16 / BF16 / FP8 / MXFP4 等有限离散比特网格，目的在于减少单元素字节数、提升算术强度与 Tensor Core 算力。</li>
+        <li><strong>Tile Quantization（分块量化，模块 9）</strong>：输出矩阵维度无法被单个 tile 尺寸（如 \(256 \times 128\)）整除时，硬件必须向上取整分配完整的边缘 tile，导致边缘 tile 内出现大量填充无效计算。</li>
+        <li><strong>Wave Quantization（波量化，模块 10）</strong>：所有输出 tile 的总数无法被 GPU 的 SM 总数（如 A100 的 108，或 SM × 并发 block 数）整除时，多出来的尾块必须额外开启一整轮新的执行波次（Wave），导致尾波期间大量 SM 闲置空转。</li>
+      </ul>
+      <p>后两者描述的都是<strong>任务网格与硬件并发粒度不整除造成的离散阶梯开销</strong>，即使全程使用 FP32 或 BF16 同样存在。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [数学推导] 在 A100（108 SM）上采用固定 \(256\times 128\) tile 执行 \(N \times N\) 方形矩阵乘，试推导当波次从 \(W\) 跃升至 \(W+1\) 时，最坏情况下的波次 SM 利用率跌落比，并解释为什么随着 \(N\) 增大锯齿振幅逐渐变平。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>设 GPU 单波次满载容量为 \(S = 108\) 个 tiles。在第 \(W\) 波巅峰处，总 tile 数逼近 \(T_{\text{peak}} \approx W \cdot S\)，耗时为 \(W \cdot t_{\text{wave}}\)，SM 波次利用率接近 \(100\%\)。一旦矩阵维度再增加 1 导致总 tile 数刚刚超过 \(W \cdot S\)（最极端情况是 \(T_{\text{cliff}} = W \cdot S + 1\)，如 \(N=3073\) 时的 325 tiles 仅比 \(3\times 108=324\) 多 1），波次数跳变至 \(W+1\)，耗时跳变至 \((W+1)\cdot t_{\text{wave}}\)，此时 SM 波次利用率骤降至：</p>
+      <div class="formula">\[\eta_{\text{cliff}} = \frac{W \cdot S + 1}{(W + 1) \cdot S} \approx \frac{W}{W + 1}\]<small>相对巅峰的相对跌幅为 \(1 - \frac{W}{W+1} = \frac{1}{W+1}\)。</small></div>
+      <p>因此：\(W=1 \to 2\) 跌幅可达 \(50\%\)；\(W=2 \to 3\) 跌幅约 \(33.3\%\)；\(W=3 \to 4\) 跌幅约 \(25\%\)；当 \(N\) 非常大（例如 \(W \ge 10\)）时，尾波空转被前面 10 个满载波次摊薄，最大跌幅不超过 \(1/11 \approx 9\%\)，锯齿振幅自然趋于平缓。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [手算核算] 换成 NVIDIA H100（132 个 SM），仍假设某 GEMM kernel 采用 \(256 \times 128\) tile（每 SM 常驻 1 block）。请手算 \(N \times N\) 方形矩阵乘法中，第 1 个 Wave Quantization 主悬崖发生在哪两个相邻维度之间？跃过悬崖前后的 tile 数与 SM 波次利用率分别是多少？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>我们需要找到最大的 \(N\)，使得 \(\lceil N/256 \rceil \times \lceil N/128 \rceil \le 132\)：</p>
+      <ul>
+        <li>试 \(N = 1792\)：\(7 \times 14 = 98 \le 132\)（1 Wave）。</li>
+        <li>试 \(N = 1920\)（\(= 15 \times 128\)）：\(\lceil 1920/256 \rceil = 8\)，\(\lceil 1920/128 \rceil = 15\)，总 tile 数 \(= 8 \times 15 = 120 \le 132\)（仍是 1 Wave！A100 上 1793 就掉崖了，H100 多出的 24 个 SM 轻松吃下了 120 个 tile）。</li>
+        <li>试 \(N = 2048\)（\(= 8 \times 256 = 16 \times 128\)）：\(8 \times 16 = \mathbf{128} \le 132\)（依然 1 Wave！SM 波次利用率 \(= 128 / 132 \approx \mathbf{97.0\%}\)，近乎完美满载！）。</li>
+        <li>试 \(N = 2049\)：\(\lceil 2049/256 \rceil = 9\)，\(\lceil 2049/128 \rceil = 17\)，总 tile 数 \(= 9 \times 17 = \mathbf{153} \gt 132\)！被迫开启 <strong>2 Waves</strong>（第 2 波仅跑 \(153 - 132 = 21\) 个尾块，111 个 SM 空转），SM 波次利用率暴跌至 \(153 / (2 \times 132) \approx \mathbf{58.0\%}\)（若含边缘填充浪费，综合面积效率仅 \(\approx 48.5\%\)）。</li>
+      </ul>
+      <p><strong>结论</strong>：在 H100（132 SM）上，第 1 个主悬崖从 A100 的 \(1792 \to 1793\) 后移到了 <strong>\(2048 \to 2049\)</strong>。这也说明 Wave Quantization 边界是与具体芯片 SM 数量强绑定的！</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [系统权衡] 既然把词表从 50,257 补齐到 50,304 就能快 25%，那我们在训练一个 7B 模型时，是否应该把所有线性层维度（包括词表、FFN 宽度）都直接向上补齐到最近的 2 的幂（比如把 50,257 补到 65,536，把 11,008 补到 16,384）？请权衡利弊。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>绝对不应该盲目补到 2 的幂！</strong>原因有二：</p>
+      <ol>
+        <li><strong>物理上不需要 2 的幂，只需要对齐粒度与 tile 尺寸的倍数</strong>：如 p.47 所示，让 <code>LDG.128</code>、L2 缓存行、Tensor Core MMA 与常规分块都走上最优快车道，只需是 <strong>64 或 128 的倍数</strong>（FP8/MXFP4 下可保守取 128 或 256 的倍数）。例如 50,304（\(=128\times 393\)）只增加了 0.094% 的 FLOPs 和显存，就拿到了全部对齐红利；</li>
+        <li><strong>盲目补到 2 的幂会白白烧掉巨额算力与显存</strong>：从 50,257 补到 65,536 会让 <code>lm_head</code> 的参数显存、logits 激活显存与 FLOPs 凭空膨胀 <strong>+30.4%</strong>；把 SwiGLU 的 \(d_{\text{ff}} = 11{,}008\)（已是 128 的倍数，\(11008 = 128 \times 86\)）补到 16,384 会多花 <strong>+48.8%</strong> 的 FFN 算力，完全得不偿失。工程最佳实践是<strong>对齐到 64 / 128（或张量并行切分后单卡维度仍为 128 的倍数）</strong>，而非死磕 \(2^k\)。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [工程诊断] 你负责优化一个部署在 A100 上的自定义 Transformer 推理服务，测得其中一个大投影层（BF16，形状 <code>[4096, 3075] @ [3075, 3075]</code>）的实际吞吐只有 68 TFLOP/s，远低于同尺寸标准层的 240 TFLOP/s。请给出完整的分层诊断顺序与两步无需改模型精度的修复方案。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>分层诊断</strong>：</p>
+      <ol>
+        <li><strong>先看整除对齐（p.47）</strong>：内维和输出维均为 <strong>3075</strong>，是一个<strong>奇数</strong>（\(3075 \bmod 2 = 1\)）！这直接把 kernel 砸进了最底层的蓝线慢速路径（无法使用 128-bit 向量化加载与主力 Tensor Core 路径），这正是吞吐跌至 ~68 TFLOP/s 的首要元凶（占 3× 损失的大头）。</li>
+        <li><strong>再看波量化与分块量化（p.48）</strong>：即便把它粗略补到偶数 3076，按 \(256\times 128\) tile 算，输出块 \([4096, 3076]\) 需要 \(16 \times 25 = 400\) 个 tiles，而 \(400 / 108 = 3.70\)（需要 4 Waves，且第 25 列 tile 只用掉了 4/128 的宽度，存在严重的边缘浪费）。</li>
+      </ol>
+      <p><strong>零精度损失的两步修复方案</strong>：</p>
+      <ul>
+        <li><strong>步骤一（零填充对齐）</strong>：在推理权重加载时，把权重矩阵 <code>[3075, 3075]</code> 与输入激活右侧零填充（zero-pad）5 列/行到 <strong>3072 不行（会截断），应向上补齐到 3080（8 的倍数）或更佳的 3136 / 3200（64/128 的倍数）</strong>。由于填充位权重与输入全为 0，数学输出严格等价、精度零损失，且立刻解锁 <code>LDG.128</code> 与主力 Tensor Core 路径，吞吐直接从 ~68 TFLOP/s 跃升至 ~230+ TFLOP/s！</li>
+        <li><strong>步骤二（核对波次利用率）</strong>：对比 3136（\(16 \times \lceil 3136/128\rceil = 16 \times 25 = 400\) tiles，4 Waves，SM 利用率 92.6%）与 3200（\(16 \times 25 = 400\) tiles，零边缘填充，同样 4 Waves，综合效率高达 92.6%），补齐到 <strong>3200</strong>（仅增 4% 维度）即可同时满足 128 字节完美对齐与 4 波近满载，跑出最高端到端吞吐。</li>
+      </ul>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_09.html"><span class="dir">← 上一模块</span>9 · 分块 Tiling 与共享内存复用</a>
+  <a class="next" href="module_11.html"><span class="dir">下一模块 →</span>11 · Online Softmax 与分块数学底座</a>
+</div>
+
+</div></main>
+</body>
+</html>

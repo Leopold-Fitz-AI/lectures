@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · 算子融合与编译器生成 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html" class="active">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 6 · 第二部分 · 性能模型与六大优化术</div>
+  <h1>算子融合：别让卡车空跑，以及让编译器替你融合</h1>
+  <p class="lede">低精度把每趟运输的货物压缩了一半，但如果一个计算需要连续做五步，朴素的执行方式仍会让数据在 HBM 和 SM 之间来回跑五趟。幻灯片 p.30–33 讲的 <strong>Trick 2: Operator fusion（算子融合）</strong>要消灭的就是这些"往返运输"：把多个逐元素算子合进一个 kernel，中间结果留在寄存器里，只在开头读一次、结尾写一次。本模块从 Horace He 的"工厂—仓库"类比出发，推导融合的通用账本，再逐个 kernel 拆解 \(\sin^2 x + \cos^2 x\) 这个经典例子，最后看 <code>torch.compile</code> 如何自动完成这件事，以及它在哪些地方力不从心。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-factory">工厂、仓库与公路：GPU 的三类瓶颈</a></li>
+      <li><a href="#card-brrr">博文深读：Making Deep Learning Go Brrrr From First Principles</a></li>
+      <li><a href="#sec-ledger">融合的通用账本：从 2kN 到 2N</a></li>
+      <li><a href="#sec-sincos">经典算例：sin²x + cos²x 的 5 个 kernel</a></li>
+      <li><a href="#sec-fused-code">融合之后：一个 kernel、一次读、一次写</a></li>
+      <li><a href="#sec-compiler">编译器自动融合：torch.compile 与 TorchInductor</a></li>
+      <li><a href="#card-pt2">文章深读：PyTorch 2.0 的算子融合与代码生成</a></li>
+      <li><a href="#sec-limits">编译器做不到的事：通往重计算与 Tiling</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-factory">1 · 工厂、仓库与公路：GPU 的三类瓶颈</h2>
+
+  <p>幻灯片 p.30 的第一句话是一个比喻："Think of a GPU like a factory – inputs come from a warehouse (memory) and is processed at a factory"——把 GPU 想成一座工厂，原料从仓库（内存）运来，在工厂里加工。配图是两幅手绘：</p>
+  <ul>
+    <li><strong>左图</strong>：左边是一栋标着 <em>Memory</em> 的仓库（窗户整齐排列），右边是标着 <em>Compute</em> 的工厂（两根烟囱冒着烟，6 个窗口中 5 个涂黑，表示正在开工）。两者之间是一条传送带：上方一排小方块向右运往工厂（原料），下方一排小三角向左运回仓库（成品）。</li>
+    <li><strong>右图</strong>：仓库和传送带几乎没变，传送带上的货物只是排得更密了一点；但工厂扩建成了两座、四根烟囱，12 个窗口中只有 6 个涂黑——<strong>一半产能闲置</strong>。</li>
+  </ul>
+  <p>两图之间的蓝色箭头写着 <strong>"Compute scales up, memory doesn't"</strong>（算力在扩张，内存没有）。这正是模块 3 的"内存墙"和模块 4 的"脊点右移"的形象版本：工厂扩建的速度远快于公路拓宽的速度，于是工厂越来越多的时间在等货。</p>
+
+  <p>在这个比喻里，三个物理量各有对应：工厂 = SM 与 Tensor Core（算力 \(\pi\)），仓库 = HBM 显存（容量大但远），公路 = HBM 带宽（\(\beta\)）。原博文还补充了第三个角色——<strong>调度开销（overhead）</strong>：工厂下一道工序之前，需要有人从办公室（CPU 上的 Python 解释器与 PyTorch 调度器）送来一张工单（kernel launch）。如果每道工序本身只需几微秒，送工单的时间就可能比干活还长。</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>瓶颈类型</th><th>工厂比喻</th><th>时间花在哪</th><th>典型场景</th><th>对症下药</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Compute-bound</strong>（算力受限）</td><td>工厂满负荷，卡车在门口排队</td><td>Tensor Core / ALU 真正执行 FLOPs</td><td>大矩阵乘、大卷积</td><td>低精度（更高 \(\pi\)）、减少无用计算</td></tr>
+        <tr><td><strong>Memory-bound</strong>（带宽受限）</td><td>公路堵满，工厂干等原料</td><td>HBM 与 SM 之间搬运张量</td><td>逐元素算子、归约、LayerNorm、Softmax</td><td><strong>融合</strong>、低精度、重计算、Tiling</td></tr>
+        <tr><td><strong>Overhead-bound</strong>（开销受限）</td><td>工厂和公路都闲着，在等工单</td><td>Python 解释、算子分派、kernel 启动</td><td>小张量、小 batch、大量细碎算子</td><td><strong>融合</strong>（减少 kernel 数）、CUDA Graphs、编译</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>注意<strong>融合同时出现在后两行</strong>：它既减少了 HBM 往返（治 memory-bound），也减少了 kernel 启动次数（治 overhead-bound）。这也是它被列为六大技巧中性价比最高的一项的原因。</p>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 426" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="三类瓶颈的 CPU 与 GPU 时间线对比">
+<rect width="820" height="426" rx="8" fill="#faf8f3"/>
+<text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">同一段时间里 CPU 与 GPU 在忙什么：三类瓶颈的时间线</text>
+<rect x="20" y="46" width="780" height="104" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+<text x="34" y="70" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">Overhead-bound</text>
+<text x="34" y="88" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#a1522c">开销受限</text>
+<text x="168" y="84" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">CPU</text>
+<text x="168" y="118" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">GPU</text>
+<line x1="178" y1="130" x2="600" y2="130" stroke="#e5dfd0"/>
+<rect x="178" y="72" width="62" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<text x="209" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#605690">分派+launch</text>
+<rect x="236" y="106" width="9" height="20" rx="2" fill="#a1522c"/>
+<rect x="248" y="72" width="62" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<text x="279" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#605690">分派+launch</text>
+<rect x="306" y="106" width="9" height="20" rx="2" fill="#a1522c"/>
+<rect x="318" y="72" width="62" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<text x="349" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#605690">分派+launch</text>
+<rect x="376" y="106" width="9" height="20" rx="2" fill="#a1522c"/>
+<rect x="388" y="72" width="62" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<text x="419" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#605690">分派+launch</text>
+<rect x="446" y="106" width="9" height="20" rx="2" fill="#a1522c"/>
+<rect x="458" y="72" width="62" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<text x="489" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#605690">分派+launch</text>
+<rect x="516" y="106" width="9" height="20" rx="2" fill="#a1522c"/>
+<rect x="528" y="72" width="62" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<text x="559" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#605690">分派+launch</text>
+<rect x="586" y="106" width="9" height="20" rx="2" fill="#a1522c"/>
+<text x="388" y="145" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">GPU 大段空闲：每个 kernel 只跑几微秒，时间都花在等 CPU 发射</text>
+<text x="614" y="76" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">典型：小张量、batch=1、细碎算子</text>
+<text x="614" y="98" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">诊断：batch 加倍，耗时几乎不变</text>
+<text x="614" y="120" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d" font-weight="600">对策：融合、CUDA Graphs</text>
+<rect x="20" y="160" width="780" height="104" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+<text x="34" y="184" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#9c7a2a">Memory-bound</text>
+<text x="34" y="202" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#9c7a2a">带宽受限</text>
+<text x="168" y="198" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">CPU</text>
+<text x="168" y="232" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">GPU</text>
+<line x1="178" y1="244" x2="600" y2="244" stroke="#e5dfd0"/>
+<rect x="178" y="186" width="30" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<rect x="204" y="218" width="118" height="22" rx="3" fill="#faf4e1" stroke="#9c7a2a"/>
+<rect x="204" y="218" width="10" height="22" fill="#1f5a4c" opacity="0.8"/>
+<text x="269" y="233" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#9c7a2a">HBM 读写</text>
+<rect x="314" y="186" width="30" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<rect x="340" y="218" width="118" height="22" rx="3" fill="#faf4e1" stroke="#9c7a2a"/>
+<rect x="340" y="218" width="10" height="22" fill="#1f5a4c" opacity="0.8"/>
+<text x="405" y="233" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#9c7a2a">HBM 读写</text>
+<rect x="450" y="186" width="30" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<rect x="476" y="218" width="118" height="22" rx="3" fill="#faf4e1" stroke="#9c7a2a"/>
+<rect x="476" y="218" width="10" height="22" fill="#1f5a4c" opacity="0.8"/>
+<text x="541" y="233" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#9c7a2a">HBM 读写</text>
+<text x="218" y="199" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">深绿细条 = 计算</text>
+<text x="614" y="190" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">典型：逐元素、归一化、Softmax</text>
+<text x="614" y="212" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">诊断：HBM 吞吐接近峰值，SM 闲</text>
+<text x="614" y="234" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d" font-weight="600">对策：融合、低精度、重计算</text>
+<rect x="20" y="274" width="780" height="104" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+<text x="34" y="298" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">Compute-bound</text>
+<text x="34" y="316" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#1f5a4c">算力受限</text>
+<text x="168" y="312" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">CPU</text>
+<text x="168" y="346" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">GPU</text>
+<line x1="178" y1="358" x2="600" y2="358" stroke="#e5dfd0"/>
+<rect x="178" y="300" width="30" height="18" rx="3" fill="#f0edf8" stroke="#605690"/>
+<rect x="204" y="332" width="396" height="22" rx="3" fill="#1f5a4c"/>
+<rect x="204" y="332" width="40" height="22" fill="#faf4e1" stroke="#9c7a2a"/>
+<text x="224" y="347" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#9c7a2a">读</text>
+<text x="418" y="347" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#ffffff">Tensor Core 矩阵乘（数据在片上反复复用）</text>
+<text x="614" y="304" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">典型：大矩阵乘、大卷积</text>
+<text x="614" y="326" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">诊断：Tensor Core 利用率高</text>
+<text x="614" y="348" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d" font-weight="600">对策：更低精度、避免波次浪费</text>
+<line x1="178" y1="402" x2="600" y2="402" stroke="#2a251d" stroke-width="1.4"/>
+<polygon points="600,398 610,402 600,406" fill="#2a251d"/>
+<text x="389" y="419" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">时间 →（示意，未按比例）</text>
+</svg>
+<div class="diagram-cap"><strong>图 6-1 · Horace He 的三类瓶颈在时间线上的样子。</strong>开销受限时，GPU 时间线上是一串细小 kernel 夹着大段空白；带宽受限时 GPU 一直在忙，但忙的是搬运数据；只有算力受限时 GPU 才在做真正的计算。算子融合同时作用于前两种情形：减少 launch 次数，并减少 HBM 往返字节。</div>
+</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=30">PDF p.30</a>（Trick 2：工厂—仓库类比，"Compute scales up, memory doesn't"）</div>
+
+  <!-- ==================== Card: brrr ==================== -->
+  <h2 id="card-brrr">2 · 博文深读：Making Deep Learning Go Brrrr</h2>
+
+  <div class="paper-card" id="paper-brrr">
+    <h3>Making Deep Learning Go Brrrr From First Principles</h3>
+    <div class="paper-meta"><span class="org">PyTorch 团队（Meta）</span> · Horace He · 2022 · <a href="https://horace.io/brrr_intro.html">horace.io/brrr_intro.html</a></div>
+    <div class="tldr">一句话定位：不讲任何框架技巧，只用三个桶——计算、内存带宽、开销——把深度学习程序的运行时间拆开，告诉你"先诊断瓶颈属于哪个桶，再选优化手段"，否则所有优化都是在碰运气。</div>
+
+    <h4>背景与动机</h4>
+    <p>深度学习工程师常常凭经验调参：有人说"用 in-place 操作会更快"，有人说"把 batch 调大一点"，有人说"试试 <code>torch.jit</code>"。Horace He 认为这些经验之所以时灵时不灵，是因为它们针对的是不同的瓶颈。如果你的程序是开销受限的，优化内存访问不会有任何效果；如果是计算受限的，融合逐元素算子也几乎没用。博文的目标是给出一套<strong>从第一性原理出发的诊断框架</strong>。CS336 这一讲致谢了这篇博文（PDF p.3），p.30 的工厂插图也直接引自其中。</p>
+
+    <h4>核心方法</h4>
+    <ul>
+      <li><strong>计算（Compute）</strong>：博文强调，现代 GPU 的算力几乎全部集中在矩阵乘上。以 A100 为例，Tensor Core 的 FP16 矩阵乘峰值约 312 TF/s，而非矩阵乘的 FP32 运算只有约 19.5 TF/s，差了约 16 倍。所以"计算受限"在实践中几乎等价于"矩阵乘受限"——这其实是好事，说明钱花在了刀刃上。</li>
+      <li><strong>内存带宽（Memory Bandwidth）</strong>：用工厂—仓库类比解释。关键推导是：A100 的 HBM 带宽约 1.5 TB/s，用 FP32 每秒可以搬约 4000 亿个数；同一秒内非矩阵乘单元可以执行约 20 万亿次运算。再考虑到逐元素算子需要读一次、写一次，<strong>一个逐元素算子大约要对每个元素做上百次运算，才能让计算时间赶上访存时间</strong>。推论：在此之前，往一个已融合的逐元素 kernel 里多加几步运算几乎是"免费"的——博文举例说融合后的 <code>x.cos().cos()</code> 与单独一个 <code>x.cos()</code> 耗时几乎相同。</li>
+      <li><strong>开销（Overhead）</strong>：博文指出 Python 每秒大约只能执行三千多万次加法，而 A100 在 Python 执行一次加法的时间里可以完成近千万次 FLOPs。PyTorch eager 模式下每个算子都要经过 Python 解释、调度器分派、kernel 启动等多层调用，每层都有微秒级开销。诊断方法很简单：<strong>把 batch size 加倍，如果运行时间几乎不变，你就是开销受限的</strong>（GPU 原本大部分时间都在空等）。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead><tr><th>博文中的关键论据</th><th>数值</th><th>启示</th></tr></thead>
+        <tbody>
+          <tr><td>A100 矩阵乘 vs 非矩阵乘峰值</td><td>约 312 vs 19.5 TF/s</td><td>非矩阵乘运算贵约 16 倍</td></tr>
+          <tr><td>BERT 中矩阵乘类运算（引自 Ivanov et al., <em>Data Movement Is All You Need</em>）</td><td>占约 99.8% 的 FLOPs，却只占约 61% 的运行时间</td><td>剩下约 39% 的时间花在不到 0.2% 的 FLOPs 上</td></tr>
+          <tr><td>归一化类算子 / 逐元素算子（同上）</td><td>FLOPs 占比约 0.17% / 0.03%，运行时间占比约 25.5% / 13.5%</td><td>这两类正是 memory-bound 的重灾区，也是融合的主要目标</td></tr>
+          <tr><td>逐元素算子达到计算受限所需的每元素运算量</td><td>约 100 次量级</td><td>融合后多几步运算几乎不增加耗时</td></tr>
+          <tr><td>Python 加法吞吐 vs A100</td><td>约 3200 万次/秒 vs 312 TF/s（相差约 \(10^7\) 倍）</td><td>小算子的时间可能全部被 Python 和分派开销吃掉</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>影响与传承</h4>
+    <p>这篇博文几乎是 PyTorch 2.0 编译栈的"设计宣言"：Horace He 本人参与了 AOTAutograd 和 TorchInductor 的开发，后者的核心目标正是用自动融合消除内存带宽开销、用图捕获消除 Python 开销。它也成为 CS336、CUDA MODE 等课程和社区反复推荐的入门读物。博文的方法论与模块 4 的 Roofline 一脉相承：<strong>先测量、再分类、后优化</strong>。</p>
+    <div class="note"><span class="tag">易混淆点</span>"开销受限"和"内存受限"在 Nsight Systems 时间线上看起来截然不同。开销受限时，GPU 时间线上是一排细小的 kernel，中间夹着大段空白（GPU 在等 CPU）；内存受限时，kernel 一个紧挨一个，GPU 一直在忙，只是忙着搬数据。前者靠融合和 CUDA Graphs 减少 launch，后者靠融合减少字节——同一个手段，两种原理。</div>
+  </div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-ledger">3 · 融合的通用账本：从 2kN 到 2N</h2>
+
+  <p>幻灯片 p.31 的标题是 "Operator fusion to minimize memory access"，副标题一针见血："What if we have to do many operations? Shipping back and forth is somewhat silly"（如果要做很多步运算呢？来回运输有点傻）。两幅手绘图用竖直的 Memory 与 Compute 两根柱子表示仓库和工厂：</p>
+  <ul>
+    <li><strong>左图 Naïve (non-fused)</strong>：分成三层。第一层：一排小方块从 Memory 运往 Compute（向右箭头），在 Compute 一侧变成三角形（方块 → 三角），然后三角形被运回 Memory（向左箭头，灰色背景条）。第二层：三角形再次被运到 Compute，变成圆形，圆形被运回。第三层：圆形被运过去，变成小长条，长条被运回。<strong>共 6 次跨越公路的运输</strong>。</li>
+    <li><strong>右图 Fused kernel</strong>：只有顶部一次运输——方块运到 Compute 后，在 Compute 一侧连续变形：方块 → 三角 → 圆 → 长条，中间结果从未离开工厂；最后在底部把长条运回 Memory（灰色背景条）。<strong>只有 2 次运输</strong>。</li>
+  </ul>
+
+  <p>把这幅图写成公式：设一条由 \(k\) 个逐元素算子组成的链 \(y = f_k(\cdots f_2(f_1(x)))\)，输入长度为 \(N\)，每元素 \(b\) 字节，每个算子每元素做 \(c\) 次运算。</p>
+
+  <div class="formula">\[Q_{\text{naive}} = \sum_{i=1}^{k} \big(\underbrace{bN}_{\text{读}} + \underbrace{bN}_{\text{写}}\big) = 2kbN, \qquad Q_{\text{fused}} = \underbrace{bN}_{\text{读 }x} + \underbrace{bN}_{\text{写 }y} = 2bN\]<small>计算量不变：\(W = kcN\)。因此 \(\AI_{\text{naive}} = \dfrac{kcN}{2kbN} = \dfrac{c}{2b}\)，\(\AI_{\text{fused}} = \dfrac{kcN}{2bN} = k \cdot \dfrac{c}{2b}\)。<strong>融合使算术强度精确放大 \(k\) 倍</strong>，在 memory-bound 区间内耗时缩短为原来的 \(1/k\)。</small></div>
+
+  <p>有两点值得强调：</p>
+  <ol>
+    <li><strong>朴素版本的算术强度与 \(k\) 无关</strong>。不管链有多长，每个 kernel 单独看都是"读一个、算一下、写一个"，强度都是 \(c/(2b)\)，永远钉在 Roofline 斜坡的同一个位置。算子越多，只是在同一个低效点上重复越多次。</li>
+    <li><strong>融合省下的是中间张量的往返</strong>。\(k\) 个算子之间有 \(k - 1\) 个中间张量，每个都被写一次、读一次，共 \(2(k-1)bN\) 字节——这正是被融合消掉的部分。此外每个中间张量还要在显存中分配一块 \(bN\) 字节的空间，融合后这些临时张量也不复存在，峰值显存随之下降。</li>
+  </ol>
+
+  <div class="insight"><span class="tag">导师点评：融合不会让你越过脊点，但会让你逼近斜坡上限</span>以 \(k = 3\)、FP32（\(b = 4\)）、\(c = 1\) 为例：朴素强度 \(1/8 = 0.125\) FLOP/byte，融合后 \(0.375\) FLOP/byte——依然比 H100 的 FP32 脊点（约 20）低两个数量级。融合并没有让这条算子链变成 compute-bound，它只是把总搬运量砍到 1/3。在 memory-bound 世界里，<strong>运行时间约等于搬运字节数除以带宽</strong>，所以字节减少到 1/3，时间也就减少到 1/3。这就是 Horace He 所说的"在融合 kernel 里多算几步几乎是免费的"：只要还在斜坡上，增加的运算都被访存时间掩盖了。</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=31">PDF p.31</a>（Naïve 三次往返 vs Fused kernel 一次往返的手绘对比）</div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-sincos">4 · 经典算例：sin²x + cos²x 的 5 个 kernel</h2>
+
+  <p>幻灯片 p.32 给出了一个具体例子（取自 Towards Data Science 上关于 PyTorch 2.0 算子融合的文章）："Computing \(\sin^2 x + \cos^2 x\) naively launches 5 CUDA kernels (back and forth)"。数学上这个式子恒等于 1，但这里关注的不是它的值，而是 PyTorch 如何执行它。图中左侧是 <strong>FX GRAPH IR</strong>——<code>torch.compile</code> 的前端 TorchDynamo 从 Python 代码中捕获出的计算图，以 Python 代码形式打印出来：</p>
+
+  <pre class="code-block"><code>class GraphModule(torch.nn.Module):
+    def forward(self, x : torch.Tensor):
+        # File: /tmp/ipykernel_2583/1502985755.py:2, code: ...
+        sin = torch.sin(x)
+        pow_1 = sin ** 2;  sin = None
+        cos = torch.cos(x);  x = None
+        pow_2 = cos ** 2;  cos = None
+        add = pow_1 + pow_2;  pow_1 = pow_2 = None
+        return (add,)</code></pre>
+
+  <p>右侧是同一张图的 <strong>GRAPH VIZ</strong> 可视化，每个节点是一个带四行字段的方框（<code>name</code>、<code>op_code</code>、<code>target</code>、<code>num_users</code>），旁边用红色手写体标注了数学含义：</p>
+  <ul>
+    <li><code>%x</code>：<code>op_code=placeholder</code>，即输入；<code>num_users=2</code>，因为 <code>sin</code> 和 <code>cos</code> 两个节点都要用到它；</li>
+    <li><code>%sin</code>（标注 \(\sin(x)\)）与 <code>%cos</code>（标注 \(\cos(x)\)）：<code>op_code=call_function</code>，<code>target=torch.sin</code> / <code>torch.cos</code>，<code>num_users=1</code>；</li>
+    <li><code>%pow_1</code>（标注 \(\sin^2(x)\)）与 <code>%pow_2</code>（标注 \(\cos^2(x)\)）：<code>target=_operator.pow</code>，<code>args=(…, 2)</code>；</li>
+    <li><code>%add</code>（标注 \(\sin^2(x) + \cos^2(x)\)）：<code>target=_operator.add</code>；</li>
+    <li><code>%output</code>：<code>op_code=output</code>，<code>num_users=0</code>。</li>
+  </ul>
+
+  <p>代码里那些 <code>sin = None</code>、<code>x = None</code> 的语句也有讲究：FX 在每个张量最后一次被使用后立即释放其引用，让 PyTorch 的缓存分配器尽早回收显存。这说明即便在 eager 语义下，框架也在努力降低临时张量的峰值显存——但它无法消除 HBM 往返。</p>
+
+  <h3>4.1 逐个 kernel 记账（eager 模式，FP32）</h3>
+  <p>在 eager 模式下，图中 5 个 <code>call_function</code> 节点各自启动一个 CUDA kernel。设 \(x\) 长度为 \(N\)，FP32 每元素 4 字节：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>Kernel</th><th>运算</th><th>从 HBM 读</th><th>写回 HBM</th><th>新分配的临时张量</th></tr></thead>
+      <tbody>
+        <tr><td>#1</td><td><code>sin = torch.sin(x)</code></td><td>\(x\)：\(N\)</td><td>\(\texttt{sin}\)：\(N\)</td><td><code>sin</code></td></tr>
+        <tr><td>#2</td><td><code>pow_1 = sin ** 2</code></td><td>\(\texttt{sin}\)：\(N\)</td><td>\(\texttt{pow\_1}\)：\(N\)</td><td><code>pow_1</code></td></tr>
+        <tr><td>#3</td><td><code>cos = torch.cos(x)</code></td><td>\(x\)：\(N\)（再读一次！）</td><td>\(\texttt{cos}\)：\(N\)</td><td><code>cos</code></td></tr>
+        <tr><td>#4</td><td><code>pow_2 = cos ** 2</code></td><td>\(\texttt{cos}\)：\(N\)</td><td>\(\texttt{pow\_2}\)：\(N\)</td><td><code>pow_2</code></td></tr>
+        <tr><td>#5</td><td><code>add = pow_1 + pow_2</code></td><td>\(\texttt{pow\_1}, \texttt{pow\_2}\)：\(2N\)</td><td>\(\texttt{add}\)：\(N\)</td><td><code>add</code>（输出）</td></tr>
+        <tr><td><strong>合计</strong></td><td>5 次 kernel launch</td><td><strong>\(6N\) 元素</strong></td><td><strong>\(5N\) 元素</strong></td><td>4 个中间张量 + 1 个输出</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="formula">\[Q_{\text{eager}} = (6N + 5N) \times 4\;\text{B} = 44N\;\text{bytes}, \qquad Q_{\text{fused}} = (N + N) \times 4\;\text{B} = 8N\;\text{bytes}, \qquad \frac{Q_{\text{eager}}}{Q_{\text{fused}}} = 5.5\]<small>eager 比"通用账本"的 \(2kbN = 40N\) 还多出 \(4N\) 字节，因为 \(x\) 被两个分支各读了一次，而 add 是二元算子，要读两个输入。融合后，\(x\) 只读一次，4 个中间张量全部留在寄存器里。</small></div>
+
+  <p>代入两个具体规模，看看融合在不同场景下的收益来源（以 A100 80GB 的约 2.04 TB/s 带宽估算，导师补充）：</p>
+  <ul>
+    <li><strong>\(N = 1000\)（p.33 图中节点显示的 <code>shape=(1000,)</code>）</strong>：eager 共搬运 44 KB，在 2 TB/s 带宽下只需约 22 纳秒；而每次 kernel 启动加上 PyTorch eager 的分派开销通常在微秒量级，5 次就是数微秒到数十微秒。此时<strong>运行时间几乎全部是开销</strong>，融合的收益主要来自把 5 次 launch 减为 1 次。</li>
+    <li><strong>\(N = 2^{28} \approx 2.7 \times 10^{8}\)（1 GiB 的 FP32 向量）</strong>：eager 搬运 \(44 \times 2^{28} \approx 11.8\) GB，约 5.8 ms；融合后搬运 \(8 \times 2^{28} \approx 2.15\) GB，约 1.05 ms。此时开销可以忽略，<strong>收益完全来自减少的 HBM 字节</strong>，加速比接近 5.5 倍。</li>
+  </ul>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=32">PDF p.32</a>（sin²x + cos²x 的 FX Graph IR 代码与 Graph Viz：5 个 call_function 节点 = 5 个 CUDA kernel）</div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-fused-code">5 · 融合之后：一个 kernel、一次读、一次写</h2>
+
+  <p>幻灯片 p.33 的结论是："All 5 pointwise operations can be fused into a single CUDA kernel call"（5 个逐点运算可以融合为一次 CUDA kernel 调用）。下面先用手写代码展示融合 kernel 的样子，再看编译器怎么自动生成它。</p>
+
+  <h3>5.1 手写版：Triton 与 CUDA</h3>
+  <pre class="code-block"><code># ---------- 朴素 eager：5 个 kernel、4 个中间张量 ----------
+def f_eager(x):
+    return torch.sin(x) ** 2 + torch.cos(x) ** 2
+
+# ---------- 手写融合：Triton，1 个 kernel ----------
+import triton
+import triton.language as tl
+
+@triton.jit
+def sin2_cos2_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    pid  = tl.program_id(0)                     # 第几个程序块
+    offs = pid * BLOCK + tl.arange(0, BLOCK)    # 本块负责的连续下标（合并访存）
+    mask = offs &lt; n                             # 尾部越界保护（只有最后一块会分化）
+    x = tl.load(x_ptr + offs, mask=mask)        # 唯一一次 HBM 读：x -&gt; 寄存器
+    s = tl.sin(x)                               # 以下 5 步全部在寄存器中完成
+    c = tl.cos(x)
+    y = s * s + c * c
+    tl.store(out_ptr + offs, y, mask=mask)      # 唯一一次 HBM 写：寄存器 -&gt; out
+
+def f_fused(x):
+    out = torch.empty_like(x)
+    n = x.numel()
+    grid = (triton.cdiv(n, 1024),)
+    sin2_cos2_kernel[grid](x, out, n, BLOCK=1024)
+    return out</code></pre>
+
+  <pre class="code-block"><code>// ---------- 等价的 CUDA C++ 版本 ----------
+__global__ void sin2_cos2(const float* __restrict__ x,
+                          float* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; n) {                      // 只有最后一个 warp 可能分化（见模块 4）
+        float v = x[i];               // 1 次全局读
+        float s = __sinf(v);          // 快速数学版本走 SFU；精确版 sinf 是多条指令的多项式
+        float c = __cosf(v);
+        out[i] = s * s + c * c;       // 1 次全局写；s*s + c*c 可编译为 FMUL + FFMA
+    }
+}</code></pre>
+
+  <p>代码里有三处细节值得注意：</p>
+  <ul>
+    <li><strong>中间变量 <code>s</code>、<code>c</code>、<code>y</code> 都是寄存器变量</strong>，从未出现在全局内存中。这对应 p.31 右图中"方块 → 三角 → 圆 → 长条"全部发生在 Compute 一侧。</li>
+    <li><strong>相邻线程访问相邻地址</strong>（<code>offs</code> 连续、<code>i</code> 连续），所以读写都是合并访存。这是模块 8 的主题，这里先埋个伏笔。</li>
+    <li><strong>数值结果可能与 eager 不是逐位相同</strong>。融合后编译器可能把 <code>s*s + c*c</code> 合成一条 FMA（乘加只舍入一次），而 eager 版本中 <code>pow_1</code> 和 <code>pow_2</code> 各自舍入后写回内存再相加。两者都是正确的浮点实现，但最后一位可能不同。如果你的测试用 <code>torch.equal</code> 比较融合前后的结果，可能会意外失败，应改用 <code>torch.allclose</code>。</li>
+  </ul>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 470" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="sin平方加cos平方 融合前后 HBM 数据流对比">
+<rect width="820" height="470" rx="8" fill="#faf8f3"/>
+<text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">sin²x + cos²x：Eager 5 个 kernel vs 融合 1 个 kernel 的 HBM 数据流</text>
+<rect x="16" y="42" width="392" height="410" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+<text x="212" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#a1522c">Eager（PyTorch 默认）：每步都往返 HBM</text>
+<text x="80" y="86" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#78705d">HBM 读</text>
+<text x="212" y="86" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#78705d">SM 上的 kernel</text>
+<text x="344" y="86" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#78705d">HBM 写</text>
+<rect x="41.0" y="98" width="78" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="80" y="115" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">读 x</text>
+<line x1="121.0" y1="111" x2="152.0" y2="111.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="160,111 152.0,107.0 152.0,115.0" fill="#a1522c"/>
+<rect x="162" y="96" width="100" height="30" rx="5" fill="#f0edf8" stroke="#605690"/>
+<text x="212" y="115" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#605690">#1 sin</text>
+<line x1="262" y1="111" x2="294.0" y2="111.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="302,111 294.0,107.0 294.0,115.0" fill="#a1522c"/>
+<rect x="304" y="98" width="80" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="344" y="115" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">写 sin</text>
+<text x="30" y="138" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#a49a83">launch #1</text>
+<rect x="41.0" y="148" width="78" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="80" y="165" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">读 sin</text>
+<line x1="121.0" y1="161" x2="152.0" y2="161.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="160,161 152.0,157.0 152.0,165.0" fill="#a1522c"/>
+<rect x="162" y="146" width="100" height="30" rx="5" fill="#f0edf8" stroke="#605690"/>
+<text x="212" y="165" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#605690">#2 pow</text>
+<line x1="262" y1="161" x2="294.0" y2="161.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="302,161 294.0,157.0 294.0,165.0" fill="#a1522c"/>
+<rect x="304" y="148" width="80" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="344" y="165" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">写 pow_1</text>
+<text x="30" y="188" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#a49a83">launch #2</text>
+<rect x="41.0" y="198" width="78" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="80" y="215" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">读 x</text>
+<line x1="121.0" y1="211" x2="152.0" y2="211.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="160,211 152.0,207.0 152.0,215.0" fill="#a1522c"/>
+<rect x="162" y="196" width="100" height="30" rx="5" fill="#f0edf8" stroke="#605690"/>
+<text x="212" y="215" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#605690">#3 cos</text>
+<line x1="262" y1="211" x2="294.0" y2="211.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="302,211 294.0,207.0 294.0,215.0" fill="#a1522c"/>
+<rect x="304" y="198" width="80" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="344" y="215" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">写 cos</text>
+<text x="30" y="238" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#a49a83">launch #3</text>
+<rect x="41.0" y="248" width="78" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="80" y="265" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">读 cos</text>
+<line x1="121.0" y1="261" x2="152.0" y2="261.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="160,261 152.0,257.0 152.0,265.0" fill="#a1522c"/>
+<rect x="162" y="246" width="100" height="30" rx="5" fill="#f0edf8" stroke="#605690"/>
+<text x="212" y="265" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#605690">#4 pow</text>
+<line x1="262" y1="261" x2="294.0" y2="261.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="302,261 294.0,257.0 294.0,265.0" fill="#a1522c"/>
+<rect x="304" y="248" width="80" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="344" y="265" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">写 pow_2</text>
+<text x="30" y="288" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#a49a83">launch #4</text>
+<rect x="28.0" y="298" width="104" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="80" y="315" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#a1522c">读 pow_1, pow_2</text>
+<line x1="134.0" y1="311" x2="152.0" y2="311.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="160,311 152.0,307.0 152.0,315.0" fill="#a1522c"/>
+<rect x="162" y="296" width="100" height="30" rx="5" fill="#f0edf8" stroke="#605690"/>
+<text x="212" y="315" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#605690">#5 add</text>
+<line x1="262" y1="311" x2="294.0" y2="311.0" stroke="#a1522c" stroke-width="1.4"/><polygon points="302,311 294.0,307.0 294.0,315.0" fill="#a1522c"/>
+<rect x="304" y="298" width="80" height="26" rx="13" fill="#fbf0e5" stroke="#a1522c"/><text x="344" y="315" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">写 add</text>
+<text x="30" y="338" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#a49a83">launch #5</text>
+<rect x="30" y="356" width="364" height="84" rx="5" fill="#fbf0e5" stroke="#a1522c"/>
+<text x="212" y="378" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">读 6N + 写 5N = 11N 元素</text>
+<text x="212" y="398" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">FP32 共 44N 字节 · 5 次 launch</text>
+<text x="212" y="418" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">4 个中间张量各写一次、读一次（8N 元素纯属浪费）</text>
+<text x="212" y="433" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">x 被两个分支各读一次</text>
+<rect x="420" y="42" width="384" height="410" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+<text x="612" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#1f5a4c">融合（torch.compile / 手写 Triton）</text>
+<rect x="552" y="80" width="120" height="26" rx="13" fill="#e9f2ee" stroke="#1f5a4c"/><text x="612" y="97" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#1f5a4c">HBM 读 x（1 次）</text>
+<line x1="612" y1="106" x2="612.0" y2="118.0" stroke="#1f5a4c" stroke-width="1.4"/><polygon points="612,126 616.0,118.0 608.0,118.0" fill="#1f5a4c"/>
+<rect x="470" y="128" width="284" height="186" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+<text x="612" y="148" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">1 个 kernel · 全部在寄存器中完成</text>
+<rect x="530" y="160" width="164" height="20" rx="4" fill="#ffffff" stroke="#a49a83" stroke-width="0.8"/>
+<text x="612" y="174" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">r0 = load(x)</text>
+<rect x="530" y="184" width="164" height="20" rx="4" fill="#ffffff" stroke="#a49a83" stroke-width="0.8"/>
+<text x="612" y="198" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">r1 = sin(r0)</text>
+<rect x="530" y="208" width="164" height="20" rx="4" fill="#ffffff" stroke="#a49a83" stroke-width="0.8"/>
+<text x="612" y="222" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">r2 = r1 * r1</text>
+<rect x="530" y="232" width="164" height="20" rx="4" fill="#ffffff" stroke="#a49a83" stroke-width="0.8"/>
+<text x="612" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">r3 = cos(r0)</text>
+<rect x="530" y="256" width="164" height="20" rx="4" fill="#ffffff" stroke="#a49a83" stroke-width="0.8"/>
+<text x="612" y="270" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">r4 = r3 * r3</text>
+<rect x="530" y="280" width="164" height="20" rx="4" fill="#ffffff" stroke="#a49a83" stroke-width="0.8"/>
+<text x="612" y="294" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">r5 = r2 + r4</text>
+<line x1="612" y1="316" x2="612.0" y2="328.0" stroke="#1f5a4c" stroke-width="1.4"/><polygon points="612,336 616.0,328.0 608.0,328.0" fill="#1f5a4c"/>
+<rect x="548" y="338" width="128" height="26" rx="13" fill="#e9f2ee" stroke="#1f5a4c"/><text x="612" y="355" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#1f5a4c">HBM 写 out（1 次）</text>
+<rect x="434" y="376" width="356" height="64" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+<text x="612" y="398" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">读 N + 写 N = 2N 元素 · FP32 共 8N 字节</text>
+<text x="612" y="420" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">流量 ÷5.5 · launch ÷5 · 0 个临时张量</text>
+</svg>
+<div class="diagram-cap"><strong>图 6-2 · sin²x + cos²x 的数据流对比。</strong>左：eager 模式下 FX 图中的 5 个 <code>call_function</code> 节点各自启动一个 kernel，每个都要从 HBM 读入、再写回 HBM。右：融合后只剩一个 kernel，\(x\) 读入寄存器后连续完成 5 步运算，结果写回一次。对应 p.31 右图的 "Fused kernel" 与 p.33 的 TorchInductor 融合节点。</div>
+</div>
+
+  <h3>5.2 融合前后对比总表</h3>
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>指标</th><th>Eager（5 个 kernel）</th><th>Fused（1 个 kernel）</th><th>改善</th></tr></thead>
+      <tbody>
+        <tr><td>Kernel launch 次数</td><td>5</td><td>1</td><td>5×</td></tr>
+        <tr><td>HBM 读（元素）</td><td>\(6N\)</td><td>\(N\)</td><td>6×</td></tr>
+        <tr><td>HBM 写（元素）</td><td>\(5N\)</td><td>\(N\)</td><td>5×</td></tr>
+        <tr><td>HBM 总流量（FP32）</td><td>\(44N\) 字节</td><td>\(8N\) 字节</td><td><strong>5.5×</strong></td></tr>
+        <tr><td>中间张量往返（写+读）</td><td>4 个张量 × 2 = \(8N\) 元素</td><td>0</td><td>全部消除</td></tr>
+        <tr><td>额外显存分配</td><td>4 个 \(N\) 元素临时张量（FX 提前释放可降低峰值）</td><td>0</td><td>峰值显存下降</td></tr>
+        <tr><td>算术强度（按 5 次运算/元素计）</td><td>\(5N / 44N \approx 0.11\) FLOP/B</td><td>\(5N / 8N = 0.625\) FLOP/B</td><td>5.5×，但仍远低于脊点</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note"><span class="tag">sin 和 cos 算不算 1 FLOP？</span>上表把 \(\sin\)、\(\cos\) 各记为 1 次运算，这是为了与幻灯片的计数口径一致。实际上，精确的 <code>sinf</code> 在 GPU 上要做参数归约和多项式求值，需要十几到几十条指令；快速版 <code>__sinf</code> 则调用特殊函数单元（SFU）的近似指令，吞吐比普通 FMA 低。无论按哪种口径，融合后的强度都远低于脊点——这个 kernel 依然是 memory-bound 的，运行时间约等于"读 \(4N\) 字节 + 写 \(4N\) 字节"的时间，与一次简单的 <code>copy</code> 相当。这正是 Horace He 的论断：融合后，sin 和 cos 的计算成本被访存时间完全掩盖了。</div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-compiler">6 · 编译器自动融合：torch.compile 与 TorchInductor</h2>
+
+  <p>幻灯片 p.33 的第二句话是："'Easy' fusions like this can be done automatically by compilers (torch.compile)"——这类"简单"的融合可以由编译器自动完成。配图左边是 <strong>BEFORE OPERATOR FUSION</strong>（融合前），右边是 <strong>TORCHINDUCTOR OPERATOR FUSION</strong>（TorchInductor 融合后）：</p>
+  <ul>
+    <li><strong>左图</strong>：这是 AOTAutograd 处理后的 ATen 级计算图。输入节点名为 <code>primals_1</code>（"primals"表示前向输入），字段中多了 <code>dtype=torch.float32</code>、<code>shape=(1000,)</code>、<code>requires_grad=True</code>、<code>stride=(1,)</code>。算子节点的 <code>target</code> 从 Python 层的 <code>torch.sin</code> 变成了 ATen 底层算子 <code>torch.ops.aten.sin.default</code>、<code>torch.ops.aten.pow.Tensor_Scalar</code>、<code>torch.ops.aten.add.Tensor</code>。5 个计算节点被一个红色圆角框圈起来。此外，几条长弧线从输入和 sin / cos 节点绕过红框直接连到 <code>output</code>——因为输入需要梯度，这些张量要被保存下来供反向传播使用（\(\frac{d}{dx}(\sin^2 x + \cos^2 x) = 2\sin x \cos x - 2\cos x \sin x\) 恰好需要 \(\sin x\) 和 \(\cos x\)）。这正是下一模块"重计算"要讨论的问题：这些张量是保存，还是在反向时重算？</li>
+  <li><strong>右图</strong>：同一张图经过 TorchInductor 处理后，红框中的 5 个节点被替换为<strong>单个融合节点</strong>（橙色，同样用红框标出），输入节点和输出节点保持不变。一条红色箭头从左图的红框指向右图的融合节点。</li>
+  </ul>
+
+  <h3>6.1 torch.compile 的三层流水线</h3>
+  <ol>
+    <li><strong>TorchDynamo（图捕获）</strong>：在 Python 字节码层面拦截函数执行，把其中的 PyTorch 操作抽取成 FX 图（即 p.32 的 FX Graph IR）。遇到无法追踪的 Python 代码（如依赖张量值的 <code>if</code>）时，会产生 <strong>graph break</strong>，把图切成几段，中间退回 Python 执行。</li>
+    <li><strong>AOTAutograd（前向 + 反向图）</strong>：提前追踪自动微分，生成联合的前向—反向图，并把高层算子分解为 ATen / Prims 底层算子（即 p.33 左图）。它的分割器还会决定哪些中间结果保存、哪些在反向时重算——下一模块的"最小割"算法就在这里。</li>
+    <li><strong>TorchInductor（代码生成）</strong>：分析底层图的循环结构，把可以共享同一迭代空间的算子融合在一起，然后为 GPU 生成 <strong>Triton</strong> 代码（为 CPU 生成 C++/OpenMP 代码）。对于本例，它生成一个形如 <code>triton_poi_fused_add_cos_pow_sin_0</code> 的 kernel（<code>poi</code> 表示 pointwise，名字里列出了被融合的算子），内容与 §5.1 的手写 Triton 版本几乎相同。</li>
+  </ol>
+
+  <pre class="code-block"><code>import torch
+
+def f(x):
+    return torch.sin(x) ** 2 + torch.cos(x) ** 2
+
+f_compiled = torch.compile(f)        # 默认后端就是 TorchInductor
+x = torch.randn(1000, device="cuda", requires_grad=True)
+y = f_compiled(x)                    # 首次调用触发编译，之后直接执行融合 kernel
+
+# 查看生成的 Triton 代码（环境变量方式）：
+#   TORCH_LOGS="output_code" python my_script.py
+# 可以看到一个名为 triton_poi_fused_add_cos_pow_sin_0 一类的 kernel，
+# 内部只有一次 tl.load 与一次 tl.store。</code></pre>
+
+  <h3>6.2 什么是"容易"的融合</h3>
+  <p>编译器能可靠自动完成的融合，本质上都满足一个条件：<strong>被融合的算子可以在同一个循环嵌套里、按同一种迭代顺序计算，且不需要跨线程块同步</strong>。具体有几类：</p>
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>融合类型</th><th>例子</th><th>为什么容易</th></tr></thead>
+      <tbody>
+        <tr><td><strong>逐点 + 逐点（纵向融合）</strong></td><td>sin → pow → add；bias + GELU + dropout</td><td>输出第 \(i\) 个元素只依赖输入第 \(i\) 个元素，每个线程独立完成整条链</td></tr>
+        <tr><td><strong>共享输入的并列分支（横向融合）</strong></td><td>本例中 sin 和 cos 都读 \(x\)</td><td>同一迭代空间，\(x\) 读一次供两个分支使用</td></tr>
+        <tr><td><strong>逐点 + 归约</strong></td><td>LayerNorm / RMSNorm、Softmax、平方和</td><td>一行数据可以放进一个线程块，块内归约后接逐点运算，无需跨块同步</td></tr>
+        <tr><td><strong>矩阵乘 + 逐点尾声（epilogue）</strong></td><td>GEMM 后接 bias、ReLU、类型转换</td><td>在 GEMM 结果写回前于寄存器中顺手完成；Inductor 在 max-autotune 模式下可用 Triton 矩阵乘模板实现，否则通常调用 cuBLAS 并把逐点运算融合进相邻 kernel</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- ==================== Card: PT2 ==================== -->
+  <h2 id="card-pt2">7 · 文章深读：PyTorch 2.0 的算子融合与代码生成</h2>
+
+  <div class="paper-card" id="paper-pt2">
+    <h3>How PyTorch 2.0 Accelerates Deep Learning with Operator Fusion and CPU/GPU Code-Generation</h3>
+    <div class="paper-meta"><span class="org">Towards Data Science</span> · Shashank Prasanna · 2023 · <a href="https://towardsdatascience.com/how-pytorch-2-0-accelerates-deep-learning-with-operator-fusion-and-cpu-gpu-code-generation-35132a85bd26">原文链接</a> · 延伸阅读：Jason Ansel 等，<em>PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation</em>，ASPLOS 2024</div>
+    <div class="tldr">一句话定位：用 \(\sin^2 x + \cos^2 x\) 这样一个"玩具"函数，把 torch.compile 从图捕获、自动微分到算子融合、Triton 代码生成的每一步都可视化出来，是理解 PyTorch 2.0 编译栈最直观的入门文章。幻灯片 p.32 与 p.33 的四张图均出自此文。</div>
+
+    <h4>背景与动机</h4>
+    <p>PyTorch 一直以 eager 模式的易用性著称，但 eager 模式意味着每个算子独立执行、无法跨算子优化。PyTorch 2.0（2023 年 3 月发布）引入 <code>torch.compile</code>，承诺"一行代码加速"。可是对大多数用户而言，编译器内部是一个黑盒：它到底做了什么？为什么能加速？这篇文章用一个最小例子把黑盒打开。</p>
+
+    <h4>核心方法</h4>
+    <ul>
+      <li><strong>可视化 FX 图</strong>：用自定义后端打印 TorchDynamo 捕获的 FX 图代码与 Graph Viz（即 p.32），让读者看到 Python 函数如何变成 5 个 <code>call_function</code> 节点；</li>
+      <li><strong>对比融合前后的图</strong>：展示 AOTAutograd 分解后的 ATen 图与 TorchInductor 融合后的图（即 p.33），直观呈现"5 个节点 → 1 个节点"；</li>
+      <li><strong>阅读生成的代码</strong>：分别展示 GPU 上生成的 Triton kernel 与 CPU 上生成的 C++ 代码，说明同一套融合逻辑如何映射到不同硬件后端。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead><tr><th>维度</th><th>要点</th></tr></thead>
+        <tbody>
+          <tr><td>示例函数</td><td>\(\sin^2 x + \cos^2 x\)，输入 <code>shape=(1000,)</code>、FP32、<code>requires_grad=True</code></td></tr>
+          <tr><td>融合效果</td><td>eager 下 5 个 kernel → Inductor 下 1 个融合 kernel</td></tr>
+          <tr><td>代码生成目标</td><td>GPU：Triton；CPU：C++ / OpenMP</td></tr>
+          <tr><td>延伸：ASPLOS 2024 论文报告</td><td>在 A100 上对 180 多个真实模型测试，TorchInductor 相对 eager 取得约 2.27 倍（推理）与 1.41 倍（训练）的几何平均加速</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>影响与传承</h4>
+    <p>如今 <code>torch.compile</code> 已成为 PyTorch 训练和推理的标准加速手段，Inductor 生成的 Triton kernel 也成了很多人学习 Triton 的"活教材"——用 <code>TORCH_LOGS="output_code"</code> 打印出来读一读，比看文档更直观。CS336 的 Assignment 2 要求你手写 Triton 融合 kernel，并与 <code>torch.compile</code> 的结果比较，正是这条脉络的延续。</p>
+    <div class="warn"><span class="tag">易混淆点</span>编译器<strong>不会做代数化简</strong>。尽管 \(\sin^2 x + \cos^2 x \equiv 1\)，Inductor 仍会老老实实地计算 sin、cos、平方和加法，因为它只做"保持浮点语义"的变换（而在浮点意义下，这个式子的结果并不总是精确等于 1.0）。融合减少的是<strong>访存和启动次数</strong>，而不是运算次数。</div>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=33">PDF p.33</a>（Before operator fusion 的 ATen 图 vs TorchInductor 融合后的单节点；"Easy" fusions can be done by torch.compile）</div>
+
+  <!-- ==================== 8 ==================== -->
+  <h2 id="sec-limits">8 · 编译器做不到的事：通往重计算与 Tiling</h2>
+
+  <p>幻灯片给 "Easy" 加了引号，暗示还有"不容易"的融合。下面是编译器自动融合的几类典型障碍，它们恰好引出了本讲接下来的内容：</p>
+
+  <ol>
+    <li><strong>需要算法改写的融合——以 FlashAttention 为代表</strong>。注意力的计算是"矩阵乘 \(S = QK^{\top}\) → 按行 softmax → 矩阵乘 \(O = PV\)"。朴素地融合这三步，需要把 \(S\) 的整行（长度为序列长度 \(N\)）放进片上存储才能算 softmax 的最大值和归一化分母；当 \(N\) 达到数千甚至数万时，片上 SRAM 根本放不下。FlashAttention 的解法是用 <strong>online softmax</strong> 改写算法，让 softmax 可以分块增量计算（模块 11）。这种改写需要对数学结构的理解，而不仅仅是循环层面的合并，通用编译器无法自动发现它。PyTorch 的应对办法是提供手写的融合实现（<code>scaled_dot_product_attention</code>）和可编程模板（FlexAttention），而不是指望 Inductor 自己推导出来。</li>
+    <li><strong>动态控制流与数据依赖的形状</strong>。如果代码里有 <code>if x.sum() &gt; 0:</code> 这样依赖张量值的分支，或者像 <code>torch.nonzero</code>、MoE 路由这样输出形状由数据决定的操作，TorchDynamo 会产生 graph break，编译器只能分别融合每一段，跨越断点的算子无法融合。</li>
+    <li><strong>需要全局同步的计算</strong>。一个 kernel 内部的线程块之间无法高效同步。如果后一步需要前一步在<strong>整个张量</strong>上的归约结果（例如全局范数用于梯度裁剪、BatchNorm 训练时的跨样本统计量），就必须在两个 kernel 之间设一个"全局栅栏"，至少需要两次 kernel launch（或用原子操作、分块归约等更复杂的技巧）。</li>
+    <li><strong>前向与反向之间的"融合"</strong>。前向算出的中间结果要等到反向传播才用到，中间隔着整个网络的其余部分，不可能放在寄存器里等那么久。这时可选的策略只有两种：写回 HBM 保存，或者干脆丢掉、反向时重算——这正是<strong>下一模块（Trick 3：Recomputation）</strong>的主题。p.33 左图中那几条绕过红框连向 output 的长弧线，就是"保存"策略的体现。</li>
+    <li><strong>矩阵乘之间的数据复用</strong>。融合解决的是"不同算子之间"的往返；而在一个大矩阵乘<strong>内部</strong>，同一个输入元素会被很多输出元素反复用到，如何让它在片上被多次复用而不是每次都从 HBM 重读，需要的是 <strong>Tiling（分块）</strong>（模块 9）。</li>
+  </ol>
+
+  <div class="insight"><span class="tag">导师点评：融合的本质是"让数据待在离计算最近的地方"</span>从更高的视角看，融合、重计算、Tiling 都在回答同一个问题：<strong>一个数据被生产出来之后，在它被消费之前，应该放在存储层级的哪一层？</strong>融合的回答是"寄存器"——生产完立刻消费。重计算的回答是"哪儿都不放"——需要时再生产一次。Tiling 的回答是"共享内存"——在片上缓存一小块，供多个消费者轮流使用。而 FlashAttention 同时用上了这三种回答，这就是为什么第三部分称它为本讲所有技巧的集大成者。</div>
+
+  <!-- ==================== Quiz ==================== -->
+  <h2 id="sec-quiz">9 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】同学说："算子融合减少了运算量，所以更快。"这句话错在哪里？融合真正减少的是什么？在哪两种瓶颈下它分别通过什么机制起作用？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        融合<strong>不减少运算量</strong>：\(\sin^2 x + \cos^2 x\) 融合前后都要计算 sin、cos、两次平方和一次加法，编译器也不会做 \(\equiv 1\) 这样的代数化简。融合减少的是两样东西：①<strong>HBM 往返字节数</strong>——中间张量不再写回显存再读出，本例从 \(44N\) 字节降到 \(8N\) 字节；②<strong>kernel launch 次数</strong>——从 5 次降到 1 次。<br>
+        在 <strong>memory-bound</strong> 情形下（大张量），运行时间约等于字节数除以带宽，所以起作用的是机制①；在 <strong>overhead-bound</strong> 情形下（小张量，如 \(N = 1000\)），运行时间几乎全是 Python 分派和 kernel 启动开销，起作用的是机制②。在 compute-bound 情形下（如大矩阵乘），融合几乎没有收益。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【数学推导】对一条由 \(k\) 个逐元素一元算子组成的链，每个算子每元素做 \(c\) 次运算，每元素 \(b\) 字节。(a) 推导朴素执行与融合执行的算术强度；(b) 若某 GPU 的脊点为 \(I^*\)，求融合后达到计算受限所需的最小链长 \(k_{\min}\)；(c) 以 \(b = 2\)（BF16）、\(c = 1\)、\(I^* = 295\) 代入，并解释结果的工程含义。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) 朴素：每个算子读 \(bN\)、写 \(bN\)，共 \(Q = 2kbN\)，\(W = kcN\)，\(\AI_{\text{naive}} = c/(2b)\)，与 \(k\) 无关。融合：\(Q = 2bN\)，\(W\) 不变，\(\AI_{\text{fused}} = kc/(2b)\)，是朴素的 \(k\) 倍。<br>
+        (b) 令 \(\AI_{\text{fused}} \ge I^*\)，即 \(kc/(2b) \ge I^*\)，得 \(k_{\min} = \lceil 2bI^*/c \rceil\)。<br>
+        (c) \(k_{\min} = \lceil 2 \times 2 \times 295 / 1 \rceil = 1180\)。也就是说，要在 H100 的 BF16 Tensor Core 脊点意义下让逐元素链变成计算受限，需要融合约 1180 个算子——现实中不可能。（若按非 Tensor Core 的向量单元峰值计算，脊点要低一个数量级以上，所需步数也相应减少到百步量级，与 Horace He "约 100 次运算"的估计吻合。）工程含义是：逐元素算子链<strong>几乎永远是 memory-bound 的</strong>，融合的目标不是越过脊点，而是把运行时间压到"只读一次输入、只写一次输出"的下限；在这个下限之上，多融合几个算子几乎不增加耗时。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【手算核算】计算 \(y = \mathrm{GELU}(x + b) \cdot s\)，其中 \(x\) 为 \(N = 64\text{M}\)（\(2^{26}\)）个 BF16 元素，\(b\) 和 \(s\) 为同形状的 BF16 张量。eager 模式下分为 add、GELU、mul 三个 kernel。分别计算 eager 与融合版本的 HBM 读写字节数，以及在 3.35 TB/s 带宽下的理论最短时间。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        每个张量的大小为 \(2^{26} \times 2\) 字节 \(= 128\) MiB \(\approx 134.2\) MB。<br>
+        <strong>Eager</strong>：add 读 \(x, b\)（2 个）写 \(t_1\)（1 个）；GELU 读 \(t_1\) 写 \(t_2\)；mul 读 \(t_2, s\) 写 \(y\)。读 \(2 + 1 + 2 = 5\) 个张量，写 3 个，共 8 个张量 \(= 8 \times 134.2 \approx 1073.7\) MB，时间约 \(1073.7\text{ MB} / 3.35\text{ TB/s} \approx 0.32\) ms。<br>
+        <strong>Fused</strong>：读 \(x, b, s\) 共 3 个，写 \(y\) 1 个，共 4 个张量 \(\approx 536.9\) MB，时间约 0.16 ms。<br>
+        加速比为 2 倍。注意这里只有 2 倍而不是 3 倍，因为 \(b\) 和 \(s\) 是必须读入的外部输入，融合只能消除中间张量 \(t_1, t_2\) 的往返（各写一次、读一次，共 4 个张量）。这说明"融合 \(k\) 个算子加速 \(k\) 倍"只对单输入链精确成立；有多个外部输入时，要按实际张量数记账。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【系统权衡】既然融合这么好，为什么不把整个 Transformer 层（QKV 投影、注意力、MLP、LayerNorm、残差）全部融合进一个巨大的 kernel？请至少给出三个理由。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        ①<strong>片上存储容量</strong>：融合的前提是中间结果能留在寄存器或共享内存中。一个 Transformer 层的中间激活（如 \(B \times L \times 4d\) 的 MLP 隐层）动辄数百 MB，而每个 SM 的寄存器加共享内存只有几百 KB，根本放不下，最后仍要写回 HBM。<br>
+        ②<strong>全局同步</strong>：LayerNorm 需要整行统计量，注意力的 softmax 需要整行信息，矩阵乘的每个输出依赖整行和整列输入。这些依赖跨越了线程块边界，一个 kernel 内无法高效同步，必须拆成多个 kernel 或使用 FlashAttention 式的算法改写。<br>
+        ③<strong>矩阵乘的调优需求不同</strong>：大矩阵乘需要精心选择的 tile 大小、流水线深度和 Tensor Core 指令布局（模块 9、10），这些参数与逐元素算子的最优配置相互冲突，强行合并会让两者都达不到最佳性能。<br>
+        ④<strong>工程复杂度与可维护性</strong>：一个巨型 kernel 难以调试、难以复用、难以适配不同形状和硬件；编译时间和寄存器压力也会急剧上升，寄存器溢出到本地内存（实际在 HBM 上）反而会抵消融合收益。<br>
+        因此实际做法是在合适的粒度上融合：逐元素与归约算子融合进相邻的矩阵乘尾声或单独的融合 kernel，注意力用 FlashAttention，矩阵乘交给 cuBLAS / CUTLASS 或 Triton 模板。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】你给一个小模型（batch=1，每层张量只有几千个元素）加上 <code>torch.compile</code>，Nsight Systems 显示 kernel 数从 1200 降到 300，但端到端延迟只从 9.1 ms 降到 7.8 ms。进一步观察发现 GPU 时间线上 kernel 之间仍有大量空白。请诊断原因并给出下一步优化方向。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>诊断</strong>：张量只有几千个元素，每个 kernel 的实际执行时间可能只有几微秒甚至更短，搬运量也微不足道，因此程序是 <strong>overhead-bound</strong> 的。kernel 之间的大量空白说明 GPU 在等待 CPU 发射下一个 kernel。融合把 kernel 数减少到 1/4，但剩下的 300 次启动，以及 Python 侧的守卫检查（guard）、缓存分配器、可能存在的 graph break 带来的 eager 回退，仍然占据了大部分时间。<br>
+        <strong>下一步</strong>：①使用 <code>torch.compile(mode="reduce-overhead")</code>，它会启用 <strong>CUDA Graphs</strong>，把整串 kernel 录制成一张图，之后每次只需一次启动即可回放，几乎消除 CPU 侧的逐 kernel 开销；②用 <code>TORCH_LOGS="graph_breaks"</code> 检查是否存在 graph break，消除依赖张量值的 Python 分支，让更多算子进入同一张图；③如果业务允许，增大 batch size，把固定开销摊薄到更多样本上（按 Horace He 的诊断法，batch 加倍而延迟几乎不变，正是开销受限的标志）。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_05.html"><span class="dir">← 上一模块</span>5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · 激活重计算与最小割自动微分</a>
+  </div>
+</div></main>
+</body>
+</html>

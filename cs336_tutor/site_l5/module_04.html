@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · Roofline 模型与控制分化 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html" class="active">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 4 · 第二部分 · 性能模型与六大优化术</div>
+  <h1>Roofline 模型与控制分化：看清 GPU 的性能天花板</h1>
+  <p class="lede">第一部分我们拆开了 GPU 的机箱，认识了 SM、Warp、SRAM、HBM 与 Tensor Core，并直面了"算力狂飙、带宽龟速"的内存墙。从本模块起，讲义正式进入第二部分——<strong>理解并优化 GPU 性能（Making ML workloads fast on a GPU）</strong>。面对一段跑得不够快的深度学习代码，高手从不靠直觉盲猜，而是先用一把简洁却无比锋利的物理标尺——<strong>Roofline 模型</strong>——定位它究竟被卡在算力屋顶还是带宽斜坡，再把六大核心优化武器逐一对号入座。在本模块后半段，我们还将先拔除六大路线中唯一"非内存瓶颈"的隐形暗礁：SIMT 架构下的 <strong>Warp 控制分化（Control Divergence）</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-mystery">悬念开场：连"最简单的方形矩阵乘"都暗藏悬崖</a></li>
+      <li><a href="#sec-roofline">Roofline 模型第一性原理推导</a></li>
+      <li><a href="#card-roofline">论文深读：Roofline（Williams, Waterman &amp; Patterson, 2009）</a></li>
+      <li><a href="#sec-ridge">现代 GPU 脊点表与三类经典算子手算</a></li>
+      <li><a href="#sec-roadmap">六大 GPU 优化路线全景地图</a></li>
+      <li><a href="#sec-divergence">控制分化（Control Divergence）：SIMT 的锁步代价</a></li>
+      <li><a href="#sec-divergence-code">CUDA 实战：识别并消除控制分化</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1. 悬念开场 ==================== -->
+  <h2 id="sec-mystery">1 · 悬念开场：连"最简单的方形矩阵乘"都暗藏悬崖</h2>
+
+  <p>在进入任何数学公式之前，Tatsu Hashimoto 在第二部分的首页（PDF p.20）直接抛出了一张极其震撼的实测散点图（源自 Horace He 的经典博文 <em>What Shapes Do Matrix Multiplications Like?</em>）。实验内容再朴素不过：在一张现代 NVIDIA GPU（A100）上，依次运行边长 \(N\) 从 \(1\) 递增到 \(4096\) 的<strong>方形矩阵乘法</strong> \(C = A \times B\)（其中 \(A, B, C \in \mathbb{R}^{N \times N}\)），横轴是矩阵边长 \(N\)（每隔 \(128\) 画一条浅灰竖线，每隔 \(512\) 标一个主刻度），纵轴是实际达成的算力吞吐（单位 \(\text{TF/s}\)，从 \(0\) 到约 \(265\;\text{TF/s}\)）。</p>
+
+  <p>如果只凭直觉猜想，你可能会以为这条曲线应当是一条平滑单调上升的 S 形曲线：矩阵越小越受限于启动开销，矩阵越大吞吐越平滑地逼近 GPU 的理论峰值。然而，真实硬件画出来的图形却完全颠覆了直觉——它布满了<strong>平行的分层断层</strong>与<strong>周期性的锯齿悬崖</strong>！仔细观察幻灯片 p.20 上的三组彩色手写批注，它们恰好构成整个第二部分要解开的三大谜题：</p>
+
+  <ul>
+    <li><strong>粉色斜箭头——<code>Compute Intensity</code>（计算强度 / 算术强度爬坡）</strong>：在 \(N = 0 \to 1024\) 区间，所有散点都贴着一条向右上攀升的斜坡启动。矩阵太小时，即便算子本身是矩阵乘法，计算量（\(O(N^3)\)）与搬运量（\(O(N^2)\)）之比还不够大，GPU 绝大多数时间在等 HBM 送数据，根本吃不饱。这就是本模块主角 <strong>Roofline 模型</strong>要定量解释的现象。</li>
+    <li><strong>黄色双向箭头——<code>Tiling!</code>（分块与对齐造成的巨大分层鸿沟）</strong>：在 \(N = 2048\) 附近，仅仅把矩阵边长加减 \(1\) 或 \(2\)，实测吞吐就会在<strong>四条几乎平行的水平能级带</strong>之间剧烈跳变——最顶层可达 \(200+\;\text{TF/s}\)，次顶层约 \(170\;\text{TF/s}\)，第三层跌至 \(105\;\text{TF/s}\)，最底层更是惨跌到 \(65\;\text{TF/s}\) 左右！同一台机器、同一套数学、几乎一样的数据量，为什么维度能不能被 \(128\)、\(64\)、\(8\) 整除，会带来高达 <strong>\(3\times\) 以上的性能悬崖</strong>？这背后藏着内存合并（Module 8）与片上分块对齐（Module 9）的硬核物理。</li>
+    <li><strong>绿色圆圈——<code>Wave Quantization</code>（波次量化造成的周期性锯齿）</strong>：即便你精心挑选了完美对齐的维度，在 \(N = 1792 \to 1793\)、\(2560\)、\(3072\)、\(3584\) 等位置，曲线仍会出现极其规整的"爬坡—骤降—再爬坡"锯齿波。当切出来的分块总数刚好超过 GPU 上 SM 数量（例如 A100 的 \(108\) 个 SM）的整数倍哪怕 \(1\) 个，硬件就必须额外开启一轮几乎空载的"尾波（tail wave）"，瞬间拖垮整次调用的平均利用率。</li>
+  </ul>
+
+  <div class="insight"><span class="tag">第二部分悬念预告</span>这张 p.20 的方形矩阵乘吞吐图，是贯穿整个第二部分（模块 4 到模块 10）的<strong>总侦探案卷</strong>。此刻你只需要记住一个核心事实：GPU 的性能绝不是线性平滑的黑箱，把矩阵边长从 \(2048\) 改成 \(2049\)，可能白白烧掉一半以上的算力预算。等我们逐一掌握 Roofline、低精度、融合、重计算、内存合并与 Tiling 之后，将在 <a href="module_10.html">模块 10（矩阵乘法之谜与 Wave Quantization）</a> 里亲手把图上每一个断层、每一颗锯齿算得严丝合缝。</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=20">PDF p.20</a>（第二部分悬念开场：方形矩阵乘吞吐曲线与三大现象批注）</div>
+
+  <!-- ==================== 2. Roofline 模型第一性推导 ==================== -->
+  <h2 id="sec-roofline">2 · Roofline 模型第一性原理推导</h2>
+
+  <p>既然 GPU 性能如此错综复杂，我们该如何建立一个<strong>既极简又直击要害</strong>的一阶物理模型，用一分钟就能判断任意算子"慢在哪、理论上最多还能快多少"？答案就是计算机体系结构界最负盛名的视觉性能模型——<strong>Roofline 模型（屋顶线模型）</strong>。</p>
+
+  <h3>2.1 两个硬物理约束与算术强度定义</h3>
+  <p>抽象掉指令发射、流水线停顿与缓存冲突等二阶细节，一颗 GPU 在执行任何算子时，本质上只有两件事同时在发生：<strong>在计算单元（SM / Tensor Core）上做浮点运算</strong>，以及<strong>在存储层级（HBM / SRAM / 寄存器）与计算单元之间搬运字节</strong>。定义三个最基本的物理量：</p>
+  <ul>
+    <li><strong>总计算量 \(W\)</strong>（单位：\(\FLOPs\)，即浮点运算次数）：算法在数学上必须执行的乘加、比较等基本运算总数；</li>
+    <li><strong>总访存流量 \(Q\)</strong>（单位：\(\text{Bytes}\)）：为完成这批计算，从某一级存储（最常见是 HBM 全局显存）读入与写出的总字节数；</li>
+    <li><strong>硬件峰值算力 \(\pi\)</strong>（单位：\(\FLOPs/\text{s}\)）与<strong>该级存储的峰值带宽 \(\beta\)</strong>（单位：\(\text{Bytes}/\text{s}\)）。</li>
+  </ul>
+
+  <p>把计算量与访存流量相除，就得到了衡量算法"计算密集度"的核心不变量——<strong>算术强度（Arithmetic Intensity，又称操作强度 Operational Intensity）</strong>：</p>
+
+  <div class="formula">\[\AI = \frac{W}{Q} \quad \left(\text{单位：}\frac{\FLOPs}{\text{Byte}}\right)\]<small>直觉含义：硬件每辛辛苦苦从内存搬运 1 字节数据到片上，算法能让计算单元拿这 1 字节做多少次浮点运算？数值越大，数据复用率越高。</small></div>
+
+  <p>现在从第一性原理推导这个算子的<strong>最短可能执行时间 \(T\)</strong>。在最理想的硬件流水线下，数据搬运与算术计算可以完全重叠（overlap）：一边搬下一批数据，一边算当前这批数据。即便重叠做到极致（100% 完美隐藏延迟），总耗时也绝对不可能短于"光算完 \(W\) 次运算所需的极限时间"与"光搬完 \(Q\) 字节数据所需的极限时间"中的较大者：</p>
+
+  <div class="formula">\[T \;\ge\; \max\!\left(\, T_{\text{compute}},\; T_{\text{memory}} \,\right) \;=\; \max\!\left(\, \frac{W}{\pi},\; \frac{Q}{\beta} \,\right)\]<small>注：若硬件无法完全重叠计算与访存，最坏串行耗时为两者之和 \(W/\pi + Q/\beta\)，最多比理想下界慢 \(2\times\)；因此 \(\max\) 给出的是严格不可逾越的物理下界。</small></div>
+
+  <p>将总计算量 \(W\) 除以执行时间 \(T\)，便得到算子所能达成的实际吞吐性能 \(P = W / T\)（单位：\(\FLOPs/\text{s}\)）的严格上界：</p>
+
+  <div class="formula">\[P \;=\; \frac{W}{T} \;\le\; \min\!\left(\, \pi,\; \frac{W}{Q} \cdot \beta \,\right) \;=\; \min\!\left(\, \pi,\; \beta \cdot \AI \,\right)\]<small>这就是著名的 <strong>Roofline 方程</strong>：实际吞吐既不可能超过机器的算力屋顶 \(\pi\)，也不可能超过当前算术强度与内存带宽的乘积 \(\beta \cdot \AI\)。</small></div>
+
+  <h3>2.2 双对数坐标系下的"斜坡 + 平顶"与脊点（Ridge Point）</h3>
+  <p>对 Roofline 方程两边同时取对数（通常取以 10 为底或以 2 为底的对数）：</p>
+
+  <div class="formula">\[\log P \;\le\; \min\!\Big(\, \log \pi,\;\; \log \beta + 1 \cdot \log \AI \,\Big)\]<small>在双对数坐标系（横轴 \(\log \AI\)，纵轴 \(\log P\)）中，方程表现为一条<strong>斜率恒为 \(1\) 的斜线（带宽屋檐）</strong>与一条<strong>斜率为 \(0\) 的水平线（算力屋顶）</strong>的折线交汇，形如房屋的屋顶，故名 <strong>Roofline</strong>。</small></div>
+
+  <p>两条直线的交点被称为该硬件的<strong>脊点（Ridge Point）</strong>，记作 \(I^*\)（又称平衡点、机器平衡比 Machine Balance）：</p>
+
+  <div class="formula">\[\beta \cdot I^* = \pi \;\;\Longrightarrow\;\; I^* = \frac{\pi}{\beta} \quad \left(\text{单位：}\frac{\FLOPs}{\text{Byte}}\right)\]<small>脊点 \(I^*\) 只由硬件决定，与具体算法无关。它把整个坐标平面一分为二：左侧为 <strong>Memory-Bound（内存受限区）</strong>，右侧为 <strong>Compute-Bound（计算受限区）</strong>。</small></div>
+
+  <p>这条简洁的界线具有极强的工程诊断力：</p>
+  <ul>
+    <li><strong>当 \(\AI &lt; I^*\)（内存受限，Memory-Bound）</strong>：性能上界是 \(\beta \cdot \AI\)，此时 SM 里绝大多数计算单元处于空转状态，苦等数据从 HBM 送来。在这个区域里，<strong>花再多钱升级算力、优化 ALU 指令排布都毫无意义</strong>（你把算力天花板抬高 10 倍，斜线位置纹丝不动！）。唯一的破局办法只有两条：要么<strong>向右移</strong>（提高 \(\AI\)，例如融合、分块复用、低精度），要么<strong>向上贴近斜线</strong>（把实际有效带宽 \(\beta_{\text{eff}}\) 拉近硬件峰值 \(\beta\)，例如内存合并 Coalescing）。</li>
+    <li><strong>当 \(\AI &gt; I^*\)（计算受限，Compute-Bound）</strong>：性能上界是 \(\pi\)，此时数据供给已经完全喂饱了计算单元。在这个区域里，提升内存带宽对墙钟时间零贡献；决定性能的变成如何打满 Tensor Core 流水线、避免控制分化、减少 Wave Quantization 尾波空载，以及切换到更高峰值 \(\pi\) 的低精度指令（如 BF16 → FP8）。</li>
+  </ul>
+
+  <h3>2.3 细读 PDF p.21 原图：不止一条屋檐——多级存储 Roofline</h3>
+  <p>请仔细回头看幻灯片 p.21 的 Roofline 示意图，它藏着一个初学者极易忽略、却对写 GPU Kernel 至关重要的高阶洞察：图上并不是只有"一条斜线 + 一条横线"，而是画出了<strong>四条平行斜线</strong>和<strong>两条水平顶线</strong>！</p>
+  <ul>
+    <li><strong>GPU 的三级存储斜线（由左到右，带宽逐级骤降）</strong>：最左侧红斜线是 <strong>GPU Registers（寄存器）</strong>，带宽最高，哪怕极低的 \(\AI \approx 0.05\) 就能触顶 GPU ALU 峰值；中间橙斜线是 <strong>GPU Shared Memory（片上 SRAM）</strong>，脊点约在 \(\AI \approx 3\)；靠右黄斜线是 <strong>GPU Main Memory（全局显存 HBM/DRAM）</strong>，脊点被推远至 \(\AI \approx 15\text{–}30\)（在该示意旧架构尺度下，现代 Tensor Core 架构更是推到了 \(\sim 300\)！）。</li>
+    <li><strong>CPU 对照组（绿线）</strong>：CPU 主存斜线位于最下方右侧，CPU ALU 屋顶也比 GPU 低一个数量级。</li>
+    <li><strong>两颗蓝色工作负载标记的深刻对比</strong>：
+      <ul>
+        <li><strong>蓝菱形——Dense Matrix Multiply（稠密矩阵乘法）</strong>：位于横轴 \(\AI \approx 1000\;\FLOPs/\text{byte}\)，远远落在脊点右侧，在 GPU 和 CPU 上都稳稳顶在各自的 ALU 算力天花板下方——这是硬件最喜欢的 compute-bound 模范生；</li>
+        <li><strong>蓝圆点——Sparse Matrix Multiply（稀疏矩阵乘法）</strong>：由于每读入一个非零值还要附带读入行/列索引，且矩阵元素几乎无法跨行复用，其 \(\AI\) 暴跌至约 \(0.4\text{–}0.5\;\FLOPs/\text{byte}\)，被死死钉死在 GPU 主存黄斜线与 CPU 主存绿斜线上——<strong>即便你的稀疏算法砍掉了 90% 的 FLOPs，只要仍停留在主存斜坡上，实际速度照样受制于访存带宽</strong>！</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="note"><span class="tag">为什么多级存储屋檐是 Tiling 的理论依据？</span>同一个算子，相对于 HBM 的算术强度可能低得可怜，但如果你通过分块（Tiling）把数据块搬进 Shared Memory 或寄存器并反复复用，它相对于片上存储的带宽屋檐就会瞬间左移一两个数量级——从"撞在黄线天花板下喘不过气"跃迁到"在红/橙线屋檐下直冲算力屋顶"。幻灯片 p.21 底部那句加粗的总纲——<strong>"Key to this section: how do we avoid being memory bound?"</strong>——指的正是这场把算子从主存斜坡解放出来的战役。</div>
+
+  <!-- ==================== 3. 论文卡片：Roofline 2009 ==================== -->
+  <h2 id="card-roofline">3 · 论文深读：Roofline（CACM 2009）</h2>
+
+  <div class="paper-card" id="paper-roofline">
+    <h3>Roofline: An Insightful Visual Performance Model for Multicore Architectures</h3>
+    <div class="paper-meta"><span class="org">UC Berkeley EECS</span> · Samuel Williams, Andrew Waterman, David Patterson · <em>Communications of the ACM</em>, Vol. 52, No. 4, April 2009 · <a href="https://dl.acm.org/doi/10.1145/1498765.1498785">DOI: 10.1145/1498765.1498785</a></div>
+    <div class="tldr">一句话定位：摒弃动辄数百个微架构参数的周期精确模拟器，仅用"峰值算力"与"内存带宽"两个数字画出一张屋顶折线图，成为并行计算、高性能计算与现代 AI 系统（GPU/TPU）最通用的第一性性能诊断语言。</div>
+
+    <h4>背景与动机</h4>
+    <p>2000 年代末，Dennard 缩放终结，处理器行业全面转向多核（multicore）与异构加速器（如 Intel Xeon、AMD Opteron、Sun Niagara、IBM Cell）。应用开发者陷入两难：要么只看芯片标称的峰值 GFLOP/s（对真实程序毫无指导意义，因为大多数核函数连峰值的 10% 都跑不到），要么运行极其耗时、难以解释的周期级硬件仿真器。UC Berkeley 的 David Patterson（RISC-V 与《计算机体系结构：量化研究方法》作者）团队提出一个尖锐的问题：<strong>能不能设计一种像"欧姆定律"一样直观的可视化束缚模型（bound-and-bottleneck model），一眼就能告诉工程师"当前程序离物理极限还有多远，以及接下来应该优先改算力还是改内存"？</strong></p>
+
+    <h4>核心方法</h4>
+    <p>论文提出了经典的 <strong>Bound-and-Bottleneck（上界与瓶颈）Roofline 框架</strong>，包含三层递进机制：</p>
+    <ul>
+      <li><strong>算术强度（Operational Intensity）</strong>：严格定义为程序在核心计算单元执行的浮点操作数，与该计算在<strong>缓存与主存（DRAM）之间</strong>实际引发的字节流量之比（注意：论文特别强调分母是穿过缓存层级流向 DRAM 的真实流量，而非指令名义访问的字节数，因此片上缓存复用会直接提高算术强度）。</li>
+      <li><strong>脊点（Ridge Point）作为架构难度指标</strong>：论文指出，脊点的横坐标 \(I^* = \pi / \beta\) 本身就是衡量一台机器"有多难喂饱"的标尺——脊点越靠右，说明算力相对带宽越过剩，程序员必须付出更艰辛的局部性优化才能碰到算力天花板。</li>
+      <li><strong>天花板分层（Ceilings）</strong>：除了最外层的理论硬屋顶，论文还在屋顶下方绘制了一系列内部虚线"次级天花板"——在算力侧标注"未用 SIMD/向量化"、"未用指令级并行（ILP）"、"未平衡乘加（FMA）"所对应的低屋顶；在带宽侧标注"未做软件预取"、"跨 NUMA 访存"、"非连续步幅访存"所对应的低斜线。工程师把实测点画上去，只要看它被哪条虚线天花板压住，就能按固定优先级逐层击破。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead><tr><th>评估对象 / 维度</th><th>论文典型发现与量化结论</th></tr></thead>
+        <tbody>
+          <tr><td>评估平台（4 代典型多核）</td><td>Intel Xeon（Clovertown）、AMD Opteron X4（Barcelona）、Sun UltraSPARC T2+（Niagara 2）、IBM Cell QS20（异构众核前驱）；论文开篇的示意图则以 Opteron X2 为例讲解作图方法</td></tr>
+          <tr><td>核心验证算子（4 大科学计算核）</td><td>SpMV（稀疏矩阵向量乘）、LBMHD（格子玻尔兹曼）、Stencil（三维模板计算）、3D FFT</td></tr>
+          <tr><td>脊点跨度对比</td><td>以多线程、高带宽见长的 Sun T2+ 与 Cell 脊点低于 \(1\;\FLOPs/\text{B}\)，容易喂饱；受前端总线带宽拖累的 Clovertown 脊点则高达数 \(\FLOPs/\text{B}\)。SpMV 的算术强度只有约 \(0.17\text{–}0.25\)，在所有机器上都被钉在主存斜坡上（具体数值以论文原图为准，此处为导师概括）</td></tr>
+          <tr><td>现代 AI 延续（GPU/TPU 时代）</td><td>从 2009 年 CPU 的 \(I^* \approx 1\text{–}10\) 一路飙升至 H100/B200 Tensor Core 的 \(I^* \approx 280\text{–}590\;\FLOPs/\text{B}\)，横跨两个数量级，使 Roofline 成为 PyTorch / Nsight Compute（<code>ncu</code>）的内置核心视图</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>影响与传承</h4>
+    <p>Roofline 模型发表后迅速成为整个计算机体系结构与 AI 系统社区的"通用普通话"：NVIDIA 的 kernel 性能剖析器 <strong>Nsight Compute（<code>ncu</code>）</strong> 直接将分层 Roofline 图（HBM / L2 / L1 共享内存三级斜线）作为报告首页的默认仪表盘；Google 的 TPU 论文（Jouppi et al., ISCA 2017）用 Roofline 图一举说服全行业为何 TPU v1 能在推理上碾压同时代 CPU/GPU；DeepMind 与 Stanford 的 LLM 缩放指南（如 JAX Scaling Book）更是把 Roofline 推广到了跨卡通信（NVLink / InfiniBand 通信 Roofline）。</p>
+    <div class="note"><span class="tag">易混淆点</span>原始论文采用术语 <strong>Operational Intensity（操作强度）</strong>，而现代 AI 课程（包括 CS336）常将其与 <strong>Arithmetic Intensity（算术强度）</strong> 混用，两者在绝大多数场景下完全同义。唯一要警惕的是<strong>分子分母是否倒置</strong>：标准 Roofline 永远是 \(\FLOPs / \text{Byte}\)（越大越偏向计算受限）；但个别课件（如本讲义下一模块 PDF p.25）会临时用倒数 \(\text{Bytes} / \FLOPs\)，读图算账前务必先看单位！</div>
+  </div>
+
+  <!-- ==================== 4. 现代 GPU 脊点表与算子手算 ==================== -->
+  <h2 id="sec-ridge">4 · 现代 GPU 脊点表与三类经典算子手算</h2>
+
+  <p>理论推导完，必须落地到真实芯片的硬核数字上，你才会切身体会到<strong>"Tensor Core 是一把双刃剑"</strong>这句话的含金量。下面我们整理 NVIDIA 三代主力训练卡（均取 SXM 旗舰版、稠密非稀疏算力口径，不计 2:4 结构化稀疏的标称翻倍）在不同精度下的脊点演变：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>GPU 型号（SXM 稠密）</th>
+          <th>HBM 带宽 \(\beta\)</th>
+          <th>FP32 CUDA Core \(\pi\)</th>
+          <th>FP32 脊点 \(I^*\)</th>
+          <th>BF16 Tensor Core \(\pi\)</th>
+          <th>BF16 脊点 \(I^*\)</th>
+          <th>FP8 Tensor Core \(\pi\)</th>
+          <th>FP8 脊点 \(I^*\)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>A100 SXM (80GB)</strong></td>
+          <td>\(2.04\;\text{TB/s}\)</td>
+          <td>\(19.5\;\text{TF/s}\)</td>
+          <td><strong>\(9.6\;\FLOPs/\text{B}\)</strong></td>
+          <td>\(312\;\text{TF/s}\)</td>
+          <td><strong>\(153\;\FLOPs/\text{B}\)</strong></td>
+          <td>—（不支持原生 FP8）</td>
+          <td>—</td>
+        </tr>
+        <tr>
+          <td><strong>H100 SXM (80GB)</strong></td>
+          <td>\(3.35\;\text{TB/s}\)</td>
+          <td>\(67\;\text{TF/s}\)</td>
+          <td><strong>\(20.0\;\FLOPs/\text{B}\)</strong></td>
+          <td>\(989\;\text{TF/s}\)</td>
+          <td><strong>\(295\;\FLOPs/\text{B}\)</strong></td>
+          <td>\(1979\;\text{TF/s}\)</td>
+          <td><strong>\(591\;\FLOPs/\text{B}\)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>B200 SXM (192GB)</strong></td>
+          <td>\(8.0\;\text{TB/s}\)</td>
+          <td>\(\approx 80\;\text{TF/s}\)</td>
+          <td><strong>\(10.0\;\FLOPs/\text{B}\)</strong></td>
+          <td>\(2250\;\text{TF/s}\)</td>
+          <td><strong>\(281\;\FLOPs/\text{B}\)</strong></td>
+          <td>\(4500\;\text{TF/s}\)</td>
+          <td><strong>\(563\;\FLOPs/\text{B}\)</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note"><span class="tag">证据边界说明</span>上表并非幻灯片原文，而是导师依据 NVIDIA 官方数据手册（A100 / H100 / B200 SXM 规格页，稠密算力口径）整理的补充对照，便于把 p.21 的示意图落到真实芯片上；不同 SKU（PCIe / NVL / HGX 功耗档）数值会略有出入，读者引用时请以对应官方规格表为准。幻灯片本身强调的结论是定性的：Tensor Core 把屋顶抬高一个数量级（A100 上约 \(16\times\)，H100 上约 \(15\times\)），而带宽只温和增长，于是脊点也跟着右移约一个数量级。</div>
+
+  <div class="warn"><span class="tag">Tensor Core 带来的"甜蜜诅咒"</span>盯紧表格中 <strong>FP32 脊点</strong> 与 <strong>BF16/FP8 脊点</strong> 的惊人落差！在 H100 上，开启 BF16 Tensor Core 后，峰值算力从 \(67\;\text{TF/s}\) 暴涨近 \(15\times\) 至 \(989\;\text{TF/s}\)，但 HBM3 带宽始终只有 \(3.35\;\text{TB/s}\)——于是<strong>脊点被迫向右猛推近 \(15\times\)，从 \(20\) 一跃跳到 \(295\;\FLOPs/\text{B}\)</strong>（FP8 更是逼近 \(600\;\FLOPs/\text{B}\)）！这意味着：如果你从 HBM 每搬 1 字节数据进来，不能在片上疯狂复用、榨出至少 ~300 次（FP8 下 ~600 次）乘加运算，昂贵的 Tensor Core 就在大片空转。也正因如此，在现代 GPU 上，<strong>几乎所有非大矩阵乘法的算子，全都一头栽进了深不见底的 Memory-Bound 峡谷</strong>。</div>
+
+  <h3>4.1 亲手算穿三个经典算子的算术强度（以 BF16，2 Bytes/元素 为例）</h3>
+
+  <p>光背结论不够，让我们拿笔亲自算三笔最能代表深度学习工作负载的账，看看它们在 H100（BF16 脊点 \(I^* \approx 295\)）上的真实处境：</p>
+
+  <ol>
+    <li><strong>算子一：逐元素激活函数 ReLU</strong>（\(y_i = \max(0, x_i)\)，向量长度 \(N\)，BF16 格式每元素 2 Bytes）
+      <ul>
+        <li>计算量：每个元素 1 次比较，计 \(W = N\;\FLOPs\)；</li>
+        <li>HBM 流量：读入 \(x\)（\(2N\) Bytes）+ 写出 \(y\)（\(2N\) Bytes），合计 \(Q = 4N\;\text{Bytes}\)；</li>
+        <li>算术强度：\(\AI_{\text{ReLU}} = \frac{N}{4N} = \mathbf{0.25\;\FLOPs/\text{B}}\)。</li>
+        <li><strong>诊断</strong>：哪怕在 FP32 CUDA Core 上（\(I^* = 20\)），ReLU 都差了近两个数量级；放到 H100 BF16 上，更是比脊点 \(295\) 低了 <strong>\(1180\times\)</strong>！实际吞吐被带宽死锁在 \(3.35\;\text{TB/s} \times 0.25 = 0.84\;\text{TF/s}\)——不及 BF16 峰值的 <strong>0.1%</strong>！</li>
+      </ul>
+    </li>
+    <li><strong>算子二：LLM 自回归解码（Batch=1）中的矩阵-向量乘 MatVec</strong>（\(y = x W\)，\(x \in \mathbb{R}^{1 \times K}\)，\(W \in \mathbb{R}^{K \times N}\)，取典型隐藏维 \(K = N = 4096\)，BF16）
+      <ul>
+        <li>计算量：每个输出元素做 \(K\) 次乘加（\(2K\) FLOPs），共 \(N\) 个输出元素，故 \(W = 2KN\) FLOPs；</li>
+        <li>HBM 流量：读入输入向量 \(x\)（\(2K\)）、读入整个权重矩阵 \(W\)（\(2KN\)）、写出输出向量 \(y\)（\(2N\)），合计 \(Q = 2(K + KN + N) \approx 2KN\;\text{Bytes}\)（权重占 99.95%）；</li>
+        <li>算术强度：\(\AI_{\text{MatVec}, B=1} = \frac{2KN}{2(KN + K + N)} \approx \mathbf{1.0\;\FLOPs/\text{B}}\)！</li>
+        <li><strong>延伸推导——为什么大模型推理必须做 Continuous Batching？</strong>把单条请求扩成批大小 \(B\)（即 \(X \in \mathbb{R}^{B \times K}\)），计算量翻 \(B\) 倍变为 \(2BKN\)，而权重 \(W\) 只需从 HBM 读<strong>一次</strong>供整批 \(B\) 个 token 共享！因此：
+          \[\AI_{\text{Decode}}(B) = \frac{2BKN}{2(BK + KN + BN)} \approx B \quad (\text{当 } B \ll K, N)\]
+          要让 H100 的解码阶段真正跨过脊点 \(I^* = 295\) 进入 Compute-Bound，批大小 \(B\) 必须攒到接近 <strong>\(B \approx 295\)</strong>！当 \(B=1\) 时，尽管你在做矩阵运算，硬件却几乎 100% 困在搬运权重里——这正是单人对话时延迟受限于 HBM 带宽、而多用户并发几乎不增加单步延时的第一性原因。</li>
+      </ul>
+    </li>
+    <li><strong>算子三：训练/Prefill 中的大方形矩阵乘 GEMM</strong>（\(C = AB\)，\(M = N = K = 4096\)，BF16）
+      <ul>
+        <li>计算量：\(W = 2MNK = 2N^3 = 2 \times 4096^3 \approx 1.37 \times 10^{11}\;\FLOPs\)；</li>
+        <li>HBM 理想最小流量（假设通过完美分块，每个输入/输出矩阵只读/写 HBM 一次）：\(Q = 2(MK + KN + MN) = 6N^2 = 6 \times 4096^2 \approx 1.01 \times 10^8\;\text{Bytes}\)；</li>
+        <li>算术强度：\(\AI_{\text{GEMM}} = \frac{2N^3}{6N^2} = \frac{N}{3} = \frac{4096}{3} \approx \mathbf{1365\;\FLOPs/\text{B}}\)。</li>
+        <li><strong>诊断</strong>：\(1365 \gg 295\)，稳稳落在脊点右侧的 Compute-Bound 黄金区！注意前提：这是<strong>理想分块复用</strong>后的算术强度。如果写出朴素三重循环、不把子块缓存在片上 SRAM（Module 9），每次内积都重读 HBM，流量会从 \(6N^2\) 恶化为 \(4N^3\)，\(\AI\) 瞬间退化成 \(0.5\;\FLOPs/\text{B}\)——生生把天生的 Compute-Bound 王者写成了 Memory-Bound 废铁！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <!-- SVG 1: Roofline 双对数模型图 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 440" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="H100 多级 Roofline 模型双对数坐标图">
+      <rect width="820" height="440" rx="8" fill="#faf8f3"/>
+      <!-- Title -->
+      <text x="410" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">NVIDIA H100 SXM 多级存储 Roofline 模型（双对数坐标 · BF16 与 FP32 对比）</text>
+
+      <!-- Plot area: x from 85 to 765 (width 680, log10(AI) from -1 to 4 => 5 decades, 136px/decade) -->
+      <!-- y from 52 to 362 (height 310, log10(P in TF/s) from -1 to 3.5 => 4.5 decades, 68.89px/decade) -->
+      <!-- Mapping helper:
+           x(AI) = 85 + (log10(AI) - (-1)) * 136 = 221 + 136 * log10(AI)
+           y(P)  = 362 - (log10(P) - (-1)) * 68.89 = 293.11 - 68.89 * log10(P)
+           Check:
+           AI=0.1 => x=85; AI=1 => x=221; AI=10 => x=357; AI=100 => x=493; AI=1000 => x=629; AI=10000 => x=765
+           P=0.1 => y=362; P=1 => y=293.1; P=10 => y=224.2; P=100 => y=155.3; P=1000 => y=86.4; P=3162 => y=52
+      -->
+      <rect x="85" y="52" width="680" height="310" fill="#ffffff" stroke="#e5dfd0" stroke-width="1"/>
+
+      <!-- Shaded regions (Memory-bound vs Compute-bound for BF16 HBM, ridge I*=295 => log10(295)=2.47 => x=556.9) -->
+      <rect x="85" y="52" width="472" height="310" fill="#fbf0e5" opacity="0.32"/>
+      <rect x="557" y="52" width="208" height="310" fill="#e9f2ee" opacity="0.36"/>
+      <text x="315" y="65" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#a1522c">HBM Memory-Bound（内存带宽受限区）</text>
+      <text x="662" y="65" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#1f5a4c">Compute-Bound（算力受限区）</text>
+
+      <!-- Grid lines X -->
+      <g stroke="#ece6d8" stroke-width="1" stroke-dasharray="3 3">
+        <line x1="221" y1="52" x2="221" y2="362"/>
+        <line x1="357" y1="52" x2="357" y2="362"/>
+        <line x1="493" y1="52" x2="493" y2="362"/>
+        <line x1="629" y1="52" x2="629" y2="362"/>
+      </g>
+      <!-- Grid lines Y -->
+      <g stroke="#ece6d8" stroke-width="1" stroke-dasharray="3 3">
+        <line x1="85" y1="293.1" x2="765" y2="293.1"/>
+        <line x1="85" y1="224.2" x2="765" y2="224.2"/>
+        <line x1="85" y1="155.3" x2="765" y2="155.3"/>
+        <line x1="85" y1="86.4" x2="765" y2="86.4"/>
+      </g>
+
+      <!-- SRAM roof (approx 33 TB/s aggregate SMEM/L1): P = 33 * AI, hits 989 TF/s at AI=30 (log10=1.477 => x=421.9, y=86.8) -->
+      <!-- At AI=0.1: P=3.3 => y=293.11 - 68.89*0.5185 = 257.4 -->
+      <polyline points="85,257.4 422,86.8 765,86.8" fill="none" stroke="#9c7a2a" stroke-width="2.2" stroke-dasharray="6 4"/>
+      <text x="200" y="182" transform="rotate(-26.8 200 182)" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#9c7a2a">片上 SRAM 带宽斜线（~33 TB/s）</text>
+
+      <!-- HBM3 roof for BF16 Tensor Core: beta=3.35 TB/s, pi=989 TF/s, ridge I*=295.2 (x=557, y=86.8) -->
+      <!-- At AI=0.1: P=0.335 => log10=-0.475 => y=293.11 + 32.7 = 325.8 -->
+      <polyline points="85,325.8 557,86.8 765,86.8" fill="none" stroke="#1f5a4c" stroke-width="3"/>
+      <text x="252" y="236" transform="rotate(-26.8 252 236)" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">HBM3 斜线 3.35 TB/s</text>
+      <text x="628" y="81" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">BF16 Tensor Core 峰值 989 TF/s</text>
+
+      <!-- FP32 CUDA Core ceiling: pi=67 TF/s => log10(67)=1.826 => y=167.3; ridge I*=20 => log10(20)=1.301 => x=398 -->
+      <line x1="398" y1="167.3" x2="765" y2="167.3" stroke="#605690" stroke-width="2.2" stroke-dasharray="5 3"/>
+      <text x="756" y="161" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#605690">FP32 CUDA Core 峰值 67 TF/s</text>
+
+      <!-- Vertical ridge drop lines -->
+      <line x1="398" y1="167.3" x2="398" y2="362" stroke="#605690" stroke-width="1.2" stroke-dasharray="3 3"/>
+      <circle cx="398" cy="167.3" r="4" fill="#605690"/>
+      <text x="403" y="348" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#605690">FP32 脊点 I*=20</text>
+
+      <line x1="557" y1="86.8" x2="557" y2="362" stroke="#1f5a4c" stroke-width="1.5" stroke-dasharray="4 3"/>
+      <circle cx="557" cy="86.8" r="5" fill="#1f5a4c"/>
+      <text x="562" y="348" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">BF16 脊点 I*=295</text>
+
+      <!-- Workload Points on HBM roof -->
+      <!-- 1. Elementwise ReLU: AI=0.25 => log10=-0.602 => x=139.1; P=0.84 => log10=-0.077 => y=298.4 -->
+      <circle cx="139" cy="298" r="6" fill="#a1522c" stroke="#ffffff" stroke-width="1.5"/>
+      <line x1="139" y1="305" x2="148" y2="332" stroke="#a1522c" stroke-width="1"/>
+      <rect x="94" y="328" width="124" height="28" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1"/>
+      <text x="156" y="340" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">ReLU (BF16)</text>
+      <text x="156" y="352" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">AI=0.25 · 0.84 TF/s</text>
+
+      <!-- 2. Decode B=1 MatVec: AI=1.0 => x=221; P=3.35 => log10=0.525 => y=256.9 -->
+      <circle cx="221" cy="257" r="6" fill="#a1522c" stroke="#ffffff" stroke-width="1.5"/>
+      <line x1="227" y1="262" x2="255" y2="288" stroke="#a1522c" stroke-width="1"/>
+      <rect x="234" y="286" width="142" height="28" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1"/>
+      <text x="305" y="298" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">Decode B=1 MatVec</text>
+      <text x="305" y="310" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">AI≈1.0 · 3.35 TF/s</text>
+
+      <!-- 3. Decode B=64: AI=64 => log10=1.806 => x=466.6; P=214.4 => log10=2.331 => y=132.5 -->
+      <circle cx="467" cy="133" r="6" fill="#9c7a2a" stroke="#ffffff" stroke-width="1.5"/>
+      <line x1="467" y1="139" x2="470" y2="180" stroke="#9c7a2a" stroke-width="1"/>
+      <rect x="405" y="180" width="142" height="28" rx="4" fill="#ffffff" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="476" y="192" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#9c7a2a">Decode B=64 批处理</text>
+      <text x="476" y="204" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">AI≈64 · 214 TF/s</text>
+
+      <!-- 4. Dense GEMM 4096x4096: AI=1365 => log10=3.135 => x=647.4; P~800 (diamond near 989) y=93 -->
+      <polygon points="647,81 655,89 647,97 639,89" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.5"/>
+      <rect x="576" y="114" width="154" height="30" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.2"/>
+      <line x1="647" y1="98" x2="647" y2="114" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="653" y="127" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">方形 GEMM (4096³)</text>
+      <text x="653" y="139" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">AI=1365 · 顶到 BF16 屋顶</text>
+
+      <!-- Axes -->
+      <line x1="85" y1="362" x2="775" y2="362" stroke="#2a251d" stroke-width="1.5"/>
+      <line x1="85" y1="45" x2="85" y2="362" stroke="#2a251d" stroke-width="1.5"/>
+
+      <!-- X ticks & labels -->
+      <g font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d" text-anchor="middle">
+        <text x="85" y="380">0.1</text>
+        <text x="221" y="380">1</text>
+        <text x="357" y="380">10</text>
+        <text x="493" y="380">100</text>
+        <text x="629" y="380">1000</text>
+        <text x="765" y="380">10000</text>
+        <text x="425" y="405" font-size="12.5" font-weight="600">算术强度 AI（FLOPs / Byte，对数刻度）</text>
+      </g>
+
+      <!-- Y ticks & labels -->
+      <g font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d" text-anchor="end">
+        <text x="77" y="366">0.1</text>
+        <text x="77" y="297">1</text>
+        <text x="77" y="228">10</text>
+        <text x="77" y="159">100</text>
+        <text x="77" y="90">1000</text>
+      </g>
+      <text x="26" y="208" transform="rotate(-90 26 208)" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="600" fill="#2a251d">达成吞吐性能（TF/s，对数刻度）</text>
+
+      <!-- Legend note -->
+      <text x="425" y="427" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">提示：FP32→BF16 Tensor Core 将算力屋顶抬高约 15×，同时把脊点从 20 右移至 295；片上 SRAM（虚线）可把脊点拉回 ~30</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 4-1 · H100 SXM 多级 Roofline 模型与经典深度学习算子分布。</strong>清晰可见：逐元素 ReLU 与 Batch=1 解码矩阵-向量乘深陷 HBM 带宽斜坡底部；通过批处理（Batch=64）或算子融合向右移动 \(\AI\) 可成倍提升吞吐；只有大尺寸分块 GEMM 才能真正越过 \(I^*=295\) 脊点，吃满 Tensor Core 的澎湃算力。</div>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=21">PDF p.21</a>（Roofline 模型、多级存储屋檐与稠密/稀疏矩阵乘位置对比）</div>
+
+  <!-- ==================== 5. 六大优化路线全景地图 ==================== -->
+  <h2 id="sec-roadmap">5 · 六大 GPU 优化路线全景地图</h2>
+
+  <p>有了 Roofline 这张作战地图，幻灯片 p.22 直接亮出了接下来七个模块的<strong>六大 GPU 优化路线</strong>（"How do we make GPUs go fast?"）。Tatsu Hashimoto 在第 1 条后面刻意加了一个括号注释——<code>1. Control divergence (not a memory bottleneck..)</code>——这个小括号正是全课最精妙的结构分水岭：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>编号</th>
+          <th>优化技术</th>
+          <th>主攻瓶颈类型</th>
+          <th>在 Roofline 图上的作用机制</th>
+          <th>对应讲义模块</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1</strong></td>
+          <td><strong>控制分化（Control Divergence）</strong></td>
+          <td>执行单元利用率（<strong>非内存瓶颈</strong>）</td>
+          <td>消除 Warp 内锁步空转，防止实际算力天花板被迫腰斩（\(1/2 \sim 1/32\)）</td>
+          <td><a href="#sec-divergence">本模块 §6–§7</a></td>
+        </tr>
+        <tr>
+          <td><strong>2</strong></td>
+          <td><strong>低精度计算（Low Precision）</strong></td>
+          <td>内存流量 + 算力峰值双重红利</td>
+          <td>搬运字节减半使 \(\AI\) <strong>右移翻倍</strong>，同时 Tensor Core 峰值屋顶 \(\pi\) <strong>成倍抬高</strong></td>
+          <td><a href="module_05.html">模块 5</a></td>
+        </tr>
+        <tr>
+          <td><strong>3</strong></td>
+          <td><strong>算子融合（Operator Fusion）</strong></td>
+          <td>HBM 往返读写 + Launch 开销</td>
+          <td>消灭中间张量落地 HBM，把多个低 \(\AI\) 算子合并使 \(\AI\) <strong>右移 \(k\times\)</strong></td>
+          <td><a href="module_06.html">模块 6</a></td>
+        </tr>
+        <tr>
+          <td><strong>4</strong></td>
+          <td><strong>激活重计算（Recomputation）</strong></td>
+          <td>前/反向传播跨界 HBM 读写</td>
+          <td>丢弃中间激活、反向重算：用富余的 FLOPs 换稀缺的 HBM 字节，主动拉高 \(\AI\)</td>
+          <td><a href="module_07.html">模块 7</a></td>
+        </tr>
+        <tr>
+          <td><strong>5</strong></td>
+          <td><strong>内存合并（Coalescing Memory）</strong></td>
+          <td>DRAM 突发传输有效带宽利用率</td>
+          <td>让 Warp 内 32 线程落入同一 DRAM Burst，将实际斜线<strong>向上贴近</strong>理论带宽 \(\beta\)</td>
+          <td><a href="module_08.html">模块 8</a></td>
+        </tr>
+        <tr>
+          <td><strong>6</strong></td>
+          <td><strong>分块复用（Tiling）</strong></td>
+          <td>跨层级数据复用（HBM → SRAM）</td>
+          <td>切块装入片上 Shared Memory 复用 \(T\) 次，HBM 流量骤降 \(T\times\)，\(\AI\) <strong>暴涨 \(T\times\)</strong></td>
+          <td><a href="module_09.html">模块 9–10</a></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>把这张表刻在脑子里：<strong>第 1 条解决"工厂里的工人不能一半干活一半发呆"，第 2–6 条全部围绕"怎么让通往大仓库 HBM 的狭窄公路少跑车、每车装满货、进厂之后反复加工"</strong>。而到了第三部分（模块 11–12），你会惊喜地看到，大名鼎鼎的 <strong>FlashAttention</strong> 根本不是什么天外来客——它正是把第 2、3、4、5、6 条技术用 Online Softmax 缝合在一起的集大成之作！</p>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=22">PDF p.22</a>（六大 GPU 性能优化路线总览）</div>
+
+  <!-- ==================== 6. 控制分化 Control Divergence ==================== -->
+  <h2 id="sec-divergence">6 · 控制分化（Control Divergence）：SIMT 的锁步代价</h2>
+
+  <p>在全力向内存墙开火之前，我们先把路线图中的第 1 号问题——<strong>控制分化（Control Divergence，又称 Warp Divergence）</strong>——彻底讲透。为什么说它"不是内存问题"？因为哪怕你的数据已经全部躺在最快的寄存器里、零 HBM 访存，只要代码里不小心触发了控制分化，GPU 的算力吞吐依然会瞬间腰斩甚至暴跌 32 倍。</p>
+
+  <h3>6.1 回到硅片本质：为什么 GPU 必须用 SIMT 省下控制逻辑？</h3>
+  <p>回顾幻灯片 p.23 上方的架构简图：CPU 芯片上把巨量晶体管面积花在了分支预测器（Branch Predictor）、乱序执行引擎（Out-of-Order Scheduler）与复杂的指令译码器上，只为让<strong>单条线程</strong>跑得极快；而 GPU 的芯片面积哲学完全相反——它要的是极致吞吐，于是<strong>让 32 个 CUDA Core 共享同一个"指令译码器与 Warp 调度器（Instruction Decoder and Warp Scheduler）"</strong>！</p>
+
+  <p>如图 p.23 上半部分所示，调度器发出一条指令，沿着总线同时广播给一排 CUDA Core（每个 Core 内部有 FP ALU 与 INT ALU），每个 Core 各自对接自己私有的那一份寄存器文件（<code>registers</code>），组成一个独立的硬件线程（<code>thread</code>）。这就是 <strong>SIMT（Single Instruction, Multiple Threads，单指令多线程）</strong>：在同一时钟周期，同一 Warp 里的 32 个线程只能从指令缓存里取<strong>同一条指令</strong>，但各自操作私有寄存器里的不同数据。</p>
+
+  <p>这套硬件设计在"大家干同一件事"（比如把数组每个元素都乘以 2）时效率高得惊人——控制开销被 32 个线程平摊到几乎为零。但紧接着问题来了：<strong>如果代码里出现了 <code>if / else</code> 条件分支，同一 Warp 里的 32 个线程有的满足条件、有的不满足条件，硬件只有一套指令发射器，怎么办？</strong></p>
+
+  <h3>6.2 活动掩码（Active Mask）与串行化机制</h3>
+  <p>答案非常朴素、也很残酷：<strong>硬件通过一个 32 位的活动掩码（Active Execution Mask），把两条分支路径先后串行执行，每次只让命中该分支的线程真正写回结果，另一批线程则被"捂住嘴巴"原地空转（masked off）！</strong></p>
+
+  <p>让我们逐行追踪幻灯片 p.23 左下角的经典代码片段（为方便图示，幻灯片以一个 8 线程微缩 Warp 为例，真实 NVIDIA GPU 上每个 Warp 固定为 32 个线程）：</p>
+
+  <pre class="code-block"><code>if (threadIdx.x &lt; 4) {
+    A;
+    B;
+} else {
+    X;
+    Y;
+}
+Z;</code></pre>
+
+  <p>假设这 8 个线程属于同一个 Warp（真实 GPU 中 <code>threadIdx.x = 0..31</code> 属于 Warp 0，其中 0..3 走 <code>if</code>，4..31 走 <code>else</code>）：</p>
+  <ol>
+    <li><strong>进入分支判断（diverge）</strong>：每个线程各自用自己的 <code>threadIdx.x</code> 计算谓词 <code>threadIdx.x &lt; 4</code>，结果并非全真也非全假——<strong>Warp 发生分化（divergence）</strong>。</li>
+    <li><strong>执行第一条路径（例如 <code>if</code> 分支）</strong>：硬件将活动掩码设为 <code>00001111</code>（仅线程 0–3 激活，线程 4–7 屏蔽），调度器依次发射指令 <code>A</code>、<code>B</code>。此时线程 4–7 对应的 CUDA Core 虽然被占着，但计算结果被丢弃，完全空转！</li>
+    <li><strong>执行第二条路径（<code>else</code> 分支）</strong>：硬件翻转活动掩码为 <code>11110000</code>（仅线程 4–7 激活，线程 0–3 屏蔽），调度器发射指令 <code>X</code>、<code>Y</code>。这回轮到线程 0–3 原地发呆！</li>
+    <li><strong>重新汇合（reconvergence）</strong>：两条路径全部走完后，活动掩码恢复为全 1（<code>11111111</code>），全部线程重新齐步执行汇合点之后的指令 <code>Z</code>。</li>
+  </ol>
+
+  <p>算一笔触目惊心的时间账：如果两条分支互不干扰且有独立取指器（像两颗 CPU 核心），总耗时应为 \(\max(T_{\text{if}},\; T_{\text{else}})\)。但在 GPU 的同一 Warp 内，总耗时变成了<strong>两者的加和</strong>：</p>
+
+  <div class="formula">\[T_{\text{warp}} \;=\; T_{\text{if}} + T_{\text{else}} + T_{\text{overhead}}, \qquad \text{有效 Lane 利用率} \;=\; \frac{k \cdot T_{\text{if}} + (32 - k) \cdot T_{\text{else}}}{32 \cdot (T_{\text{if}} + T_{\text{else}})}\]<small>当 \(T_{\text{if}} = T_{\text{else}}\) 时，无论分化比例 \(k\) 是 \(1:31\) 还是 \(16:16\)，分子恒为 \(32 T\)、分母为 \(64 T\)——<strong>只要同一 Warp 内哪怕只有 1 个线程走了另一条路，整个 Warp 的有效执行效率立刻精准腰斩至 50%！</strong>若是 \(M\) 路 <code>switch</code> 且 32 线程各走不同分支，效率最高暴跌至 \(1/32 = 3.125\%\)！</small></div>
+
+  <div class="insight"><span class="tag">资深架构师细读 p.23 右下角时间线：Pre-Volta vs Volta+ 独立线程调度（ITS）</span>你如果把幻灯片 p.23 右下角那张绿块时间线放大仔细看，会发现一个极其精妙的细节：图中的执行顺序并不是经典的 <code>A → B → X → Y → 汇合执行 Z</code>，而是<strong>交错执行</strong> <code>A → X → B → Y → 下半组 Z → ... → 上半组 Z</code>！为什么？因为这张原图出自 NVIDIA <strong>Volta（V100，SM 7.0）白皮书</strong>！<br>
+  在 Pascal 及之前的老架构上，整个 Warp 共享同一个程序计数器（PC）和硬件 SIMT 栈，必须把一条分支完整跑完（<code>A → B</code>）才弹栈跑另一条（<code>X → Y</code>），且强制在 <code>Z</code> 处隐式汇合（如果两条分支里互相抢同一把细粒度锁，老架构会直接死锁）。从 <strong>Volta 起引入了独立线程调度（Independent Thread Scheduling, ITS）</strong>：硬件为每个线程维护独立的 PC 与调用栈，调度器可以在两条分化路径间细粒度交错发射（<code>A</code> 之后插 <code>X</code>，甚至允许不同组在到达显式 <code>__syncwarp()</code> 之前各自先跑 <code>Z</code>），彻底解决了线程间细粒度同步的死锁问题。<strong>但是——务必记住本质丝毫未变</strong>：每个时钟周期，同一个 Warp 调度器仍然只能广播<strong>一条</strong>指令给处于同一 PC 的子集线程！交错调度只是把 <code>A, B, X, Y</code> 重新洗了牌，总指令发射周期依然是 \(T_{\text{if}} + T_{\text{else}}\)，吞吐折半的物理代价一分钱也没少付！</div>
+
+  <!-- SVG 2: Warp 控制分化时间线对比图 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Warp 控制分化执行时间线对比图">
+      <rect width="820" height="390" rx="8" fill="#faf8f3"/>
+      <text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">Warp（简化为 8 线程）控制分化执行时间线对比：对齐 vs 分化串行 vs 无分支 Predication</text>
+
+      <!-- Case A: Warp-aligned (No divergence) -->
+      <rect x="24" y="44" width="772" height="88" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+      <text x="38" y="64" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">场景 A · Warp 边界对齐分支（如 (threadIdx.x / 32) &lt; k）—— 0% 分化开销，100% Lane 利用率</text>
+
+      <text x="38" y="92" font-family="ui-monospace, monospace" font-size="11" fill="#78705d">Warp 0 (T0..T7)</text>
+      <text x="38" y="114" font-family="ui-monospace, monospace" font-size="11" fill="#78705d">Active Mask</text>
+
+      <!-- 3 cycles: A, B, Z -->
+      <rect x="175" y="75" width="120" height="24" rx="4" fill="#1f5a4c"/>
+      <text x="235" y="91" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#ffffff">A (全 8 线程)</text>
+      <text x="235" y="114" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#1f5a4c">11111111</text>
+
+      <rect x="303" y="75" width="120" height="24" rx="4" fill="#1f5a4c"/>
+      <text x="363" y="91" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#ffffff">B (全 8 线程)</text>
+      <text x="363" y="114" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#1f5a4c">11111111</text>
+
+      <rect x="431" y="75" width="120" height="24" rx="4" fill="#605690"/>
+      <text x="491" y="91" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#ffffff">Z (全 8 线程)</text>
+      <text x="491" y="114" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#605690">11111111</text>
+
+      <rect x="572" y="75" width="208" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="676" y="91" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">总耗时 = 3 个指令周期</text>
+      <text x="676" y="105" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">Warp 1 独立走 else 分支，互不拖累</text>
+
+      <!-- Case B: Intra-warp divergence (threadIdx.x < 4) -->
+      <rect x="24" y="144" width="772" height="122" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+      <text x="38" y="164" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">场景 B · Warp 内部控制分化（if (threadIdx.x &lt; 4)）—— 两路串行，50% Lane 原地空转！</text>
+
+      <text x="38" y="191" font-family="ui-monospace, monospace" font-size="11" fill="#2a251d">T0..T3 (if 组)</text>
+      <text x="38" y="219" font-family="ui-monospace, monospace" font-size="11" fill="#2a251d">T4..T7 (else 组)</text>
+      <text x="38" y="246" font-family="ui-monospace, monospace" font-size="11" fill="#78705d">Active Mask</text>
+
+      <!-- Cycle 1: A active T0..T3, T4..T7 idle -->
+      <rect x="175" y="176" width="82" height="22" rx="3" fill="#1f5a4c"/>
+      <text x="216" y="191" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#ffffff">A</text>
+      <rect x="175" y="204" width="82" height="22" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/>
+      <text x="216" y="219" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">屏蔽空转</text>
+      <text x="216" y="246" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">00001111</text>
+
+      <!-- Cycle 2: B active T0..T3, T4..T7 idle -->
+      <rect x="263" y="176" width="82" height="22" rx="3" fill="#1f5a4c"/>
+      <text x="304" y="191" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#ffffff">B</text>
+      <rect x="263" y="204" width="82" height="22" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/>
+      <text x="304" y="219" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">屏蔽空转</text>
+      <text x="304" y="246" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">00001111</text>
+
+      <!-- Cycle 3: X active T4..T7, T0..T3 idle -->
+      <rect x="351" y="176" width="82" height="22" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/>
+      <text x="392" y="191" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">屏蔽空转</text>
+      <rect x="351" y="204" width="82" height="22" rx="3" fill="#9c7a2a"/>
+      <text x="392" y="219" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#ffffff">X</text>
+      <text x="392" y="246" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#9c7a2a">11110000</text>
+
+      <!-- Cycle 4: Y active T4..T7, T0..T3 idle -->
+      <rect x="439" y="176" width="82" height="22" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/>
+      <text x="480" y="191" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">屏蔽空转</text>
+      <rect x="439" y="204" width="82" height="22" rx="3" fill="#9c7a2a"/>
+      <text x="480" y="219" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#ffffff">Y</text>
+      <text x="480" y="246" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#9c7a2a">11110000</text>
+
+      <!-- Cycle 5: Reconverge Z -->
+      <rect x="527" y="176" width="82" height="50" rx="3" fill="#605690"/>
+      <text x="568" y="205" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#ffffff">汇合 Z</text>
+      <text x="568" y="246" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#605690">11111111</text>
+
+      <rect x="622" y="176" width="160" height="58" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="702" y="194" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">总耗时 = 5 个指令周期</text>
+      <text x="702" y="209" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">分支体耗费 T(if)+T(else)</text>
+      <text x="702" y="223" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">Volta ITS 交错次序亦等长</text>
+
+      <!-- Case C: Branchless Predication -->
+      <rect x="24" y="278" width="772" height="72" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+      <text x="38" y="298" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">场景 C · 极短分支的无分支化 / 谓词指令（如 ReLU 降级为单条 FMAX / SELP）—— 消除跳转与栈开销</text>
+      <text x="38" y="326" font-family="ui-monospace, monospace" font-size="11" fill="#78705d">全 8 线程齐步</text>
+
+      <rect x="175" y="309" width="220" height="24" rx="4" fill="#f0edf8" stroke="#605690"/>
+      <text x="285" y="325" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#605690">SELP / FMAX (谓词选择, 无分支)</text>
+
+      <rect x="403" y="309" width="120" height="24" rx="4" fill="#605690"/>
+      <text x="463" y="325" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#ffffff">Z (全 8 线程)</text>
+
+      <rect x="540" y="309" width="242" height="26" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+      <text x="661" y="326" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#605690">仅 2 周期 · 零分支跳转 · 100% 满载</text>
+
+      <!-- Time axis arrow -->
+      <line x1="175" y1="368" x2="775" y2="368" stroke="#2a251d" stroke-width="1.5"/>
+      <polygon points="775,364 785,368 775,372" fill="#2a251d"/>
+      <text x="480" y="383" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#2a251d">时间（Warp 调度器发射周期） →</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 4-2 · SIMT 架构下三类条件执行模式的时间线对比。</strong>场景 A 按 Warp 边界对齐条件，分支不造成任何吞吐损失；场景 B 在同一 Warp 内发生分叉，活动掩码强制串行两条分支，使一半硬件算力白白浪费；场景 C 对短分支使用无分支算术或 PTX 谓词指令，彻底规避控制流跳转与重新汇合开销。</div>
+  </div>
+
+  <h3>6.3 什么时候控制分化无害？什么时候惨重？</h3>
+  <p>写 CUDA / Triton 时不需要一看到 <code>if</code> 就谈虎色变。决定分化代价的唯一准则，是<strong>分支条件在"以 32 为步长的 Warp 内部"是否一致</strong>：</p>
+  <ul>
+    <li><strong>代价几乎为零（良性分支）</strong>：
+      <ul>
+        <li><strong>Warp 边界对齐</strong>：条件只依赖 <code>threadIdx.x / 32</code>（即 Warp ID）或 <code>blockIdx.x</code>。同一 Warp 的 32 个线程拿到完全相同的布尔值，硬件直接跳过另一条路径，零空转。</li>
+        <li><strong>数组末尾越界保护</strong>：<code>if (idx &lt; N)</code>。假如 \(N = 10^6 + 7\)，整张 Grid 共启动 31,251 个 Warp，其中前 31,250 个 Warp 全部 32 线程都满足 <code>idx &lt; N</code>，<strong>只有最后 1 个尾部 Warp 发生分化</strong>，对整体性能的影响小于 \(1 / 31250 \approx 0.003\%\)，完全可以忽略。</li>
+      </ul>
+    </li>
+    <li><strong>代价极其惨重（恶性分化）</strong>：
+      <ul>
+        <li><strong>奇偶线程交错分化</strong>：<code>if (threadIdx.x % 2 == 0)</code>（经典归约错误写法！）。每个 Warp 都有 16 偶数、16 奇数线程，100% 的 Warp 全部发生分化，吞吐直接腰斩！</li>
+        <li><strong>变长循环与长尾负载（LLM / MoE / 稀疏矩阵痛点）</strong>：假设同一 Warp 的 32 个线程各自处理一条序列或稀疏矩阵的一行，执行 <code>while (len--)</code>。如果其中 31 个线程的循环只需 4 次，而第 32 个"倒霉蛋"线程需要循环 1024 次，那么其余 31 个线程全部只能干等 1020 轮，有效利用率暴跌至 \(4\%\)！这正是工业界在<strong>变长序列注意力（FlashAttention Varlen）</strong>与 <strong>MoE 专家路由（Token Permutation / Grouping）</strong>中，必须按长度分桶或按专家重排（scatter-gather）的核心原因。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=23">PDF p.23</a>（SIMT 硬件框图、<code>threadIdx.x &lt; 4</code> 分化代码示例与执行时间线）</div>
+
+  <!-- ==================== 7. CUDA 实战 ==================== -->
+  <h2 id="sec-divergence-code">7 · CUDA 实战：识别并消除控制分化</h2>
+
+  <p>下面以 GPU 编程中最经典的<strong>并行归约（Parallel Reduction）</strong>与<strong>逐元素激活</strong>为例，直观感受仅仅改写两行索引表达式，就能把控制分化彻底抹除。</p>
+
+  <pre class="code-block"><code>// ❌ 反面教材：交错寻址（Interleaved Addressing）—— 严重 Warp 分化！
+// 在 stride=1 时，只有偶数线程工作，奇数线程空转；
+// stride=2 时，只有 4 的倍数线程工作……每个活跃 Warp 内大量 Lane 被屏蔽。
+for (int stride = 1; stride &lt; blockDim.x; stride *= 2) {
+    if (threadIdx.x % (2 * stride) == 0) {
+        sdata[threadIdx.x] += sdata[threadIdx.x + stride];
+    }
+    __syncthreads();
+}
+
+// ✅ 正面示范：顺序寻址（Sequential Addressing）—— 按 Warp 整组收缩！
+// 假设 blockDim.x = 256（共 8 个 Warp）：
+// stride=128 时，Warp 0..3 全员满载工作，Warp 4..7 全员直接跳过（零分化！）
+// stride=64  时，Warp 0..1 全员满载工作，Warp 2..7 全员直接跳过（零分化！）
+// 直到 stride &lt; 32（仅剩最后 1 个 Warp）才不可避免地出现半数空闲。
+for (int stride = blockDim.x / 2; stride &gt; 0; stride &gt;&gt;= 1) {
+    if (threadIdx.x &lt; stride) {
+        sdata[threadIdx.x] += sdata[threadIdx.x + stride];
+    }
+    __syncthreads();
+}
+
+// ✅ 短条件无分支化 / 谓词化（Predication）
+// 编译器会自动将短三目运算降级为无跳转的 FMAX / SELP 硬件指令：
+__device__ __forceinline__ float fast_leaky_relu(float x, float alpha) {
+    // 无分支：无论正负，全 Warp 32 线程齐步发射完全相同的指令序列
+    return (x &gt; 0.0f) ? x : (alpha * x);
+}</code></pre>
+
+  <div class="note"><span class="tag">关于编译器自动谓词化（Predication）的冷知识</span>很多同学问："写 ReLU 的时候 <code>if (x &gt; 0) y = x; else y = 0;</code>，同一 Warp 里肯定有正有负，这不算严重控制分化吗？"好问题！实际上，NVCC（以及 Triton 的 LLVM/PTX 后端）对于<strong>分支体只有 1–4 条简单算术指令</strong>的短 <code>if/else</code>，根本不会生成分支跳转指令（<code>BRA</code>），而是直接用 PTX 的<strong>指令级谓词（Predicated Execution）</strong>或单条 <code>MAX.F32</code> / <code>SELP</code> 指令搞定——没有分支栈入栈/出栈开销，且当正负两路合并成一条 <code>FMAX(x, 0)</code> 时，连串行代价都为零。真正让编译器束手无策、必须由算法工程师亲手重构的，是<strong>分支体内包含大量算术、循环或内存访问</strong>的重量级分化。</div>
+
+  <!-- ==================== 8. 自测题 ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】为什么说"开启 Tensor Core 让大多数非矩阵乘算子变得更严重地 memory-bound"，明明 HBM 带宽并没有下降？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        决定一个算子是 memory-bound 还是 compute-bound 的，不是 HBM 带宽的绝对值，而是算子的算术强度 \(\AI\) 与硬件<strong>脊点 \(I^* = \pi / \beta\)</strong> 的相对大小。以 H100 SXM 为例：HBM3 带宽 \(\beta = 3.35\;\text{TB/s}\) 固定不变，但启用 BF16 Tensor Core 后，峰值算力 \(\pi\) 从 FP32 的 \(67\;\text{TF/s}\) 猛增至 \(989\;\text{TF/s}\)（近 \(15\times\)），于是脊点从 \(20\;\FLOPs/\text{B}\) 被狠狠向右推到了 \(295\;\FLOPs/\text{B}\)。原来 \(\AI = 40\) 的算子在 FP32 下原本是 compute-bound（\(40 &gt; 20\)），放到 BF16 Tensor Core 语境下瞬间变成深度 memory-bound（\(40 \ll 295\)），只能跑出不到 \(14\%\) 的峰值算力。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【数学推导】在多级 Roofline 图中，为什么任意存储层级的带宽斜线在双对数坐标系下斜率都严格等于 \(1\)？若将带宽 \(\beta\) 提升 \(2\times\)，该斜线在图上如何平移？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        在 memory-bound 区域，性能上界为 \(P = \beta \cdot \AI\)。两边取对数得：
+        \[\log_{10} P = \log_{10} \beta + 1 \cdot \log_{10} \AI\]
+        以 \(X = \log_{10} \AI\) 为横轴、\(Y = \log_{10} P\) 为纵轴，这是一条一次函数直线 \(Y = X + \log_{10}\beta\)，因此<strong>无论 \(\beta\) 取何值，斜率恒等于 \(1\)</strong>（在纵横比例相同的对数坐标纸上呈 \(45^\circ\) 角）。当带宽 \(\beta\) 提升 \(2\times\) 时，截距增加 \(\log_{10} 2 \approx 0.301\)，整条斜线<strong>平行向上平移</strong> \(\log_{10} 2\) 个单位（等价于向左平移 \(\log_{10} 2\) 个单位），对应的脊点横坐标 \(I^* = \pi / \beta\) 减半（向左移至原来的一半），令更多算子进入 compute-bound 区。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【手算核算】在一张 NVIDIA B200（BF16 峰值 \(\pi = 2250\;\text{TF/s}\)，HBM3e 带宽 \(\beta = 8.0\;\text{TB/s}\)）上，对一个 70B 参数的 BF16 模型做 batch size \(B = 16\) 的自回归 Decode（仅考虑线性层权重矩阵乘，忽略 KV Cache 与激活访存）。计算该步的算术强度 \(\AI\)、理论达成吞吐 \(P\)、MFU（峰值利用率）以及单个 token 步的理论最短耗时。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <ol>
+          <li><strong>计算量与访存量</strong>：前向传播中每个参数对每个 token 贡献 \(2\) 次 FLOPs（1 乘 + 1 加），故批大小 \(B=16\) 时，\(W = 2 \times B \times N_{\text{param}} = 2 \times 16 \times 70 \times 10^9 = 2.24 \times 10^{12}\;\FLOPs\)。全部 70B BF16 权重（2 Bytes/参数）从 HBM 读入一次供 16 个 token 共享：\(Q = 2 \times 70 \times 10^9 = 1.40 \times 10^{11}\;\text{Bytes} = 140\;\text{GB}\)。</li>
+          <li><strong>算术强度</strong>：\(\AI = W / Q = (2 \times 16 \times 70\text{B}) / (2 \times 70\text{B}) = \mathbf{16\;\FLOPs/\text{B}}\)。</li>
+          <li><strong>瓶颈判断与达成吞吐</strong>：B200 的 BF16 脊点 \(I^* = 2250 / 8.0 = 281.25\;\FLOPs/\text{B}\)。由于 \(16 \ll 281.25\)，深度处于 <strong>memory-bound</strong>！达成吞吐上限 \(P = \beta \cdot \AI = 8.0\;\text{TB/s} \times 16 = \mathbf{128\;\text{TF/s}}\)。</li>
+          <li><strong>MFU</strong>：\(\MFU = 128 / 2250 \approx \mathbf{5.69\%}\)（超过 94% 的算力闲置）。</li>
+          <li><strong>最短耗时</strong>：\(T_{\min} = Q / \beta = 140\;\text{GB} / (8000\;\text{GB/s}) = \mathbf{17.5\;\text{ms}}\)（注意这和 \(B=1\) 时的最短耗时几乎完全一样——这就是把 batch 从 1 扩到 16 能白赚 16 倍总吞吐的原因！）。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【系统权衡】在 GPU 上部署 Mixture-of-Experts（MoE）模型推理时，如果让同一个 Warp 的 32 个线程各自处理一个 token，每个 token 根据路由器结果通过 <code>if/switch</code> 跳转去调用不同的专家 FFN（共 8 个专家），会发生什么灾难？工程上如何解决？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>灾难</strong>：如果 32 个 token 较均匀地路由到了 8 个专家，那么同一个 Warp 内部就会发生<strong>8 路控制分化</strong>——SIMT 调度器必须依次激活 8 个子掩码串行执行 8 个专家分支，每次平均只有 4 个线程干活、28 个线程空转，有效算力利用率暴跌至 \(1/8 = 12.5\%\)！更糟的是，不同专家读取完全不同的权重矩阵地址，还会顺带彻底摧毁内存合并（Module 8）与权重复用（退化成极低 \(\AI\)）。<br>
+        <strong>工程解法（Token Grouping / Scatter-Gather）</strong>：绝不在算子内部按 token 做分支！而是先跑一个极轻量的 <strong>token 重排（sorting / permutation）</strong>kernel，把路由到同一个专家的所有 token 连续聚集到一段连续内存缓冲区中，再以 <strong>Grouped GEMM</strong> 批量对每个专家执行规整、无分化的矩阵乘法，最后 scatter 还原回原序。用极小的重排开销换回 100% 无分化 + 高 \(\AI\) 的 Tensor Core 满载执行。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】你在 Nsight Compute（<code>ncu</code>）中剖析一个手写 CUDA 归约 kernel，发现两个看似矛盾的指标：① HBM 实际吞吐只有理论峰值的 12%，② 算术强度远低于脊点，同时 <code>Warp Execution Efficiency</code>（活动线程比例）报告仅 28%。请结合本模块知识诊断主因并给出修改顺序。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        这说明该 kernel <strong>同时踩中了控制分化与低有效带宽</strong>，但切忌被单个指标误导：<br>
+        1. <code>Warp Execution Efficiency = 28%</code> 铁证如山地指出 Warp 内存在严重的<strong>控制分化</strong>（大概率是使用了交错寻址 <code>threadIdx.x % (2*stride) == 0</code> 或不合理的条件循环），导致平均每条指令只有约 9/32 的线程在干活，既拖慢了计算，又令每次访存请求中大量 Lane 被屏蔽、无法填满 DRAM 突发传输。<br>
+        2. <strong>修改顺序</strong>：第一步先按 §7 改为<strong>顺序寻址（Sequential Addressing）</strong>，把控制分化从全 Block 收缩到最后 1 个 Warp，并配合 <code>__shfl_down_sync</code> 完成 Warp 内归约（省去 <code>__syncthreads()</code> 与 Shared Memory 读写）；第二步再检查全局内存读取是否合并（Coalescing，Module 8）以及每个线程是否向量化读入多元素（如 <code>float4</code>），从而把 HBM 实际吞吐拉升至理论带宽的 80%+（紧贴 Roofline 斜线）。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_03.html"><span class="dir">← 上一模块</span>3 · TPU 对比、Tensor Core 与内存墙</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+  </div>
+</div></main>
+</body>
+</html>

@@ -1,0 +1,889 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · 低精度、FP8 与 MXFP8/MXFP4 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html" class="active">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 5 · 第二部分 · 性能模型与六大优化术</div>
+  <h1>低精度计算：从 FP16 混合精度到 FP8、MXFP8 与 MXFP4</h1>
+  <p class="lede">上一模块的 Roofline 告诉我们：现代 GPU 上几乎所有非大矩阵乘算子都被困在带宽斜坡上。六大优化术的第一把真正对准内存的武器（幻灯片称之为 <strong>Trick 1: Low precision computation</strong>）朴素得近乎一句废话——<strong>"If you have fewer bits, you have fewer bits to move"</strong>，位数少了，要搬的位就少了。但在这句大白话背后，藏着一条从 2017 年 FP16 混合精度训练、到 Hopper 的 FP8 Transformer Engine、再到 Blackwell 的微缩放格式 MXFP8 / MXFP4 的完整技术演进链。本模块会逐比特地手算幻灯片上的每一个二进制串，讲透为什么"每 32 个数共享一个指数"会让矩阵转置突然变得不再平凡。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-trick1">低精度的双重红利：少搬字节 + 更快的 Tensor Core</a></li>
+      <li><a href="#sec-relu">ReLU 算例深度拆解与"字节/FLOP"口径辨析</a></li>
+      <li><a href="#sec-mixed">Tensor Core 混合精度：16 位输入、FP32 累加</a></li>
+      <li><a href="#card-mixed">论文深读：Mixed Precision Training（2018）</a></li>
+      <li><a href="#card-stosic">教程深读：Training Neural Networks with Tensor Cores（ECCV 2020）</a></li>
+      <li><a href="#sec-fp8">FP8 的两种口味：逐比特手算 E4M3 与 E5M2</a></li>
+      <li><a href="#sec-mxfp8">MXFP8 微缩放：E8M0 共享指数与"不再平凡的转置"</a></li>
+      <li><a href="#card-mxfp8">论文深读：Recipes for Pre-training LLMs with MXFP8（2025）</a></li>
+      <li><a href="#sec-mxfp4">4 比特前沿：FP4 E2M1 的全部 16 个值</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-trick1">1 · 低精度的双重红利：少搬字节 + 更快的 Tensor Core</h2>
+
+  <p>幻灯片 p.24 引用的是 NVIDIA 首席科学家 Bill Dally 在 HotChips 大会主题演讲中的一张经典图：<strong>"Single-Chip Inference Performance – 1000X in 10 years"</strong>（单芯片推理性能十年千倍）。纵轴是 Int8 TOPS（每秒万亿次 8 位整数运算），横轴从 2012 年到 2023 年，红色折线依次穿过七代 GPU：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>GPU（年份）</th><th>图中标注的关键特性</th><th>图中数值（Int8 TOPS 口径）</th></tr></thead>
+      <tbody>
+        <tr><td>K20X（2012）</td><td>Scalar FP32（标量单精度）</td><td>3.94</td></tr>
+        <tr><td>M40（2015）</td><td>—</td><td>6.84</td></tr>
+        <tr><td>P100（2016）</td><td>FP16、DP4A（4 路 8 位点积指令）</td><td>21.20</td></tr>
+        <tr><td>V100（2017）</td><td>HMMA Tensor Cores（半精度矩阵乘加）</td><td>125.00</td></tr>
+        <tr><td>Q8000（2018，Turing）</td><td>IMMA Int8 Tensor Cores（整数矩阵乘加）</td><td>261.00</td></tr>
+        <tr><td>A100（2020）</td><td>Structured Sparsity（2:4 结构化稀疏）</td><td>1248.00</td></tr>
+        <tr><td>H100（2022）</td><td>FP8 Transformer Engine</td><td>4000.00</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>左侧列表把这 \(4000 / 3.94 \approx 1000\times\) 的提升拆成了四个乘性因子：<strong>Number Representation（数值表示：FP32、FP16、Int8、TF32、BF16）约 16×</strong>；Complex Instructions（复杂指令：DP4、HMMA、IMMA）约 12.5×；Process（制程：28nm → 16nm → 7nm → 5nm）约 2.5×；Sparsity（稀疏）约 2×。最后一条补充写道"模型效率也在提高，总增益 > 1000×"。</p>
+
+  <div class="insight"><span class="tag">导师点评：最惊人的事实</span>这四个因子相乘约为 \(16 \times 12.5 \times 2.5 \times 2 = 1000\)。请注意，<strong>制程进步——也就是摩尔定律本身——只贡献了 2.5×</strong>，是四项里最小的一项；而"换个更短的数字格式"贡献了 16×，是最大的一项。（模块 1 已经从算力缩放的角度完整拆过这张图，这里我们只盯住"数值表示"这一项。）换句话说，过去十年 AI 硬件性能的头号来源，不是更小的晶体管，而是<strong>敢于用更少的比特表示一个数</strong>。幻灯片底部那句话因此一语双关："If you have fewer bits, you have fewer bits to move"——位少了，要搬的少了，要算的也少了。</div>
+
+  <p>从 Roofline 的视角，低精度同时拨动了屋顶图上的两个旋钮：</p>
+  <ol>
+    <li><strong>红利 ①：横轴右移（算术强度翻倍）</strong>。同样的 FLOPs，每个元素的字节数减半，分母 \(Q\) 就减半，\(\AI = W/Q\) 翻倍。对 memory-bound 算子来说，性能上界 \(P = \beta \cdot \AI\) 也就直接翻倍。FP32 → BF16 → FP8 → FP4，每降一级，算术强度就再翻一倍。</li>
+    <li><strong>红利 ②：屋顶抬高（峰值算力成倍上涨）</strong>。乘法器的硅面积大致与尾数位宽的平方成正比（一个 \(m\) 位 × \(m\) 位的阵列乘法器约需 \(m^2\) 个部分积单元）。FP32 的尾数是 24 位（含隐含位），BF16 只有 8 位，面积比约为 \(24^2 / 8^2 = 9\)。同样的芯片面积能塞下数倍的低精度乘法器，于是 Tensor Core 的峰值随精度降低而成倍上涨：H100 上 BF16 约 989 TF/s，FP8 约 1979 TF/s；B200 上 FP8 约 4.5 PF/s，FP4 约 9 PF/s（均为稠密口径，导师补充的数据手册数字）。</li>
+  </ol>
+
+  <div class="formula">\[\underbrace{\AI_{\text{low}} = \frac{W}{Q / r}= r \cdot \AI_{\text{high}}}_{\text{红利 ①：带宽侧}} \qquad \underbrace{\pi_{\text{low}} \approx r \cdot \pi_{\text{high}}}_{\text{红利 ②：算力侧}}\]<small>\(r\) 为位宽缩减倍数（如 FP32→BF16 时 \(r=2\)）。注意脊点 \(I^* = \pi/\beta\) 也会随之右移 \(r\) 倍——低精度让每个算子更容易喂饱硬件，同时也让硬件更难被喂饱，这是模块 4 "甜蜜诅咒"的又一次重演。</small></div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=24">PDF p.24</a>（Trick 1：Bill Dally "十年千倍"图与四大增益因子）</div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-relu">2 · ReLU 算例深度拆解与"字节/FLOP"口径辨析</h2>
+
+  <p>幻灯片 p.25 用一个最小算例把红利 ① 算得明明白白：对长度为 \(n\) 的向量做逐元素 ReLU，即 \(x = \max(0, x)\)（注意是<strong>原地</strong>写回）。我们逐行还原：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>项目</th><th>Float 32 情形</th><th>Float 16 情形</th></tr></thead>
+      <tbody>
+        <tr><td>Memory access（访存）</td><td>1 次读 \(x\) + 1 次写（当 \(x &lt; 0\) 时），每次 4 字节</td><td>1 次读 \(x\) + 1 次写（当 \(x &lt; 0\) 时），每次 2 字节</td></tr>
+        <tr><td>Operations（运算）</td><td>1 次比较 = 计为 1 FLOP</td><td>1 次比较 = 计为 1 FLOP</td></tr>
+        <tr><td>每元素字节数</td><td>\(4 + 4 = 8\) 字节</td><td>\(2 + 2 = 4\) 字节</td></tr>
+        <tr><td><strong>幻灯片写的 "Intensity"</strong></td><td><strong>8 bytes / FLOP</strong></td><td><strong>4 bytes / FLOP</strong></td></tr>
+        <tr><td>换算成标准 Roofline 口径</td><td>\(1/8 = 0.125\) FLOP / byte</td><td>\(1/4 = 0.25\) FLOP / byte</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>结论很直接：<strong>精度减半，每个 FLOP 要搬的字节减半，等价于算术强度翻倍</strong>。对于这个死死钉在带宽斜坡上的算子，FP16 版本在同一块 GPU 上恰好快 2 倍——一行算法都没改，只是换了数据类型。</p>
+
+  <div class="warn"><span class="tag">口径辨析：幻灯片的 "Intensity" 是倒数！</span>请特别留意：幻灯片 p.25 写的 "Intensity: 8 bytes / FLOP" 用的是<strong>每 FLOP 字节数（bytes/FLOP）</strong>，这个数<strong>越小越好</strong>；而模块 4 推导的标准 Roofline 横轴是<strong>每字节 FLOP 数（FLOP/byte）</strong>，这个数<strong>越大越好</strong>。两者互为倒数：
+  \[\AI_{\text{标准}} = \frac{\text{FLOPs}}{\text{Bytes}} = \frac{1}{\text{bytes/FLOP}}, \qquad \frac{1}{8} = 0.125 \;\xrightarrow{\text{FP32}\to\text{FP16}}\; \frac{1}{4} = 0.25\;\text{FLOP/byte}\]
+  所以 "8 → 4 bytes/FLOP" 和 "0.125 → 0.25 FLOP/byte" 说的是同一件事：算术强度翻倍。这算不上笔误，只是讲课时随手换了一种更直观的说法（"每做一次运算要搬多少字节"）。但以后读论文、看 Nsight Compute 报告、或者跟模块 4 的脊点（H100 BF16 约 295 FLOP/byte）比较时，<strong>一定先看单位、统一成 FLOP/byte</strong>，否则很容易得出"8 比 295 小，所以 memory-bound"这类方向上碰巧对、推理却全错的结论。</div>
+
+  <h3>2.1 三个值得深挖的细节</h3>
+  <ul>
+    <li><strong>"1 write (if x &lt; 0)"——条件写回</strong>：既然是原地 \(x = \max(0, x)\)，正数元素保持不变，理论上只有负数才需要写回。幻灯片仍按"每元素 1 次写"计数，这是<strong>最坏情况上界</strong>。但在真实 GPU 上，即使只写一半元素，DRAM 也是以 32 字节扇区（sector）为单位进行事务（模块 8 会细讲突发模式），只要一个扇区里有一个负数，整个扇区都得写回；何况条件写还会引入模块 4 讲过的 Warp 控制分化。所以工程上几乎总是<strong>无条件写回</strong>（编译成单条 <code>FMAX</code> 指令），按 8 字节 / 4 字节计数反而更接近实际。</li>
+    <li><strong>"比较也算 1 FLOP"</strong>：严格说，比较不是浮点<em>算术</em>运算，但在性能分析里我们关心的是"这个算子用了多少 ALU 周期"，所以把一次比较记为 1 次操作是合理的简化。即使你把 ReLU 记成 0 FLOP，结论也不变：它是彻头彻尾的 memory-bound 算子。</li>
+    <li><strong>离脊点有多远</strong>：FP16 ReLU 的 0.25 FLOP/byte 距 H100 FP16 脊点约 295 仍差了三个数量级以上。低精度能翻倍，但<strong>翻倍远远不够</strong>——这正是下一模块"算子融合"登场的理由：把 ReLU 塞进前一个矩阵乘的尾声（epilogue），让它的访存直接归零。</li>
+  </ul>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=25">PDF p.25</a>（逐元素 ReLU：FP32 8 bytes/FLOP vs FP16 4 bytes/FLOP）</div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-mixed">3 · Tensor Core 混合精度：16 位输入、FP32 累加</h2>
+
+  <p>红利 ② 来自 Tensor Core。幻灯片 p.26 左侧的方框图（取自 NVIDIA 的 ECCV 2020 混合精度教程）揭示了 Tensor Core 内部一次乘加的精度流：</p>
+  <ol>
+    <li>两个 <strong>16-bit input</strong>（FP16 或 BF16）进入乘法器 ⊗；</li>
+    <li>乘法器输出 <strong>Full precision product</strong>（全精度乘积）——两个 11 位尾数相乘得到 22 位尾数，不做任何舍入；</li>
+    <li>乘积进入加法器 ⊕，与 <strong>more products</strong>（同一点积中的其他乘积）以及 <strong>Sum with FP32 accumulator</strong>（FP32 累加器中的部分和）相加；</li>
+    <li>输出 <strong>FP32</strong>。</li>
+  </ol>
+
+  <p>为什么累加必须用 FP32？因为矩阵乘的本质是长点积 \(c = \sum_{k=1}^{K} a_k b_k\)，\(K\) 动辄 4096 甚至更大。FP16 只有 10 位显式尾数，相对精度约 \(2^{-11} \approx 4.9 \times 10^{-4}\)。当部分和已经累积到 \(2048\) 时，FP16 在该量级的最小间隔是 \(2\)——<strong>任何小于 1 的乘积加进来都会被直接舍入抹掉</strong>（这就是"大数吃小数"）。用 FP32 累加（23 位尾数）则把这个灾难推迟到部分和超过约 \(10^7\) 量级才会发生。乘法用低精度省面积，加法用高精度保数值，这就是"混合精度（mixed precision）"中"混合"二字的硬件含义。</p>
+
+  <p>幻灯片 p.26 右侧则是一份<strong>算子精度分类清单</strong>，三类各有讲究：</p>
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>类别（幻灯片原标题）</th><th>典型算子</th><th>导师解读：为什么</th></tr></thead>
+      <tbody>
+        <tr><td><strong>可用 16 位存储（FP16/BF16）</strong></td><td>矩阵乘法；大多数逐点运算（relu、tanh、add、sub、mul）</td><td>矩阵乘内部已有 FP32 累加器兜底；逐点运算的输出量级与输入相当，相对误差不会被放大</td></tr>
+        <tr><td><strong>需要更多精度（FP32/FP16）</strong></td><td>把小值加到大和上（会产生舍入误差）；归约（sum、softmax、normalization）</td><td>归约就是长求和，"大数吃小数"问题最严重。注意括号写的是 <strong>FP32/FP16</strong>——FP16 有 10 位尾数，BF16 只有 7 位，所以论精度 FP16 优于 BF16</td></tr>
+        <tr><td><strong>需要更大范围（FP32/BF16）</strong></td><td>满足 \(|f(x)| \gg |x|\) 的逐点运算（exp、log、pow）；损失函数</td><td>\(e^{x}\) 在 \(x = 12\) 时就超过 FP16 上限 65504 而溢出成 inf。括号写的是 <strong>FP32/BF16</strong>——BF16 与 FP32 同为 8 位指数，范围同为约 \(3.4 \times 10^{38}\)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note"><span class="tag">读懂括号里的玄机</span>这张清单最精妙的地方在于两个括号：<strong>"更多精度"配 FP16，"更大范围"配 BF16</strong>。两种 16 位格式是同一个比特预算的两种分法：FP16 = 1 + 5 + 10（5 位指数给范围，10 位尾数给精度），BF16 = 1 + 8 + 7（8 位指数给范围，7 位尾数给精度）。BF16 本质上就是 FP32 砍掉后 16 位尾数，于是 FP32 ↔ BF16 转换只需截断或舍入，不会溢出。这也是如今大模型训练几乎清一色用 BF16 的根本原因：<strong>宁可每个数糙一点，也不能让梯度和激活溢出或下溢</strong>。</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=26">PDF p.26</a>（Tensor Core 混合精度乘加数据流 + 16 位 / 高精度 / 大范围算子分类）</div>
+
+  <!-- ==================== Paper card: Mixed Precision ==================== -->
+  <h2 id="card-mixed">4 · 论文深读：Mixed Precision Training</h2>
+
+  <div class="paper-card" id="paper-mixed-precision">
+    <h3>Mixed Precision Training</h3>
+    <div class="paper-meta"><span class="org">Baidu Research / NVIDIA</span> · Paulius Micikevicius, Sharan Narang, Jonah Alben, Gregory Diamos, Erich Elsen, David Garcia, Boris Ginsburg, Michael Houston, Oleksii Kuchaiev, Ganesh Venkatesh, Hao Wu · ICLR 2018 · <a href="https://arxiv.org/abs/1710.03740">arXiv:1710.03740</a></div>
+    <div class="tldr">一句话定位：用三件套——FP32 主权重、损失缩放、FP16 计算配 FP32 累加——首次证明主流深度网络可以在半精度下训练且不损失精度，为 V100 Tensor Core 时代的大规模训练奠定了方法论基础。</div>
+
+    <h4>背景与动机</h4>
+    <p>2017 年 V100 发布，FP16 Tensor Core 峰值约 125 TF/s，而 FP32 只有约 15.7 TF/s，相差 8 倍。可是直接把网络改成纯 FP16 训练往往会发散或掉点，因为 FP16 的表示范围很窄：最大值 65504，最小正规数 \(2^{-14} \approx 6.1 \times 10^{-5}\)，最小次正规数 \(2^{-24} \approx 5.96 \times 10^{-8}\)。训练中有三类数值会出问题：①权重更新量 \(\eta \cdot g\) 往往比权重本身小 \(2^{11}\) 倍以上，加到 FP16 权重上会被舍入抹掉；②大量激活梯度的绝对值小于 \(2^{-24}\)，直接下溢为 0；③归约与损失计算会溢出或累积误差。</p>
+
+    <h4>核心方法</h4>
+    <ul>
+      <li><strong>FP32 Master Weights（主权重）</strong>：优化器始终维护一份 FP32 权重副本。每步前向和反向使用它的 FP16 拷贝计算，得到 FP16 梯度后，在 FP32 主权重上执行更新 \(w_{32} \leftarrow w_{32} - \eta \cdot g\)。这样微小的更新量就不会被舍入吞掉。</li>
+      <li><strong>Loss Scaling（损失缩放）</strong>：反向传播前把损失乘以一个缩放因子 \(S\)（如 8、128、1024），根据链式法则，所有梯度也同步放大 \(S\) 倍，原本会下溢的小梯度被"抬"进 FP16 的可表示范围；更新权重前再除以 \(S\) 还原。后续工业实现又发展出<strong>动态损失缩放</strong>：一旦检测到 inf/NaN 就跳过本步并把 \(S\) 减半，连续若干步正常则把 \(S\) 加倍。</li>
+      <li><strong>FP16 算术 + FP32 累加</strong>：矩阵乘和卷积的点积在 FP32 中累加后再写回 FP16；归约类算子（如 batch norm 统计量、softmax）用 FP32 计算。这与幻灯片 p.26 的 Tensor Core 框图和算子清单一一对应。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead><tr><th>维度</th><th>论文报告（摘要）</th></tr></thead>
+        <tbody>
+          <tr><td>覆盖任务</td><td>ImageNet 分类（AlexNet、VGG、GoogLeNet、Inception、ResNet-50）、目标检测（Faster R-CNN、Multibox SSD）、语音识别（DeepSpeech 2）、机器翻译（GNMT）、语言模型（bigLSTM）、GAN（DCGAN）</td></tr>
+          <tr><td>ResNet-50 Top-1</td><td>FP32 基线 75.92% vs 混合精度 76.04%（持平）</td></tr>
+          <tr><td>Loss Scaling 的必要性</td><td>部分模型（如 Multibox SSD）不做损失缩放会发散；用缩放因子 8 即可追平 FP32 基线</td></tr>
+          <tr><td>显存</td><td>权重、激活、梯度以 FP16 存储，训练显存需求约减半（FP32 主权重额外占一份）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>影响与传承</h4>
+    <p>这篇论文的配方后来被固化为 PyTorch 的 <code>torch.cuda.amp</code>（autocast + GradScaler）与 NVIDIA Apex，成为所有大模型训练的默认设置。BF16 普及后，故事又往前推进了一步：BF16 的指数位与 FP32 相同，梯度几乎不会下溢，于是<strong>损失缩放在 BF16 训练中基本可以省掉</strong>——这也是 Google TPU 率先采用 BF16 的原因，A100 及之后的 NVIDIA GPU 也全面跟进。但"FP32 主权重 + 高精度累加"这两条在 FP8 时代依然成立：你会在下文 p.28 的 MXFP8 流程图底部看到，WGRAD 输出的仍是 <strong>FP32</strong> 梯度，"To optimizer for master-weights update"（送往优化器更新主权重）。</p>
+    <div class="warn"><span class="tag">易混淆点</span>"混合精度"不是"全程半精度"。它的精髓在于<strong>按数值敏感度给每个张量和算子分配精度</strong>：存储与乘法用低精度换速度，累加、归约、权重更新用高精度保正确。只说"用 FP16 训练"而不提 FP32 主权重和累加器，是最常见的误读。</div>
+  </div>
+
+  <!-- ==================== Tutorial card: Stosic ==================== -->
+  <h2 id="card-stosic">5 · 教程深读：Training Neural Networks with Tensor Cores</h2>
+
+  <div class="paper-card" id="paper-stosic">
+    <h3>Training Neural Networks with Tensor Cores（ECCV 2020 混合精度教程）</h3>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · Dusan Stosic · ECCV 2020 Tutorial on Accelerating Computer Vision with Mixed Precision · <a href="https://nvlabs.github.io/eccv2020-mixed-precision-tutorial/files/dusan_stosic-training-neural-networks-with-tensor-cores.pdf">讲义 PDF</a></div>
+    <div class="tldr">一句话定位：一份面向实践者的 Tensor Core 使用手册——讲清楚 Tensor Core 怎么算、哪些算子能放心降精度、哪些必须保留 FP32，以及 TF32 / BF16 / FP16 在 A100 上的取舍。幻灯片 p.26 的两张图都出自这里。</div>
+
+    <h4>背景与动机</h4>
+    <p>到 2020 年 A100 发布时，混合精度已从"论文技巧"变成"工程标配"，但大量 CV 研究者仍然不知道怎样正确开启它，或者在开启后踩到数值坑。NVIDIA 在 ECCV 2020 组织了这场教程，Stosic 的这一讲负责回答最核心的问题：<strong>Tensor Core 的数学到底是什么，以及框架的 autocast 凭什么知道哪些算子能降精度</strong>。</p>
+
+    <h4>核心方法</h4>
+    <ul>
+      <li><strong>Tensor Core 运算模型</strong>：每个 Tensor Core 每周期执行一个小矩阵的乘加 \(D = A \times B + C\)，\(A, B\) 为 16 位（或 TF32），乘积全精度保留，\(C, D\) 可为 FP32。这就是 p.26 左图 "16-bit input → Full precision product → Sum with FP32 accumulator → FP32"。</li>
+      <li><strong>算子分类清单</strong>（即 p.26 右图）：16 位安全类（matmul 与大多数逐点运算）、精度敏感类（大和加小值、归约）、范围敏感类（exp/log/pow、损失函数）。PyTorch 的 autocast 内部正是维护了这样三张"白名单 / 黑名单 / 提升名单"。</li>
+      <li><strong>TF32 作为零代码改动的默认选项</strong>：A100 引入 TF32（1 + 8 + 10，共 19 位有效位），输入在 Tensor Core 内部被截成 TF32 计算、FP32 累加，用户代码无需改动即可获得数倍于 FP32 CUDA Core 的速度。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead><tr><th>A100 精度模式（稠密）</th><th>峰值算力</th><th>相对 FP32 CUDA Core</th></tr></thead>
+        <tbody>
+          <tr><td>FP32（CUDA Core）</td><td>19.5 TF/s</td><td>1×</td></tr>
+          <tr><td>TF32 Tensor Core</td><td>156 TF/s</td><td>8×</td></tr>
+          <tr><td>FP16 / BF16 Tensor Core</td><td>312 TF/s</td><td>16×</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>（上表为 A100 官方数据手册数字，由导师补充，用来把教程中的定性结论落到具体数字上。）</p>
+
+    <h4>影响与传承</h4>
+    <p>这份清单式的方法论一直延续到 FP8 时代：Hopper 的 Transformer Engine、Blackwell 的 MXFP8 训练配方，本质上都是在回答同一个问题——<strong>哪些张量可以安全降到更低精度、哪些必须保留</strong>。你会在 p.28 看到，即使到了 MXFP8，LayerNorm、Softmax、残差 Add 依然保持 BF16，原因与这份 2020 年的清单完全一致：归约要精度，指数要范围。</p>
+  </div>
+
+  <!-- ==================== 6 FP8 ==================== -->
+  <h2 id="sec-fp8">6 · FP8 的两种口味：逐比特手算 E4M3 与 E5M2</h2>
+
+  <p>幻灯片 p.27 左侧标题是 <strong>"Very low precision (FP8) with different tradeoffs"</strong>，并画出了同一个实数（约 0.3952）在四种格式下的比特图：蓝色是符号位（sign），橙色是指数位（exponent），绿色是尾数位（mantissa）。我们先给出浮点数的通用解码公式，再逐个手算：</p>
+
+  <div class="formula">\[v = (-1)^{s} \times 2^{\,E - \text{bias}} \times \left(1 + \frac{M}{2^{m}}\right), \qquad \text{bias} = 2^{e-1} - 1\]<small>\(e\) 为指数位数、\(m\) 为尾数位数，\(E\)、\(M\) 分别为指数段和尾数段的无符号整数值。上式适用于正规数（\(E \neq 0\)）；\(E = 0\) 时为次正规数，去掉隐含的 1 且指数固定为 \(1 - \text{bias}\)。</small></div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>格式（符号+指数+尾数）</th><th>幻灯片比特串</th><th>逐步解码</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td><strong>FP16</strong>（1+5+10，bias 15）</td><td><code>0 01101 1001010011</code></td><td>\(E = 13 \Rightarrow 2^{13-15} = 2^{-2}\)；\(M = 512+64+16+2+1 = 595\)；\(0.25 \times (1 + 595/1024) = 0.25 \times 1.5810547\)</td><td><strong>0.395264</strong></td></tr>
+        <tr><td><strong>BF16</strong>（1+8+7，bias 127）</td><td><code>0 01111101 1001010</code></td><td>\(E = 125 \Rightarrow 2^{-2}\)；\(M = 64+8+2 = 74\)；\(0.25 \times (1 + 74/128) = 0.25 \times 1.578125\)</td><td><strong>0.394531</strong></td></tr>
+        <tr><td><strong>FP8 E4M3</strong>（1+4+3，bias 7）</td><td><code>0 0101 101</code></td><td>\(E = 5 \Rightarrow 2^{5-7} = 2^{-2}\)；\(M = 5\)；\(0.25 \times (1 + 5/8) = 0.25 \times 1.625\)</td><td><strong>0.40625</strong></td></tr>
+        <tr><td><strong>FP8 E5M2</strong>（1+5+2，bias 15）</td><td><code>0 01101 10</code></td><td>\(E = 13 \Rightarrow 2^{-2}\)；\(M = 2\)；\(0.25 \times (1 + 2/4) = 0.25 \times 1.5\)</td><td><strong>0.375</strong></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>四种格式的指数部分都解码为 \(2^{-2}\)，差别全在尾数能把区间 \([0.25, 0.5)\) 切多细。原始实数约为 \(0.25 \times 1.5810\)，即需要用尾数逼近 \(1.5810\)：</p>
+  <ul>
+    <li><strong>FP16</strong>（10 位尾数，步长 \(2^{-10}\)）：\(1.5810 \times 1024 \approx 1618.97 \to 1619 = 1024 + 595\)，误差约 \(10^{-5}\) 量级，几乎精确；</li>
+    <li><strong>BF16</strong>（7 位尾数，步长 \(2^{-7}\)）：\(1.5810 \times 128 \approx 202.4 \to 202 = 128 + 74\)，得 0.394531，相对误差约 0.18%；</li>
+    <li><strong>E4M3</strong>（3 位尾数，步长 \(1/8\)）：候选值为 1.5 与 1.625，\(1.5810\) 离 1.625 更近（差 0.044，而离 1.5 差 0.081），舍入得 0.40625，相对误差约 2.8%；</li>
+    <li><strong>E5M2</strong>（2 位尾数，步长 \(1/4\)）：候选值为 1.5 与 1.75，离 1.5 更近，舍入得 0.375，相对误差约 5.1%。</li>
+  </ul>
+
+  <p>这就是标题 "different tradeoffs" 的含义：8 个比特扣掉 1 位符号，剩下 7 位要在指数和尾数之间分配。</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>格式</th><th>最大有限值</th><th>最小正次正规数</th><th>动态范围（约，二进制数量级）</th><th>[1,2) 内步长 / 最大相对舍入误差</th><th>典型用途（Hopper 时代）</th></tr></thead>
+      <tbody>
+        <tr><td>FP16</td><td>65504</td><td>\(2^{-24}\)</td><td>约 40</td><td>\(2^{-10}\) / 0.05%</td><td>混合精度训练（需损失缩放）</td></tr>
+        <tr><td>BF16</td><td>\(\approx 3.39 \times 10^{38}\)</td><td>\(2^{-133}\)</td><td>约 261</td><td>\(2^{-7}\) / 0.39%</td><td>大模型训练默认格式</td></tr>
+        <tr><td>FP8 E4M3</td><td>448</td><td>\(2^{-9}\)</td><td>约 18</td><td>\(2^{-3}\) / 6.25%</td><td>前向：权重与激活</td></tr>
+        <tr><td>FP8 E5M2</td><td>57344</td><td>\(2^{-16}\)</td><td>约 32</td><td>\(2^{-2}\) / 12.5%</td><td>反向：梯度（动态范围大）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note"><span class="tag">E4M3 的一个小"作弊"</span>按 IEEE 惯例，指数全 1 应保留给 inf 和 NaN，那 E4M3 最大值本应是 \(2^{7} \times 1.875 = 240\)。但 OCP FP8 规范中的 E4M3 <strong>放弃了无穷大</strong>，只把 <code>S.1111.111</code> 这一个码点留给 NaN，于是指数全 1 的其余码点都可用，最大值扩展到 \(2^{15-7} \times 1.75 = 448\)。在只有 256 个码点的格式里，每一个码点都值得争取。E5M2 则保留了 IEEE 风格的 inf/NaN，可视为 FP16 直接截掉低 8 位。</div>
+
+  <h3>6.1 per-tensor FP8 的困境：一个离群值毁掉整个张量</h3>
+  <p>E4M3 只有约 18 个二进制数量级的动态范围，而 LLM 激活张量里常有比典型值大上千倍的<strong>离群值（outlier）</strong>。Hopper 时代的 FP8 方案（Transformer Engine）采用 <strong>per-tensor 缩放</strong>：整个张量共用一个 FP32 缩放因子 \(s = 448 / \text{amax}\)，把张量最大绝对值映射到 448。我们来算一笔账：设某激活张量的大部分元素量级为 \(0.01\)，但有一个离群值 \(\text{amax} = 4480\)，则 \(s = 0.1\)，典型元素被缩放为 \(0.001\)——<strong>比 E4M3 的最小次正规数 \(2^{-9} \approx 0.00195\) 还小</strong>，直接下溢为 0 或者只剩 1 个有效码点。一个离群值让整个张量成千上万个正常值失去了精度。</p>
+
+  <p>这就是幻灯片 p.27 右上角对比图想说明的：左边 <strong>FP8</strong> 方案中，4×8 的数据网格全部是同一种颜色，只配<strong>一个 FP32 缩放因子</strong>；右边 <strong>MXFP8</strong> 方案中，数据被涂成 8 种颜色的小块，每块配一个自己的 <strong>E8M0</strong> 缩放因子（右侧 4×2 的缩放网格与数据块颜色一一对应）。</p>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="浮点格式比特布局与 FP4 数轴">
+<rect width="820" height="500" rx="8" fill="#faf8f3"/>
+<text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">同一个数（≈0.3952）在不同格式下的比特布局，以及缩放因子与 FP4 格式</text>
+<rect x="250" y="40" width="14" height="14" rx="2" fill="#f0edf8" stroke="#605690"/>
+<text x="270" y="52" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">符号 sign</text>
+<rect x="370" y="40" width="14" height="14" rx="2" fill="#fbf0e5" stroke="#a1522c"/>
+<text x="390" y="52" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">指数 exponent</text>
+<rect x="490" y="40" width="14" height="14" rx="2" fill="#e9f2ee" stroke="#1f5a4c"/>
+<text x="510" y="52" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">尾数 mantissa</text>
+<text x="140" y="84" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#2a251d">FP16 (1+5+10)</text>
+<rect x="150" y="68" width="21" height="24" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+<text x="160.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="171" y="68" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="181.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="192" y="68" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="202.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="213" y="68" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="223.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="234" y="68" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="244.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="255" y="68" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="265.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="276" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="286.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="297" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="307.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="318" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="328.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="339" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="349.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="360" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="370.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="381" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="391.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="402" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="412.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="423" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="433.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="444" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="454.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="465" y="68" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="475.5" y="84" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<text x="500" y="84" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#1f5a4c">= 2^(13−15)×(1+595/1024) = 0.395264</text>
+<text x="140" y="122" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#2a251d">BF16 (1+8+7)</text>
+<rect x="150" y="106" width="21" height="24" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+<text x="160.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="171" y="106" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="181.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="192" y="106" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="202.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="213" y="106" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="223.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="234" y="106" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="244.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="255" y="106" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="265.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="276" y="106" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="286.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="297" y="106" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="307.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="318" y="106" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="328.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="339" y="106" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="349.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="360" y="106" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="370.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="381" y="106" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="391.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="402" y="106" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="412.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="423" y="106" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="433.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="444" y="106" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="454.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="465" y="106" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="475.5" y="122" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<text x="500" y="122" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#1f5a4c">= 2^(125−127)×(1+74/128) = 0.394531</text>
+<text x="140" y="160" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#2a251d">FP8 E4M3 (1+4+3)</text>
+<rect x="150" y="144" width="21" height="24" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+<text x="160.5" y="160" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="171" y="144" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="181.5" y="160" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="192" y="144" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="202.5" y="160" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="213" y="144" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="223.5" y="160" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="234" y="144" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="244.5" y="160" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="255" y="144" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="265.5" y="160" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="276" y="144" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="286.5" y="160" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="297" y="144" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="307.5" y="160" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<text x="500" y="160" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#1f5a4c">= 2^(5−7)×(1+5/8) = 0.40625</text>
+<text x="140" y="198" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#2a251d">FP8 E5M2 (1+5+2)</text>
+<rect x="150" y="182" width="21" height="24" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+<text x="160.5" y="198" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="171" y="182" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="181.5" y="198" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="192" y="182" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="202.5" y="198" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="213" y="182" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="223.5" y="198" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="234" y="182" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="244.5" y="198" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="255" y="182" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="265.5" y="198" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="276" y="182" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="286.5" y="198" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="297" y="182" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="307.5" y="198" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<text x="500" y="198" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#1f5a4c">= 2^(13−15)×(1+2/4) = 0.375</text>
+<text x="140" y="236" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#2a251d">E8M0 缩放 (0+8+0)</text>
+<rect x="150" y="220" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="160.5" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="171" y="220" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="181.5" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="192" y="220" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="202.5" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="213" y="220" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="223.5" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="234" y="220" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="244.5" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="255" y="220" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="265.5" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="276" y="220" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="286.5" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="297" y="220" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="307.5" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<text x="500" y="236" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#1f5a4c">= 2^(118−127) = 2^−9（只表示 2 的幂）</text>
+<text x="140" y="274" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#2a251d">FP4 E2M1 (1+2+1)</text>
+<rect x="150" y="258" width="21" height="24" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+<text x="160.5" y="274" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">0</text>
+<rect x="171" y="258" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="181.5" y="274" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="192" y="258" width="21" height="24" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+<text x="202.5" y="274" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<rect x="213" y="258" width="21" height="24" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+<text x="223.5" y="274" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#2a251d">1</text>
+<text x="500" y="274" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#1f5a4c">= 2^(3−1)×(1+1/2) = 6.0（最大值）</text>
+<line x1="40" y1="300" x2="780" y2="300" stroke="#e5dfd0" stroke-width="1"/>
+<text x="410" y="326" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#2a251d">FP4 E2M1 的全部可表示值（16 个码点 → 15 个不同实数，±0 重合）</text>
+<line x1="40" y1="400" x2="780" y2="400" stroke="#2a251d" stroke-width="1.5"/>
+<circle cx="410.0" cy="400" r="5.5" fill="#605690" stroke="#ffffff" stroke-width="1.2"/>
+<text x="410.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">±0</text>
+<circle cx="438.0" cy="400" r="5.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="438.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">0.5</text>
+<circle cx="382.0" cy="400" r="5.5" fill="#a1522c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="382.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">−0.5</text>
+<circle cx="466.0" cy="400" r="5.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="466.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">1</text>
+<circle cx="354.0" cy="400" r="5.5" fill="#a1522c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="354.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">−1</text>
+<circle cx="494.0" cy="400" r="5.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="494.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">1.5</text>
+<circle cx="326.0" cy="400" r="5.5" fill="#a1522c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="326.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">−1.5</text>
+<circle cx="522.0" cy="400" r="5.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="522.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">2</text>
+<circle cx="298.0" cy="400" r="5.5" fill="#a1522c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="298.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">−2</text>
+<circle cx="578.0" cy="400" r="5.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="578.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">3</text>
+<circle cx="242.0" cy="400" r="5.5" fill="#a1522c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="242.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">−3</text>
+<circle cx="634.0" cy="400" r="5.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="634.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">4</text>
+<circle cx="186.0" cy="400" r="5.5" fill="#a1522c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="186.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">−4</text>
+<circle cx="746.0" cy="400" r="5.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="746.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">6</text>
+<circle cx="74.0" cy="400" r="5.5" fill="#a1522c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="74.0" y="424" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#2a251d">−6</text>
+<path d="M413,386 L413,380 L519,380 L519,386" fill="none" stroke="#9c7a2a" stroke-width="1.2"/>
+<text x="466" y="374" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#9c7a2a">步长 0.5</text>
+<path d="M525,386 L525,380 L631,380 L631,386" fill="none" stroke="#9c7a2a" stroke-width="1.2"/>
+<text x="578" y="374" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#9c7a2a">步长 1</text>
+<path d="M637,386 L637,380 L743,380 L743,386" fill="none" stroke="#9c7a2a" stroke-width="1.2"/>
+<text x="690" y="374" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#9c7a2a">步长 2</text>
+<text x="410" y="458" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">每个二进制数量级里只有 2 个值（1 位尾数），间距随数量级翻倍：浮点数的相对精度是恒定的，绝对精度不是</text>
+<text x="410" y="478" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">NVFP4：每 16 个 E2M1 元素共享 1 个 E4M3 缩放因子（外加每张量 1 个 FP32 二级缩放），平均 4.5 位/元素</text>
+</svg>
+<div class="diagram-cap"><strong>图 5-1 · 浮点格式比特解剖。</strong>前四行忠实还原幻灯片 p.27 左侧的比特图：四种格式的指数都解码为 \(2^{-2}\)，差别只在尾数把 \([0.25, 0.5)\) 切得多细。第五行是 MXFP8 使用的 E8M0 缩放因子（这里取前文手算的 \(2^{-9}\)），全部 8 位都是指数。第六行和下方数轴对应 p.29：FP4 E2M1 一共只能表示 15 个不同的实数。</div>
+</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=27">PDF p.27</a>（左：FP16 / BF16 / E4M3 / E5M2 比特图与 0.395264 / 0.394531 / 0.40625 / 0.375）</div>
+
+  <!-- ==================== 7 MXFP8 ==================== -->
+  <h2 id="sec-mxfp8">7 · MXFP8 微缩放：E8M0 共享指数与"不再平凡的转置"</h2>
+
+  <p>MX 是 <strong>Microscaling（微缩放）</strong>的缩写，由 OCP（开放计算项目）联合 AMD、Arm、Intel、Meta、Microsoft、NVIDIA、Qualcomm 等公司于 2023 年标准化，Blackwell 是首个在 Tensor Core 中原生支持它的 NVIDIA 架构。幻灯片 p.27 用三个要点概括了 MXFP8 "many interesting things"：</p>
+
+  <h3>7.1 要点一："Uses E4M3 (more mantissa) due to more scale factors"</h3>
+  <p>在 per-tensor 方案中，指数位必须独自扛下整个张量的动态范围，所以梯度这类动态范围极大的张量只能用 E5M2。在 MXFP8 中，<strong>每 32 个连续元素就有一个自己的缩放因子</strong>，局部 32 个数之间的动态范围远小于整个张量（同一块内的值通常量级接近）。块级缩放把"跨块的大范围"交给了缩放因子，元素本身只需负责"块内的小范围"——指数位的压力被释放了，于是可以把比特让给尾数，统一使用精度更高的 E4M3。用 Roofline 的语言说：数据仍是 8 位、带宽红利不变，但每个数的相对误差从 12.5% 降到了 6.25%。</p>
+
+  <h3>7.2 要点二："Scale factors themselves are FP8 (E8M0), 1 per 32"</h3>
+  <p>E8M0 是一种很特殊的 8 位格式：<strong>8 位全是指数，没有符号位，也没有尾数</strong>，表示值为 \(2^{E - 127}\)，范围从 \(2^{-127}\) 到 \(2^{127}\)（<code>0xFF</code> 保留为 NaN）。它只能表示 2 的整数次幂，正好覆盖 FP32 的整个指数范围。为什么这样设计？</p>
+  <ul>
+    <li><strong>硬件极其便宜</strong>：乘以 \(2^{k}\) 只需要在指数上加 \(k\)，是一次整数加法，不需要乘法器。Tensor Core 在点积累加完成后直接把两个操作数块的缩放指数相加即可；</li>
+    <li><strong>不引入额外舍入</strong>：乘以 2 的幂次在浮点中是精确运算（不溢出时），反量化不产生新的误差；</li>
+    <li><strong>开销可忽略</strong>：每 32 个 8 位元素多 8 位缩放因子，平均每元素 \(8 + 8/32 = 8.25\) 位，仅增加约 3% 的存储与带宽。</li>
+  </ul>
+
+  <p>手算一个块的量化过程：设某 32 元素块的最大绝对值 \(\text{amax} = 0.75\)。E4M3 的最大值 \(448 = 1.75 \times 2^{8}\)，所以元素格式的最大指数 \(e_{\max} = 8\)。OCP 规范建议的共享指数为 \(\lfloor \log_2 \text{amax} \rfloor - e_{\max} = -1 - 8 = -9\)，缩放因子 \(X = 2^{-9}\)（E8M0 编码为 \(127 - 9 = 118\)，即 <code>01110110</code>）。块内每个元素除以 \(X\) 后再舍入成 E4M3：\(0.75 / 2^{-9} = 384 \le 448\)，可以表示。块内一个 \(0.003\) 的小值则变为 \(1.536\)，在 E4M3 中舍入为 1.5，相对误差仅 2.3%——<strong>要是放在前面那个被离群值支配的 per-tensor 方案里，这个值早就下溢为 0 了</strong>。</p>
+
+  <h3>7.3 要点三："Transposes are now nontrivial!"——为什么转置变难了</h3>
+  <p>这是整页幻灯片最深刻、也最容易被一笔带过的一句话。先看 p.27 右下角的流程图：</p>
+  <ul>
+    <li><strong>Forward pass（橙色框）</strong>：High precision 的输入激活进入 <strong>Cast</strong>（量化）方块，输出两路：<strong>rowwise</strong>（按行量化）送入 <strong>Matrix multiply (fwd)</strong>；<strong>columnwise</strong>（按列量化）向下穿过边界送往反向传播。Weights 也以 <strong>rowwise</strong> 形式送入 fwd。</li>
+    <li><strong>Backward pass（蓝色框）</strong>：从右侧进入的 High precision 梯度经过另一个 <strong>Cast</strong>，<strong>rowwise</strong> 一路送入 <strong>Matrix multiply (dgrad)</strong>，<strong>columnwise</strong> 一路送入 <strong>Matrix multiply (wgrad)</strong>。Weights 则以 <strong>columnwise</strong> 形式送入 dgrad，前向保存的激活 columnwise 版本送入 wgrad。</li>
+  </ul>
+
+  <p>为什么同一个张量需要"按行"和"按列"各量化一次？关键在于<strong>块缩放必须沿着矩阵乘的收缩维（reduction / K 维）排布</strong>。考虑点积中的一个 32 元素块，若 \(a\) 和 \(b\) 的这一段各自共享一个缩放因子 \(s_a, s_b\)：</p>
+
+  <div class="formula">\[\sum_{k \in \text{block}} (s_a\, q_{a,k}) (s_b\, q_{b,k}) \;=\; s_a\, s_b \sum_{k \in \text{block}} q_{a,k}\, q_{b,k}\]<small>只有当整段 \(k\) 共享同一对缩放因子时，缩放因子才能被提到求和号外——Tensor Core 先用 8 位整数般的速度算完块内点积，最后只乘一次 \(s_a s_b\)（即两个 E8M0 指数相加）。如果缩放块沿着另一维排布，求和中每一项的缩放因子各不相同，就无法提取公因子，硬件也就无法高效计算。</small></div>
+
+  <p>现在把线性层 \(Y = X W^{\top}\)（\(X \in \mathbb{R}^{T \times d_{\text{in}}}\) 为激活，\(W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}\) 为权重）的三个 GEMM 逐一列出，看每个张量需要沿哪一维分块：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>GEMM</th><th>公式</th><th>收缩维</th><th>激活 \(X\)</th><th>权重 \(W\)</th><th>梯度 \(\partial Y\)</th></tr></thead>
+      <tbody>
+        <tr><td><strong>fwd / FPROP</strong></td><td>\(Y = X W^{\top}\)</td><td>\(d_{\text{in}}\)</td><td>按行（沿 \(d_{\text{in}}\)）</td><td>按行（沿 \(d_{\text{in}}\)）</td><td>—</td></tr>
+        <tr><td><strong>dgrad / DGRAD</strong></td><td>\(\partial X = \partial Y \, W\)</td><td>\(d_{\text{out}}\)</td><td>—</td><td><strong>按列</strong>（沿 \(d_{\text{out}}\)）</td><td>按行（沿 \(d_{\text{out}}\)）</td></tr>
+        <tr><td><strong>wgrad / WGRAD</strong></td><td>\(\partial W = \partial Y^{\top} X\)</td><td>\(T\)（token 维）</td><td><strong>按列</strong>（沿 \(T\)）</td><td>—</td><td><strong>按列</strong>（沿 \(T\)）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>每个张量都恰好在两个 GEMM 中出现，并且在其中一个里沿行收缩、在另一个里沿列收缩——这与 p.27 流程图中每个张量都引出 rowwise 和 columnwise 两条线完全吻合。</p>
+
+  <p>那么，能不能把按行量化好的张量直接转置拿来用？<strong>不能</strong>。按行量化时，第 \(i\) 行的第 0–31 列共享一个缩放因子；转置后，这 32 个元素被分散到了 32 个不同的行里，而新的收缩方向（原来的列方向）上相邻的 32 个元素来自 32 个不同的原始块、带着 32 个不同的缩放因子——恰好违反了上面那个"公因子可提取"的条件。更麻烦的是，量化是有损的：每个元素已经按它原来所在块的缩放因子舍入过了，即使你在转置后为新块重新计算缩放因子，也是在已有误差上再叠加一层误差（二次量化）。因此正确做法是：<strong>保留高精度（BF16）源张量，沿列方向重新计算缩放因子并独立量化一次</strong>。这正是 p.28 中"transpose &amp; quantize"椭圆的来历，也是幻灯片那句 "transposes also separately quantized" 的含义。</p>
+
+  <div class="insight"><span class="tag">对比 Hopper：为什么以前转置是"平凡的"</span>在 per-tensor FP8 中，整个张量只有一个缩放因子，它对转置是不变的——把 FP8 字节矩阵直接转置，缩放因子照搬，数学上完全等价，代价仅是一次内存重排。微缩放把这个全局不变量换成了"带方向的局部不变量"，换来了精度，代价是每个张量需要<strong>两份量化副本</strong>（多一次量化 kernel 的读写和额外的显存）。这是典型的系统权衡：用一点额外的带宽和存储，换取 E4M3 全程训练的数值稳定性。</div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 470" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="MXFP8 行方向与列方向块缩放及三个 GEMM 的量化方向">
+<rect width="820" height="470" rx="8" fill="#faf8f3"/>
+<text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">MXFP8 的"转置不再平凡"：同一张量需要按行、按列各量化一次</text>
+<text x="410" y="46" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">（示意：用 1×4 / 4×1 的块代替真实的 1×32 / 32×1，颜色相同的格子共享同一个 E8M0 缩放因子）</text>
+<text x="108" y="78" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">按行量化（rowwise）</text>
+<rect x="40" y="90" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="57" y="90" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="74" y="90" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="91" y="90" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="108" y="90" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="125" y="90" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="142" y="90" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="159" y="90" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="186" y="90" width="17" height="17" fill="#faf4e1" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="203" y="90" width="17" height="17" fill="#e9f2ee" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="40" y="107" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="57" y="107" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="74" y="107" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="91" y="107" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="108" y="107" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="125" y="107" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="142" y="107" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="159" y="107" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="186" y="107" width="17" height="17" fill="#e9f2ee" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="203" y="107" width="17" height="17" fill="#f0edf8" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="40" y="124" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="57" y="124" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="74" y="124" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="91" y="124" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="108" y="124" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="125" y="124" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="142" y="124" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="159" y="124" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="186" y="124" width="17" height="17" fill="#f0edf8" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="203" y="124" width="17" height="17" fill="#fbf0e5" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="40" y="141" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="57" y="141" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="74" y="141" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="91" y="141" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="108" y="141" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="125" y="141" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="142" y="141" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="159" y="141" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="186" y="141" width="17" height="17" fill="#fbf0e5" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="203" y="141" width="17" height="17" fill="#faf4e1" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="40" y="158" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="57" y="158" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="74" y="158" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="91" y="158" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="108" y="158" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="125" y="158" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="142" y="158" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="159" y="158" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="186" y="158" width="17" height="17" fill="#faf4e1" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="203" y="158" width="17" height="17" fill="#e9f2ee" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="40" y="175" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="57" y="175" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="74" y="175" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="91" y="175" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="108" y="175" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="125" y="175" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="142" y="175" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="159" y="175" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="186" y="175" width="17" height="17" fill="#e9f2ee" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="203" y="175" width="17" height="17" fill="#f0edf8" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="40" y="192" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="57" y="192" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="74" y="192" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="91" y="192" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="108" y="192" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="125" y="192" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="142" y="192" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="159" y="192" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="186" y="192" width="17" height="17" fill="#f0edf8" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="203" y="192" width="17" height="17" fill="#fbf0e5" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="40" y="209" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="57" y="209" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="74" y="209" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="91" y="209" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="108" y="209" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="125" y="209" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="142" y="209" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="159" y="209" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="186" y="209" width="17" height="17" fill="#fbf0e5" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="203" y="209" width="17" height="17" fill="#faf4e1" stroke="#2a251d" stroke-width="0.8"/>
+<line x1="108" y1="90" x2="108" y2="107" stroke="#2a251d" stroke-width="1.6"/>
+<line x1="108" y1="107" x2="108" y2="124" stroke="#2a251d" stroke-width="1.6"/>
+<line x1="108" y1="124" x2="108" y2="141" stroke="#2a251d" stroke-width="1.6"/>
+<line x1="108" y1="141" x2="108" y2="158" stroke="#2a251d" stroke-width="1.6"/>
+<line x1="108" y1="158" x2="108" y2="175" stroke="#2a251d" stroke-width="1.6"/>
+<line x1="108" y1="175" x2="108" y2="192" stroke="#2a251d" stroke-width="1.6"/>
+<line x1="108" y1="192" x2="108" y2="209" stroke="#2a251d" stroke-width="1.6"/>
+<line x1="108" y1="209" x2="108" y2="226" stroke="#2a251d" stroke-width="1.6"/>
+<rect x="40" y="90" width="136" height="136" fill="none" stroke="#2a251d" stroke-width="1.2"/>
+<text x="203" y="242" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">8×2 个 E8M0</text>
+<text x="108" y="242" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">块沿行方向（K 维）</text>
+<line x1="234" y1="158" x2="314" y2="158" stroke="#a1522c" stroke-width="1.6"/>
+<polygon points="314,153 324,158 314,163" fill="#a1522c"/>
+<text x="279" y="148" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#a1522c">直接转置？✗</text>
+<text x="279" y="178" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">需从 BF16</text>
+<text x="279" y="192" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">沿列重新量化</text>
+<text x="412" y="78" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#605690">按列量化（columnwise）</text>
+<rect x="344" y="90" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="361" y="90" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="378" y="90" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="395" y="90" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="412" y="90" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="429" y="90" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="446" y="90" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="463" y="90" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="344" y="107" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="361" y="107" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="378" y="107" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="395" y="107" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="412" y="107" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="429" y="107" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="446" y="107" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="463" y="107" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="344" y="124" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="361" y="124" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="378" y="124" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="395" y="124" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="412" y="124" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="429" y="124" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="446" y="124" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="463" y="124" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="344" y="141" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="361" y="141" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="378" y="141" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="395" y="141" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="412" y="141" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="429" y="141" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="446" y="141" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="463" y="141" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="344" y="158" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="361" y="158" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="378" y="158" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="395" y="158" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="412" y="158" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="429" y="158" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="446" y="158" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="463" y="158" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="344" y="175" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="361" y="175" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="378" y="175" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="395" y="175" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="412" y="175" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="429" y="175" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="446" y="175" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="463" y="175" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="344" y="192" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="361" y="192" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="378" y="192" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="395" y="192" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="412" y="192" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="429" y="192" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="446" y="192" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="463" y="192" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="344" y="209" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="361" y="209" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="378" y="209" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="395" y="209" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="412" y="209" width="17" height="17" fill="#e9f2ee" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="429" y="209" width="17" height="17" fill="#f0edf8" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="446" y="209" width="17" height="17" fill="#fbf0e5" stroke="#a49a83" stroke-width="0.6"/>
+<rect x="463" y="209" width="17" height="17" fill="#faf4e1" stroke="#a49a83" stroke-width="0.6"/>
+<line x1="344" y1="158" x2="361" y2="158" stroke="#2a251d" stroke-width="1.6"/>
+<rect x="344" y="236" width="17" height="17" fill="#faf4e1" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="344" y="253" width="17" height="17" fill="#e9f2ee" stroke="#2a251d" stroke-width="0.8"/>
+<line x1="361" y1="158" x2="378" y2="158" stroke="#2a251d" stroke-width="1.6"/>
+<rect x="361" y="236" width="17" height="17" fill="#e9f2ee" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="361" y="253" width="17" height="17" fill="#f0edf8" stroke="#2a251d" stroke-width="0.8"/>
+<line x1="378" y1="158" x2="395" y2="158" stroke="#2a251d" stroke-width="1.6"/>
+<rect x="378" y="236" width="17" height="17" fill="#f0edf8" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="378" y="253" width="17" height="17" fill="#fbf0e5" stroke="#2a251d" stroke-width="0.8"/>
+<line x1="395" y1="158" x2="412" y2="158" stroke="#2a251d" stroke-width="1.6"/>
+<rect x="395" y="236" width="17" height="17" fill="#fbf0e5" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="395" y="253" width="17" height="17" fill="#faf4e1" stroke="#2a251d" stroke-width="0.8"/>
+<line x1="412" y1="158" x2="429" y2="158" stroke="#2a251d" stroke-width="1.6"/>
+<rect x="412" y="236" width="17" height="17" fill="#faf4e1" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="412" y="253" width="17" height="17" fill="#e9f2ee" stroke="#2a251d" stroke-width="0.8"/>
+<line x1="429" y1="158" x2="446" y2="158" stroke="#2a251d" stroke-width="1.6"/>
+<rect x="429" y="236" width="17" height="17" fill="#e9f2ee" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="429" y="253" width="17" height="17" fill="#f0edf8" stroke="#2a251d" stroke-width="0.8"/>
+<line x1="446" y1="158" x2="463" y2="158" stroke="#2a251d" stroke-width="1.6"/>
+<rect x="446" y="236" width="17" height="17" fill="#f0edf8" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="446" y="253" width="17" height="17" fill="#fbf0e5" stroke="#2a251d" stroke-width="0.8"/>
+<line x1="463" y1="158" x2="480" y2="158" stroke="#2a251d" stroke-width="1.6"/>
+<rect x="463" y="236" width="17" height="17" fill="#fbf0e5" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="463" y="253" width="17" height="17" fill="#faf4e1" stroke="#2a251d" stroke-width="0.8"/>
+<rect x="344" y="90" width="136" height="136" fill="none" stroke="#2a251d" stroke-width="1.2"/>
+<text x="412" y="286" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">2×8 个 E8M0 · 块沿列方向</text>
+<rect x="548" y="70" width="252" height="244" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+<text x="674" y="92" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#2a251d">线性层 Y = X·Wᵀ 的三个 GEMM</text>
+<rect x="560" y="112" width="228" height="50" rx="5" fill="#faf8f3" stroke="#1f5a4c" stroke-width="1.2"/>
+<text x="570" y="132" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">FPROP</text>
+<text x="630" y="132" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#2a251d">Y = X·Wᵀ</text>
+<text x="570" y="152" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">收缩 d_in</text>
+<text x="778" y="152" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#2a251d">X 行 · W 行</text>
+<rect x="560" y="172" width="228" height="50" rx="5" fill="#faf8f3" stroke="#9c7a2a" stroke-width="1.2"/>
+<text x="570" y="192" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#9c7a2a">DGRAD</text>
+<text x="630" y="192" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#2a251d">dX = dY·W</text>
+<text x="570" y="212" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">收缩 d_out</text>
+<text x="778" y="212" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#2a251d">dY 行 · W 列</text>
+<rect x="560" y="232" width="228" height="50" rx="5" fill="#faf8f3" stroke="#605690" stroke-width="1.2"/>
+<text x="570" y="252" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">WGRAD</text>
+<text x="630" y="252" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#2a251d">dW = dYᵀ·X</text>
+<text x="570" y="272" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">收缩 T</text>
+<text x="778" y="272" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#2a251d">dY 列 · X 列</text>
+<text x="674" y="304" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">每个张量都在一个 GEMM 里按行、另一个里按列</text>
+<rect x="40" y="342" width="760" height="104" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+<text x="420" y="366" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#2a251d">为什么块必须沿收缩维排布：缩放因子只有在整段 k 上相同时才能提到求和号外</text>
+<text x="420" y="396" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="13" fill="#1f5a4c">Σ_k∈block (s_a·q_a,k)(s_b·q_b,k) = s_a·s_b · Σ_k∈block q_a,k·q_b,k</text>
+<text x="420" y="422" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">Tensor Core 先算块内 8 位点积，再把两个 E8M0 指数相加一次即完成反量化；转置后块的方向错了，公式不再成立</text>
+<text x="420" y="438" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">对照 per-tensor FP8：全张量只有 1 个 FP32 缩放，对转置不变，所以 Hopper 上转置只是字节重排</text>
+</svg>
+<div class="diagram-cap"><strong>图 5-2 · MXFP8 的双向量化。</strong>左：按行量化，每行被切成若干段，每段共享一个 E8M0 缩放因子（右侧小方格）；中：按列量化，块沿列方向排布，缩放因子在下方。右：线性层三个 GEMM 的收缩维决定了每个张量需要哪种量化方向，与 p.27 右下角 fwd / dgrad / wgrad 流程图以及 p.28 的 "transpose &amp; quantize" 椭圆一一对应。</div>
+</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=27">PDF p.27</a>（右：FP8 单一 FP32 缩放 vs MXFP8 分块 E8M0 缩放；fwd / dgrad / wgrad 的 rowwise / columnwise 量化流程）</div>
+
+  <!-- ==================== Paper card: MXFP8 ==================== -->
+  <h2 id="card-mxfp8">8 · 论文深读：Recipes for Pre-training LLMs with MXFP8</h2>
+
+  <div class="paper-card" id="paper-mxfp8">
+    <h3>Recipes for Pre-training LLMs with MXFP8</h3>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · Asit Mishra, Dusan Stosic, Simon Layton, Paulius Micikevicius · 2025 · <a href="https://arxiv.org/html/2506.08027v2">arXiv:2506.08027</a></div>
+    <div class="tldr">一句话定位：给出在 Blackwell 上用 MXFP8 预训练大语言模型的完整配方——哪些算子进 MXFP8、哪些保持 BF16、转置如何单独量化、缩放因子如何舍入才不会让训练发散，并在 8B 参数、15T token 的规模上追平 BF16。</div>
+
+    <h4>背景与动机</h4>
+    <p>OCP MX 规范只定义了数据格式，并没有告诉你怎样用它训练模型才稳定。作者发现，直接照搬规范建议的缩放因子计算方式，在数万亿 token 的长时间预训练中可能出现损失尖峰甚至发散；此外，"哪些张量用 E4M3、哪些用 E5M2"这个 Hopper 时代的经验在 MX 格式下也需要重新验证。论文的目标就是给出一份经过大规模验证的"菜谱"。</p>
+
+    <h4>核心方法：精读幻灯片 p.28 的两张图</h4>
+    <p><strong>上图（Transformer block）</strong>：黑线表示 BF16，绿线表示 MXFP8。数据从左向右流过：<code>Layer Norm</code> → <strong><code>Q</code>、<code>K</code>、<code>V</code></strong>（绿色）→ <code>BMM1</code> → <code>Softmax</code> → <code>BMM2</code> → <strong><code>Projection</code></strong>（绿色）→ <code>Add</code> → <code>Layer Norm</code> → <strong><code>FC1</code></strong>（绿色）→ <code>Act Func</code> → <strong><code>FC2</code></strong>（绿色）→ <code>Add</code>。下方绿色的 <code>Weights</code> 横条只连接到四类绿色算子。</p>
+    <ul>
+      <li><strong>进入 MXFP8 的</strong>：QKV 投影、注意力输出投影（Projection）、MLP 的 FC1 与 FC2——它们全是<strong>带权重的大矩阵乘</strong>，占据 Transformer 绝大部分 FLOPs，是低精度红利 ② 的主战场；</li>
+      <li><strong>保持 BF16 的</strong>：LayerNorm（归约，需要精度）、BMM1 / Softmax / BMM2（注意力分数计算：Softmax 含指数，需要范围；BMM1 和 BMM2 是激活乘激活，没有权重，且常由 FlashAttention 这类融合 kernel 单独处理）、残差 Add（大数加小数，需要精度）、激活函数（逐点运算，memory-bound，降精度收益有限）。这正是幻灯片批注 "Notice – not all weights in MXFP8" 的意思：并不是所有计算都进入了 MXFP8。</li>
+    </ul>
+    <p><strong>下图（单个线性层的三个 GEMM）</strong>：</p>
+    <ul>
+      <li><strong>FPROP</strong>：Weight（BF16）→ <code>quantize</code> → MXFP8；Activation（BF16）→ <code>quantize</code> → MXFP8；两者相乘，输出以 <strong>BF16</strong> 送往下一层（"To next layer"）。</li>
+      <li><strong>DGRAD</strong>：Weight 经 <code>transpose &amp; quantize</code>（橙色椭圆）→ MXFP8；Gradient（BF16）经 <code>quantize</code> → MXFP8；输出 <strong>BF16</strong> 的输入梯度，继续向前一层反向传播。</li>
+      <li><strong>WGRAD</strong>：Activation 经 <code>transpose &amp; quantize</code>（紫色椭圆）→ MXFP8；Gradient 经 <code>transpose &amp; quantize</code>（绿色椭圆）→ MXFP8；输出 <strong>FP32</strong> 的权重梯度，"To optimizer for master-weights update"。</li>
+    </ul>
+    <p>图中三种颜色（橙 = 权重、紫 = 激活、绿 = 梯度）各自恰好分出两条量化路径：一条直接量化，一条转置后量化——与上一节推导的"每个张量在两个 GEMM 中分别沿行和沿列收缩"完全对应。</p>
+    <p><strong>缩放因子舍入的修正</strong>：OCP 规范建议用 \(\lfloor \log_2 \text{amax} \rfloor - e_{\max}\) 计算共享指数。当块的 amax 的尾数部分较大时，这会出问题。例如 \(\text{amax} = 1.9\)：\(\lfloor \log_2 1.9 \rfloor = 0\)，缩放因子 \(2^{-8}\)，于是 \(1.9 \times 2^{8} = 486.4 &gt; 448\)，超出 E4M3 上限，只能被截断饱和到 448，块内最大的那个值反而误差最大。论文提出把缩放指数<strong>向上取整</strong>：\(X = 2^{\lceil \log_2(\text{amax} / 448) \rceil}\)。仍以 \(\text{amax} = 1.9\) 为例：\(\log_2(1.9/448) \approx -7.88\)，向上取整为 \(-7\)，\(1.9 \times 2^{7} = 243.2\)，不再饱和。代价是可能浪费不到一个二进制数量级的表示范围，但换来了不溢出的保证。</p>
+
+    <h4>关键数字与结果</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead><tr><th>维度</th><th>要点</th></tr></thead>
+        <tbody>
+          <tr><td>验证规模</td><td>最大 8B 参数模型、最多 15T token 的预训练</td></tr>
+          <tr><td>数据格式</td><td>权重、激活、梯度全部使用 MXFP8-E4M3，块大小 32，E8M0 缩放（不必再为梯度改用 E5M2）</td></tr>
+          <tr><td>精度结论</td><td>采用修正后的缩放舍入，训练损失曲线与下游任务指标与 BF16 基线基本一致</td></tr>
+          <tr><td>存储开销</td><td>每元素 8.25 位（8 位数据 + 1/32 个 8 位缩放）</td></tr>
+          <tr><td>硬件红利（导师补充）</td><td>B200 稠密 MXFP8 峰值约为 BF16 的 2 倍（约 4.5 vs 2.25 PF/s），GEMM 搬运字节同样减半</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>影响与传承</h4>
+    <p>MXFP8 配方已集成进 NVIDIA Transformer Engine 与 Megatron-Core，成为 Blackwell 上 FP8 训练的推荐路径。它也延续了一条清晰的技术主线：从 2018 年的"FP16 + FP32 主权重 + 损失缩放"，到 Hopper 的"per-tensor FP8 + 延迟缩放"，再到 Blackwell 的"块级 MXFP8 + 双向量化"，每一代都在用<strong>更细粒度的缩放</strong>换取<strong>更少的比特</strong>。</p>
+    <div class="warn"><span class="tag">易混淆点</span>"MXFP8 训练"不等于"所有张量都以 8 位存储、所有计算都以 8 位进行"。主权重仍为 FP32，层间传递的激活和梯度仍为 BF16，只在进入 GEMM 之前临时量化为 MXFP8（并且每个张量量化两次）。降低的是 <strong>GEMM 的输入带宽与计算成本</strong>，而不是整个训练状态的显存。</div>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=28">PDF p.28</a>（MXFP8 训练实践：Transformer block 中的 BF16 / MXFP8 分工 + FPROP / DGRAD / WGRAD 量化流程）</div>
+
+  <!-- ==================== 9 MXFP4 ==================== -->
+  <h2 id="sec-mxfp4">9 · 4 比特前沿：FP4 E2M1 的全部 16 个值</h2>
+
+  <p>幻灯片 p.29 只有一张图和一句话，却极具冲击力：左右两列共 16 个比特格子，<strong>"This is all the values you can represent!"</strong>（这就是你能表示的全部数值！）。FP4 E2M1 = 1 位符号 + 2 位指数 + 1 位尾数，bias 为 \(2^{2-1} - 1 = 1\)。我们逐个解码正半部分（左列）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>比特 S EE M</th><th>类型</th><th>解码过程</th><th>值</th></tr></thead>
+      <tbody>
+        <tr><td><code>0 00 0</code></td><td>零</td><td>\(E = 0, M = 0\)</td><td>0.0</td></tr>
+        <tr><td><code>0 00 1</code></td><td>次正规数</td><td>\(2^{1-1} \times (0 + 1/2)\)</td><td>0.5</td></tr>
+        <tr><td><code>0 01 0</code></td><td>正规数</td><td>\(2^{1-1} \times (1 + 0)\)</td><td>1.0</td></tr>
+        <tr><td><code>0 01 1</code></td><td>正规数</td><td>\(2^{0} \times (1 + 1/2)\)</td><td>1.5</td></tr>
+        <tr><td><code>0 10 0</code></td><td>正规数</td><td>\(2^{2-1} \times 1\)</td><td>2.0</td></tr>
+        <tr><td><code>0 10 1</code></td><td>正规数</td><td>\(2^{1} \times 1.5\)</td><td>3.0</td></tr>
+        <tr><td><code>0 11 0</code></td><td>正规数</td><td>\(2^{3-1} \times 1\)</td><td>4.0</td></tr>
+        <tr><td><code>0 11 1</code></td><td>正规数</td><td>\(2^{2} \times 1.5\)</td><td>6.0</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>右列把符号位改为 1，得到 \(-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0\)。所以 16 个码点实际只表示 <strong>15 个不同的实数</strong>：\(\{0, \pm 0.5, \pm 1, \pm 1.5, \pm 2, \pm 3, \pm 4, \pm 6\}\)（\(+0\) 与 \(-0\) 数值相同）。FP4 没有 inf，也没有 NaN——指数全 1 的码点也被拿来表示 4 和 6。注意这些值的间距并不均匀：在 \([0, 2]\) 之间步长 0.5，\([2, 4]\) 之间步长 1，\([4, 6]\) 之间步长 2。这正是浮点数"相对精度恒定"的特征：每个二进制数量级里都只有 2 个值（1 位尾数）。</p>
+
+  <p>只有 15 个值，怎么可能拿来表示神经网络的权重？答案又是<strong>块缩放</strong>。幻灯片写道："1 per 16 scaling, E4M3 scaling factors"——每 16 个元素共享一个缩放因子，并且缩放因子本身是 <strong>E4M3</strong>（有 3 位尾数），而不是 MXFP8 用的 E8M0。</p>
+
+  <h3>9.1 为什么 4 位数据需要更小的块和带尾数的缩放因子</h3>
+  <ul>
+    <li><strong>块更小（16 vs 32）</strong>：E2M1 的正规数只覆盖 1 到 6，约 2.6 个二进制数量级（加上次正规数 0.5 也才约 3.6 个）。块越大，块内出现"一个大值 + 一群小值"的概率越高；一旦缩放因子按大值确定，小于 \(0.25 \times\) 缩放后单位的元素就全部舍入为 0。把块缩小到 16，等于让每个块的局部动态范围更窄，被"压成 0"的元素更少。</li>
+    <li><strong>缩放因子要有尾数（E4M3 vs E8M0）</strong>：E8M0 只能表示 2 的整数次幂。设块的 amax 为 \(5.0\)，理想缩放应把它恰好映射到 6，即缩放因子 \(5/6 \approx 0.833\)；但 E8M0 只能在 \(0.5\) 和 \(1\) 之间二选一。选 1（为了不溢出）会让 amax 映射到 5.0，在 E2M1 中舍入为 4 或 6，误差 20%；选 0.5 则 amax 变成 10，溢出。对 FP8 元素来说，最多浪费不到 1 个二进制数量级无关紧要（E4M3 有约 18 个），但 FP4 一共才约 3.6 个，浪费 1 个就是浪费掉近三分之一的表示能力。E4M3 缩放因子有 3 位尾数，可以表示 \(0.8125\)、\(0.875\) 这样的值，能把 amax 映射到非常接近 6 的位置，充分用满 FP4 那可怜的 15 个格子。</li>
+    <li><strong>代价与补偿</strong>：E4M3 缩放因子本身的范围有限（最大 448），因此 NVIDIA 的方案在块缩放之上再加一个<strong>每张量一个的 FP32 二级缩放</strong>，先把整个张量拉到 E4M3 缩放因子能覆盖的范围内。平均每元素 \(4 + 8/16 = 4.5\) 位。</li>
+  </ul>
+
+  <div class="warn"><span class="tag">命名勘误：幻灯片描述的其实是 NVFP4</span>严格来说，幻灯片 p.29 标题写 "MXFP4"，但"1 per 16 scaling, E4M3 scaling factors"描述的是 NVIDIA 在 Blackwell 上推出的 <strong>NVFP4</strong> 格式。按 OCP MX 规范，标准的 <strong>MXFP4</strong> 与 MXFP8 一样是<strong>每 32 个元素一个 E8M0 缩放因子</strong>（平均每元素 4.25 位）。两者的元素格式都是 FP4 E2M1，比特图完全相同，区别只在缩放方式。NVFP4 正是针对上面分析的"E8M0 缩放对 4 位数据太粗糙"问题做的改进。课堂上把它们统称为"MXFP4"并无大碍，但读论文和硬件文档时请注意区分。</div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>格式</th><th>元素</th><th>块大小</th><th>块缩放因子</th><th>二级缩放</th><th>平均位宽</th></tr></thead>
+      <tbody>
+        <tr><td>FP8（Hopper，per-tensor）</td><td>E4M3 / E5M2</td><td>整个张量</td><td>FP32</td><td>—</td><td>≈ 8</td></tr>
+        <tr><td>MXFP8（OCP / Blackwell）</td><td>E4M3（或 E5M2）</td><td>32</td><td>E8M0</td><td>—</td><td>8.25</td></tr>
+        <tr><td>MXFP4（OCP）</td><td>E2M1</td><td>32</td><td>E8M0</td><td>—</td><td>4.25</td></tr>
+        <tr><td>NVFP4（NVIDIA Blackwell，即 p.29 所述）</td><td>E2M1</td><td>16</td><td>E4M3</td><td>每张量 FP32</td><td>4.5</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight"><span class="tag">导师点评：比特越少，缩放越细</span>把整个模块串起来，你会发现一条非常清晰的规律：<strong>元素比特数越少，缩放粒度就要越细、缩放因子就要越精确</strong>。FP32 不需要缩放；FP16 需要一个全局的损失缩放；FP8 需要每张量一个缩放；MXFP8 需要每 32 个元素一个 2 的幂次缩放；FP4 需要每 16 个元素一个带尾数的缩放，外加每张量一个二级缩放。本质上，这是把"表示一个数"的信息从每个元素身上挪到一小撮元素共享的元数据上——用极少的额外比特（0.25–0.5 位/元素）换取每个元素位宽减半。</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=29">PDF p.29</a>（FP4 E2M1 全部 16 个码点：±{0, 0.5, 1, 1.5, 2, 3, 4, 6}；1 per 16 缩放、E4M3 缩放因子）</div>
+
+  <!-- ==================== Quiz ==================== -->
+  <h2 id="sec-quiz">10 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】幻灯片 p.25 说 FP16 ReLU 的 "Intensity" 是 4 bytes/FLOP，同学 A 据此说"4 比 H100 的脊点 295 小得多，所以 memory-bound"；同学 B 说"FP16 让强度从 8 降到 4，强度降低了，所以更 memory-bound 了"。两人的推理各错在哪？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        两人都没有统一单位。幻灯片的 "Intensity" 是 <strong>bytes/FLOP</strong>（越小越好），而脊点 295 的单位是 <strong>FLOP/byte</strong>（越大越好）。<br>
+        同学 A：结论碰巧正确，推理是错的。正确做法是先换算：\(1/4 = 0.25\) FLOP/byte，再与 295 FLOP/byte 比较，相差约 1180 倍，所以是 memory-bound。如果直接拿 4 和 295 比，换一个算子就可能得出完全相反的结论（例如某算子 0.002 bytes/FLOP = 500 FLOP/byte，实际上是 compute-bound，但"0.002 &lt; 295"会让你误判）。<br>
+        同学 B：完全弄反了。bytes/FLOP 从 8 降到 4 意味着每次运算要搬的字节减半，即标准算术强度从 0.125 <strong>升到</strong> 0.25 FLOP/byte，翻倍，离脊点更近了。memory-bound 区域内性能上界 \(P = \beta \cdot \AI\) 也随之翻倍。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【数学推导】证明：对一个位宽为 \(1 + e + m\) 的浮点格式，在正规数范围内，任意实数舍入到最近可表示值的相对误差上界为 \(2^{-(m+1)}\)；并据此解释为什么 p.27 中 E4M3 对 0.3952 的舍入误差（约 2.8%）小于 E5M2（约 5.1%）。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        设实数 \(x\) 位于区间 \([2^{k}, 2^{k+1})\)。在该区间内，正规数的尾数 \(1 + M/2^{m}\) 以 \(2^{-m}\) 为步长均匀分布，因此可表示值的绝对间距为 \(\Delta = 2^{k} \cdot 2^{-m}\)。舍入到最近值的绝对误差不超过 \(\Delta / 2 = 2^{k-m-1}\)，而 \(|x| \ge 2^{k}\)，所以
+        \[\frac{|\mathrm{fl}(x) - x|}{|x|} \le \frac{2^{k-m-1}}{2^{k}} = 2^{-(m+1)}.\]
+        E4M3 有 \(m = 3\)，上界为 \(2^{-4} = 6.25\%\)；E5M2 有 \(m = 2\)，上界为 \(2^{-3} = 12.5\%\)。对 \(x \approx 0.3952 = 2^{-2} \times 1.5810\)：E4M3 在 \([0.25, 0.5)\) 中的步长为 \(0.25/8 = 0.03125\)，最近值 0.40625，误差 0.0110，相对误差 2.8%（低于 6.25%）；E5M2 步长 \(0.0625\)，最近值 0.375，误差 0.0202，相对误差 5.1%（低于 12.5%）。尾数每多 1 位，误差上界就减半；具体某个数的实际误差取决于它离网格点有多近，但必然落在上界之内。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【手算核算】一个 MXFP8 块（32 个元素）的最大绝对值为 \(\text{amax} = 13.5\)，块内另有一个元素 \(x = 0.07\)。(a) 按 OCP 规范的 \(\lfloor \log_2 \text{amax} \rfloor - 8\) 计算共享指数和 E8M0 编码；(b) 计算 amax 和 \(x\) 缩放后的值，判断 amax 是否会饱和；(c) 改用论文的向上取整方案重算。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) \(\log_2 13.5 \approx 3.755\)，向下取整为 3，共享指数 \(3 - 8 = -5\)，缩放因子 \(X = 2^{-5}\)，E8M0 编码为 \(127 - 5 = 122\)，即二进制 <code>01111010</code>。<br>
+        (b) amax 缩放后为 \(13.5 / 2^{-5} = 13.5 \times 32 = 432 \le 448\)，不饱和（432 = \(1.6875 \times 2^{8}\)，E4M3 在 \([256, 512)\) 中的步长为 32，最近可表示值为 416 或 448，舍入到 448，反量化后为 14.0，相对误差 3.7%）。\(x\) 缩放后为 \(0.07 \times 32 = 2.24\)，在 \([2, 4)\) 中步长 0.25，舍入为 2.25，反量化为 \(2.25/32 = 0.0703\)，相对误差 0.45%。<br>
+        (c) 论文方案：\(\log_2(13.5 / 448) = \log_2 0.03013 \approx -5.053\)，向上取整为 \(-5\)，缩放因子同样是 \(2^{-5}\)，结果与 (a) 一致。两种方案只有在 amax 的尾数大于 1.75 时才会出现分歧（例如前文 \(\text{amax} = 1.9\) 的例子），此时 OCP 方案会把 amax 映射到超过 448 而饱和。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【系统权衡】一个 MXFP8 线性层，激活张量为 \(T \times d = 8192 \times 4096\)（BF16）。与 Hopper 的 per-tensor FP8 相比，"转置需要单独量化"在显存和 HBM 流量上额外增加了多少开销？这笔开销值得吗？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>额外显存</strong>：激活需要保存两份 MXFP8 副本（rowwise 给 FPROP，columnwise 给反向的 WGRAD）。每份大小为 \(8192 \times 4096 \times 8.25 / 8 \approx 34.6\) MB（数据 32 MiB + 缩放因子 1 MiB），多出的一份约 34.6 MB。per-tensor FP8 只需一份 32 MiB 外加一个标量，转置时直接对字节重排即可。<br>
+        <strong>额外 HBM 流量</strong>：量化 kernel 读一次 BF16 源（64 MiB），写两份 MXFP8（约 66 MiB），相比只写一份多出约 33 MiB 的写入。如果量化与上一个算子（例如 LayerNorm）融合，读 BF16 的开销还能省掉。<br>
+        <strong>值得吗</strong>：值得。①相比整个 GEMM（\(2 \times 8192 \times 4096 \times d_{\text{out}}\) FLOPs，\(d_{\text{out}} = 4096\) 时约 275 GFLOPs）的计算量，这几十 MB 的额外流量在 B200 的 8 TB/s 带宽下只需几微秒；②换来的是全程使用 E4M3（比 E5M2 精度高一倍）以及块级缩放带来的抗离群值能力，使得 MXFP8 训练能在数万亿 token 上追平 BF16，从而稳定拿到 2 倍于 BF16 的 GEMM 峰值。用几个百分点的额外开销换来 GEMM 速度翻倍和训练稳定，是典型的划算交易。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】某团队把一个 FP4 量化方案从"每 32 元素 + E8M0 缩放"改成"每 16 元素 + E4M3 缩放"后，困惑度从 12.8 降到了 11.9（BF16 基线 11.6）。请从 FP4 的可表示值出发解释两项改动各自的贡献，并说明为什么同样的改动对 MXFP8 几乎没有收益。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        FP4 E2M1 只有 15 个不同值，正半轴为 \(\{0, 0.5, 1, 1.5, 2, 3, 4, 6\}\)，动态范围仅约 3.6 个二进制数量级。<br>
+        <strong>改动一：块大小 32 → 16</strong>。块越小，块内同时出现大值和小值的概率越低；以大值确定缩放因子后，小于缩放单位 0.25 倍的元素会被舍入为 0。块减半后每个块的局部动态范围变窄，被压成 0 的权重变少，信息损失降低。<br>
+        <strong>改动二：E8M0 → E4M3 缩放</strong>。E8M0 只能取 2 的幂次，块的 amax 最多可能只被映射到 \((3, 6]\) 中的某个值（为了不溢出要向保守方向取），相当于平均浪费约半个、最坏接近一个二进制数量级——这对只有约 3.6 个数量级的 FP4 而言是近三成的表示能力。E4M3 缩放因子有 3 位尾数，可以把 amax 精确地映射到接近 6，充分利用全部格点。<br>
+        <strong>为什么对 MXFP8 收益不大</strong>：E4M3 元素自身有约 18 个二进制数量级的动态范围和 3 位尾数，2 的幂次缩放浪费的那不到一个数量级占比很小，32 元素块内的动态范围也通常远小于 18 个数量级。所以 MXFP8 用便宜的 E8M0 和 32 元素块就够了，这正是 OCP 规范与 NVIDIA 在 MXFP8 和 NVFP4 上采取不同设计的原因。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_04.html"><span class="dir">← 上一模块</span>4 · Roofline 模型与控制分化</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>6 · 算子融合与编译器生成</a>
+  </div>
+</div></main>
+</body>
+</html>

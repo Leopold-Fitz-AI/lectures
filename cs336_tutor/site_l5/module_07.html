@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · 激活重计算与最小割自动微分 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html" class="active">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 7 · 第二部分 · 性能模型与六大优化术</div>
+  <h1>激活重计算与最小割自动微分（Recomputation &amp; Min-Cut Autograd）</h1>
+  <p class="lede">上一模块我们用算子融合（Operator Fusion）把一连串逐元素算子关进同一个 kernel，彻底消除了它们之间的 HBM 往返。但只要一进入<strong>训练态（反向传播）</strong>，一个更隐蔽的带宽黑洞就会瞬间把融合的红利吞噬殆尽：为了算反向导数，系统不得不把前向产生的中间激活值写回 HBM 存起来，等反向时再一个个搬回片上。本模块对应 Lecture 5 幻灯片第 34–36 页，我们将从反向传播的计算图本质出发，手算三层堆叠 Sigmoid 著名的<strong>“8 次访存 vs 5 次访存”</strong>，彻底拆穿那个最反直觉却最本质的 GPU 性能优化悖论：<strong>为什么把已经算好的结果当场扔掉、反向时再重算一遍，不仅更省显存，而且跑得更快？</strong></p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-paradox">导读：反直觉悖论——扔掉已算好的结果，为何反而更快？</a></li>
+      <li><a href="#sec-backprop">反向传播的计算图本质：为何反向离不开前向激活？</a></li>
+      <li><a href="#sec-3sigmoid">核心手算走查：三层堆叠 Sigmoid 的 8 次 vs 5 次 HBM 访存</a></li>
+      <li><a href="#sec-roofline-calc">Roofline 算术强度核算与融合重算伪代码</a></li>
+      <li><a href="#sec-mincut">联合图最小割：打通“算子级提速”与“层间省显存”两条主线</a></li>
+      <li><a href="#sec-cards">深度卡片：AOTAutograd 最小割与次线性显存 Checkpointing</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-paradox">1 · 导读：反直觉悖论——扔掉已算好的结果，为何反而更快？</h2>
+
+  <p>在传统 CPU 算法课（如动态规划与记忆化搜索）里，我们从小就被灌输一条铁律：<strong>绝对不要重复计算已经算过的子问题</strong>。如果你写了一个函数，算出了中间变量 \(a_1, a_2\)，随后就把它们直接丢弃，几毫秒后又重新把它们从头算一遍，任何传统计算机科学课程都会把这判为低效的冗余计算。</p>
+
+  <p>然而，一旦站到现代 GPU 的 Roofline 屋顶线视角下，这条沿用了半个世纪的软件工程常识被彻底颠覆了。回忆模块 3 与模块 4 确立的物理事实：在 NVIDIA H100 上，BF16 Tensor Core 峰值算力接近 \(989\;\text{TFLOP/s}\)，即便是普通 FP32 标量 CUDA Core 也有约 \(67\;\text{TFLOP/s}\)，而 HBM3 的全局内存带宽只有 \(3.35\;\text{TB/s}\)。这意味着：</p>
+
+  <div class="formula formula-quote no-mathjax">在 GPU 上，“计算一次浮点运算”的成本与“把一个浮点数搬进搬出 HBM”的成本之间，隔着两个数量级的鸿沟。<small>当一个 kernel 处于 Memory-bound 区域时，绝大多数 SM 算力单元正处于无所事事的空转状态——多塞给它们几十次片上 FLOPs，墙钟时间几乎不增加；可只要少搬一次 HBM 张量，耗时就会立刻按比例暴跌。</small></div>
+
+  <p>这就引出了 Lecture 5 介绍的第三大优化术——<strong>激活重计算（Recomputation / Rematerialization）</strong>。在很多人的印象里，重计算（Gradient Checkpointing）是一种“显存不够用时的无奈妥协”，必须以拖慢训练速度为代价来换取显存空间。但讲师在这一节刻意把它放进了“<strong>如何让 GPU 跑得更快</strong>”的优化工具箱里，正是要打破这个思维定势：</p>
+  <ul>
+    <li><strong>省显存视角（宏观、层间）</strong>：对于包含昂贵矩阵乘法（GEMM）的整层 Transformer Block，前向丢弃内部激活、反向重算整个 Block，会实打实增加约 \(33\%\) 的总 FLOPs，确实是用时间换空间；</li>
+    <li><strong>提速视角（微观、算子级与 IO 瓶颈级）</strong>：对于逐元素激活链（如堆叠的 Sigmoid、GeLU、LayerNorm）或带宽受限的注意力分数矩阵（FlashAttention 的 \(S, P\)），<strong>省下的 HBM 读写时间远远大于重算所需的片上计算时间</strong>——此时重计算不是“以时间换空间”，而是<strong>既大幅压缩显存、又显著缩短墙钟时间的双赢魔法</strong>！</li>
+  </ul>
+
+  <h2 id="sec-backprop">2 · 反向传播的计算图本质：为何反向离不开前向激活？</h2>
+
+  <p>要搞清楚为什么训练过程会产生如此海量的 HBM 读写，必须回到反向传播（Backpropagation）的计算图定义。幻灯片第 34 页直接借用了 Stanford CS221 经典的标量与向量混合计算图算例：</p>
+
+  <div class="formula">\[\mathrm{Loss}(x, y, \mathbf{w}) = \bigl(\mathbf{w} \cdot \phi(x) - y\bigr)^2\]<small>代入具体数值：权重 \(\mathbf{w} = [3, 1]\)，特征向量 \(\phi(x) = [1, 2]\)，标签 \(y = 2\)。</small></div>
+
+  <p>在这个有向无环图（DAG）中，每一个节点 \(i\) 都关联着一对核心数值：前向值 \(f_i\)（幻灯片中以<strong>黄色</strong>标出，表示以节点 \(i\) 为根的子表达式的求值结果）和反向梯度 \(g_i = \frac{\partial\,\mathrm{Loss}}{\partial f_i}\)（幻灯片中以<strong>紫色</strong>标出，表示 \(f_i\) 的微小扰动对最终损失的影响率）。连接父子节点之间的有向边上，则挂着<strong>绿色</strong>的局部雅可比（Local Jacobian）\(\frac{\partial f_{\text{parent}}}{\partial f_{\text{child}}}\)。</p>
+
+  <p>我们来逐节点复盘一遍 p.34 图中的前向与反向计算过程：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>计算图节点</th><th>前向计算（叶 \(\to\) 根，黄色 \(f_i\)）</th><th>边上的局部雅可比（绿色）</th><th>反向传播（根 \(\to\) 叶，紫色 \(g_i\)）</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>叶子节点</td><td>\(\mathbf{w} = [3,1],\; \phi(x) = [1,2],\; y = 2\)</td><td>边 \(\mathbf{w} \to \mathrm{score}\) 导数为 \(\phi(x) = [1,2]\)</td><td>\(g_{\mathbf{w}} = g_{\mathrm{score}} \cdot \phi(x) = 6 \times [1,2] = [6, 12]\)</td></tr>
+        <tr><td>内积节点 \(\cdot\)</td><td>\(\mathrm{score} = \mathbf{w}\cdot\phi(x) = 3\times 1 + 1\times 2 = 5\)</td><td>边 \(\mathrm{score} \to \mathrm{residual}\) 导数为 \(1\)</td><td>\(g_{\mathrm{score}} = g_{\mathrm{residual}} \times 1 = 6\)</td></tr>
+        <tr><td>减法节点 \(-\)</td><td>\(\mathrm{residual} = \mathrm{score} - y = 5 - 2 = 3\)</td><td>边 \(\mathrm{residual} \to \mathrm{loss}\) 导数为 \(2(\mathrm{residual}) = 6\)</td><td>\(g_{\mathrm{residual}} = g_{\mathrm{loss}} \times 2(\mathrm{residual}) = 1 \times 6 = 6\)</td></tr>
+        <tr><td>平方节点 \((\cdot)^2\)</td><td>\(\mathrm{loss} = (\mathrm{residual})^2 = 3^2 = 9\)</td><td>根节点自身导数为 \(1\)</td><td>\(g_{\mathrm{loss}} = \frac{\partial\,\mathrm{loss}}{\partial\,\mathrm{loss}} = 1\)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>请紧盯上表第三列（绿色局部雅可比）中的两个地方：计算 \(g_{\mathrm{residual}}\) 时，我们需要用到前向算出的 <code>residual = 3</code>；计算 \(g_{\mathbf{w}}\) 时，我们需要用到前向输入 <code>φ(x) = [1, 2]</code>。<strong>这就是反向传播必须保存前向激活值（Activations）的根本数学原因</strong>——在链式法则里，绝大多数非线性运算和双线性运算的局部导数都不是常数，而是前向输入或前向输出的函数！</p>
+
+  <p>把这个规律推广到现代大语言模型的两大主力算子，你会立刻感受到问题的严重性：</p>
+  <ol>
+    <li><strong>非线性逐元素算子</strong>：以经典的 Sigmoid 为例，设 \(y = \sigmoid(x) = \frac{1}{1 + e^{-x}}\)，其导数为：
+      <div class="formula">\[\frac{dy}{dx} = \sigmoid(x)\bigl(1 - \sigmoid(x)\bigr) = y(1 - y)\]<small>要算出梯度 \(\frac{\partial L}{\partial x} = \frac{\partial L}{\partial y}\cdot y(1-y)\)，反向传播时必须拿到前向输出 \(y\)（或者前向输入 \(x\)）。类似地，\(\GELU(x)\)、\(\mathrm{SiLU}(x)\)、\(\mathrm{RMSNorm}(x)\) 的反向导数全部依赖前向激活。</small></div>
+    </li>
+    <li><strong>线性投影 / 矩阵乘法</strong>：设 \(Y = X W\)，其中输入激活 \(X \in \mathbb{R}^{B \times d_{\text{in}}}\)，权重 \(W \in \mathbb{R}^{d_{\text{in}} \times d_{\text{out}}}\)。根据矩阵微积分，反向传播有两个任务：
+      <div class="formula">\[\frac{\partial L}{\partial X} = \frac{\partial L}{\partial Y}\, W^\top, \qquad \frac{\partial L}{\partial W} = X^\top \frac{\partial L}{\partial Y}\]<small>注意第二式：计算权重梯度 \(\frac{\partial L}{\partial W}\) 必须持有完整的输入激活矩阵 \(X\)！在一个拥有 \(L=80\) 层、上下文长度 \(S=8192\) 的大模型中，从第 1 层前向算完到第 1 层开始反向，中间隔着 79 层的前向与 79 层的反向，片上那点几百 KB 的 SRAM 和寄存器绝对不可能把 \(X\) 留那么久——它只能被迫长途跋涉写回 HBM。</small></div>
+    </li>
+  </ol>
+
+  <div class="insight"><span class="tag">导师点拨 · 为什么融合救不了“跨 Pass 往返”？</span>在模块 6 中，算子融合能把“前向里的连续 5 个算子”压成 1 个 kernel，因为它们的生命周期紧挨在一起，中间结果一直热乎地待在寄存器里。但<strong>前向（Forward）和反向（Backward）之间隔着整个网络的其余所有层和损失函数</strong>！就算你把某一小段网络的前向完美融合成 1 个 kernel、把它的反向也完美融合成 1 个 kernel，只要反向还需要前向的中间激活，这些激活就必须作为前向 kernel 的输出写进 HBM，再作为反向 kernel 的输入从 HBM 读回来——这就是“跨 Pass 访存墙”。</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=34">PDF p.34</a></div>
+
+  <h2 id="sec-3sigmoid">3 · 核心手算走查：三层堆叠 Sigmoid 的 8 次 vs 5 次 HBM 访存</h2>
+
+  <p>为了把“跨 Pass 访存墙”算到骨头里，幻灯片第 35–36 页直接引用了 PyTorch 核心开发者 Horace He 在 AOTAutograd 讨论帖中的经典算例：<strong>将三个 Sigmoid 逐元素函数串联堆叠在一起</strong>。设输入张量为 \(x\)，我们按幻灯片 p.35 图中的原始命名（顺便也给出更直观的层级记号 \(a_1, a_2, a_3\)）：</p>
+
+  <div class="formula">\[s_2 = a_1 = \sigmoid(x), \qquad s_1 = a_2 = \sigmoid(s_2), \qquad \mathrm{out} = a_3 = \sigmoid(s_1)\]<small>注：p.35 原图按“反向传播消费的先后顺序”把第一层输出记作 \(s_2\)、第二层输出记作 \(s_1\)、第三层输出记作 \(\mathrm{out}\)。下面我们严格忠实于原图符号，逐笔核对每一次 HBM 读写。</small></div>
+
+  <p>请注意，这里的前提非常慷慨：我们已经开启了<strong>算子融合</strong>！也就是说，前向的三层 Sigmoid 已经融合成了一个前向 kernel（不会因为 3 次 sigmoid 启动 3 个核），反向的三层求导也已经融合成了一个反向 kernel（<code>Backward graph</code>）。即便在这样已经做好常规融合的前提下，让我们对比两种激活保存策略的 HBM 访存总账：</p>
+
+  <h3>3.1 方案 A：常规自动微分——保存全部中间激活（PDF p.35）</h3>
+
+  <p>常规 Autograd 引擎（如未经最小割优化的 PyTorch eager 或朴素融合器）在执行前向融合核时，看到三个 Sigmoid 节点在反向时都需要各自的激活值来计算局部导数 \(y(1-y)\)，于是老老实实地把中间激活全部吐回 HBM：</p>
+  <ul>
+    <li><strong>Old Fwd pass（前向融合核）</strong>：
+      <ul>
+        <li><strong>1 次 HBM 读（1 mem read）</strong>：从 HBM 读入输入张量 \(x\)；</li>
+        <li>在寄存器中依次计算 \(s_2 = \sigmoid(x)\)、\(s_1 = \sigmoid(s_2)\)、\(\mathrm{out} = \sigmoid(s_1)\)；</li>
+        <li><strong>3 次 HBM 写（3 mem writes）</strong>：将最终结果 \(\mathrm{out}\) 写回 HBM 供后续网络使用，同时被迫把中间激活 \(s_2\) 和 \(s_1\) 也统统写回 HBM 供未来的反向传播使用！</li>
+        <li>前向小计：\(1 + 3 = \mathbf{4}\) 次全张量 HBM 访存。</li>
+      </ul>
+    </li>
+    <li><strong>Old Bwd pass（反向融合核）</strong>：
+      <ul>
+        <li><strong>3 次 HBM 读（3 mem reads）</strong>：按 p.35 原图所示，反向融合核从 HBM 读入上游传来的梯度 \(\mathrm{dout}\)，以及前向辛辛苦苦存下来的两个中间激活 \(s_1, s_2\)；</li>
+        <li>在寄存器内连续执行链式求导，算出输入梯度 \(dx\)；</li>
+        <li><strong>1 次 HBM 写（1 mem write）</strong>：将最终梯度 \(dx\) 写回 HBM。</li>
+        <li>反向小计：\(3 + 1 = \mathbf{4}\) 次全张量 HBM 访存。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <p>把前向和反向加起来，这套“已经做过融合”的传统方案总共消耗了：\(1 + 3 + 3 + 1 = \mathbf{8}\) <strong>次全张量 HBM 读/写</strong>！幻灯片 p.35 直言不讳地评价：<em>“This is really terrible for perf – 8 mem read/writes, very low arithmetic intensity.”</em></p>
+
+  <div class="note"><span class="tag">导师精细核验 · 为什么反向不需要读 out，也不需要读 x？</span>细心的同学盯着 \(\frac{\partial\,\mathrm{out}}{\partial s_1} = \mathrm{out}(1-\mathrm{out})\) 一定会发问：“反向核算第三层导数时，难道不需要把 <code>out</code> 也读回来吗？那不就是 <code>s2, s1, out, dout</code> 共 4 次读、总数 9 次？”答案藏在 Sigmoid 导数的两种等价写法里：\(\sigma'(z) = \sigma(z)\bigl(1-\sigma(z)\bigr)\)，既可以用<strong>输出</strong> \(y\) 表达，也可以用<strong>输入</strong> \(z\) 表达。p.35 的 <code>Old Bwd pass</code> 只读 <code>s2, s1, dout</code> 三样东西：第一层导数用其输出 <code>s2</code> 写成 \(s_2(1-s_2)\)，因此无需读 \(x\)；第二层导数用其输出 <code>s1</code> 写成 \(s_1(1-s_1)\)；第三层导数则由它的输入 <code>s1</code> 在寄存器里重算 \(\sigmoid(s_1)\) 得到，因此无需读 <code>out</code>。换言之，<strong>p.35 的“旧方案”其实已经悄悄做了一次极小的重算</strong>（只重算了最后一个 sigmoid），8 次是它的乐观口径；若机械地把 <code>out</code> 也读回来，就会劣化到 9 次。这个细节恰好预告了 p.36 的思想：既然重算一个 sigmoid 是免费的，何不把三个都重算？</div>
+
+  <h3>3.2 方案 B：丢弃中间激活，反向融合核内现场重算（PDF p.36）</h3>
+
+  <p>现在请把思路彻底翻转过来：既然计算三次 Sigmoid 的片上指令快如闪电，为什么前向非要把 \(s_2\) 和 \(s_1\) 写进慢如蜗牛的 HBM？请看 p.36 展示的破局方案：</p>
+  <ul>
+    <li><strong>New Fwd pass（无保存前向融合核）</strong>：
+      <ul>
+        <li><strong>1 次 HBM 读（1 mem read）</strong>：从 HBM 读入输入张量 \(x\)（注意：\(x\) 作为这一子图的输入，本来就已经存在于 HBM 中，无需前向额外再写一遍！）；</li>
+        <li>在寄存器里一气呵成跑完三层 Sigmoid：\(x \to s_2 \to s_1 \to \mathrm{out}\)，算完就让 \(s_2, s_1\) 随着寄存器释放直接蒸发；</li>
+        <li><strong>1 次 HBM 写（1 mem write）</strong>：只把真正需要的最终输出 \(\mathrm{out}\) 写回 HBM。</li>
+        <li>前向小计：\(1 + 1 = \mathbf{2}\) 次全张量 HBM 访存（比方案 A 直接砍半！）。</li>
+      </ul>
+    </li>
+    <li><strong>New Bwd pass（重算 + 反向一体化融合核）</strong>：
+      <ul>
+        <li><strong>2 次 HBM 读（2 mem reads）</strong>：只需从 HBM 读入原始输入 \(x\) 和上游梯度 \(\mathrm{dout}\)；</li>
+        <li>在同一个反向 kernel 的寄存器里，顺手把 \(x\) 再喂进三层 Sigmoid，现场重算出 \(s_2 = \sigmoid(x)\)、\(s_1 = \sigmoid(s_2)\) 乃至 \(\mathrm{out} = \sigmoid(s_1)\)，并<strong>零延迟地直接送入 <code>Original Backward graph</code></strong> 完成链式求导：
+          \[dg_1 = \mathrm{dout}\cdot \mathrm{out}(1-\mathrm{out}),\quad dg_2 = dg_1\cdot s_1(1-s_1),\quad dx = dg_2\cdot s_2(1-s_2)\]
+        </li>
+        <li><strong>1 次 HBM 写（1 mem write）</strong>：将算好的 \(dx\) 写回 HBM。</li>
+        <li>反向小计：\(2 + 1 = \mathbf{3}\) 次全张量 HBM 访存（比方案 A 还少了 1 次！）。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <p>汇总两步：方案 B 的全流程 HBM 访存次数仅为 \(2 + 3 = \mathbf{5}\) <strong>次</strong>！相比方案 A 的 8 次，我们硬生生省掉了 3 次全张量 HBM 读写，总访存量降为原来的 \(\mathbf{5/8}\)（减少 \(37.5\%\)）。在纯 Memory-bound 条件下，这意味着端到端（前向 + 反向）直接白赚 \(\mathbf{8/5 = 1.6\times}\) 的加速比，并且峰值激活显存占用也一并暴降（不再需要持久化保存 \(s_1, s_2\) 两份全尺寸中间张量）！</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 430" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="三层堆叠 Sigmoid：保存全部激活（8次HBM访存）与丢弃激活现场重算（5次HBM访存）的数据流与访存对比图">
+      <defs>
+        <marker id="arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+        </marker>
+        <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+        <marker id="arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="arr-vio" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+      </defs>
+
+      <!-- 背景双面板 -->
+      <rect x="8" y="8" width="394" height="414" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+      <rect x="418" y="8" width="394" height="414" rx="10" fill="#faf8f3" stroke="#1f5a4c" stroke-width="1.5"/>
+
+      <!-- 面板标题 -->
+      <rect x="20" y="20" width="370" height="32" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="205" y="41" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#a1522c">方案 A（PDF p.35）：保存中间激活 · 共 8 次 HBM 访存</text>
+
+      <rect x="430" y="20" width="370" height="32" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="615" y="41" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#1f5a4c">方案 B（PDF p.36）：丢弃并重算 · 仅 5 次 HBM 访存</text>
+
+      <!-- ================= 左侧：方案 A ================= -->
+      <!-- Old Fwd 子框 -->
+      <rect x="28" y="66" width="160" height="248" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="108" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">Old Fwd 融合核</text>
+
+      <!-- x 输入 -->
+      <text x="72" y="106" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#2a251d">x (读)</text>
+      <line x1="72" y1="112" x2="72" y2="128" stroke="#2a251d" stroke-width="1.5" marker-end="url(#arr-ink)"/>
+
+      <!-- 3 个 sigmoid -->
+      <rect x="38" y="132" width="68" height="26" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <text x="72" y="149" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" fill="#2a251d">sigmoid</text>
+      <line x1="72" y1="158" x2="72" y2="184" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-ink)"/>
+      <!-- s2 写出 -->
+      <line x1="106" y1="158" x2="146" y2="174" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="3,2" marker-end="url(#arr-warn)"/>
+      <text x="163" y="180" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#a1522c">s2(写)</text>
+
+      <rect x="38" y="188" width="68" height="26" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <text x="72" y="205" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" fill="#2a251d">sigmoid</text>
+      <line x1="72" y1="214" x2="72" y2="240" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-ink)"/>
+      <!-- s1 写出 -->
+      <line x1="106" y1="214" x2="146" y2="230" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="3,2" marker-end="url(#arr-warn)"/>
+      <text x="163" y="236" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#a1522c">s1(写)</text>
+
+      <rect x="38" y="244" width="68" height="26" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <text x="72" y="261" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" fill="#2a251d">sigmoid</text>
+      <line x1="72" y1="270" x2="72" y2="290" stroke="#2a251d" stroke-width="1.5" marker-end="url(#arr-ink)"/>
+      <text x="72" y="305" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#2a251d">out (写)</text>
+
+      <!-- Old Bwd 子框 -->
+      <rect x="206" y="66" width="180" height="248" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="296" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">Old Bwd 融合核</text>
+
+      <text x="296" y="114" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#2a251d">dx (写)</text>
+      <line x1="296" y1="146" x2="296" y2="122" stroke="#2a251d" stroke-width="1.5" marker-end="url(#arr-ink)"/>
+
+      <rect x="236" y="150" width="120" height="58" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="296" y="175" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">Backward</text>
+      <text x="296" y="193" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">graph</text>
+
+      <!-- 三个读入箭头 -->
+      <line x1="242" y1="262" x2="262" y2="213" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="3,2" marker-end="url(#arr-warn)"/>
+      <text x="238" y="278" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#a1522c">s2(读)</text>
+
+      <line x1="296" y1="262" x2="296" y2="213" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="3,2" marker-end="url(#arr-warn)"/>
+      <text x="296" y="278" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#a1522c">s1(读)</text>
+
+      <line x1="350" y1="262" x2="330" y2="213" stroke="#2a251d" stroke-width="1.5" marker-end="url(#arr-ink)"/>
+      <text x="352" y="278" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#2a251d">dout(读)</text>
+
+      <!-- 方案 A 汇总底条 -->
+      <rect x="28" y="326" width="358" height="82" rx="7" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="44" y="348" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">Old Fwd：1 读 (x) + 3 写 (s2, s1, out) = 4 次</text>
+      <text x="44" y="370" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">Old Bwd：3 读 (s2, s1, dout) + 1 写 (dx) = 4 次</text>
+      <text x="44" y="395" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">总计：8 次 HBM 访存（4 次属于额外保存与回读激活）</text>
+
+      <!-- ================= 右侧：方案 B ================= -->
+      <!-- New Fwd 子框 -->
+      <rect x="438" y="66" width="120" height="248" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="498" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">New Fwd 核</text>
+
+      <text x="498" y="106" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">x (读)</text>
+      <line x1="498" y1="112" x2="498" y2="128" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-acc)"/>
+
+      <rect x="464" y="132" width="68" height="26" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <text x="498" y="149" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" fill="#2a251d">sigmoid</text>
+      <line x1="498" y1="158" x2="498" y2="184" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-ink)"/>
+
+      <rect x="464" y="188" width="68" height="26" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <text x="498" y="205" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" fill="#2a251d">sigmoid</text>
+      <line x1="498" y1="214" x2="498" y2="240" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-ink)"/>
+
+      <rect x="464" y="244" width="68" height="26" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <text x="498" y="261" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" fill="#2a251d">sigmoid</text>
+      <line x1="498" y1="270" x2="498" y2="290" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-acc)"/>
+      <text x="498" y="305" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">out (写)</text>
+
+      <!-- New Bwd 子框（含片上重算） -->
+      <rect x="572" y="66" width="224" height="248" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="684" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">New Bwd 融合重算核（全在寄存器）</text>
+
+      <!-- 左侧重算链 -->
+      <text x="618" y="106" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">x (读)</text>
+      <line x1="618" y1="112" x2="618" y2="128" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-acc)"/>
+
+      <rect x="584" y="132" width="68" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="618" y="149" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">sigmoid</text>
+      <line x1="618" y1="158" x2="618" y2="184" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-acc)"/>
+
+      <rect x="584" y="188" width="68" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="618" y="205" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">sigmoid</text>
+      <line x1="618" y1="214" x2="618" y2="240" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-acc)"/>
+
+      <rect x="584" y="244" width="68" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="618" y="261" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">sigmoid</text>
+
+      <!-- 片上直连箭头进 Original Backward graph -->
+      <line x1="652" y1="158" x2="684" y2="170" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-acc)"/>
+      <line x1="652" y1="214" x2="684" y2="195" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-acc)"/>
+      <line x1="652" y1="257" x2="684" y2="220" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-acc)"/>
+
+      <!-- Original Backward graph -->
+      <text x="738" y="114" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">dx (写)</text>
+      <line x1="738" y1="154" x2="738" y2="122" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-acc)"/>
+
+      <rect x="688" y="158" width="100" height="72" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="738" y="182" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">Original</text>
+      <text x="738" y="199" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">Backward</text>
+      <text x="738" y="216" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">graph</text>
+
+      <line x1="738" y1="278" x2="738" y2="235" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-acc)"/>
+      <text x="738" y="294" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">dout (读)</text>
+
+      <!-- 方案 B 汇总底条 -->
+      <rect x="438" y="326" width="358" height="82" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="454" y="348" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">New Fwd：1 读 (x) + 1 写 (out) = 2 次</text>
+      <text x="454" y="370" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">New Bwd：2 读 (x, dout) + 1 写 (dx) = 3 次</text>
+      <text x="454" y="395" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">总计：仅 5 次 HBM 访存（降为 5/8，理论加速 1.6×）</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 7-1 · 三层堆叠 Sigmoid 访存对比（还原自 PDF p.35–36）</strong>：左图方案 A 将两层中间激活 <code>s2, s1</code> 写回 HBM 并在反向读出，共触发 8 次全张量 HBM 读写；右图方案 B 在前向直接丢弃 <code>s2, s1</code>，反向核仅读入 <code>x</code> 与 <code>dout</code> 并在寄存器内廉价重算三层 Sigmoid，总访存骤降至 5 次（5/8）。</div>
+  </div>
+
+  <p>更令人拍案叫绝的是，如果我们把堆叠深度从 3 层推广到 \(k\) 层 Sigmoid（\(k \ge 2\)），两者的差距会越拉越大：</p>
+  <div class="formula">\[\text{方案 A（保存全部激活）} = \underbrace{1 + k}_{\text{Fwd}} + \underbrace{(k) + 1}_{\text{Bwd}} = 2k + 2\;\text{次 HBM 访存}\]<small>（按 p.35 口径计 \(k-1\) 个中间激活与 1 个上游梯度；若计入读回 \(\mathrm{out}\) 则为 \(2k+3\) 次）。</small></div>
+  <div class="formula">\[\text{方案 B（仅存输入 }x\text{，反向重算）} = \underbrace{1 + 1}_{\text{Fwd}} + \underbrace{2 + 1}_{\text{Bwd}} = 5\;\text{次 HBM 访存（与深度 }k\text{ 无关！）}\]<small>当 \(k = 10\) 时，方案 A 需要 22 次全张量 HBM 读写，方案 B 依然只要 5 次——直接砍掉 \(77\%\) 以上的全局访存，实现超过 \(4\times\) 的端到端加速！</small></div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=35">PDF p.35</a> <a class="chip" href="../../lecture_05.pdf#page=36">PDF p.36</a></div>
+
+  <h2 id="sec-roofline-calc">4 · Roofline 算术强度核算与融合重算伪代码</h2>
+
+  <p>让我们拿出一张真实 GPU（以 NVIDIA H100 SXM5 为例，FP32 标量算力约 \(67\;\text{TFLOP/s}\)，HBM3 带宽 \(3.35\;\text{TB/s}\)，标量算子脊点 \(\approx 20\;\text{FLOP/byte}\)；若与 BF16 Tensor Core 脊点 \(295\;\text{FLOP/byte}\) 相比差距更悬殊），给上面这组 3 层 Sigmoid 做一次精确到微秒的物理核算。</p>
+
+  <p>假设张量 \(x\) 包含 \(n = 10^8\) 个元素，使用 BF16 存储（每个元素 \(b = 2\;\text{bytes}\)，单张量大小 \(200\;\text{MB}\)），片上计算在 FP32 寄存器中进行。单次 \(\sigmoid(z) = 1/(1+e^{-z})\) 约需 4 次等价浮点操作（取负、指数、加一、求倒数；即使把指数函数算得极贵，按 10 FLOPs 计），单层反向 \(g \cdot y(1-y)\) 约需 3 FLOPs：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>核算指标（\(n=10^8\) BF16 元素，单张量 200 MB）</th><th>方案 A（保存激活）</th><th>方案 B（丢弃并重算）</th><th>变化对比</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>前向 + 反向总计算量（按 10 FLOP/sigmoid 计）</td><td>\(3\times 10 + 3\times 3 = 39n \approx 3.9\;\text{GFLOP}\)</td><td>\(6\times 10 + 3\times 3 = 69n \approx 6.9\;\text{GFLOP}\)</td><td>FLOPs <strong>+77%</strong></td></tr>
+        <tr><td>HBM 总搬运量（访存次数 \(\times 200\;\text{MB}\)）</td><td>\(8 \times 200 = \mathbf{1600\;\text{MB}}\)</td><td>\(5 \times 200 = \mathbf{1000\;\text{MB}}\)</td><td>HBM 流量 <strong>-37.5%</strong></td></tr>
+        <tr><td>全流程算术强度 \(\AI = \text{FLOPs}/\text{Bytes}\)</td><td>\(3.9 / 1.6 \approx 2.44\;\text{FLOP/byte}\)</td><td>\(6.9 / 1.0 \approx 6.90\;\text{FLOP/byte}\)</td><td>AI <strong>+2.83×</strong>（仍远低于脊点 20）</td></tr>
+        <tr><td>纯计算耗时下界（\(\div 67\;\text{TFLOP/s}\)）</td><td>\(58\;\mu\text{s}\)</td><td>\(103\;\mu\text{s}\)</td><td>多花 \(45\;\mu\text{s}\)（完全被带宽掩盖）</td></tr>
+        <tr><td>纯访存耗时下界（\(\div 3.35\;\text{TB/s}\)）</td><td>\(\mathbf{478\;\mu\text{s}}\)</td><td>\(\mathbf{299\;\mu\text{s}}\)</td><td>净省 \(\mathbf{179\;\mu\text{s}}\)（提速 <strong>1.60×</strong>）</td></tr>
+        <tr><td>激活峰值显存（除 \(x, \mathrm{out}, \mathrm{dout}, dx\) 外）</td><td>需额外常驻 \(s_1, s_2\) 共 <strong>400 MB</strong></td><td><strong>0 MB</strong>（全在寄存器销毁）</td><td>额外激活显存 <strong>-100%</strong></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>这张表把“重算悖论”赤裸裸地摊在了阳光下：方案 B 确实让算力耗时从 \(58\;\mu\text{s}\) 涨到了 \(103\;\mu\text{s}\)，但因为两个方案的算术强度（\(2.44\) 与 \(6.90\)）全都远远低于 H100 的标量脊点（\(20\;\text{FLOP/byte}\)），决定最终墙钟时间的是 \(\max(T_{\text{compute}}, T_{\text{mem}})\)。于是那多出来的 \(45\;\mu\text{s}\) 计算时间被 \(299\;\mu\text{s}\) 的内存搬运时间<strong>100% 吞没了</strong>，你真正感知到的结果只有 HBM 搬运从 \(478\;\mu\text{s}\) 骤降到 \(299\;\mu\text{s}\)！</p>
+
+  <p>下面这段简洁的 CUDA 风格融合核伪代码，直接展示了方案 B 的反向 kernel 如何做到“读 2 次、写 1 次”，所有中间激活自始至终只在每条线程的私有寄存器里短暂存活：</p>
+
+<pre class="code-block"><code>// 方案 B：New Bwd 融合重算核 —— 仅读 x 与 dout，写 dx（2 reads + 1 write）
+__global__ void fused_3sigmoid_bwd_recompute(
+    const float* __restrict__ x,      // 原始输入（已在 HBM 中，无需前向额外保存）
+    const float* __restrict__ dout,   // 上游梯度 dL/dout
+    float* __restrict__ dx,           // 输出梯度 dL/dx
+    int N)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &gt;= N) return;
+
+    // 1. 仅发起两次全局内存读取（合并访存，见模块 8）
+    float xi = x[i];
+    float g  = dout[i];
+
+    // 2. 在片上寄存器中廉价重算三层前向激活（零 HBM 流量！）
+    float s2  = 1.0f / (1.0f + expf(-xi));   // 第 1 层 sigmoid
+    float s1  = 1.0f / (1.0f + expf(-s2));   // 第 2 层 sigmoid
+    float out = 1.0f / (1.0f + expf(-s1));   // 第 3 层 sigmoid
+
+    // 3. 顺势沿链式法则反向求导（全部在寄存器完成）
+    g = g * out * (1.0f - out);              // dL/ds1
+    g = g * s1  * (1.0f - s1);               // dL/ds2
+    g = g * s2  * (1.0f - s2);               // dL/dx
+
+    // 4. 仅发起一次全局内存写回
+    dx[i] = g;
+}</code></pre>
+
+  <div class="warn"><span class="tag">工程边界警示 · 什么时候绝不能盲目重算？</span>重计算并非包治百病的万灵药。如果你把上面代码里的三个 <code>sigmoid</code> 换成三个巨大的矩阵乘法（GEMM，如 \(4096 \times 4096\)），每个矩阵乘本身就已经是 Compute-bound（\(\AI \gg 295\)），此时 \(T_{\text{compute}} \gg T_{\text{mem}}\)。如果你在前向扔掉大矩阵乘的输出、反向再重算一遍，就会实打实增加昂贵的 Tensor Core 计算时间！<strong>只有当被重算子图的额外计算代价小于（或被掩盖于）省下的 HBM 读写时间时，重算才带来纯粹提速；否则它就退化为“以计算换显存”的权衡。</strong></div>
+
+  <h2 id="sec-mincut">5 · 联合图最小割：打通“算子级提速”与“层间省显存”两条主线</h2>
+
+  <p>刚才我们靠人脑一眼就看出了“3 层 Sigmoid 应该只存 \(x\)、扔掉 \(s_1, s_2\)”。可面对一个由数千个算子构成的真实 Transformer 计算图（里面既有昂贵的 GEMM，又有廉价的激活、切片、广播、LayerNorm、Softmax），<strong>编译器怎么自动化地决定到底该保存哪些张量、重算哪些算子？</strong></p>
+
+  <p>这正是 PyTorch 2.0 编译器栈核心组件 <strong>AOTAutograd（Ahead-Of-Time Autograd）</strong> 做出的优雅数学抽象：把“保存 vs 重算”的决策，转化为<strong>联合前向-反向计算图（Joint Forward-Backward Graph）上的最小割（Min-Cut）问题</strong>！</p>
+
+  <h3>5.1 把 Autograd 建模成图论中的最小割（Min-Cut）</h3>
+
+  <p>在传统框架里，前向图和反向图是割裂的：前向一边跑一边按局部规则把某些张量塞进 <code>saved_tensors</code>。而 AOTAutograd 先提前追踪出完整的<strong>联合图 \(G = (V, E)\)</strong>，同时包含前向节点和反向节点。我们要找一个划分 \((F, B)\)，将节点集合 \(V\) 切分成“仅在前向执行”的集合 \(F\) 与“在反向执行”的集合 \(B\)：</p>
+  <ul>
+    <li>任何位于 \(F\) 中、且存在有向边指向 \(B\) 的节点输出张量，就是<strong>跨越割线（Cut）的张量</strong>——它们必须在 HBM 里持久化保存，从前向活到反向；</li>
+    <li>任何原本属于前向、但被割线划进右侧集合 \(B\) 的节点，意味着它<strong>会在反向图里被重新计算（Rematerialized）</strong>；</li>
+    <li>给每条有向边赋予容量权值 \(w(e) = \text{该张量的字节数}\)。那么，<strong>最小化跨割线的总边权，就等价于最小化前向与反向之间的 HBM 显存占用与带宽流量！</strong></li>
+  </ul>
+
+  <div class="formula">\[\min_{(F,\, B)}\; \sum_{u \in F,\; v \in B} \mathrm{bytes}(u \to v) \quad \text{s.t.}\; \text{所有昂贵节点（如 GEMM / Conv）强制保留在 } F \text{ 中（容量设 }\infty\text{）}\]<small>在工程实现中，AOTAutograd 并不允许无限制重算一切节点：它会把高计算密度的算子（如矩阵乘、卷积）标记为“不可重算”（将其向源点连一条 \(\infty\) 容量的边），仅允许将逐元素算子、视图/广播、规约等低算力密度算子纳入重算候选集，然后调用标准的 <strong>Max-Flow / Min-Cut 算法</strong> 在毫秒级求得全局最优保存集合！</small></div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="联合前向-反向计算图上的朴素割（Naive Cut）与最小割（Min-Cut）剖分对比示意图">
+      <defs>
+        <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+        </marker>
+        <marker id="arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+        </marker>
+      </defs>
+
+      <rect x="8" y="8" width="804" height="314" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+
+      <!-- 区域背景标签 -->
+      <rect x="22" y="22" width="175" height="286" rx="8" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="109" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#9c7a2a">不可重算区（权重 = ∞）</text>
+      <text x="109" y="58" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">Compute-bound 算子</text>
+
+      <rect x="215" y="22" width="290" height="286" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="360" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">可重算候选区（低算力开销）</text>
+      <text x="360" y="58" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">Pointwise / Cast / Broadcast 算子</text>
+
+      <rect x="523" y="22" width="275" height="286" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="660" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">反向计算子图（Sink 端）</text>
+      <text x="660" y="58" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">接收 dout，产出参数与输入梯度</text>
+
+      <!-- 节点：GEMM -->
+      <rect x="44" y="130" width="130" height="54" rx="7" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.8"/>
+      <text x="109" y="153" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#2a251d">MatMul (XW)</text>
+      <text x="109" y="172" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#9c7a2a">必须保留在前向</text>
+
+      <!-- 节点：廉价激活链 -->
+      <rect x="234" y="96" width="84" height="36" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="276" y="119" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" fill="#2a251d">sigmoid₁</text>
+
+      <rect x="336" y="142" width="84" height="36" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="378" y="165" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" fill="#2a251d">sigmoid₂</text>
+
+      <rect x="410" y="200" width="84" height="36" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="452" y="223" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" fill="#2a251d">sigmoid₃</text>
+
+      <!-- 反向节点 -->
+      <rect x="576" y="96" width="170" height="36" rx="6" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+      <text x="661" y="119" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" fill="#605690">bwd_sig₁ (需 s₂)</text>
+
+      <rect x="576" y="150" width="170" height="36" rx="6" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+      <text x="661" y="173" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" fill="#605690">bwd_sig₂ (需 s₁)</text>
+
+      <rect x="576" y="204" width="170" height="36" rx="6" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+      <text x="661" y="227" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" fill="#605690">bwd_sig₃ (需 out)</text>
+
+      <!-- 边：GEMM -> sig1 -->
+      <path d="M 174 157 L 204 157 L 204 114 L 230 114" fill="none" stroke="#2a251d" stroke-width="2" marker-end="url(#arr-g)"/>
+      <text x="195" y="148" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#1f5a4c">z</text>
+
+      <!-- 边：sig1 -> sig2 -> sig3 -->
+      <path d="M 276 132 L 276 160 L 332 160" fill="none" stroke="#2a251d" stroke-width="1.6" marker-end="url(#arr-g)"/>
+      <path d="M 378 178 L 378 218 L 406 218" fill="none" stroke="#2a251d" stroke-width="1.6" marker-end="url(#arr-g)"/>
+
+      <!-- 边：激活 -> 反向节点 -->
+      <line x1="318" y1="114" x2="572" y2="114" stroke="#a1522c" stroke-width="1.6" marker-end="url(#arr-g)"/>
+      <text x="455" y="108" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#a1522c">保存 s₂ (1×张量)</text>
+
+      <line x1="420" y1="168" x2="572" y2="168" stroke="#a1522c" stroke-width="1.6" marker-end="url(#arr-g)"/>
+      <text x="530" y="162" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#a1522c">s₁ (1×)</text>
+
+      <line x1="494" y1="222" x2="572" y2="222" stroke="#a1522c" stroke-width="1.6" marker-end="url(#arr-g)"/>
+      <text x="536" y="216" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#a1522c">out (1×)</text>
+
+      <!-- 反向链箭头 -->
+      <line x1="661" y1="204" x2="661" y2="190" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-g)"/>
+      <line x1="661" y1="150" x2="661" y2="136" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-g)"/>
+
+      <!-- 两条割线对比 -->
+      <!-- Min-Cut 绿线 -->
+      <line x1="204" y1="74" x2="204" y2="262" stroke="#1f5a4c" stroke-width="3" stroke-dasharray="6,4"/>
+      <rect x="122" y="266" width="166" height="32" rx="5" fill="#1f5a4c"/>
+      <text x="205" y="286" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">Min-Cut：只切 1 条边 z！</text>
+
+      <!-- Naive Cut 红线 -->
+      <line x1="514" y1="74" x2="514" y2="262" stroke="#a1522c" stroke-width="3" stroke-dasharray="6,4"/>
+      <rect x="424" y="266" width="180" height="32" rx="5" fill="#a1522c"/>
+      <text x="514" y="286" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">Naive Cut：切 3 条边 (s₂,s₁,out)</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 7-2 · 联合前向-反向计算图上的最小割（Min-Cut）原理</strong>：传统 Autograd 沿着右侧赭红虚线切割（Naive Cut），需要跨前向/反向保存 3 条粗张量边；AOTAutograd 保持昂贵的 MatMul 在左侧不可重算区，将切割线左移至墨绿虚线（Min-Cut），仅跨割保存 1 个矩阵乘输出 <code>z</code>，把三条廉价 Sigmoid 全部纳入反向融合核内现场重算！</div>
+  </div>
+
+  <h3>5.2 打通两条路线：算子级 Min-Cut 与层间 Activation Checkpointing</h3>
+
+  <p>现在，我们可以站在更高一层俯瞰整个深度学习系统的重计算谱系——原来大家平时听到的三种“重算”名字，本质上只是<strong>同一个最小割框架在不同算力/显存预算下的三个特例</strong>：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>重计算层级</th><th>典型代表</th><th>主要目标</th><th>重算对象</th><th>FLOPs 与墙钟时间变化</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>1. 算子级最小割</strong></td><td>PyTorch <code>torch.compile</code> + AOTAutograd</td><td><strong>纯提速</strong>（顺带省显存）</td><td>Pointwise 激活链、Cast、Broadcast、Dropout mask、部分归一化</td><td>FLOPs 微增，HBM 读写大降 \(\implies\) <strong>净提速</strong></td></tr>
+        <tr><td><strong>2. 算法定制级重算</strong></td><td><strong>FlashAttention</strong> 反向传播（模块 12）</td><td><strong>省显存 + 提速双赢</strong></td><td>\(N \times N\) 注意力分数矩阵 \(S = QK^\top\) 与概率矩阵 \(P = \softmax(S)\)</td><td>多算一次 \(QK^\top\)，免去 \(O(N^2)\) HBM 读写 \(\implies\) <strong>大幅提速且显存降至 \(O(N)\)</strong></td></tr>
+        <tr><td><strong>3. 层间检查点</strong></td><td>Gradient Checkpointing (Chen et al., 2016) / Megatron Selective AC</td><td><strong>省显存以跑大模型/大 Batch</strong></td><td>整层 Transformer Block（含线性层 GEMM）或仅重算 Attention 子块</td><td>总训练 FLOPs 约增 \(+33\%\)（整层）或仅 \(+5\%\text{–}10\%\)（选择性）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>请特别留意表格第二行：在后面第三部分的 <strong>FlashAttention</strong> 中，我们将亲眼见证重计算与分块（Tiling）、算子融合的终极合体——反向传播绝不保存庞大的 \(N \times N\) 注意力矩阵，而是只存 \(O(N)\) 大小的 log-sum-exp 统计量，反向时在片上 SRAM 中逐块重算 \(S\) 与 \(P\)。尽管增加了额外的矩阵乘 FLOPs，但因为彻底消除了 \(O(N^2)\) 的 HBM 往返，FlashAttention 的反向传播反而比朴素保存方案<strong>快得多</strong>！这与我们今天手算的 3-Sigmoid 算例在第一性原理上完全同源。</p>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=35">PDF p.35</a> <a class="chip" href="../../lecture_05.pdf#page=36">PDF p.36</a></div>
+
+  <h2 id="sec-cards">6 · 深度卡片：AOTAutograd 最小割与次线性显存 Checkpointing</h2>
+
+  <div class="paper-card" id="card-aotautograd">
+    <h3>Min-Cut Optimal Recomputation (i.e. Activation Checkpointing) with AOTAutograd</h3>
+    <div class="paper-meta"><span class="org">Meta / PyTorch 编译器团队</span> · Horace He 等 · 2022 · <a href="https://dev-discuss.pytorch.org/t/min-cut-optimal-recomputation-i-e-activation-checkpointing-with-aotautograd/467">PyTorch Dev Discuss #467</a></div>
+    <div class="tldr">一句话定位：首次将编译期反向图优化（Activation Rematerialization）系统化地建模为联合计算图上的最小割问题，并直接落地为 PyTorch 2.0 <code>torch.compile</code> 的默认后端核心（AOTAutograd Partitioner），证明“丢弃激活再重算”是加速 Memory-bound 训练的关键一环。</div>
+
+    <h4>背景与动机</h4>
+    <p>在 PyTorch 1.x 及早期融合器（如 TorchScript / NNC / nvFuser）中，算子融合往往只盯着前向图做局部拼接，忽略了反向传播才是显存带宽的真正黑洞。就像本模块剖析的三层 Sigmoid 案例所示，前向即便完美融合，只要 Autograd 引擎机械地把每一层的中间输出都保存到全局内存以备反向使用，整个训练步的算术强度就会被拉回谷底。另一方面，人工写 <code>torch.utils.checkpoint</code> 既繁琐又只能在模块粗粒度上操作，无法自动感知底层融合边界。</p>
+
+    <h4>核心方法</h4>
+    <ul>
+      <li><strong>AOT（Ahead-Of-Time）联合追踪</strong>：在编译阶段提前把前向与反向一起追踪成一张完整的联合 FX 计算图（Joint Graph），让编译器同时拥有前向生产者和反向消费者的全局上帝视角；</li>
+      <li><strong>代价感知的图最小割（Min-Cut Partitioner）</strong>：把昂贵的计算密集型算子（如 <code>mm</code>, <code>bmm</code>, <code>convolution</code>）和随机状态算子约束在前向侧，将其他张量传递边按存储字节数赋权，运行最小割算法求得跨越前向与反向之间字节数最少的割集；</li>
+      <li><strong>重算与后端代码生成联动</strong>：被划入反向侧的前向廉价节点，会直接与反向导数节点融合进同一个 Triton / Inductor kernel 中，中间结果只在寄存器或片上 SRAM 流转，彻底不落地 HBM。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>场景 / 基准</th><th>常规保存方案</th><th>Min-Cut 重算方案</th><th>核心收益</th></tr></thead>
+      <tbody>
+        <tr><td>3 层堆叠 Sigmoid（p.35–36 教学算例）</td><td>8 次全张量 HBM 访存</td><td><strong>5 次</strong>全张量 HBM 访存</td><td>访存降至 <strong>5/8</strong>（理论提速 <strong>1.6×</strong>）</td></tr>
+        <tr><td>\(k\) 层逐元素激活链（广义推广）</td><td>\(2k + 2\) 次 HBM 访存</td><td>恒定 <strong>5 次</strong> HBM 访存</td><td>深度越深，带宽节省越趋近 \(100\%\)</td></tr>
+        <tr><td>端到端模型训练（PyTorch 2.0 <code>torch.compile</code>）</td><td>默认保存全部可微算子中间态</td><td>自动联合 Min-Cut + TorchInductor 融合</td><td>在 BERT / ViT / LLM 的非 GEMM 热点（LayerNorm / GeLU / Softmax / Dropout）上大幅削减激活显存并显著提速</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>这篇讨论帖是 PyTorch 2.0 编译器革命的奠基文献之一。今天，只要你在代码里写下一行 <code>model = torch.compile(model)</code>，其背后的 <code>functorch</code> / <code>AOTAutograd</code> 就会自动在你的模型上跑一遍 Min-Cut Partitioner。更进一步，后续的 SAC（Selective Activation Checkpointing）甚至允许用户自定义策略函数，在“纯免费提速的算子级重算”与“受显存上限逼迫的层间重算”之间进行连续的帕累托最优折中。</p>
+    <div class="note"><span class="tag">易混淆点</span>AOTAutograd 的最小割并非总是“减少 FLOPs”——恰恰相反，它几乎总是<strong>略微增加 FLOPs</strong>。它优化的目标函数是<strong>跨越前向与反向边界的全局内存搬运字节数</strong>，因为 GPU 真正的稀缺资源是 HBM 带宽与容量，而非廉价逐元素算力。</div>
+  </div>
+
+  <div class="paper-card" id="card-chen2016">
+    <h3>Training Deep Nets with Sublinear Memory Cost</h3>
+    <div class="paper-meta"><span class="org">University of Washington / MXNet</span> · Tianqi Chen, Bing Xu, Chiyuan Zhang, Carlos Guestrin · 2016 · <a href="https://arxiv.org/abs/1604.06174">arXiv:1604.06174</a></div>
+    <div class="tldr">一句话定位：提出经典的梯度检查点（Gradient Checkpointing / Activation Checkpointing）理论，证明对于 \(L\) 层深度网络，只需每隔 \(\sqrt{L}\) 层保存一个激活检查点，即可将激活显存从 \(O(L)\) 压缩至次线性的 \(O(\sqrt{L})\)，代价仅为额外多做一次前向计算。</div>
+
+    <h4>背景与动机</h4>
+    <p>随着 ResNet 等超深层网络以及长序列 RNN 的普及，训练时的显存瓶颈迅速从模型参数转移到了线性随深度 \(L\) 增长的中间激活值。在没有激活重计算之前，训练 1000 层网络或超大 batch 往往直接触发 OOM（Out-Of-Memory），硬件算力再强也无从施展。</p>
+
+    <h4>核心方法</h4>
+    <p>将 \(L\) 层前向计算链均匀切分为 \(\sqrt{L}\) 个连续分段，每个分段包含 \(\sqrt{L}\) 层。前向传播时，<strong>只把每段开头的边界激活（共 \(\sqrt{L}\) 个张量）保留在显存中</strong>，段内其他层的激活算完即丢。反向传播到第 \(j\) 段时，从该段保存的起点检查点重新做一次局部前向，重建出段内的 \(\sqrt{L}\) 层激活，完成本段反向求导后立刻释放。</p>
+    <div class="formula">\[\text{峰值激活显存} = \underbrace{O(\sqrt{L})}_{\text{全局检查点}} + \underbrace{O(\sqrt{L})}_{\text{当前段临时重算激活}} = O(\sqrt{L})\]<small>若递归使用分治检查点（Binomial Checkpointing，如 Griewank &amp; Walther 的 Revolve 算法），甚至可把显存进一步压至 \(O(\log L)\)，代价是重算次数升至 \(O(\log L)\)。</small></div>
+
+    <h4>关键数字与结果</h4>
+    <table class="kv">
+      <thead><tr><th>指标 / 实验配置</th><th>标准反向传播</th><th>\(\sqrt{L}\) 检查点方案</th></tr></thead>
+      <tbody>
+        <tr><td>激活显存复杂度（\(L\) 层网络）</td><td>\(O(L)\)</td><td><strong>\(O(\sqrt{L})\)</strong></td></tr>
+        <tr><td>单步训练额外计算量</td><td>\(1\times\) 前向 + \(2\times\) 反向 = \(3\times\) 单位计算</td><td>\(2\times\) 前向 + \(2\times\) 反向 = \(4\times\) 单位计算（<strong>仅 +33%</strong>）</td></tr>
+        <tr><td>1000 层深度 ResNet 显存实测</td><td>约 48 GB（超出当时单卡显存）</td><td>压降至约 <strong>7 GB</strong>（单卡可训）</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>这篇论文直接催生了 PyTorch 的 <code>torch.utils.checkpoint</code> 与所有现代大模型训练框架（Megatron-LM、DeepSpeed、FSDP）的 Activation Checkpointing 功能。在 LLM 时代，NVIDIA Korthikanti et al. (2022) 进一步提出了<strong>选择性激活重计算（Selective Activation Recomputation）</strong>：因为 Transformer 中占显存大头但 FLOPs 极少的部分恰恰是 Attention 的 Softmax/Dropout 与 MLP 的激活层，只重算这些高显存低算力的子层，就能以<strong>不到 10% 的算力开销砍掉约 70% 的激活显存</strong>——这与 AOTAutograd Min-Cut 殊途同归！</p>
+    <div class="warn"><span class="tag">与算子级重算的核心区别</span>Chen et al. (2016) 的整层 Checkpointing 重算了包含大矩阵乘法（GEMM）的整段网络，因此在计算已经打满的集群上会真实拖慢约 25%–33% 的步时（当然，它换来的更大 Batch Size 有时能反过来提升硬件 MFU）。而 p.35–36 的算子级重算只重算 Memory-bound 算子，无需增大 Batch Size 就能<strong>直接提速</strong>。</div>
+  </div>
+
+  <h2 id="sec-quiz">7 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1 ·【概念辨析】有人说：“重计算（Recomputation）本质上是时间换空间，一定会让 GPU 跑得更慢。”请用 Roofline 模型的语言反驳或精确限定这句话。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p>这句话只在<strong>被重算的算子本身处于 Compute-bound 区域</strong>（或重算后导致整个核越过 Roofline 脊点变成 Compute-bound）时成立，在 GPU 上绝非普适真理。</p>
+        <p>根据 Roofline 模型，核函数耗时约等于 \(\max(T_{\text{compute}}, T_{\text{mem}})\)。当一段计算子图（如堆叠的逐元素激活、LayerNorm、Softmax 或注意力分数矩阵 \(S, P\)）的算术强度远低于硬件脊点时，其性能完全受限于 HBM 读写带宽（\(T_{\text{mem}} \gg T_{\text{compute}}\)）。此时在前向丢弃中间激活、在反向核内用寄存器现场重算，虽然增加了 \(T_{\text{compute}}\)，但只要重算后的 \(T_{\text{compute}}\) 依然小于大幅缩减后的 \(T_{\text{mem}}\)，额外计算耗时就会被内存延迟完全掩盖，最终结果是<strong>既省了显存、又减少了 HBM 流量、墙钟时间反而显著变短</strong>。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>2 ·【数学推导】设有一条由 \(k\) 层串联的逐元素 \(\mathrm{SiLU}(z) = z \cdot \sigmoid(z)\) 构成的子图（输入为 \(x\)，输出为 \(\mathrm{out}\)）。请严格推导：（1）保存全部中间激活方案的前向+反向 HBM 访存总次数；（2）仅保存输入 \(x\) 并在反向核重算方案的 HBM 访存总次数；（3）当 \(k\) 多大时，重算方案的 HBM 访存量不到保存方案的一半？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p><strong>（1）保存全部中间激活方案</strong>：前向核读入 \(x\)（1 次读），需要保存 \(k-1\) 个中间输入激活以及写出最终结果 \(\mathrm{out}\)（共 \(k\) 次写；注意 SiLU 的导数需要每一层的输入 \(z\)，而第一层输入 \(x\) 已在 HBM 中，因此前向需额外写出 \(k-1\) 个中间激活加上 \(\mathrm{out}\)，共 \(k\) 次写）。反向核需读入上游梯度 \(\mathrm{dout}\)、第一层输入 \(x\) 以及 \(k-1\) 个中间激活（共 \(k+1\) 次读），写出 \(dx\)（1 次写）。合计：
+        \[(1 + k) + (k + 1 + 1) = 2k + 3\;\text{次全张量 HBM 访存}\]
+        （若类比 p.35 Sigmoid 口径、认为首层可从激活反推而不额外读 \(x\)，则为 \(2k + 2\) 次。）</p>
+        <p><strong>（2）反向重算方案</strong>：前向核仅读 \(x\)、写 \(\mathrm{out}\)（2 次）；反向核仅读 \(x\) 和 \(\mathrm{dout}\)，在寄存器里现场重算所有 \(k\) 层输入与导数，最后写 \(dx\)（3 次）。合计恒为 <strong>5 次</strong>，与 \(k\) 无关。</p>
+        <p><strong>（3）访存量低于一半的阈值</strong>：令 \(5 \lt \frac{1}{2}(2k + 3)\)，解得 \(2k + 3 \gt 10 \implies k \ge 4\)（按 \(2k+2\) 口径则为 \(2k+2 \gt 10 \implies k \ge 5\)）。也就是说，只要连续 4–5 个逐元素算子串联，重算就能直接砍掉一半以上的 HBM 带宽消耗！</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>3 ·【手算核算】假设在 H100（HBM3 带宽 \(3.35\;\text{TB/s}\)，FP32 标量算力 \(67\;\text{TFLOP/s}\)）上运行 3 层堆叠 Sigmoid，张量大小 \(N = 5 \times 10^7\) 个 FP32 元素（每元素 4 字节）。请分别计算方案 A（8 次访存）与方案 B（5 次访存）的 HBM 传输字节数、纯访存耗时下界以及单步节省的绝对时间。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p><strong>单张量大小</strong>：\(5 \times 10^7 \times 4\;\text{bytes} = 2 \times 10^8\;\text{bytes} = 200\;\text{MB} = 0.2\;\text{GB}\)。</p>
+        <ul>
+          <li><strong>方案 A（8 次访存）</strong>：总搬运量 \(= 8 \times 0.2\;\text{GB} = 1.6\;\text{GB}\)。纯访存耗时下界：
+            \[T_A = \frac{1.6\;\text{GB}}{3350\;\text{GB/s}} \approx 4.78 \times 10^{-4}\;\text{s} = 478\;\mu\text{s}\]
+          </li>
+          <li><strong>方案 B（5 次访存）</strong>：总搬运量 \(= 5 \times 0.2\;\text{GB} = 1.0\;\text{GB}\)。纯访存耗时下界：
+            \[T_B = \frac{1.0\;\text{GB}}{3350\;\text{GB/s}} \approx 2.99 \times 10^{-4}\;\text{s} = 299\;\mu\text{s}\]
+          </li>
+          <li><strong>校验是否变为 Compute-bound</strong>：方案 B 总计算量约 \(69 \times 5\times 10^7 = 3.45\;\text{GFLOP}\)，纯计算耗时仅 \(3.45 / 67000 \approx 51.5\;\mu\text{s} \ll 299\;\mu\text{s}\)，仍完全是 Memory-bound。</li>
+          <li><strong>结论</strong>：单次前向+反向净省 \(478 - 299 = \mathbf{179\;\mu\text{s}}\)，实测吞吐提升 \(1.60\times\)。</li>
+        </ul>
+      </div>
+    </details>
+
+    <details>
+      <summary>4 ·【系统权衡】在 AOTAutograd 的最小割算法中，如果把图中所有节点（包括矩阵乘法 MatMul）的“不可重算约束”全部撤掉，只追求最小化跨前向-反向割边的总字节数，可能会出现什么灾难性的切分结果？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p>设想一个经典的前馈网络升维投影层（FFN Up-Projection）：\(H = X W_1\)，其中输入 \(X \in \mathbb{R}^{B \times d}\)，升维输出 \(H \in \mathbb{R}^{B \times 4d}\)（显存是 \(X\) 的 4 倍！）。</p>
+        <p>如果最小割算法只看张量字节数而不惩罚矩阵乘法的计算代价，它会发现“保存 \(X\)（\(1\times\) 字节）并在反向重算 \(H = XW_1\)”比“保存 \(H\)（\(4\times\) 字节）”的割边容量小 4 倍！于是算法会把巨大的升维 GEMM 划进反向重算区。如果显存本来充裕，这个决策会平白无故让整个模型最昂贵的 Tensor Core 计算量增加 \(50\%\)，直接拖垮训练吞吐！因此，最小割必须结合<strong>算力代价约束（或显存预算 Lagrange 乘子）</strong>：只在带宽瓶颈处免费重算廉价算子，只有在显存确实爆掉时才按“省显存字节 / 额外 FLOPs”性价比从高到低依次挑选重算对象。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>5 ·【工程诊断】你在给一个自定义 PyTorch 模型做 Nsight Compute（<code>ncu</code>）性能剖析时发现，一个由 <code>LayerNorm → Linear → GELU → Dropout → Residual</code> 组成的块，开启 <code>torch.compile</code> 后，<code>GELU</code> 和 <code>Dropout</code> 的前向中间张量不再出现在显存分配记录里，反向核执行时间反而比关闭编译时快了 35%。但当你手动给整个 <code>TransformerBlock</code> 套上 <code>torch.utils.checkpoint</code> 后，训练吞吐却下降了 24%。请解释这两者的机制差异。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <p>这正好精准命中了本模块强调的两种重计算范式：</p>
+        <ol>
+          <li><strong><code>torch.compile</code>（AOTAutograd Min-Cut）加速 35%</strong>：编译器自动识别出 <code>Linear</code> 是昂贵的 Compute-bound 算子，因此将其输出保留在割线左侧；而把紧随其后的 <code>GELU</code>、<code>Dropout</code> 等 Memory-bound 算子划入反向核内重算并融合。它既没有重算昂贵的矩阵乘，又省掉了两次庞大的中间激活读写，所以端到端<strong>净提速 35%</strong>。</li>
+          <li><strong>整层 <code>torch.utils.checkpoint</code> 吞吐下降 24%</strong>：手动包住整个 <code>TransformerBlock</code> 强迫系统连同块内全部 <code>Linear</code>（QKV 投影、O 投影、MLP 升降维 GEMM）一起在反向时重算一遍。原本 1 步训练的计算量是 \(1\times\text{Fwd} + 2\times\text{Bwd} = 3\times\)，现在变成 \(2\times\text{Fwd} + 2\times\text{Bwd} = 4\times\)（理论降速至 \(3/4 = 75\%\)，即吞吐下降约 \(25\%\)，与实测 \(24\%\) 高度吻合）。</li>
+          <li><strong>工程建议</strong>：如果显存够用，应关闭整层 checkpoint，完全交给 <code>torch.compile</code> 的 Min-Cut 做免费提速；若显存确实吃紧，则应采用 Megatron 风格的<strong>选择性激活重计算（SAC）</strong>，仅重算高显存低 FLOPs 的子块，或利用省下的显存把 Batch Size / Micro-batch 拉大以换回更高的 MFU。</li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_06.html"><span class="dir">← 上一模块</span>6 · 算子融合与编译器生成</a>
+    <a class="next" href="module_08.html"><span class="dir">下一模块 →</span>8 · DRAM 突发模式与内存合并</a>
+  </div>
+</div></main>
+</body>
+</html>

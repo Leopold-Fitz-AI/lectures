@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 9 · 分块 Tiling 与共享内存复用 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html" class="active">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 9 · 第二部分 · 性能模型与六大优化术</div>
+  <h1>技巧五：分块 Tiling 与共享内存复用</h1>
+  <p class="lede">在六大 GPU 优化技巧里，Tatsu 唯独把第五项标成了 <strong>“Trick 5 (the big one): tiling”</strong>（PDF p.40）。为什么它是真正的重头戏？因为低精度、融合、重计算和合并访存都在“省着花全局内存带宽”，唯有 <strong>Tiling（分块）</strong> 真正动用了 GPU 芯片上最宝贵的加速武器——<strong>片上共享内存（Shared Memory / SRAM）</strong>，把同一个输入元素在慢速 HBM 与快速 SM 之间的反复搬运压缩成原本的 \(1/T\)。没有 Tiling，哪怕是最核心的大矩阵乘法（GEMM）也会沦为彻底的 memory-bound 算子；而理解了 Tiling 以及它附带的两种现实副作用（<strong>Tile Quantization</strong> 与 <strong>Memory Alignment</strong>），你也就拿到了打开下一章“矩阵乘法锯齿曲线之谜”以及第三部分 FlashAttention 的总钥匙。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-naive-gemm">朴素矩阵乘法的双重灾难：非合并与 \(N\) 次重复读取</a></li>
+      <li><a href="#sec-tiled-gemm">Tiled GEMM 分阶段走查：把数据留进 Shared Memory</a></li>
+      <li><a href="#sec-cuda-code">完整 CUDA Tiled GEMM 代码与双 <code>__syncthreads()</code> 栅栏</a></li>
+      <li><a href="#sec-tiling-math">Tiling 数学证明：全局访存缩减 \(T\times\) 与 Roofline 跃迁</a></li>
+      <li><a href="#sec-smem-tradeoff">Tile 大小 \(T\) 的上限约束：Shared Memory 容量、Occupancy 与 Bank Conflict</a></li>
+      <li><a href="#sec-tile-quant">现实复杂度一：Tile Quantization（分块量化）与 NVIDIA 指南深读</a></li>
+      <li><a href="#sec-mem-align">现实复杂度二：Memory Alignment（突发对齐）与 Padding 实战</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-naive-gemm">1 · 朴素矩阵乘法的双重灾难：非合并与 \(N\) 次重复读取</h2>
+
+  <p>先回到最熟悉的矩阵乘法 \(P = M \times N\)（假设三者均为 \(N \times N\) 的方阵，在幻灯片 p.40 的教学算例里取 \(4 \times 4\)）。在最直观的朴素（Naive）CUDA 实现里，我们给输出矩阵 \(P\) 的每一个元素 \(P_{r,c}\) 分配一个独立线程 \(\text{thread}_{r,c}\)，让它沿内维 \(k = 0, 1, \dots, N-1\) 独立完成一次点积：</p>
+
+  <div class="formula">\[P_{r,c} = \sum_{k=0}^{N-1} M_{r,k} \cdot N_{k,c}\]<small>每个输出元素需要 \(N\) 次乘法与 \(N\) 次加法（共 \(2N\) FLOPs），整个 \(N \times N\) 矩阵乘法共计 \(2N^3\) FLOPs。</small></div>
+
+  <p>从宏观数据量上看，矩阵乘法的理论算术强度极高：输入 \(M, N\) 各含 \(N^2\) 个元素、输出 \(P\) 含 \(N^2\) 个元素，如果每个输入元素只从 HBM 读一次，FP32 下的理论算术强度高达 \(\frac{2N^3}{4 \times 3N^2} = \frac{N}{6}\;\text{FLOP/byte}\)（当 \(N = 4096\) 时超过 680 FLOP/byte，远超大多数 GPU 的 FP32 脊点）。<strong>然而朴素实现远远达不到这个理论值！</strong>让我们直接照着幻灯片 p.40 右侧的 <strong>Access order（访问时序表）</strong>，把左上角 \(2\times 2\) 输出子块的四个线程每一步到底读了什么摊开来看：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>线程</th><th>Step \(k=0\)</th><th>Step \(k=1\)</th><th>Step \(k=2\)</th><th>Step \(k=3\)</th></tr></thead>
+    <tbody>
+      <tr><td><code>thread_0,0</code>（算 \(P_{0,0}\)）</td><td><strong>\(M_{0,0}\)</strong> \(\times N_{0,0}\)</td><td>\(M_{0,1} \times\) <strong>\(N_{1,0}\)</strong></td><td>\(M_{0,2} \times N_{2,0}\)</td><td>\(M_{0,3} \times N_{3,0}\)</td></tr>
+      <tr><td><code>thread_0,1</code>（算 \(P_{0,1}\)）</td><td><strong>\(M_{0,0}\)</strong> \(\times N_{0,1}\)</td><td>\(M_{0,1} \times N_{1,1}\)</td><td>\(M_{0,2} \times N_{2,1}\)</td><td>\(M_{0,3} \times N_{3,1}\)</td></tr>
+      <tr><td><code>thread_1,0</code>（算 \(P_{1,0}\)）</td><td>\(M_{1,0} \times N_{0,0}\)</td><td>\(M_{1,1} \times\) <strong>\(N_{1,0}\)</strong></td><td>\(M_{1,2} \times N_{2,0}\)</td><td>\(M_{1,3} \times N_{3,0}\)</td></tr>
+      <tr><td><code>thread_1,1</code>（算 \(P_{1,1}\)）</td><td>\(M_{1,0} \times N_{0,1}\)</td><td>\(M_{1,1} \times N_{1,1}\)</td><td>\(M_{1,2} \times N_{2,1}\)</td><td>\(M_{1,3} \times N_{3,1}\)</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>盯住表格里加粗（原幻灯片 p.40 用红框与蓝框圈出）的两个元素，你会立刻看到朴素矩阵乘法的<strong>双重病灶</strong>：</p>
+
+  <ol>
+    <li><strong>病灶一：海量重复读取（Redundant Global Memory Reads）</strong>——在 \(k=0\) 这一步，计算同一行输出 \(P_{0,0}\) 和 \(P_{0,1}\) 的两个线程同时去全局内存读了 <strong>\(M_{0,0}\)</strong>；放大到 \(N\times N\) 矩阵，第 0 行上的全部 \(N\) 个线程都会去全局内存读一遍 \(M_{0,0}\)！同理，在 \(k=1\) 这一步，计算同一列输出 \(P_{0,0}\) 和 \(P_{1,0}\) 的两个线程同时读了 <strong>\(N_{1,0}\)</strong>；放大到 \(N\times N\) 矩阵，第 0 列上的全部 \(N\) 个线程都会各自把 \(N_{1,0}\) 从全局内存拽回来一遍！</li>
+    <li><strong>病灶二：访问模式未充分合并（Uncoalesced Accesses）</strong>——延续模块 8 的结论：如果按 <code>threadIdx.x</code> 映射输出行（或按非连续步幅扫描行主序矩阵 \(M\) / \(N\)），Warp 内 32 个线程在某一个矩阵上必然出现跨行步幅（stride = \(N\)）读取，直接打碎 DRAM 的突发传输（Burst Mode）。即使你把 <code>threadIdx.x</code> 映射到列索引 \(c\) 让 \(N_{k,c}\) 合并访问，同一 Warp 里对 \(M_{r,k}\) 的读取也仍是标量广播或跨行分散，且仍然没有解决跨线程块对整行 \(M\) 与整列 \(N\) 的 \(N\) 次重复拉取。</li>
+  </ol>
+
+  <p>来算一笔冷酷的 Roofline 账：在朴素 GEMM 中，每个输出元素要循环 \(k=0\dots N-1\)，每次迭代读 1 个 \(M_{r,k}\)（4B）和 1 个 \(N_{k,c}\)（4B），做 1 次乘加（2 FLOPs）：</p>
+
+  <div class="formula">\[\AI_{\text{naive}} = \frac{2\;\text{FLOPs}}{(4 + 4)\;\text{bytes}} = 0.25\;\text{FLOP/byte}\quad\text{（FP32，无片上复用）}\]<small>总全局读取量 = \(N^2 \times 2N = 2N^3\) 个元素（每个输入元素被读 \(N\) 次）！以 A100 FP32（19.5 TFLOP/s，HBM 带宽 2.0 TB/s，脊点 9.75 FLOP/byte）为例，0.25 FLOP/byte 仅能跑到 \(2.0 \times 0.25 = 0.5\) TFLOP/s，连硬件算力的 <strong>2.6%</strong> 都不到！若放到 BF16 Tensor Core（312 TFLOP/s，脊点 156），效率更是惨跌到 <strong>0.3%</strong>！</small></div>
+
+  <div class="insight"><span class="tag">导师直觉</span>你可能会反问：“GPU 不是有 L1/L2 硬件缓存吗？缓存难道不会帮我挡住一部分重复读？”答案是：<strong>会挡住一部分，但远远不够且极不可控</strong>。第一，当 \(N = 4096\) 时，单张 FP32 矩阵就有 \(4096^2 \times 4 = 64\text{ MB}\)，远超 SM 仅 ~192 KB 的 L1 容量，也大于 A100 的 40 MB L2；线程块按任意顺序并发调度，很快就会互相把缓存行踢出（Cache Thrashing）。第二，硬件缓存是“被动猜测”数据局部性，而 <strong>Shared Memory（用户可编程 SRAM）允许我们按数学结构“主动编排”数据生命周期</strong>——这就是 Tiling 的立身之本。</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=40">PDF p.40</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-tiled-gemm">2 · Tiled GEMM 分阶段走查：把数据留进 Shared Memory</h2>
+
+  <p>幻灯片 p.40 给 Tiling 下了一个极其精准的定义：<strong>“Tiling is the idea of grouping and ordering threads to minimize global memory access.”</strong>（通过给线程分组并重排执行顺序，使全局内存访问量最小化）。核心操作分为两步：</p>
+  <ol>
+    <li><strong>空间分组（Grouping）</strong>：把输出矩阵 \(P\) 切成若干 \(T \times T\) 的正方形小块（Tile），交给一个含 \(T \times T\) 个线程的 <strong>Thread Block</strong> 共同负责。由于同一个 Block 内的所有线程驻留在同一个 SM 上，它们共享一块速度极快、带宽比 HBM 高约 \(8\times\) 以上的片上 <strong>Shared Memory（SHM / SRAM）</strong>。</li>
+    <li><strong>时间分相（Phases / Ordering）</strong>：既然 \(M\) 的整条横带（\(T \times N\)）和 \(N\) 的整条纵带（\(N \times T\)）太大放不进 SHM，我们就沿内维 \(k\) 将它们也切成 \(N/T\) 对大小为 \(T \times T\) 的小块，分 <strong>Phase（阶段）</strong> 轮流搬进 SHM 计算部分和（Partial Sums），最后累加得到完整的输出块 \(P_{\text{tile}}\)！</li>
+  </ol>
+
+  <p>让我们严格按幻灯片 p.41 的 \(4 \times 4\) 矩阵、\(T = 2\) 分块算例，跟踪负责左上角输出块 \(P_{[0:2, 0:2]}\)（含 \(P_{0,0}, P_{0,1}, P_{1,0}, P_{1,1}\)）的 4 个线程如何走完两个阶段：</p>
+
+  <ul>
+    <li><strong>Phase 0（第 1 对 Tile）</strong>：
+      <ul>
+        <li><strong>协作加载（Cooperative Load）</strong>：4 个线程各领一个搬运任务——<code>thread(0,0)</code> 搬 \(M_{0,0}\) 与 \(N_{0,0}\)，<code>thread(0,1)</code> 搬 \(M_{0,1}\) 与 \(N_{0,1}\)，<code>thread(1,0)</code> 搬 \(M_{1,0}\) 与 \(N_{1,0}\)，<code>thread(1,1)</code> 搬 \(M_{1,1}\) 与 \(N_{1,1}\)。注意：<strong>同一个 Tile 里的每个元素只从 HBM 读了 1 次</strong>，并且同一行上的相邻线程读取的正是行主序中相邻的地址，天然实现 <strong>Coalesced Memory Access（合并访存）</strong>！</li>
+        <li><strong>块内同步</strong>：调用 <code>__syncthreads()</code>，确保所有 4 个元素都已稳妥落入 <code>Ms[2][2]</code> 和 <code>Ns[2][2]</code> 两块共享内存数组。</li>
+        <li><strong>片上部分和累加</strong>：现在 4 个线程都在极速 SHM 中各自做 \(T=2\) 次乘加：
+          <br><code>P[0,0] += Ms[0][0]*Ns[0][0] + Ms[0][1]*Ns[1][0]</code>
+          <br><code>P[0,1] += Ms[0][0]*Ns[0][1] + Ms[0][1]*Ns[1][1]</code>
+          <br><code>P[1,0] += Ms[1][0]*Ns[0][0] + Ms[1][1]*Ns[1][0]</code>
+          <br><code>P[1,1] += Ms[1][0]*Ns[0][1] + Ms[1][1]*Ns[1][1]</code>
+          <br>看清楚了吗？刚才被反复读取的 \(M_{0,0}\) 和 \(N_{1,0}\)，<strong>现在反复读取的都是 Shared Memory，而不是慢吞吞的 Global Memory（HBM）！</strong></li>
+        <li><strong>再次块内同步</strong>：再调一次 <code>__syncthreads()</code>，确保所有线程都用完了 Phase 0 的数据，才能安全覆写 SHM。</li>
+      </ul>
+    </li>
+    <li><strong>Phase 1（第 2 对 Tile）</strong>：
+      <ul>
+        <li>4 个线程协作从 HBM 加载 \(M\) 的右半块 \(M_{[0:2, 2:4]}\)（左上角元素为 \(M_{0,2}\)）与 \(N\) 的下半块 \(N_{[2:4, 0:2]}\)（左上角元素为 \(N_{2,0}\)）覆盖进 <code>Ms</code> 和 <code>Ns</code>；</li>
+        <li>同步后累加第 2 段部分和：<code>Ms[ty][0]*Ns[0][tx] + Ms[ty][1]*Ns[1][tx]</code>，即补上 \(k=2, 3\) 两项，写出最终完整的 \(P_{[0:2, 0:2]}\) 回 HBM！</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="warn">
+    <span class="tag">原幻灯片勘误 · PDF p.41</span>
+    <strong>原文</strong>：幻灯片 p.41 右侧步骤 3 写着 <em>“3. Load the \(M_{0,0}\) and \(N_{2,0}\) tile into SHM”</em>。<br>
+    <strong>问题</strong>：这是一个典型的笔误。计算左上角输出块 \(P_{[0:2,0:2]}\) 时，Phase 0 已经加载了 \(M\) 的第 0 块（起始元素 \(M_{0,0}\)）与 \(N\) 的第 0 块（起始元素 \(N_{0,0}\)）；进入 Phase 1 时，点积下标从 \(k \in \{0,1\}\) 推进到 \(k \in \{2,3\}\)，因此 \(M\) 的 Tile 窗口必须向右滑动一格，\(N\) 的 Tile 窗口向下滑动一格。<br>
+    <strong>正确口径</strong>：步骤 3 应当加载的是 <strong>\(M_{0,2}\)（即子块 \(M_{[0:2, 2:4]}\)）和 \(N_{2,0}\)（即子块 \(N_{[2:4, 0:2]}\)）</strong>。只有这样，Phase 0 + Phase 1 合起来才是完整的内积 \(\sum_{k=0}^{3} M_{r,k} N_{k,c}\)。
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tiled GEMM 分阶段共享内存复用原理图">
+      <rect x="0" y="0" width="820" height="355" rx="8" fill="#faf8f3"/>
+      <text x="410" y="26" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">Tiled GEMM 分阶段执行：HBM 协作合并加载 → SM 共享内存（SRAM）T× 复用</text>
+
+      <!-- Left: Global Memory M, N, P -->
+      <rect x="18" y="44" width="380" height="292" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="208" y="64" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#78705d">Global Memory (HBM · 慢但大)</text>
+
+      <!-- Matrix M (4x4 divided into 2x2 tiles) -->
+      <text x="90" y="196" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#2a251d">矩阵 M (N×N)</text>
+      <!-- M tile (0,0) Phase 0 -->
+      <rect x="36" y="206" width="54" height="54" fill="#faf4e1" stroke="#9c7a2a" stroke-width="2"/>
+      <text x="63" y="230" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#9c7a2a">M₀,₀</text>
+      <text x="63" y="246" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#78705d">Phase 0</text>
+      <!-- M tile (0,2) Phase 1 -->
+      <rect x="90" y="206" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="2"/>
+      <text x="117" y="230" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">M₀,₂</text>
+      <text x="117" y="246" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#1f5a4c">Phase 1</text>
+      <!-- M lower tiles -->
+      <rect x="36" y="260" width="54" height="54" fill="#f3efe5" stroke="#d5ccb8"/>
+      <rect x="90" y="260" width="54" height="54" fill="#f3efe5" stroke="#d5ccb8"/>
+
+      <!-- Matrix N (4x4 divided into 2x2 tiles) -->
+      <text x="234" y="84" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#2a251d">矩阵 N (N×N)</text>
+      <!-- N tile (0,0) Phase 0 -->
+      <rect x="180" y="92" width="54" height="54" fill="#faf4e1" stroke="#9c7a2a" stroke-width="2"/>
+      <text x="207" y="116" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#9c7a2a">N₀,₀</text>
+      <text x="207" y="132" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#78705d">Phase 0</text>
+      <!-- N tile (2,0) Phase 1 -->
+      <rect x="180" y="146" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="2"/>
+      <text x="207" y="170" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">N₂,₀</text>
+      <text x="207" y="186" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#1f5a4c">Phase 1</text>
+      <!-- N right tiles -->
+      <rect x="234" y="92" width="54" height="54" fill="#f3efe5" stroke="#d5ccb8"/>
+      <rect x="234" y="146" width="54" height="54" fill="#f3efe5" stroke="#d5ccb8"/>
+
+      <!-- Matrix P (4x4) -->
+      <text x="336" y="196" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#2a251d">输出 P</text>
+      <rect x="180" y="206" width="54" height="54" fill="#f0edf8" stroke="#605690" stroke-width="2.2"/>
+      <text x="207" y="230" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#605690">P₀,₀</text>
+      <text x="207" y="246" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#605690">1 Block</text>
+      <rect x="234" y="206" width="54" height="54" fill="#f3efe5" stroke="#d5ccb8"/>
+      <rect x="180" y="260" width="54" height="54" fill="#f3efe5" stroke="#d5ccb8"/>
+      <rect x="234" y="260" width="54" height="54" fill="#f3efe5" stroke="#d5ccb8"/>
+
+      <!-- Slide arrows inside HBM -->
+      <line x1="63" y1="201" x2="115" y2="201" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#arr-g)"/>
+      <line x1="173" y1="119" x2="173" y2="171" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#arr-g)"/>
+      <text x="336" y="228" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#605690">一个 T×T Block</text>
+      <text x="336" y="244" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#605690">独立负责 1 块 P</text>
+      <text x="336" y="264" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#78705d">共循环 N/T 个 Phase</text>
+
+      <!-- Arrow HBM -> SM -->
+      <defs>
+        <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+        </marker>
+      </defs>
+      <line x1="398" y1="150" x2="438" y2="150" stroke="#9c7a2a" stroke-width="2.4" marker-end="url(#arr-gold)"/>
+      <text x="418" y="138" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">合并读</text>
+      <text x="418" y="166" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#78705d">每块1次</text>
+
+      <!-- Right: Inside One SM -->
+      <rect x="444" y="44" width="358" height="292" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="623" y="64" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">单个 SM 片内（Thread Block · T×T 线程）</text>
+
+      <!-- Shared Memory Box -->
+      <rect x="462" y="78" width="322" height="106" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="623" y="96" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">Shared Memory (SRAM · ~8× 带宽 / ~23 周期延迟)</text>
+      <rect x="482" y="106" width="124" height="64" rx="5" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="544" y="128" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#2a251d">Ms[T][T]</text>
+      <text x="544" y="146" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#78705d">当前 Phase 的 M 子块</text>
+      <text x="544" y="160" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#9c7a2a">每元素被同组线程复用 T 次</text>
+
+      <rect x="640" y="106" width="124" height="64" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="702" y="128" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#2a251d">Ns[T][T]</text>
+      <text x="702" y="146" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#78705d">当前 Phase 的 N 子块</text>
+      <text x="702" y="160" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#1f5a4c">每元素被同组线程复用 T 次</text>
+
+      <!-- Barrier 1 -->
+      <rect x="462" y="194" width="322" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="623" y="210" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#a1522c">__syncthreads()  ← 保证 Ms/Ns 写完后才读 (防 RAW)</text>
+
+      <!-- Registers & Compute -->
+      <rect x="462" y="226" width="322" height="60" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+      <text x="623" y="245" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#605690">线程私有寄存器累加（内循环 k = 0 … T-1）</text>
+      <text x="623" y="264" text-anchor="middle" font-family="monospace" font-size="11" fill="#2a251d">acc += Ms[ty][k] * Ns[k][tx]   (2T FLOPs / 线程)</text>
+      <text x="623" y="279" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#78705d">全部 T×T 线程共完成 2T³ FLOPs，仅消耗 2T² 次 HBM 读取</text>
+
+      <!-- Barrier 2 -->
+      <rect x="462" y="295" width="322" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="623" y="311" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#a1522c">__syncthreads()  ← 保证全读完才覆写下一 Phase (防 WAR)</text>
+    </svg>
+    <div class="diagram-cap">图 9-1：Tiled GEMM 的空间分块与时间分相机制。一个 \(T\times T\) 的 Thread Block 负责计算输出块 \(P_{\text{tile}}\)，沿内维分 \(N/T\) 个 Phase 协作合并加载 \(M_{\text{tile}}, N_{\text{tile}}\) 到片上 Shared Memory，在 SRAM 内完成 \(T\times\) 数据复用，由两次 <code>__syncthreads()</code> 保证块内内存一致性。</div>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=41">PDF p.41</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-cuda-code">3 · 完整 CUDA Tiled GEMM 代码与双 <code>__syncthreads()</code> 栅栏</h2>
+
+  <p>为了让你彻底把幻灯片上的方格图和真实 GPU 代码挂上钩，下面给出工业教材（Kirk &amp; Hwu <em>Programming Massively Parallel Processors</em>）最经典的标准 CUDA Tiled GEMM 内核。注意逐行体会 <strong>索引映射、合并加载、越界保护</strong> 以及 <strong>两次同步栅栏</strong> 的设计：</p>
+
+  <pre class="code-block"><code>#define TILE 32
+
+__global__ void tiled_gemm_kernel(const float* __restrict__ M,
+                                  const float* __restrict__ N,
+                                  float* __restrict__ P,
+                                  int width) {
+    // 1. 在当前 SM 的片上 Shared Memory 中开辟两块 TILE × TILE 缓冲区
+    __shared__ float Ms[TILE][TILE];
+    __shared__ float Ns[TILE][TILE];
+
+    int tx = threadIdx.x;   // 块内列索引：连续相邻线程 (0..31) 构成一个 Warp！
+    int ty = threadIdx.y;   // 块内行索引
+    int row = blockIdx.y * TILE + ty;
+    int col = blockIdx.x * TILE + tx;
+
+    float acc = 0.0f;       // 驻留在线程私有寄存器中，零内存往返
+    int num_phases = (width + TILE - 1) / TILE;
+
+    // 2. 沿内维 K 按 Phase 滑窗推进
+    for (int ph = 0; ph &lt; num_phases; ++ph) {
+        int m_col = ph * TILE + tx;
+        int n_row = ph * TILE + ty;
+
+        // 协作加载：同一 Warp 内 tx 连续递增，对行主序 M 和 N 的全局读取均为 stride=1 合并访问！
+        Ms[ty][tx] = (row &lt; width &amp;&amp; m_col &lt; width) ? M[row * width + m_col] : 0.0f;
+        Ns[ty][tx] = (n_row &lt; width &amp;&amp; col &lt; width) ? N[n_row * width + col] : 0.0f;
+
+        // 栅栏 1：等待全 Block 完成本 Phase 写入，防止 Read-After-Write (RAW) 脏读
+        __syncthreads();
+
+        // 3. 在高速 Shared Memory 上做点积累加（零 HBM 访问）
+        #pragma unroll
+        for (int k = 0; k &lt; TILE; ++k) {
+            acc += Ms[ty][k] * Ns[k][tx];
+        }
+
+        // 栅栏 2：等待全 Block 读完本 Phase 数据，防止快 Warp 提前进入下一 Phase 覆盖 SHM (WAR)
+        __syncthreads();
+    }
+
+    // 4. 全部 Phase 结束后，仅写回全局内存 1 次（同样是 stride=1 合并写！）
+    if (row &lt; width &amp;&amp; col &lt; width) {
+        P[row * width + col] = acc;
+    }
+}</code></pre>
+
+  <p>这段不到 40 行的内核藏着四个极易被初学者忽略的工程细节，每一处都对应一个底层硬件原理：</p>
+  <ol>
+    <li><strong>为什么 <code>M[row * width + m_col]</code> 和 <code>N[n_row * width + col]</code> 同时实现了 Coalescing？</strong>看清两者的最内层偏移量：<code>m_col = ph * TILE + tx</code>、<code>col = blockIdx.x * TILE + tx</code>！因为 CUDA 规定 2D Block 中 <code>threadIdx.x</code> 变化最快（即一个 Warp 的 32 个线程拥有相同的 <code>ty</code>、连续的 <code>tx = 0..31</code>），所以在读取行主序的 <code>M</code> <strong>和</strong> <code>N</code> 时，同一 Warp 的 32 个线程访问的全是连续相邻的 32 个 float（恰好 128 字节 = 1 个完整缓存行）！哪怕原本 <code>M</code> 或 <code>N</code> 需要跨列运算，协作加载阶段也把它转化成了 100% 合并读，然后再在极速的 Shared Memory 里按任意方向取数——<strong>Tiling 顺手替我们治愈了非合并访存！</strong></li>
+    <li><strong>为什么必须有两次 <code>__syncthreads()</code>？</strong>去掉第一个，跑得快的 Warp 会在其他 Warp 还没把数据搬进 <code>Ms / Ns</code> 时就去读（RAW 冒险），算出垃圾数字；去掉第二个，跑得快的 Warp 算完当前 Phase 后抢先进入下一轮 <code>ph + 1</code>，把新的数据写进 <code>Ms / Ns</code>，直接踩坏了慢 Warp 还在读的旧数据（WAR 冒险）。</li>
+    <li><strong>为什么越界元素填 <code>0.0f</code>？</strong>当矩阵维度 <code>width</code> 不能被 <code>TILE</code> 整除时，最右侧和最下侧的边界 Block 会有一部分线程越界。让这些线程往 SHM 里写 <code>0.0f</code>，既避免了非法内存访问（segfault），又保证 <code>acc += ... * 0.0f</code> 不污染合法元素的部分和——同时，这些空填 0 却依然照常执行循环的线程，正是后面 §6 <strong>Tile Quantization</strong> 浪费算力的直接代码写照！</li>
+    <li><strong>为什么真实生产级 GEMM（cuBLAS / CUTLASS）还要做“二级 Tiling（Register Tiling）”？</strong>因为即便 Shared Memory 比 HBM 快 8×，上面代码里每次 FMA（2 FLOPs）仍然要读 2 次 Shared Memory（8B），这很快会撞上 SMEM 带宽天花板。因此工业级 GEMM 会在 Block Tile（SHM）内部再套一层 <strong>Warp Tile + Thread/Register Tile</strong>（每个线程负责计算 \(8\times 8\) 个输出元素，从 SHM 读出 8+8=16 个数到寄存器里做 \(8\times 8 = 64\) 次外积累加），进一步把 SHM 访存压低 4×，再配合 Tensor Core 的 <code>mma</code> / <code>wgmma</code> 指令与双缓冲（Double Buffering / TMA 异步预取）把访存延迟彻底藏进计算流水线里。</li>
+  </ol>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-tiling-math">4 · Tiling 数学证明：全局访存缩减 \(T\times\) 与 Roofline 跃迁</h2>
+
+  <p>幻灯片 p.42 用一张非常直观的 16×16 矩阵（分块大小 \(T=4\)）配图，给出了 Tiling 收益的精确数学定律。我们分“单元素视角”与“全局总量视角”两条路径同时证明它，确保无懈可击：</p>
+
+  <h3>4.1 单输入元素视角（幻灯片 p.42 原推导）</h3>
+  <ul>
+    <li><strong>非分块（Non-tiled）</strong>：考虑 \(M\) 中的任意一个元素 \(M_{r,k}\)。输出矩阵 \(P\) 的第 \(r\) 行一共有 \(N\) 个元素 \(P_{r,0}, P_{r,1}, \dots, P_{r,N-1}\)，每一个都依赖 \(M_{r,k}\)。由于朴素实现里这 \(N\) 个线程各自独立从全局内存读取，因此 <strong>\(M_{r,k}\) 被从 Global Memory 整整读取了 \(N\) 次</strong>（对称地，每个 \(N_{k,c}\) 也被读取了 \(N\) 次）。</li>
+    <li><strong>\(T\times T\) 分块（Tiled）</strong>：现在输出矩阵的第 \(r\) 行不再由 \(N\) 个孤立线程各自去读，而是被划归为 <strong>\(N/T\) 个横向排列的 Thread Block</strong>！每个 Block 内部包含 \(T\) 个位于第 \(r\) 行的线程，它们只需在某个 Phase 里协作把 \(M_{r,k}\) <strong>从 Global Memory 读进 Shared Memory 1 次</strong>，然后 Block 内这 \(T\) 个线程就可以直接从 Shared Memory 里各用 1 次（合计在片内复用 \(T\) 次）。因此，在整个矩阵乘法中：
+      <ul>
+        <li>每个输入元素从 <strong>Global Memory（HBM）</strong> 只读了 <strong>\(\dfrac{N}{T}\) 次</strong>；</li>
+        <li>在 <strong>Shared Memory（SRAM）</strong> 中合计被读取了 \(\dfrac{N}{T} \times T = N\) 次（总算术需求没少，只是搬去了快 8× 的片上内存！）。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <h3>4.2 全局总量与 Roofline 算术强度视角</h3>
+  <p>汇总整个 \(N \times N\) 矩阵乘法（忽略只写 1 次的输出 \(P\) 或将其计入）：</p>
+
+  <div class="formula">\[\text{总 HBM 读取元素数：}\; 2N^2 \cdot \frac{N}{T} = \frac{2N^3}{T} \qquad\Longrightarrow\qquad \text{HBM 流量缩减因子} = \frac{2N^3}{2N^3 / T} = T\]<small>记单元素字节数为 \(b\)（FP32 取 \(b=4\)，BF16 取 \(b=2\)），忽略写回 \(N^2 b\) 项（当 \(N \gg T\) 时可忽略），则 Tiled GEMM 的全局算术强度为：</small></div>
+
+  <div class="formula">\[\AI_{\text{tiled}} = \frac{2N^3}{\left(\dfrac{2N^3}{T} + N^2\right) b} \approx \frac{T}{b}\;\text{FLOP/byte} = T \cdot \AI_{\text{naive}}\]<small>在算术强度上，\(T\times T\) 分块直接带来了精确的 <strong>\(T\) 倍放大</strong>！若矩形输出块为 \(B_M \times B_N\)（如 \(256 \times 128\)），每个 Phase 读入 \((B_M + B_N) B_K\) 元素、完成 \(2 B_M B_N B_K\) FLOPs，则算术强度推广为更一般的调和平均形式：\(\AI = \dfrac{2 B_M B_N}{(B_M + B_N) b}\)。</small></div>
+
+  <p>把真实硬件数字代进这条公式，你会瞬间明白 Tiling 为什么配得上 <em>“the big one”</em>：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>配置（\(N = 4096\)）</th><th>单元素字节 \(b\)</th><th>Tile 尺寸 \(B_M \times B_N\)</th><th>全局 HBM 算术强度（FLOP/byte）</th><th>对照 A100 脊点</th><th>瓶颈归属</th></tr></thead>
+    <tbody>
+      <tr><td>朴素 FP32 GEMM</td><td>4 B</td><td>\(1 \times 1\)</td><td>0.25</td><td>9.75（FP32 CUDA Core）</td><td>严重 Memory-bound（2.6% 算力）</td></tr>
+      <tr><td>CUDA Shared Mem Tiled FP32</td><td>4 B</td><td>\(32 \times 32\)</td><td><strong>8.0</strong>（提升 32×）</td><td>9.75（FP32 CUDA Core）</td><td>逼近 Compute-bound（82% 算力）</td></tr>
+      <tr><td>CUDA 寄存器+SHM 双级 Tiled FP32</td><td>4 B</td><td>\(128 \times 128\)</td><td><strong>32.0</strong>（提升 128×）</td><td>9.75（FP32 CUDA Core）</td><td>彻底 Compute-bound（打满屋顶！）</td></tr>
+      <tr><td>BF16 Tensor Core 朴素（无分块）</td><td>2 B</td><td>\(1 \times 1\)</td><td>0.50</td><td>156.0（BF16 Tensor Core）</td><td>惨烈 Memory-bound（0.3% 算力）</td></tr>
+      <tr><td>BF16 Tensor Core 标准 Tile</td><td>2 B</td><td>\(128 \times 128\)</td><td>64.0</td><td>156.0（BF16 Tensor Core）</td><td>仍偏 Memory-bound（~41% 算力）</td></tr>
+      <tr><td>BF16 Tensor Core 大 Tile（cuBLAS）</td><td>2 B</td><td><strong>\(256 \times 128\)</strong></td><td><strong>85.3</strong>（+ L2 复用 &gt;160）</td><td>156.0（BF16 Tensor Core）</td><td><strong>进入 Compute-bound 高效区！</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note"><span class="tag">直连下一章</span>请特别记住表格最后一行那个数字：<strong>\(256 \times 128\)</strong>！这就是为什么现代 GPU（A100 / H100）在跑 BF16 Tensor Core GEMM 时，cuBLAS 偏爱 \(256\times 128\) 或 \(128\times 256\) 这样巨大的 Thread Block Tile——因为 Tensor Core 把硬件脊点拉高到了 156（A100）甚至 295（H100），小 Tile（如 \(32\times 32\)）的算术强度根本喂不饱 Tensor Core！而也正是这个 \(256\times 128\) 的巨大 Tile，将在模块 10 引爆 <strong>1792 → 1793</strong> 的惊人性能悬崖！</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=42">PDF p.42</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-smem-tradeoff">5 · Tile 大小 \(T\) 的上限约束：Shared Memory 容量、Occupancy 与 Bank Conflict</h2>
+
+  <p>既然全局 HBM 访问量反比于 \(T\)（\(\propto 1/T\)），那把 \(T\) 设成 512 甚至 1024 岂不是更好？不行！幻灯片 p.43 明确列出了制约 Tile 大小的三个核心因素：<strong>Coalesced memory access、Shared memory size、Divisibility of the matrix dim</strong>。我们先拆解片上硬件的硬约束：</p>
+
+  <h3>5.1 Shared Memory 容量约束</h3>
+  <p>对于 \(B_M \times B_N \times B_K\) 的 Tile，每个 Phase 需要在 Shared Memory 中同时容纳 \(A\) 的 \(B_M \times B_K\) 子块和 \(B\) 的 \(B_K \times B_N\) 子块；若采用 \(S\) 级异步流水线预取（Multi-stage Pipelining，如 Ampere/Hopper 常用的 3–4 级 `cp.async` / TMA 缓冲来隐藏 HBM 延迟），所需 Shared Memory 容量为：</p>
+
+  <div class="formula">\[\mathrm{SMEM}_{\text{block}} = S \cdot (B_M + B_N) \cdot B_K \cdot b \;\le\; \mathrm{SMEM}_{\text{SM, max}}\]<small>算一笔 A100 实例账（每 SM 最大可配置 Shared Memory 为 164 KB）：取 BF16（\(b = 2\) 字节）、\(B_M = 256,\; B_N = 128,\; B_K = 32\)、\(S = 3\) 级流水线缓冲，单 Block 占用 \(3 \times (256 + 128) \times 32 \times 2 = 73{,}728\;\text{B} = 72\;\text{KB}\)。于是单个 SM 最多同时驻留 \(\lfloor 164 / 72 \rfloor = 2\) 个 Block；如果贪心把 \(B_M = B_N = 256,\; B_K = 64\)，单 Block 立刻飙升到 192 KB，直接超限编译/启动失败！</small></div>
+
+  <h3>5.2 寄存器用量与 Occupancy（驻留率）权衡</h3>
+  <p>每个 SM 的寄存器文件大小是固定的（A100/H100 均为 64K 个 32-bit 寄存器 = 256 KB）。Tile 越大，每个线程为了做寄存器累加（accumulator）占用的寄存器越多（例如每线程算 \(8\times 8\) 个 FP32 累加器光输出就要 64 个寄存器），导致 SM 上能同时活跃的 Block/Warp 数量（Occupancy）下降。如果驻留 Warp 太少，就掩盖不了 HBM 访存和流水线延迟。<strong>因此最优 Tile 尺寸永远是“算术强度（越大越好）”与“SMEM/寄存器占用 + SM 并行度（不能太大）”之间的帕累托均衡。</strong></p>
+
+  <h3>5.3 Shared Memory Bank Conflict（存储体冲突）补记</h3>
+  <p>即便数据进了 Shared Memory，访问不当仍可能变慢。NVIDIA GPU 的 Shared Memory 被物理切分成 <strong>32 个宽度为 4 字节的 Bank</strong>（地址按每 4 字节轮询落入 Bank \(0, 1, \dots, 31\)）。当同一 Warp 的 32 个线程同时访问不同 Bank（或全部广播读同一地址）时，1 个时钟周期全部搞定；但如果 32 个线程同时访问<strong>同一个 Bank 的 32 个不同地址</strong>（例如按列访问 <code>__shared__ float Ms[32][32]</code> 时，<code>Ms[0][0], Ms[1][0], ..., Ms[31][0]</code> 的地址间隔正好是 32 个 float = 32 个 Bank，全部撞在 Bank 0！），硬件必须把这 1 次请求串行拆成 <strong>32 个周期</strong>（32-way Bank Conflict）！</p>
+  <p>工程上的经典秒杀招式只有两行之一：① 给共享内存第二维加 1 个元素的 Padding：<code>__shared__ float Ms[32][33]</code>（让列步幅变成 33，与 32 互质，32 个线程错开落入 32 个不同 Bank！）；② 现代 CUTLASS / Triton / FlashAttention 普遍采用的 <strong>Swizzling（异或地址交织）</strong>，在不浪费额外 SRAM 容量的前提下彻底消除 Bank Conflict。</p>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-tile-quant">6 · 现实复杂度一：Tile Quantization（分块量化）与 NVIDIA 指南深读</h2>
+
+  <p>解决了单个 Tile 内部的复用和速度后，把镜头拉远到整张矩阵：<strong>如果矩阵的边长 \(M, N\) 不能被 Tile 尺寸 \(B_M, B_N\) 整除怎么办？</strong>这就是幻灯片 p.43 揭示的第一个现实陷阱——<strong>Tile Quantization（分块量化）</strong>。</p>
+
+  <div class="paper-card" id="card-nvidia-gemm">
+    <h3>Deep Learning Performance Guide: Matrix Multiplication（Tile &amp; Wave Quantization）</h3>
+    <div class="paper-meta"><span class="org">NVIDIA Developer Documentation</span> · NVIDIA Performance Engineering Team · 持续更新 · <a href="https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html#tile-quant">官方文档直达（#tile-quant）</a></div>
+    <div class="tldr">一句话定位：深度学习工程师最权威的 GEMM 性能排障手册——系统性定义了 Tile Quantization、Wave Quantization、Tensor Core 维度对齐（8/16 倍数）等直接决定真实 TFLOP/s 的硬件效应，是本页与下一章分析的官方技术基石。</div>
+
+    <h4>背景与动机</h4>
+    <p>无数算法研究员在调模型超参数时都遇到过离奇现象：把隐藏层维度从 2048 改成 2050、或者把词表大小设成 50,257（GPT-2 的真实词表！），FLOPs 理论增量不到 0.1%，实测矩阵乘法却突然慢了 10%–50%。NVIDIA 官方团队在这份性能指南中把黑盒揭开：GPU 上运行的矩阵乘法库（cuBLAS / CUTLASS）是从有限的一组预编译 Tile 尺寸（如 \(128\times 128\)、\(256\times 128\)、\(128\times 64\)）中挑一个来铺满输出矩阵的，<strong>只要不能整除，硬件就会按整数个 Tile 向上取整（Quantize）发射计算块</strong>，从而引发显著的离散阶跃。</p>
+
+    <h4>核心机制（Figure 6 原例复算）</h4>
+    <p>幻灯片 p.43 直接截取了该指南的 <strong>Figure 6</strong>：假设选用 \(128 \times 128\) 的 Thread Block Tile 来覆盖输出矩阵：</p>
+    <ul>
+      <li><strong>最佳情形 (a)：矩阵尺寸 \(256 \times 256\)</strong>——行方向 \(256/128 = 2\) 块，列方向 \(256/128 = 2\) 块，总共发射 \(2 \times 2 = \mathbf{4}\) 个 Thread Block。每个块内的 \(128 \times 128\) 个输出位置 100% 落在有效矩阵内，无一废功。</li>
+      <li><strong>最坏情形 (b)：矩阵尺寸仅加 1 列变成 \(256 \times 257\)</strong>——行方向仍是 \(2\) 块，列方向却必须向上取整为 \(\lceil 257 / 128 \rceil = \mathbf{3}\) 块！总 Thread Block 数瞬间从 <strong>4 个暴涨到 6 个</strong>（多了 50% 的块！）。右侧多出来的 2 个 Thread Block 中，每块各自只有 <strong>1 列有效、127 列完全是越界空转（浪费率 \(127/128 = 99.22\%\)）</strong>，但它们的 SM 计算与内维加载循环却几乎和满载块一样耗费完整的指令与时钟周期！</li>
+    </ul>
+
+    <div class="formula">\[\text{Tile 有效利用率} = \frac{M \cdot N}{\left\lceil \dfrac{M}{B_M} \right\rceil B_M \cdot \left\lceil \dfrac{N}{B_N} \right\rceil B_N}\]<small>代入 Figure 6 (b)：\(\dfrac{256 \times 257}{(2 \times 128) \times (3 \times 128)} = \dfrac{257}{384} \approx \mathbf{66.9\%}\)！仅仅多出 1 列（有效计算量 +0.39%），实际发射的总 Tile 计算量暴增 +50%，整张矩阵的有效计算利用率瞬间暴跌三分之一！</small></div>
+
+    <h4>关键数字与工程建议</h4>
+    <table class="kv">
+      <thead><tr><th>规则项</th><th>FP16 / BF16（Volta/Ampere/Hopper）</th><th>FP8 / INT8</th><th>物理原因</th></tr></thead>
+      <tbody>
+        <tr><td>Tensor Core 最小对齐倍数</td><td><strong>8 的倍数</strong>（推荐 16 / 64）</td><td><strong>16 的倍数</strong>（推荐 32 / 128）</td><td>满足 128-bit 向量化加载（8 个 FP16 = 16 B）与 MMA 指令形状</td></tr>
+        <tr><td>避免严重 Tile Quantization</td><td colspan="2">\(M, N, K\) 尽量为 <strong>64、128 或 256 的倍数</strong></td><td>与主流 cuBLAS Tile 尺寸（\(128\times 128,\; 256\times 128\)）整除，消除残缺边缘块</td></tr>
+        <tr><td>GPT-2 词表经典工程案例</td><td colspan="2">50,257（奇数/质数感极差）→ Pad 到 <strong>50,304</strong>（\(64 \times 786\)）</td><td>Andrej Karpathy 在 <code>llm.c</code> / nanoGPT 中仅靠这一行对齐就拿到显著加速</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>这份文档直接塑造了现代大模型架构设计的“美学偏好”：你去翻 LLaMA、DeepSeek、Qwen 的 <code>config.json</code>，会发现 <code>hidden_size</code>、<code>intermediate_size</code>（哪怕 SwiGLU 理论上写的是 \(\frac{8}{3} d\)，也会强制向上圆整到 128 或 256 的倍数！）、<code>vocab_size</code> 几乎无一例外是 64、128 或 256 的倍数。这不是强迫症，而是向 GPU 的 Tile Quantization 和内存对齐法则低头。</p>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=43">PDF p.43</a></div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-mem-align">7 · 现实复杂度二：Memory Alignment（突发对齐）与 Padding 实战</h2>
+
+  <p>就算你的矩阵维度刚好够大、边缘 Tile 浪费占比看似很小，幻灯片 p.44 紧接着抛出了第二个更隐蔽、却往往更致命的硬件惩罚——<strong>Memory Alignment（内存突发对齐）</strong>。这一页直接引用了 Horace He 的名文 <a href="https://www.thonking.ai/p/what-shapes-do-matrix-multiplications"><em>What Shapes Do Matrix Multiplications Like?</em></a> 中的手绘神图，把模块 8 的 DRAM Burst Mode 与本章的 Tiling 钉死在了一起。</p>
+
+  <h3>7.1 为什么“维度不整除 Burst”会让合并访存彻底失效？</h3>
+  <p>回顾模块 8：DRAM 全局内存不是按 1 个元素、而是按固定边界的 <strong>Burst Section（突发段 / 缓存扇区）</strong> 交付数据的。幻灯片 p.44 顶部画了一条 16 元素内存条，每 4 个元素构成一个固定边界的 Burst Section：<code>[0,1,2,3]</code>（黄）、<code>[4,5,6,7]</code>（红）、<code>[8,9,10,11]</code>（蓝）、<code>[12,13,14,15]</code>（绿）。在真实 NVIDIA GPU 上，L2 缓存扇区为 <strong>32 字节</strong>、完整缓存行为 <strong>128 字节</strong>、单条最宽向量化加载指令 <code>LDG.E.128</code> 为 <strong>16 字节</strong>（要求起始地址是 16 字节的整数倍）。</p>
+
+  <p>现在把一个二维行主序矩阵铺平存进这条按固定边界切分的线性内存里，对比两种命运：</p>
+  <ul>
+    <li><strong>情形 A：Aligned Layout（“One Nice Tile :)”）</strong>——矩阵的每行宽度（Leading Dimension，即行跨距 <code>stride</code>）恰好是 Burst 宽度（以及 16B / 128B）的整数倍。那么每一行的起点都精准踩在 Burst Section 的 0 号边界上！当一个 Block 要加载左上角的 Tile 时，Tile 的每一行都严丝合缝地落在一个（或整数个）Burst Section 内，硬件直接发射最宽的 <code>LDG.128</code> 向量指令，用<strong>最少次数的 DRAM 突发事务</strong>干脆利落地吞下整块 Tile！</li>
+    <li><strong>情形 B：Unaligned Layout（“Two Bad Tiles :(”）</strong>——假设矩阵每行宽度不是 Burst 宽度的倍数（比如每行有 17 个 FP16 元素，或者宽 1025 个元素）。第一行从地址 0 开始，占满若干整 Burst 后还多出 1 个元素，于是<strong>第二行被迫从某个 Burst 的中间位置开始！</strong>第三行错位 2 个元素，第四行错位 3 个元素……每推进一行，行的起始地址就相对 Burst 边界斜向漂移一格！结果灾难爆发了：
+      <ol>
+        <li><strong>Burst 跨界倍增</strong>：哪怕一个逻辑上只有 1 个 Burst 宽的 Tile 行，也会横跨在两个相邻 Burst Section 之间，迫使内存控制器发出 <strong>2 倍的扇区事务</strong>，白白吞掉大量无关数据；</li>
+        <li><strong>向量化加载退化（Vectorization Collapse）</strong>：GPU 的 128-bit 加载指令 <code>LDG.128</code> 硬件强制要求地址 16 字节对齐（BF16 下即 8 元素对齐）。只要行首地址不是 16 字节对齐，cuBLAS 就被迫回退到更慢的 <code>LDG.64</code>、<code>LDG.32</code> 甚至 <strong>16-bit 标量加载（<code>LDG.16</code>）</strong>！指令数瞬间暴涨 4×–8×，访存流水线拥堵，甚至可能无法走最高速的 Tensor Core 异步拷贝路径（<code>cp.async</code> 同样要求 4/8/16 字节对齐，Hopper TMA 更是硬性要求全局地址与行步幅 16 字节对齐）！</li>
+      </ol>
+    </li>
+  </ul>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tile Quantization 与 Burst Memory Alignment 对比原理图">
+      <rect x="0" y="0" width="820" height="330" rx="8" fill="#faf8f3"/>
+      <text x="410" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">Tiling 的两大现实惩罚：Tile Quantization（左）与 Burst Memory Alignment（右）</text>
+
+      <!-- Left Panel: Tile Quantization -->
+      <rect x="16" y="42" width="382" height="272" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="207" y="64" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">复杂度一：Tile Quantization（128×128 Tile）</text>
+
+      <!-- (a) 256x256 -->
+      <text x="98" y="88" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#2a251d">(a) 256 × 256 → 4 块</text>
+      <rect x="44" y="98" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="98" y="98" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="44" y="152" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="98" y="152" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="98" y="226" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">有效利用率 100%</text>
+      <text x="98" y="242" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#78705d">无任何边缘浪费</text>
+
+      <!-- (b) 256x257 -->
+      <text x="285" y="88" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#a1522c">(b) 256 × 257 → 6 块 (+50%!)</text>
+      <rect x="202" y="98" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="256" y="98" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="202" y="152" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="256" y="152" width="54" height="54" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <!-- Wasted 2 blocks on right -->
+      <rect x="310" y="98" width="54" height="54" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="4 3"/>
+      <rect x="310" y="98" width="4" height="54" fill="#1f5a4c"/>
+      <rect x="310" y="152" width="54" height="54" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="4 3"/>
+      <rect x="310" y="152" width="4" height="54" fill="#1f5a4c"/>
+      <text x="339" y="128" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">99.2%</text>
+      <text x="339" y="141" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#a1522c">空转</text>
+      <text x="339" y="182" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">99.2%</text>
+      <text x="339" y="195" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#a1522c">空转</text>
+      <text x="285" y="226" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">有效利用率骤降至 66.9%</text>
+      <text x="285" y="242" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#78705d">仅多 1 列却多发射 2 个整块</text>
+
+      <!-- Bottom takeaway left -->
+      <rect x="30" y="258" width="354" height="44" rx="5" fill="#f3efe5"/>
+      <text x="207" y="276" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#2a251d">决定 Tile 大小的三大因素（p.43）：</text>
+      <text x="207" y="293" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#78705d">① 合并访存   ② Shared Memory 容量   ③ 矩阵维度整除性</text>
+
+      <!-- Right Panel: Memory Alignment -->
+      <rect x="414" y="42" width="390" height="272" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="609" y="64" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#9c7a2a">复杂度二：Burst 内存对齐（p.44）</text>
+
+      <!-- Burst ruler -->
+      <text x="434" y="88" font-family="sans-serif" font-size="10" font-weight="700" fill="#78705d">物理 Burst 边界（每 4 元素 1 段）：</text>
+      <rect x="434" y="94" width="84" height="18" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="476" y="107" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9c7a2a">Burst 0 (0..3)</text>
+      <rect x="518" y="94" width="84" height="18" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="560" y="107" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1f5a4c">Burst 1 (4..7)</text>
+      <rect x="602" y="94" width="84" height="18" fill="#f0edf8" stroke="#605690"/>
+      <text x="644" y="107" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#605690">Burst 2 (8..11)</text>
+      <rect x="686" y="94" width="98" height="18" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="735" y="107" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#a1522c">Burst 3 (12..15)</text>
+
+      <!-- Aligned Layout -->
+      <text x="516" y="136" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">Aligned（行宽 = 4k）</text>
+      <rect x="444" y="144" width="144" height="16" fill="#e9f2ee" stroke="#d5ccb8"/>
+      <rect x="444" y="160" width="144" height="16" fill="#faf4e1" stroke="#d5ccb8"/>
+      <rect x="444" y="176" width="144" height="16" fill="#f0edf8" stroke="#d5ccb8"/>
+      <rect x="444" y="192" width="144" height="16" fill="#e9f2ee" stroke="#d5ccb8"/>
+      <!-- Burst grid lines -->
+      <line x1="516" y1="142" x2="516" y2="210" stroke="#78705d" stroke-width="1" stroke-dasharray="3 2"/>
+      <!-- Nice Tile -->
+      <rect x="444" y="144" width="72" height="64" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+      <text x="516" y="226" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">每行严格踩中 1 个 Burst</text>
+      <text x="516" y="242" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#78705d">触发最快 LDG.128 向量读</text>
+
+      <!-- Unaligned Layout -->
+      <text x="702" y="136" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#a1522c">Unaligned（行宽 ≠ 4k）</text>
+      <!-- Row 0 starts at 0 -->
+      <rect x="630" y="144" width="144" height="16" fill="#e9f2ee" stroke="#d5ccb8"/>
+      <!-- Row 1 shifted right by 18px -->
+      <rect x="630" y="160" width="18" height="16" fill="#e9f2ee" stroke="#a1522c" stroke-dasharray="2 2"/>
+      <rect x="648" y="160" width="126" height="16" fill="#faf4e1" stroke="#d5ccb8"/>
+      <!-- Row 2 shifted right by 36px -->
+      <rect x="630" y="176" width="36" height="16" fill="#faf4e1" stroke="#a1522c" stroke-dasharray="2 2"/>
+      <rect x="666" y="176" width="108" height="16" fill="#f0edf8" stroke="#d5ccb8"/>
+      <!-- Row 3 shifted right by 54px -->
+      <rect x="630" y="192" width="54" height="16" fill="#f0edf8" stroke="#a1522c" stroke-dasharray="2 2"/>
+      <rect x="684" y="192" width="90" height="16" fill="#fbf0e5" stroke="#d5ccb8"/>
+      <!-- Burst vertical divider -->
+      <line x1="702" y1="142" x2="702" y2="210" stroke="#78705d" stroke-width="1" stroke-dasharray="3 2"/>
+      <!-- Two Bad Tiles -->
+      <rect x="630" y="144" width="72" height="64" fill="none" stroke="#a1522c" stroke-width="2.2"/>
+      <rect x="702" y="160" width="54" height="48" fill="none" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="4 2"/>
+      <text x="702" y="226" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">行首逐行漂移、跨界撕裂</text>
+      <text x="702" y="242" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#78705d">退化为多次 Burst 与标量加载</text>
+
+      <!-- Bottom takeaway right -->
+      <rect x="428" y="258" width="362" height="44" rx="5" fill="#faf4e1"/>
+      <text x="609" y="276" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">解法：Padding（零填充对齐）</text>
+      <text x="609" y="293" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#5c4d22">将矩阵维度（或行步幅 stride）补齐至 8 / 16 / 64 / 128 的倍数</text>
+    </svg>
+    <div class="diagram-cap">图 9-2：左图复现 NVIDIA Performance Guide Figure 6，展示 128×128 Tile 在 256×256 与 256×257 之间的离散跳跃（Tile Quantization）；右图复现 Horace He 的突发对齐模型，展示行宽不整除 Burst 宽度时各行边界逐行漂移、把原本完整的 Tile 撕裂成跨 Burst 访存（Memory Alignment）。</div>
+  </div>
+
+  <h3>7.2 为什么 Padding（宁可多算一点 0）反而更快？</h3>
+  <p>幻灯片 p.44 底部给出了最朴实的一句工程解药：<strong>“(have to do padding)”</strong>。把一个 \(1024 \times 1025\) 的 BF16 矩阵补 7 列 0 变成 \(1024 \times 1032\)（甚至补到 \(1024 \times 1088\) 或 \(1024 \times 1152\)）：</p>
+  <ol>
+    <li>表面看，你的张量变大了（多了约 0.7% 的零元素），理论 FLOPs 也微增了 0.7%；</li>
+    <li>但实质上，每一行的起始地址都重新踩在了 16 字节（甚至 128 字节）对齐边界上，cuBLAS 瞬间从低效的标量/非对齐路径切换回最高速的 <code>LDG.128</code> + Tensor Core 异步流水线路径，<strong>真实墙钟耗时可能直接缩短 2×–5×！</strong></li>
+  </ol>
+
+  <div class="insight"><span class="tag">导师串联 · 预告下一章</span>此刻你手里已经集齐了解开本讲最著名悬念的三分之二拼图：<strong>Tile Quantization（单块边缘浪费）</strong> 和 <strong>Memory Alignment（突发边界错位）</strong>。它们完美解释了为什么矩阵维度差 1 会出现剧烈的微观抖动。但是，如果你回到 p.20 的方形矩阵乘法曲线仔细看，还会发现一个每隔几百个维度就突然“腰斩”的宏观大锯齿——即使两个维度<strong>都</strong>对 128 整除、没有任何对齐问题，为什么还是会突然暴跌？答案就在模块 10：<strong>Wave Quantization（SM 波次量化）</strong>！</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=44">PDF p.44</a></div>
+
+  <!-- ==================== 8 ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+  <p>先合上正文亲手推演与计算，再展开参考解答核对你的每一步推导。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [概念辨析] 既然 GPU 已经有 L1 和 L2 硬件缓存，为什么高性能 GEMM 仍然必须显式使用 Shared Memory 做 Tiling，而不能只靠“朴素循环 + 硬件缓存”？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        原因有三层：<br>
+        1. <strong>可控生命周期 vs 缓存抖动（Cache Thrashing）</strong>：硬件 L1/L2 是按被动替换策略（如类 LRU）运作的，面对 \(4096\times 4096\) 这样数十 MB 的大矩阵，并发执行的几十个 Block 会互相把彼此还要复用的缓存行踢出；Shared Memory 是软件显式管理的片上暂存器（Scratchpad），程序员通过 <code>__syncthreads()</code> 精确保证当前 \(T\times T\) Tile 在全 Block 复用完 \(T\) 次之前绝不被驱逐。<br>
+        2. <strong>天然把非合并读转成合并读</strong>：在协作加载阶段，可以专门安排 <code>threadIdx.x</code> 沿行主序连续读取全局内存（实现 100% coalescing），载入高速 SRAM 后再按任意行列方向自由读取，避开了直接跨行读 HBM 的带宽崩溃。<br>
+        3. <strong>支持专用异步搬运硬件</strong>：现代 GPU 的 <code>cp.async</code>（Ampere）和 <strong>TMA</strong>（Hopper/Blackwell）正是以 Global Memory → Shared Memory 的 Tile 搬运为原生硬件原语设计的，能把数据搬运与 Tensor Core 计算深度重叠。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [数学推导] 设矩形矩阵乘法 \(C = A B\) 中 \(A \in \mathbb{R}^{M\times K}\)、\(B \in \mathbb{R}^{K\times N}\)，每个元素占 \(b\) 字节。采用输出分块 \(B_M \times B_N\)、内维分块 \(B_K\) 的 Tiled GEMM，忽略写回 \(C\) 的字节，推导其全局 HBM 算术强度 \(\AI\)，并说明为什么在固定面积 \(B_M B_N = S\) 时，正方形分块（\(B_M = B_N\)）的算术强度最高。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        每个输出块（尺寸 \(B_M \times B_N\)）在单个内维 Phase 中：<br>
+        • 从 HBM 读入 \(A\) 子块（\(B_M \times B_K\)）和 \(B\) 子块（\(B_K \times B_N\)），总读取字节为：\((B_M B_K + B_K B_N) b = (B_M + B_N) B_K b\)；<br>
+        • 在片上完成的乘加浮点运算量为：\(2 B_M B_N B_K\;\text{FLOPs}\)。<br>
+        两者相除，\(B_K\) 恰好消去，得到：<br>
+        \[\AI = \frac{2 B_M B_N B_K}{(B_M + B_N) B_K b} = \frac{2 B_M B_N}{(B_M + B_N) b}\]
+        当输出块面积 \(B_M B_N = S\) 固定时（即每块计算量固定），要最大化 \(\AI\) 等价于最小化周长半和 \(B_M + B_N\)。由均值不等式 \(B_M + B_N \ge 2\sqrt{B_M B_N} = 2\sqrt{S}\)，当且仅当 <strong>\(B_M = B_N = \sqrt{S}\)（正方形 Tile）</strong> 时等号成立，此时达到最大算术强度 \(\sqrt{S}/b\)。这解释了为什么 GEMM Tile 总是尽量接近正方形（如 \(128\times 128\)、\(256\times 128\)），而不是极端细长的 \(1024\times 16\)。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [手算核算] 假设在某 GPU 上运行 BF16（2 字节/元素）Tiled GEMM，选用 \(B_M = 128,\; B_N = 128,\; B_K = 64\)，采用 \(S = 3\) 级 Shared Memory 流水线双缓冲，每 SM 的 Shared Memory 上限为 164 KB。(a) 计算单个 Thread Block 占用的 Shared Memory 大小以及单 SM 最多可驻留的 Block 数；(b) 若实际输出矩阵尺寸为 \(512 \times 513\)，计算 Tile Quantization 导致的总发射块数增量与有效元素利用率。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) Shared Memory 与驻留块数</strong>：<br>
+        单级缓冲区需存放 \(A\) 块（\(128\times 64\)）与 \(B\) 块（\(64\times 128\)），字节数为：<br>
+        \((128 \times 64 + 64 \times 128) \times 2\;\text{B} = 16{,}384 \times 2 = 32{,}768\;\text{B} = 32\;\text{KB}\)。<br>
+        \(S = 3\) 级流水线共需：\(3 \times 32\;\text{KB} = \mathbf{96\;\text{KB}}\)。<br>
+        由于每 SM 上限为 164 KB，\(\lfloor 164 / 96 \rfloor = \mathbf{1}\) 个 Block/SM（若降到 2 级流水线 64 KB，则可同时驻留 \(\lfloor 164 / 64 \rfloor = 2\) 个 Block/SM）。<br><br>
+        <strong>(b) Tile Quantization 核算</strong>：<br>
+        • 若是整除的 \(512 \times 512\)：需 \((512/128) \times (512/128) = 4 \times 4 = 16\) 个 Block；<br>
+        • 变为 \(512 \times 513\)：列方向 \(\lceil 513 / 128 \rceil = 5\)，总 Block 数跳升至 \(4 \times 5 = \mathbf{20}\) 个（块数增加 <strong>+25%</strong>！）；<br>
+        • 有效元素利用率 = \(\dfrac{512 \times 513}{(4\times 128)\times(5\times 128)} = \dfrac{513}{640} \approx \mathbf{80.16\%}\)，右侧 4 个边界块各有 127/128 的通道完全空转。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [系统权衡] 为什么在 CUDA Tiled GEMM 代码的 <code>for (ph)</code> 循环内部必须写两次 <code>__syncthreads()</code>？如果有人为了省开销删掉了第二次 <code>__syncthreads()</code>，程序会在什么情况下出错，而且为什么这种 Bug 极其难以复现？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        第一次 <code>__syncthreads()</code> 防的是 <strong>RAW（Read-After-Write）</strong>：确保所有 Warp 都把本 Phase 的 <code>Ms / Ns</code> 写完后，才允许任何 Warp 开始读入做点积。<br>
+        第二次 <code>__syncthreads()</code> 防的是 <strong>WAR（Write-After-Read）</strong>：确保所有 Warp 都已经完成了本 Phase 的内循环读取，才允许进入下一轮 <code>ph + 1</code> 覆写同一块 Shared Memory 缓冲区。<br>
+        <strong>为什么删掉第二次极难复现？</strong>当 Tile 很小（例如 <code>TILE = 4</code>，总共 16 个线程，全都在同一个 Warp 内！）时，由于同一 Warp 的 32 线程天然锁步执行，没有“快 Warp 与慢 Warp”的进度差，程序竟然会算出完全正确的结果！一旦扩大到 <code>TILE = 32</code>（32 个 Warp 异步调度），在轻负载或某些调度巧合下也可能偶尔碰巧通过单元测试，但在高并发真实训练中，跑得快的 Warp 会提前覆写 <code>Ms / Ns</code>，导致静默数值污染（silent numerical corruption），是最危险的并发 Bug 之一。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [工程诊断] 你在用 PyTorch 训练一个自定义语言模型，词表大小设成了 <code>vocab_size = 50257</code>，在 Profiler（<code>nsys / ncu</code>）中发现最后的 LM Head 线性层（<code>[B*S, 4096] @ [4096, 50257]</code>，BF16）的实测 TFLOP/s 只有前面 QKV 线性层（<code>[B*S, 4096] @ [4096, 4096]</code>）的一半不到。请用本章的两个机制诊断根因，并给出不改变模型数学语义的修复方案。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>根因诊断（双杀）</strong>：<br>
+        1. <strong>Memory Alignment 灾难</strong>：<code>50257</code> 是奇数，既不是 8 的倍数（16 字节对齐，BF16 触发 <code>LDG.128</code> 与 Tensor Core 最快指令的门槛），也不是 16/64/128 的倍数！权重矩阵（若行主序存为 <code>[4096, 50257]</code>）及输出 logits 张量（<code>[B*S, 50257]</code>）的每一行起始地址都在相对 16B/128B Burst 边界逐行斜向漂移，迫使 cuBLAS 放弃最快的向量化对齐内核，退化到低效的非对齐标量/细粒度加载路径。<br>
+        2. <strong>Tile Quantization 损耗</strong>：按 \(N\) 维 128 分块时，\(50257 = 392 \times 128 + 81\)，最后一个 Tile 存在边缘浪费（若按 256 分块浪费更大）。<br><br>
+        <strong>无损修复方案</strong>：<br>
+        将 <code>vocab_size</code> 向上 Padding 到 64 或 128 的倍数，例如 <strong><code>50304</code></strong>（\(= 393 \times 128 = 786 \times 64\)，仅增加 47 个虚拟 token，参数增量不足 0.1%）：<br>
+        • Tokenizer 永远不会输出 id \(\ge 50257\) 的真实标签；<br>
+        • 在计算交叉熵损失前（或生成采样前），将多余的 47 列 logits mask 成 \(-\infty\)（或在推理时截断切片 <code>logits[..., :50257]</code>），数学语义完全等价，而 LM Head 的 GEMM 吞吐瞬间恢复到满血 Tensor Core 水平！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_08.html"><span class="dir">← 上一模块</span>8 · DRAM 突发模式与内存合并</a>
+    <a class="next" href="module_10.html"><span class="dir">下一模块 →</span>10 · 矩阵乘法之谜与 Wave Quantization</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 2 · 执行单元、SIMT 与存储层级 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html" class="active">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 2 · 第一部分 · GPU 硬件与计算模型</div>
+  <h1>执行单元、SIMT 与存储层级：拆开 GPU 的金属顶盖</h1>
+  <p class="lede">对应 Lecture 5 幻灯片第 8–12 页。上一模块我们弄清了 GPU 诞生的历史必然性；这一模块我们直接拿螺丝刀撬开一颗 NVIDIA GA100 芯片的顶盖。你会看到：GPU 并不是“核数更多的 CPU”，它的每一平方毫米硅片都贯彻着与 CPU 截然相反的设计哲学——<strong>放弃单线程低延迟，用海量精简算术单元、零开销 Warp 切换与严酷分层的存储金字塔，换取惊人的总吞吐</strong>。把这五页吃透，CUDA 里的 <code>blockIdx</code>、<code>__shared__</code>、Occupancy 就不再是死记硬背的语法，而是自然流淌的物理常识。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-cpu-gpu">第一性分歧：CPU 的低延迟哲学 vs GPU 的高吞吐哲学</a></li>
+      <li><a href="#sec-anatomy">硅片解剖：从整颗 GA100 芯片到单个 SM 与 SP</a></li>
+      <li><a href="#sec-simt">执行模型与 SIMT：Grid → Block → Warp(32) → Thread 与延迟隐藏</a></li>
+      <li><a href="#sec-memory">存储层级物理账本与 CUDA 内存作用域模型</a></li>
+      <li><a href="#sec-code">实战落地：一段 CUDA / Triton 视角的索引、共享内存与 Occupancy 核算</a></li>
+      <li><a href="#sec-quiz">自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-cpu-gpu">1 · 第一性分歧：CPU 的低延迟哲学 vs GPU 的高吞吐哲学</h2>
+
+  <p>如果给你一块面积上限约 \(800\;\mathrm{mm}^2\)（接近光刻机单次曝光掩膜极限 \(858\;\mathrm{mm}^2\)）的硅片、约 \(500\text{–}800\) 亿颗晶体管，你要怎么切蛋糕？PDF 第 8 页引用了 NVIDIA 官方经典博客 <a href="https://developer.nvidia.com/blog/cuda-refresher-reviewing-the-origins-of-gpu-computing/"><em>CUDA Refresher: Reviewing the Origins of GPU Computing</em></a> 中的两张传世示意图，一眼道破了 CPU 与 GPU 在晶体管预算分配上的生死分叉：</p>
+
+  <ul>
+    <li><strong>CPU：为少数线程的极致低延迟而生（Optimize for Latency）</strong>。操作系统调度、数据库事务、浏览器解析充满了难以预测的 <code>if/else</code> 分支、指针跳转与串行依赖。为了让单条指令流跑得飞快，CPU 毫不吝啬地把超过 70% 的芯片面积砸给了两样“不直接做算术”的豪华配角：一是极其庞大的<strong>控制逻辑（Control）</strong>——深流水线、超标量多发射、分支预测器（Branch Predictor）、乱序执行引擎（Out-of-Order Execution）、重排序缓冲（ROB）；二是层层叠叠的<strong>巨型高速缓存（L1/L2/L3 Cache）</strong>，力求把单线程每次访存的延迟压到几个时钟周期内。真正干算术活的 <strong>ALU</strong>，在整颗芯片面积里只占寥寥几格。</li>
+    <li><strong>GPU：为海量线程的极致总吞吐而生（Optimize for Throughput）</strong>。图形渲染里的百万像素、大模型里的百万矩阵元素彼此高度独立，几乎没有复杂串行依赖。GPU 大刀阔斧地砍掉了分支预测、乱序执行和巨型私有缓存，每整排计算单元只共享一条细得可怜的简单控制电路与极小缓存，把<strong>绝大部分晶体管面积密密麻麻铺满了成千上万个微小的 ALU 与专用矩阵乘单元</strong>。</li>
+  </ul>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>设计维度</th><th>现代服务器 CPU</th><th>现代数据中心 GPU（如 A100 / H100）</th></tr></thead>
+    <tbody>
+      <tr><td>核心优化目标</td><td><strong>低延迟（Latency）</strong>：让单个线程尽快跑完</td><td><strong>高吞吐（Throughput）</strong>：单位时间内处理完的总数据量最大</td></tr>
+      <tr><td>晶体管面积配比</td><td>大 Control（分支预测/乱序执行）+ 巨型 L1/L2/L3 Cache + 少量重型 ALU</td><td>极简 Control + 适度片上 SRAM/L2 + <strong>海量精简 ALU 与 Tensor Core</strong></td></tr>
+      <tr><td>访存延迟应对策略</td><td>靠大 Cache 尽量命中（<strong>避免延迟发生</strong>）</td><td>靠成千上万个驻留线程零开销交错切换（<strong>隐藏延迟 Latency Hiding</strong>）</td></tr>
+      <tr><td>单核/单线程速度</td><td>极快（4–5+ GHz，强指令级并行 ILP）</td><td>较慢（1.4–1.8 GHz，按序发射，单线程延迟显著更长）</td></tr>
+      <tr><td>线程上下文切换成本</td><td>极高（微秒级，需操作系统内核介入保存/恢复寄存器栈）</td><td><strong>零周期开销</strong>（硬件静态分配全部寄存器，调度器单周期切换 Warp）</td></tr>
+      <tr><td>典型最适负载</td><td>强控制流、随机指针追逐、小批量低延迟交互</td><td>规整数据并行：稠密矩阵乘（GEMM）、卷积、Attention、图像像素处理</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>最精妙的部分在 PDF 第 8 页右下方那张黑色背景的<strong>线程执行时间线图</strong>（图 2-1 右侧重绘）：把时间切成三色——<strong style="color:#1f5a4c;">绿色</strong>表示正在计算（Processing）、<strong>白色</strong>表示发出了片外显存请求正在干等数据（Waiting for data）、<strong style="color:#9c7a2a;">鎏金色</strong>表示数据回来了正处于就绪态等待执行（Ready to be processed）。</p>
+
+  <p>看下方单核 CPU：它串行跑完线程 \(T_1\)，再跑 \(T_2, T_3, T_4\)。借助大缓存，\(T_1\) 很快结束（单线程延迟低），但每遇到一次缓存未命中（白色空档），ALU 就只能干瞪眼；四个线程全跑完要拖很长一条时间轴。再看上方 GPU：\(T_1, T_2, T_3, T_4\) 同时常驻在片上！\(T_1\) 刚发出访存请求进入漫长的白色等待，硬件调度器在<strong>下一个时钟周期</strong>就无缝切到 \(T_2\) 跑绿色计算，\(T_2\) 等数据时切 \(T_3\)、再切 \(T_4\)……注意一个反直觉的事实：<strong>在 GPU 上，单个线程 \(T_1\) 从出生到结束的耗时反而比 CPU 更长！但从全局视角看，ALU 几乎每一拍都在拼命做绿色计算，四个线程全部完工的总耗时大幅压缩，系统总吞吐飙升了一个数量级！</strong></p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 800 325" width="800" height="325" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CPU 与 GPU 硅片面积分配及延迟隐藏时间线对比图">
+      <rect x="0" y="0" width="800" height="325" rx="10" fill="#faf8f3"/>
+      <text x="400" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">CPU vs GPU：硅片晶体管预算分配（左）与延迟隐藏调度时间线（右）</text>
+
+      <!-- 左半区：CPU vs GPU 芯片面积 -->
+      <rect x="20" y="42" width="375" height="268" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="207" y="62" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#2a251d">晶体管硅片面积对比</text>
+
+      <!-- CPU 盒 -->
+      <text x="95" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">CPU（低延迟）</text>
+      <rect x="34" y="92" width="54" height="68" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="61" y="129" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#9c7a2a">Control</text>
+      <!-- CPU 4 ALUs -->
+      <rect x="94" y="92" width="28" height="31" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="108" y="111" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" font-weight="600" fill="#1f5a4c">ALU</text>
+      <rect x="128" y="92" width="28" height="31" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="142" y="111" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" font-weight="600" fill="#1f5a4c">ALU</text>
+      <rect x="94" y="129" width="28" height="31" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="108" y="148" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" font-weight="600" fill="#1f5a4c">ALU</text>
+      <rect x="128" y="129" width="28" height="31" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="142" y="148" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" font-weight="600" fill="#1f5a4c">ALU</text>
+      <!-- CPU Cache & DRAM -->
+      <rect x="34" y="166" width="122" height="58" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="95" y="199" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">巨型 Cache (L1/L2/L3)</text>
+      <rect x="34" y="234" width="122" height="28" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <text x="95" y="252" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">DRAM</text>
+
+      <!-- GPU 盒 -->
+      <text x="284" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">GPU（高吞吐）</text>
+      <!-- 6 行密集 ALU 阵列，每行左侧极窄 Control+Cache -->
+      <g>
+        <!-- Row 1 -->
+        <rect x="186" y="92" width="12" height="10" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.8"/>
+        <rect x="186" y="102" width="12" height="10" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8"/>
+        <rect x="200" y="92" width="180" height="20" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+        <!-- Row 2 -->
+        <rect x="186" y="114" width="12" height="10" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.8"/>
+        <rect x="186" y="124" width="12" height="10" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8"/>
+        <rect x="200" y="114" width="180" height="20" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+        <!-- Row 3 -->
+        <rect x="186" y="136" width="12" height="10" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.8"/>
+        <rect x="186" y="146" width="12" height="10" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8"/>
+        <rect x="200" y="136" width="180" height="20" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+        <!-- Row 4 -->
+        <rect x="186" y="158" width="12" height="10" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.8"/>
+        <rect x="186" y="168" width="12" height="10" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8"/>
+        <rect x="200" y="158" width="180" height="20" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+        <!-- Row 5 -->
+        <rect x="186" y="180" width="12" height="10" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.8"/>
+        <rect x="186" y="190" width="12" height="10" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8"/>
+        <rect x="200" y="180" width="180" height="20" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+        <!-- Row 6 -->
+        <rect x="186" y="202" width="12" height="10" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.8"/>
+        <rect x="186" y="212" width="12" height="10" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8"/>
+        <rect x="200" y="202" width="180" height="20" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+        <!-- 网格竖线形成海量小 ALU -->
+        <line x1="218" y1="92" x2="218" y2="222" stroke="#1f5a4c" stroke-width="0.6" opacity="0.5"/>
+        <line x1="236" y1="92" x2="236" y2="222" stroke="#1f5a4c" stroke-width="0.6" opacity="0.5"/>
+        <line x1="254" y1="92" x2="254" y2="222" stroke="#1f5a4c" stroke-width="0.6" opacity="0.5"/>
+        <line x1="272" y1="92" x2="272" y2="222" stroke="#1f5a4c" stroke-width="0.6" opacity="0.5"/>
+        <line x1="290" y1="92" x2="290" y2="222" stroke="#1f5a4c" stroke-width="0.6" opacity="0.5"/>
+        <line x1="308" y1="92" x2="308" y2="222" stroke="#1f5a4c" stroke-width="0.6" opacity="0.5"/>
+        <line x1="326" y1="92" x2="326" y2="222" stroke="#1f5a4c" stroke-width="0.6" opacity="0.5"/>
+        <line x1="344" y1="92" x2="344" y2="222" stroke="#1f5a4c" stroke-width="0.6" opacity="0.5"/>
+        <line x1="362" y1="92" x2="362" y2="222" stroke="#1f5a4c" stroke-width="0.6" opacity="0.5"/>
+      </g>
+      <rect x="226" y="143" width="128" height="26" rx="4" fill="#ffffff" opacity="0.92" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="290" y="160" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">海量精简 ALU + TC</text>
+
+      <rect x="186" y="234" width="194" height="28" rx="4" fill="#f3efe5" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="283" y="252" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#1f5a4c">高带宽 HBM / DRAM</text>
+
+      <text x="207" y="284" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">极简控制(黄)+微缓存(红)，把绝大部分硅片让位给并行算力(绿)</text>
+      <text x="207" y="300" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">代价：分支与乱序支持极弱，依赖规整数据并行</text>
+
+      <!-- 右半区：线程延迟隐藏时间线 -->
+      <rect x="410" y="42" width="370" height="268" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="595" y="62" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#2a251d">多线程延迟隐藏（Latency Hiding）</text>
+
+      <!-- 图例 -->
+      <rect x="430" y="72" width="14" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="448" y="81" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">计算中</text>
+      <rect x="498" y="72" width="14" height="10" rx="2" fill="#ffffff" stroke="#a49a83" stroke-width="1"/>
+      <text x="516" y="81" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">等待访存</text>
+      <rect x="576" y="72" width="14" height="10" rx="2" fill="#9c7a2a"/>
+      <text x="594" y="81" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">就绪待调度</text>
+
+      <!-- GPU 高吞吐交错调度 -->
+      <text x="426" y="106" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">GPU（高吞吐：4 线程交错隐藏访存延迟）</text>
+      <!-- T4 -->
+      <text x="430" y="128" font-family="ui-monospace, monospace" font-size="10" fill="#2a251d">W4</text>
+      <rect x="492" y="116" width="22" height="15" fill="#1f5a4c"/>
+      <rect x="514" y="116" width="54" height="15" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="568" y="116" width="16" height="15" fill="#9c7a2a"/>
+      <rect x="584" y="116" width="22" height="15" fill="#1f5a4c"/>
+      <rect x="606" y="116" width="44" height="15" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="650" y="116" width="22" height="15" fill="#1f5a4c"/>
+      <!-- T3 -->
+      <text x="430" y="148" font-family="ui-monospace, monospace" font-size="10" fill="#2a251d">W3</text>
+      <rect x="470" y="136" width="22" height="15" fill="#1f5a4c"/>
+      <rect x="492" y="136" width="56" height="15" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="548" y="136" width="14" height="15" fill="#9c7a2a"/>
+      <rect x="562" y="136" width="22" height="15" fill="#1f5a4c"/>
+      <rect x="584" y="136" width="44" height="15" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="628" y="136" width="22" height="15" fill="#1f5a4c"/>
+      <!-- T2 -->
+      <text x="430" y="168" font-family="ui-monospace, monospace" font-size="10" fill="#2a251d">W2</text>
+      <rect x="448" y="156" width="22" height="15" fill="#1f5a4c"/>
+      <rect x="470" y="156" width="60" height="15" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="530" y="156" width="10" height="15" fill="#9c7a2a"/>
+      <rect x="540" y="156" width="22" height="15" fill="#1f5a4c"/>
+      <rect x="562" y="156" width="44" height="15" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="606" y="156" width="22" height="15" fill="#1f5a4c"/>
+      <!-- T1 -->
+      <text x="430" y="188" font-family="ui-monospace, monospace" font-size="10" fill="#2a251d">W1</text>
+      <rect x="426" y="176" width="22" height="15" fill="#1f5a4c"/>
+      <rect x="448" y="176" width="66" height="15" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="514" y="176" width="26" height="15" fill="#1f5a4c"/>
+      <rect x="540" y="176" width="44" height="15" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="584" y="176" width="22" height="15" fill="#1f5a4c"/>
+
+      <!-- 完工时间竖标线 -->
+      <line x1="672" y1="112" x2="672" y2="200" stroke="#1f5a4c" stroke-width="1.4" stroke-dasharray="3,2"/>
+      <text x="677" y="156" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">总完工快！</text>
+      <text x="677" y="170" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c">ALU 全程满载</text>
+
+      <!-- 分隔线 -->
+      <line x1="426" y1="210" x2="764" y2="210" stroke="#e5dfd0" stroke-width="1"/>
+
+      <!-- CPU 低延迟串行 -->
+      <text x="426" y="230" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">CPU 单核（低延迟：单个先完，总完工慢）</text>
+      <rect x="426" y="240" width="18" height="18" fill="#1f5a4c"/>
+      <text x="435" y="253" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.5" fill="#fff">T1</text>
+      <rect x="444" y="240" width="14" height="18" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="458" y="240" width="18" height="18" fill="#1f5a4c"/>
+      <rect x="476" y="240" width="14" height="18" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="490" y="240" width="16" height="18" fill="#1f5a4c"/>
+
+      <rect x="510" y="240" width="18" height="18" fill="#1f5a4c"/>
+      <text x="519" y="253" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.5" fill="#fff">T2</text>
+      <rect x="528" y="240" width="14" height="18" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="542" y="240" width="18" height="18" fill="#1f5a4c"/>
+      <rect x="560" y="240" width="14" height="18" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="574" y="240" width="16" height="18" fill="#1f5a4c"/>
+
+      <rect x="594" y="240" width="18" height="18" fill="#1f5a4c"/>
+      <text x="603" y="253" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.5" fill="#fff">T3</text>
+      <rect x="612" y="240" width="14" height="18" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="626" y="240" width="18" height="18" fill="#1f5a4c"/>
+      <rect x="644" y="240" width="14" height="18" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="658" y="240" width="16" height="18" fill="#1f5a4c"/>
+
+      <rect x="678" y="240" width="18" height="18" fill="#1f5a4c"/>
+      <text x="687" y="253" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.5" fill="#fff">T4</text>
+      <rect x="696" y="240" width="14" height="18" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="710" y="240" width="18" height="18" fill="#1f5a4c"/>
+      <rect x="728" y="240" width="14" height="18" fill="#ffffff" stroke="#a49a83"/>
+      <rect x="742" y="240" width="16" height="18" fill="#1f5a4c"/>
+
+      <!-- 时间轴 -->
+      <line x1="426" y1="274" x2="758" y2="274" stroke="#78705d" stroke-width="1.2"/>
+      <polygon points="758,270 766,274 758,278" fill="#78705d"/>
+      <text x="595" y="295" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">时间轴 →（T1 单线程在 CPU 上最早结束，但 GPU 靠交错把 4 份工作更早全部吞完）</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-1：CPU 与 GPU 架构哲学的双重对照。</strong>严格还原 PDF p.8 左右两图的核心直觉：左图体现硅片面积如何向算力倾斜，右图揭示 GPU 并非“把访存变快”，而是靠海量驻留线程的零开销切换把白色访存空档严丝合缝地隐藏在绿色计算背后。</div>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=8">PDF p.8</a></div>
+
+  <h2 id="sec-anatomy">2 · 硅片解剖：从整颗 GA100 芯片到单个 SM 与 SP</h2>
+
+  <p>把视角从抽象原理拉近到真实的硅片显微镜下。PDF 第 9 页与第 10 页同时展示了 NVIDIA 里程碑级数据中心芯片 <strong>GA100（Ampere 架构，台积电 7nm 工艺）</strong>的逻辑框图与高清芯片物理照片（Die Shot，由 Locuza 于 2021 年 6 月精细标注）。这是一张极其珍贵的“硬件解剖图”，因为你能肉眼看清芯片上每一毫米面积的去向：</p>
+
+  <h3>2.1 宏观尺度：整颗 GA100 裸片（Die）长什么样？</h3>
+  <ul>
+    <li><strong>惊人的物理尺寸</strong>：含切割道（scribe lines）面积 <strong>\(836.66\;\mathrm{mm}^2\)</strong>，不含切割道约 <strong>\(826\;\mathrm{mm}^2\)</strong>——几乎贴着极紫外/深紫外光刻机单次曝光的最大极限（Reticle Limit \(\approx 858\;\mathrm{mm}^2\)）造到了顶。</li>
+    <li><strong>核心计算矩阵（8 GPC × 64 TPC × 128 SM）</strong>：整颗 GA100 裸片按对称阵列划分为 <strong>8 个图形处理集群（GPC）</strong>，共集成 <strong>128 个流式多处理器（\(\SM\)，Streaming Multiprocessor）</strong>，分列在芯片上下两大半区。<em>（工程细节提示：由于 \(826\;\mathrm{mm}^2\) 超大芯片的制造良率挑战，市售 A100 80GB 显卡会主动屏蔽掉少量有缺陷的单元，实际启用 <strong>108 个 SM</strong> 和 <strong>40 MB L2</strong>；而 H100 全芯片 GH100 含 144 SM、商用启用 132 SM。这是现代超大规模芯片提升良率的标准手法。）</em></li>
+    <li><strong>芯片正中央的蓝色脊椎——L2 Cache</strong>：裸片中心横亘着两大片显眼的共享 <strong>L2 缓存</strong>（GA100 物理满血共 <strong>48 MiB</strong>，由左右各 24 MiB 分区组成，每侧细分为 48 块 0.5 MiB 阵列），像枢纽一样把上下左右 128 个 SM 的片上流量汇集到一起。</li>
+    <li><strong>芯片最外缘的通信与显存护城河</strong>：芯片上下边缘排列着 6 组 <strong>HBM2(e) PHY 与内存控制器</strong>（合计 <strong>6144-bit</strong> 超宽显存总线——对比普通家用电脑 DDR5 的 128-bit 总线，整整宽了 <strong>48 倍</strong>！），左侧排布 NVLink 互联接口，右侧为 PCIe 4.0 x16 主机总线。片外紧贴 GPU 封装在硅中介层（CoWoS Interposer）上的，就是高带宽显存堆栈（Global Memory）。</li>
+  </ul>
+
+  <h3>2.2 微观尺度：放大单个 SM（Streaming Multiprocessor）的五脏六腑</h3>
+
+  <p>PDF 第 9 页用一根红线从整颗 GA100 里拽出一个红色小方格放大，这就是 GPU 真正干活的独立车间——<strong>单个 SM</strong>。注意看它的对称四象限结构，每一个 SM 内部被一分为四，包含 <strong>4 个完全相同的处理子块（Sub-partitions / Processing Blocks）</strong>：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>SM 内部组件（PDF p.9 左图）</th><th>单个子块配置</th><th>整颗 SM 合计（×4 子块）</th><th>硬件职责与意义</th></tr></thead>
+    <tbody>
+      <tr><td><strong>L1 Instruction Cache</strong></td><td>整 SM 共享</td><td>1 个共享顶层指令缓存</td><td>缓存待执行内核指令，向下喂给 4 个 L0 指令缓存</td></tr>
+      <tr><td><strong>Warp Scheduler + Dispatch Unit</strong></td><td>1 套（32 thread/clk）</td><td><strong>4 套 Warp 调度器</strong></td><td>每时钟周期各自挑选一个就绪 Warp 发射指令，4 个子块并行工作</td></tr>
+      <tr><td><strong>Register File（寄存器文件）</strong></td><td>\(16{,}384 \times 32\text{-bit}\)（64 KB）</td><td><strong>\(65{,}536 \times 32\text{-bit}\)（256 KB）</strong></td><td>全卡最快存储（1 周期），静态切分给所有驻留线程，是零开销切换的本钱</td></tr>
+      <tr><td><strong>SP / CUDA Cores（标量执行单元）</strong></td><td>16 INT32 + 16 FP32 + 8 FP64</td><td><strong>64 INT32 + 64 FP32 + 32 FP64</strong></td><td>执行标量算术、地址计算、逐元素激活函数等非矩阵运算</td></tr>
+      <tr><td><strong>Tensor Core（张量核心）</strong></td><td>1 个巨型绿色方块</td><td><strong>4 个 Tensor Core</strong></td><td>专用矩阵乘累加电路，单拍吞吐远超标量核心（模块 3 深度解剖）</td></tr>
+      <tr><td><strong>LD/ST 与 SFU</strong></td><td>8 LD/ST + 1 SFU</td><td>32 LD/ST + 4 SFU</td><td>LD/ST 负责内存地址计算与读写；SFU 负责 <code>exp/sin/cos/rsqrt</code> 等超越函数</td></tr>
+      <tr><td><strong>L1 Data Cache / Shared Memory</strong></td><td>整 SM 共享底部</td><td><strong>192 KB 统一片上 SRAM</strong></td><td>可由程序员灵活配置切分比例（如 164 KB Shared + 28 KB L1），块内高速协作基地</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>现在你再回头看 PDF 第 9 页底部的两句话，一切都严丝合缝了：<strong>GPU 由许多个 SM 组成，每个 SM 独立承接并执行线程块（Block / Job）；而每个 SM 内部又包含许多个 SP（Streaming Processor，即 CUDA Core），用来并行执行线程（Thread）。</strong></p>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=9">PDF p.9</a> <a class="chip" href="../../lecture_05.pdf#page=10">PDF p.10</a></div>
+
+  <h2 id="sec-simt">3 · 执行模型与 SIMT：Grid → Block → Warp(32) → Thread 与延迟隐藏</h2>
+
+  <p>理解了物理硬件（整卡 → SM → 4 个子块/Warp Scheduler → SP），再来看 CUDA/Triton 给程序员暴露的<strong>软件执行模型</strong>（PDF 第 11 页），你会惊喜地发现硬件与软件之间存在着教科书般的一一映射：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>软件执行层级</th><th>物理硬件映射</th><th>核心规则与编程直觉</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Grid（网格）</strong></td><td><strong>整颗 GPU</strong></td><td>一次 Kernel 启动产生一个 Grid，包含成百上千甚至上万个彼此独立的 Block（例如 PDF p.11 示例中的 <code>Block 0 ~ Block 4095</code>，共 4096 个 Block）</td></tr>
+      <tr><td><strong>Block（线程块 / CTA）</strong></td><td><strong>单个 SM</strong></td><td>由硬件调度器（GigaThread Engine）整体派发给某一个 SM；<strong>一旦落户，终生不迁移</strong>。同一 Block 内的线程共享该 SM 分配的一块 Shared Memory，且可通过 <code>__syncthreads()</code> 路障同步；<strong>不同 Block 之间执行顺序无保证，不能直接通信</strong></td></tr>
+      <tr><td><strong>Warp（线程束，固定 32 线程）</strong></td><td><strong>SM 内的 Warp Scheduler</strong></td><td>硬件发射指令的最小原子单位！Block 内部按连续线程编号每 <strong>32 个线程</strong>自动编为一个 Warp（例如 256 线程的 Block 恰好切成 <code>Warp 0 ~ Warp 7</code> 共 8 个 Warp）。同一时刻，一个 Warp Scheduler 从其管辖的就绪 Warp 中选出一个，向 32 个线程广播同一条指令</td></tr>
+      <tr><td><strong>Thread（线程）</strong></td><td><strong>单个 SP / CUDA Core 通道</strong></td><td>最细粒度的逻辑执行流，拥有自己独享的一份寄存器与唯一坐标 <code>(blockIdx, threadIdx)</code>，用来定位它负责处理的数据元素</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>3.1 什么是 SIMT（Single Instruction, Multiple Threads）？</h3>
+
+  <p>PDF 第 11 页强调了执行模型的核心范式：<strong>SIMT（单指令多线程）</strong>——所有线程执行<strong>同一段程序指令</strong>，但各自根据线程编号读取<strong>不同的输入数据</strong>。在传统 CPU 的 SIMD（如 AVX-512）编程里，程序员必须显式调用晦涩的向量内建函数（intrinsics）一次打包操作 16 个浮点数；而在 GPU 的 SIMT 模型里，你只需像写普通单线程 C/C++ 代码那样描述“第 <code>i</code> 个线程该干什么”，硬件在底层自动把连续 32 个线程拧成一股 <strong>Warp</strong>，共用一套取指/译码电路同步推进。</p>
+
+  <p>顺着 PDF 第 11 页上方的示意图走一遍真实生命周期：假设我们的 CUDA 应用启动了 4096 个 Block、每个 Block 含 256 个线程（总计超过 100 万个逻辑线程！）。整张卡的 108 个 SM 根本装不下 4096 个 Block，于是硬件先往每个 SM 塞进能装下的若干个 Block（比如每 SM 驻留 4 个 Block = 1024 线程 = 32 个 Warp），其余 Block 在队列里排队，哪个 SM 算完一个 Block 就立刻再领下一个。在某个 SM 内部，每个 256 线程的 Block 被拆成 <code>Warp 0 ~ Warp 7</code>，均摊到 4 个 <code>Warp Scheduler</code> 上；此刻 <code>Warp 1</code> 的数据刚刚到位变成 <code>ready</code>，<code>Warp Scheduler 0</code> 立刻将其 <code>instruction 10</code> 发射到对应的 INT32/FP32 执行单元阵列表面铺开执行！</p>
+
+  <h3>3.2 第一性推导：延迟隐藏（Latency Hiding）与 Occupancy 的定量法则</h3>
+
+  <p>很多初学者有个疑惑：<em>“我的 A100 每个 SM 只有 64 个 FP32 CUDA Core，按说驻留 2 个 Warp（64 线程）不就够把 ALU 塞满了吗？为什么硬件要给每个 SM 配备高达 2048 线程（64 个 Warp）的驻留容量和 256 KB 巨型寄存器文件？”</em></p>
+
+  <p>用排队论中的 <strong>Little’s Law（利特尔法则）</strong>算一笔账，答案瞬间洞穿！假设一个 Warp 在执行中发出了一条从 Global Memory（HBM）读数的指令，正如 PDF 第 10 页实测表所示，这条数据需要整整 \(L_{\text{mem}} \approx 300\) 个时钟周期才能从片外显存流回寄存器。在这 300 拍里，这个 Warp 被彻底卡死（Stalled）。</p>
+
+  <p>如果该 Warp 的循环体内平均每做 \(k\) 条算术指令（假设每个子块每拍能发射 1 条 Warp 指令）就要等一次 300 拍的访存，那么为了保证 Warp Scheduler 在这 300 拍里<strong>一拍都不闲着（100% 隐藏延迟）</strong>，每个子块上至少需要多少个独立活跃 Warp \(W_{\text{sub}}\) 轮流顶上？</p>
+
+  <div class="formula">\[W_{\text{sub}} \ge \frac{L_{\text{mem}}}{k} \quad\Longrightarrow\quad \text{整 SM 活跃 Warp 数 } W_{\SM} = 4 \cdot W_{\text{sub}} \ge \frac{4 \cdot L_{\text{mem}}}{k}\]<small>数值直觉：若访存延迟 \(L_{\text{mem}} = 300\;\text{cycles}\)，每发起一次长延迟访存平均伴随 \(k = 20\) 条独立算术指令，则单子块需 \(15\) 个活跃 Warp，整 SM 需要 \(60\) 个活跃 Warp（1920 线程）才能把延迟严丝合缝地掩盖掉！</small></div>
+
+  <p>这就是 GPU 性能分析中最核心的指标之一——<strong>占用率（Occupancy）</strong>的物理根源：</p>
+
+  <div class="formula">\[\text{Occupancy} = \frac{\text{单个 SM 上实际同时驻留的活跃 Warp 数}}{\text{该架构单 SM 支持的最大理论活跃 Warp 数（如 A100 为 64）}}\]</div>
+
+  <p><strong>为什么 Occupancy 不能总达到 100%？因为 SM 上的片上资源是有限的“零和蛋糕”！</strong>决定单个 SM 最多能同时塞进几个 Block（从而决定活跃 Warp 数）的四大硬约束是：</p>
+  <ol>
+    <li><strong>寄存器文件上限（256 KB = 65,536 个 32-bit 寄存器/SM）</strong>：如果一个 Kernel 写得太复杂、局部变量太多，导致每个线程吃掉 128 个寄存器，那么整颗 SM 最多只能养活 \(65{,}536 / 128 = 512\) 个线程（16 个 Warp），Occupancy 直接腰斩到 \(16 / 64 = 25\%\)！</li>
+    <li><strong>Shared Memory 上限（A100 最多 164 KB/SM）</strong>：如果每个 Block 申请了 96 KB 共享内存，一个 SM 就只能塞进 1 个 Block，哪怕寄存器还空着一大半！</li>
+    <li><strong>最大线程数与最大 Block 数上限</strong>：例如 A100 单 SM 最多 2048 线程、最多 32 个 Block（H100 亦为 2048 线程 / 32 Block）。若你把 Block 设得太小（比如每 Block 仅 32 线程），即使塞满 32 个 Block 也才 1024 线程，Occupancy 天生封顶 50%。</li>
+  </ol>
+
+  <div class="insight"><span class="tag">导师经验 · Occupancy 不是越高越好</span>初学者常陷入“盲目追求 100% Occupancy”的误区。请注意：<strong>Occupancy 的本质是提供足够多的并发工作流去隐藏延迟</strong>。如果你的 Kernel 已经靠指令级并行（ILP，单个线程连续发起多个互不依赖的访存与计算）或更深的片上分块复用（多用一点寄存器/Shared Memory 换取 HBM 读写量锐减）把算力打满了，50% 甚至 33% 的 Occupancy 往往跑得比 100% Occupancy 更快（CUTLASS 的旗舰 GEMM 内核经常只运行在 25%–50% Occupancy！）。这就像餐厅不需要塞满 100 桌客人，只要后厨炉灶一刻不停火，就是满载。</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=11">PDF p.11</a></div>
+
+  <h2 id="sec-memory">4 · 存储层级物理账本与 CUDA 内存作用域模型</h2>
+
+  <p>如果说计算单元决定了 GPU 的“上限”，那么<strong>存储层级（Memory Hierarchy）就决定了 GPU 的“命门”</strong>。PDF 第 10 页开篇第一句加粗铁律直击要害：<strong>“The closer the memory to the SM, the faster it is（离 SM 越近的内存越快）。”</strong></p>
+
+  <h3>4.1 为什么不能把整张卡的 80 GB 显存全做成最快的片上内存？</h3>
+
+  <p>答案藏在电路物理与芯片经济学里。PDF 第 10 页底部给出一组极其醒目的硬核数字：<strong>“SRAM（shared/cache memory）is much more expensive (100×) but ~8× faster than DRAM（Global memory）。”</strong>为什么会有如此悬殊的 100 倍成本差与近一个数量级的速度差？</p>
+
+  <ul>
+    <li><strong>SRAM（静态随机存储器，用于寄存器、L1、Shared Memory、L2）</strong>：存储 1 个 bit 需要 <strong>6 颗晶体管（6T Cell）</strong>构成双稳态触发器。只要不断电，数据稳如磐石、无需刷新，而且可以和逻辑门用完全相同的 CMOS 工艺直接刻在 GPU 芯片内部（On-die），电信号只需走几百微米就能直达 ALU，因此延迟极低、带宽惊人；代价是<strong>极其占用昂贵的先进工艺硅片面积</strong>——在 4nm/5nm 芯片上塞下 1 GB 的 SRAM 面积就会直接撑爆光刻机极限，单位字节造价是 DRAM 的 <strong>~100 倍</strong>！</li>
+    <li><strong>DRAM / HBM（动态随机存储器，用于片外 Global Memory）</strong>：存储 1 个 bit 只需要 <strong>1 颗晶体管 + 1 颗微小电容（1T1C Cell）</strong>，靠电容里存没存电荷表示 0 和 1。它能以极低成本堆出 80 GB、192 GB 乃至 288 GB 的海量容量，但物理宿命极重：① 读取具有破坏性且电容漏电需周期性刷新；② 必须造在 GPU 芯片<em>外面</em>的独立堆栈颗粒上，电信号要穿越硅中介层与内存控制器，延迟暴涨一个数量级；③ 哪怕把 6144-bit 总线拉满（如 HBM3e 达到 3.35–8 TB/s），相对整颗芯片片上 SRAM 聚合带宽（几十 TB/s）依然慢了接近 <strong>~8× 以上</strong>（对比延迟更是慢了 <strong>10–15×</strong>）。</li>
+  </ul>
+
+  <h3>4.2 PDF p.10 实测延迟表与现代 GPU 存储层级完整账本</h3>
+
+  <p>PDF 第 10 页左上角嵌入了一张经典的学术微基准实测表——<em>TABLE IV: THE MEMORY ACCESSES LATENCIES</em>（源自 GPU 微架构逆向微基准测试论文口径，以时钟周期 <code>CPI (cycles)</code> 计量），展示了从片内到片外触目惊心的延迟悬崖。下表将其原样还原，并补齐现代数据中心 GPU（以 A100 / H100 为参照语境）的容量、带宽与作用域全景账本：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>存储层级</th><th>物理位置与材质</th><th>PDF p.10 实测延迟</th><th>现代典型容量（A100 / H100）</th><th>数量级带宽直觉</th><th>可见作用域</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Registers（寄存器）</strong></td><td>SM 子块内部（SRAM）</td><td>~1 cycle（零等待）</td><td>256 KB / SM（全卡 ~27–33 MB）</td><td>&gt; 100 TB/s（全卡聚合）</td><td>单 Thread 私有</td></tr>
+      <tr><td><strong>Shared Memory</strong></td><td>SM 内部（片上 SRAM）</td><td><strong>23 / 19 cycles (ld/st)</strong></td><td>最高 164 KB / SM（H100 228 KB）</td><td>~19–33 TB/s（全卡聚合）</td><td>单 Block 内共享</td></tr>
+      <tr><td><strong>L1 Data Cache</strong></td><td>SM 内部（与 SMEM 共享 SRAM）</td><td><strong>33 cycles</strong></td><td>与 Shared 共享 192 KB（H100 256 KB）</td><td>~19–33 TB/s</td><td>硬件自动管理（单 SM）</td></tr>
+      <tr><td><strong>L2 Cache</strong></td><td>GPU 裸片中央（片上 SRAM）</td><td><strong>200 cycles</strong></td><td>40 MB（A100）/ 50 MB（H100）</td><td>~5–12 TB/s</td><td>全 GPU 所有 SM 共享</td></tr>
+      <tr><td><strong>Global Memory (HBM)</strong></td><td>GPU 裸片外围（片外 DRAM 堆栈）</td><td><strong>290 cycles</strong>（现代常达 300–500+）</td><td>80 GB（HBM2e/HBM3）~ 192 GB（B200 HBM3e）</td><td>2.0 / 3.35 / 8.0 TB/s</td><td>全 Grid + Host (CPU) 共享</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p><em>注：PDF p.10 左上角的 <code>TABLE IV</code> 数值（290 / 200 / 33 / 23 / 19 cycles）取自经典 GPU 微架构基准测试论文（如早期 Fermi/Kepler/Volta 实测口径）；在当代 Hopper/Blackwell 架构上由于 L2 容量增大与芯片物理跨距变长，Global Memory 延迟常达 350–500+ cycles，L2 约 200–260 cycles，但“片内 Shared/L1 仅二十余拍、片外 HBM 动辄数百拍”的数量级鸿沟始终未变。</em></p>
+
+  <h3>4.3 CUDA 五大编程内存作用域与“Local Memory 陷阱”（PDF p.12）</h3>
+
+  <p>对应物理硬件，PDF 第 12 页给出了源自经典教材 Kirk &amp; Hwu <em>Programming Massively Parallel Processors</em> 的 <strong>CUDA 内存模型框图</strong>，把设备代码（Device Code）与主机代码（Host Code）能访问的五大逻辑内存空间交代得一清二楚：</p>
+
+  <ol>
+    <li><strong>Per-thread Registers（每线程寄存器，R/W）</strong>：最快，编译器自动分配给标量局部变量。</li>
+    <li><strong>Per-thread Local Memory（每线程局部内存，R/W）</strong>——<strong>初学者头号隐蔽陷阱！</strong>别被名字里的“Local（局部）”骗了！这里的“Local”仅指<em>逻辑作用域</em>是单线程私有的；<strong>在物理硬件上，Local Memory 根本不在 SM 里，而是直接落在最慢的片外 Global Memory（DRAM/HBM）中！</strong>什么时候会触发它？① 寄存器溢出了（Register Spilling，局部变量太多装不下寄存器）；② 你在线程里定义了无法在编译期确定下标的动态局部数组（例如 <code>float arr[16]; arr[idx] = ...</code>）。一旦发生大量 Register Spilling，内核速度会断崖式崩塌！</li>
+    <li><strong>Per-block Shared Memory（每块共享内存，R/W）</strong>：片上高速 SRAM，生命周期与所属 Block 相同。它是程序员手动掌控片上高速缓存的唯一武器——把全局显存里的数据分块搬进来，块内所有线程反复复用，这正是 Tiling 与 FlashAttention 的全部根基！</li>
+    <li><strong>Per-grid Global Memory（全网格全局内存，R/W）</strong>：片外 HBM/DRAM，容量最大、延迟最高。PDF 第 12 页底部加粗警告：<strong>“Information that goes across blocks need to be read/written to global memory (slow)。”</strong>正因为 Block A 看不见 Block B 的 Shared Memory，任何跨 Block 的数据交换都必须绕道昂贵的 Global Memory（注：Hopper 架构新引入的 Thread Block Cluster / Distributed Shared Memory 允许相邻 SM 间有限直连，但常规编程下这一铁律依然成立）。</li>
+    <li><strong>Per-grid Constant Memory（只读常量内存，Read-only）</strong>：物理上位于显存中但配有专用的片上只读常量缓存，非常适合广播整个 Warp 读取同一地址的超参数或查找表；Host 代码（CPU）可通过 <code>cudaMemcpy</code> 向 Global Memory 与 Constant Memory 双向/单向传输数据。</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 800 355" width="800" height="355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="GPU 存储层级金字塔与 CUDA 内存作用域全景图">
+      <rect x="0" y="0" width="800" height="355" rx="10" fill="#faf8f3"/>
+      <text x="400" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">GPU 五级存储层级物理账本（左）与 CUDA 编程内存作用域（右）</text>
+
+      <!-- 左侧：物理层级金字塔 -->
+      <rect x="20" y="42" width="380" height="298" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="210" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#2a251d">物理存储金字塔（越往上越快、越小、越贵）</text>
+
+      <!-- Level 1: Registers -->
+      <polygon points="155,78 265,78 282,116 138,116" fill="#1f5a4c"/>
+      <text x="210" y="96" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#ffffff">Registers</text>
+      <text x="210" y="110" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#e9f2ee">~1 cyc · 256 KB/SM</text>
+
+      <!-- Level 2: Shared / L1 -->
+      <polygon points="134,122 286,122 308,166 112,166" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="210" y="142" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">Shared Mem / L1 (片内 SRAM)</text>
+      <text x="210" y="158" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#1f5a4c">19–33 cyc · 192–256 KB/SM</text>
+
+      <!-- Level 3: L2 Cache -->
+      <polygon points="108,172 312,172 336,216 84,216" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="210" y="192" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">L2 Cache (片上全局 SRAM)</text>
+      <text x="210" y="208" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#5c4d22">~200 cyc · 40–50 MB/GPU</text>
+
+      <!-- Level 4: Global Memory HBM -->
+      <polygon points="80,222 340,222 368,272 52,272" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="210" y="244" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">Global Memory / HBM (片外 DRAM)</text>
+      <text x="210" y="262" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#a1522c">290–500+ cyc · 80–192 GB · 2–8 TB/s</text>
+
+      <!-- 底部物理对比注记 -->
+      <rect x="34" y="284" width="352" height="44" rx="6" fill="#f3efe5"/>
+      <text x="210" y="302" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">SRAM (6T) vs DRAM (1T1C) 铁律</text>
+      <text x="210" y="319" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">片上 SRAM 造价贵 ~100×，但速度快 ~8×（延迟低 10×+）</text>
+
+      <!-- 右侧：CUDA 内存作用域模型 -->
+      <rect x="415" y="42" width="365" height="298" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="597" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#2a251d">CUDA 逻辑作用域（对应 PDF p.12）</text>
+
+      <!-- Grid 外框 -->
+      <rect x="488" y="74" width="278" height="252" rx="6" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <text x="500" y="90" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">Grid（整次 Kernel 启动）</text>
+
+      <!-- Block (0,0) -->
+      <rect x="498" y="98" width="124" height="142" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="560" y="113" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#9c7a2a">Block (0,0) → SM i</text>
+      <rect x="506" y="120" width="108" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="560" y="136" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Shared Memory</text>
+      <!-- Registers + Threads -->
+      <rect x="506" y="156" width="50" height="22" rx="3" fill="#1f5a4c"/>
+      <text x="531" y="170" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#fff">Regs</text>
+      <rect x="564" y="156" width="50" height="22" rx="3" fill="#1f5a4c"/>
+      <text x="589" y="170" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#fff">Regs</text>
+      <rect x="506" y="190" width="50" height="24" rx="3" fill="#ffffff" stroke="#1f5a4c"/>
+      <text x="531" y="205" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#2a251d">T(0,0)</text>
+      <rect x="564" y="190" width="50" height="24" rx="3" fill="#ffffff" stroke="#1f5a4c"/>
+      <text x="589" y="205" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#2a251d">T(1,0)</text>
+      <!-- 连线 -->
+      <line x1="531" y1="178" x2="531" y2="190" stroke="#1f5a4c" stroke-width="1.2"/>
+      <line x1="589" y1="178" x2="589" y2="190" stroke="#1f5a4c" stroke-width="1.2"/>
+      <line x1="531" y1="144" x2="531" y2="156" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="2,2"/>
+      <line x1="589" y1="144" x2="589" y2="156" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="2,2"/>
+      <text x="560" y="232" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#78705d">块内高速共享</text>
+
+      <!-- Block (0,1) -->
+      <rect x="632" y="98" width="124" height="142" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="694" y="113" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#9c7a2a">Block (0,1) → SM j</text>
+      <rect x="640" y="120" width="108" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="694" y="136" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Shared Memory</text>
+      <rect x="640" y="156" width="50" height="22" rx="3" fill="#1f5a4c"/>
+      <text x="665" y="170" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#fff">Regs</text>
+      <rect x="698" y="156" width="50" height="22" rx="3" fill="#1f5a4c"/>
+      <text x="723" y="170" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#fff">Regs</text>
+      <rect x="640" y="190" width="50" height="24" rx="3" fill="#ffffff" stroke="#1f5a4c"/>
+      <text x="665" y="205" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#2a251d">T(0,0)</text>
+      <rect x="698" y="190" width="50" height="24" rx="3" fill="#ffffff" stroke="#1f5a4c"/>
+      <text x="723" y="205" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#2a251d">T(1,0)</text>
+      <line x1="665" y1="178" x2="665" y2="190" stroke="#1f5a4c" stroke-width="1.2"/>
+      <line x1="723" y1="178" x2="723" y2="190" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="694" y="232" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#78705d">跨块隔离！不可互访</text>
+
+      <!-- Global Memory & Constant Memory -->
+      <rect x="498" y="252" width="258" height="28" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="627" y="270" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">Global Memory（含溢出 Local Mem）</text>
+      <rect x="498" y="288" width="258" height="26" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+      <text x="627" y="305" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#605690">Constant Memory（只读常量缓存）</text>
+
+      <!-- 跨 Block 必须走 Global 的竖箭头 -->
+      <line x1="560" y1="240" x2="560" y2="252" stroke="#a1522c" stroke-width="1.5"/>
+      <line x1="694" y1="240" x2="694" y2="252" stroke="#a1522c" stroke-width="1.5"/>
+
+      <!-- Host CPU 盒 -->
+      <rect x="426" y="248" width="46" height="68" rx="5" fill="#ffffff" stroke="#2a251d" stroke-width="1.3"/>
+      <text x="449" y="279" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">Host</text>
+      <text x="449" y="294" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#78705d">(CPU)</text>
+      <line x1="472" y1="266" x2="498" y2="266" stroke="#2a251d" stroke-width="1.3"/>
+      <line x1="472" y1="301" x2="498" y2="301" stroke="#605690" stroke-width="1.3"/>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-2：GPU 五级物理存储金字塔与 CUDA 编程内存作用域全景图。</strong>左侧量化硬件延迟与 SRAM/DRAM 造价悬崖（PDF p.10），右侧建立软件作用域与硬件位置的精确对应（PDF p.12），特别标出跨 Block 通信必须绕道慢速 Global Memory 的铁律。</div>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=10">PDF p.10</a> <a class="chip" href="../../lecture_05.pdf#page=12">PDF p.12</a></div>
+
+  <h2 id="sec-code">5 · 实战落地：CUDA / Triton 视角下的索引、共享内存与 Occupancy 核算</h2>
+
+  <p>光看概念框图还不够，让我们立刻用一段最精简的<strong>块内规约求和（Block-level Sum Reduction）</strong>代码，把本模块的四个核心概念——<code>blockIdx / threadIdx</code>、<code>warpId / laneId</code>、<code>__shared__</code> 片上内存与 <code>__syncthreads()</code> 路障同步——彻底落到实处：</p>
+
+  <pre class="code-block"><code>// CUDA 视角：每个 Block 含 256 线程（8 个 Warp），将长度为 N 的向量分块读入片上 Shared Memory 并求和
+__global__ void block_sum_kernel(const float* __restrict__ x,
+                                 float* __restrict__ block_out, int N) {
+    // 1) 在 SM 片上 SRAM 申请每块独享的 Shared Memory：256 * 4B = 1 KB
+    __shared__ float smem[256];
+
+    // 2) 软件坐标到物理硬件身份的精确计算
+    int tid    = threadIdx.x;                 // 块内线程号: 0 .. 255
+    int gid    = blockIdx.x * blockDim.x + tid; // 全局元素下标
+    int warpId = tid &gt;&gt; 5;                    // 所属 Warp 编号: tid / 32 (0 .. 7)
+    int laneId = tid &amp; 31;                    // Warp 内通道号: tid % 32 (0 .. 31)
+    (void)warpId; (void)laneId;               // (工业级实现中可用 __shfl_down_sync 在 Warp 内寄存器直传)
+
+    // 3) 线程私有寄存器暂存 → 写入片上 Shared Memory（注意连续 tid 访问连续 gid，天然合并访存！）
+    float val = (gid &lt; N) ? x[gid] : 0.0f;    // val 驻留在 per-thread Register
+    smem[tid] = val;                          // 写入 SM 片上 SRAM（~19 cycles）
+    __syncthreads();                          // 块内路障：确保全部 8 个 Warp 都写完再往下走！
+
+    // 4) 片上树形归约（全程在 1 KB SRAM 内完成，零次 Global Memory 访问）
+    for (int stride = blockDim.x / 2; stride &gt; 0; stride &gt;&gt;= 1) {
+        if (tid &lt; stride) {
+            smem[tid] += smem[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    // 5) 跨 Block 汇总：每个 Block 只写回 1 个标量到慢速 Global Memory（写回量骤降 256×！）
+    if (tid == 0) {
+        block_out[blockIdx.x] = smem[0];
+    }
+}</code></pre>
+
+  <p>如果你用本课 Assignment 2 主推的 <strong>Triton</strong> 写等价逻辑，你会瞬间感受到两种抽象层级的精妙呼应——Triton 把编程粒度从“单线程”抬升到了“单个 Block（Program）”：</p>
+
+  <pre class="code-block"><code># Triton 视角：你不再手写 threadIdx/warpId/__syncthreads()，直接把一整块 256 元素当作向量块操作！
+@triton.jit
+def block_sum_triton(x_ptr, out_ptr, N, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)                         # 对应 CUDA 的 blockIdx.x
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)  # 整块连续地址（编译器自动分配给各线程并合并访存）
+    mask = offs &lt; N
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0)     # 自动生成高效 Global → Register/SMEM 加载
+    s = tl.sum(x, axis=0)                               # 编译器自动生成 Warp Shuffle + Shared Memory 树形归约
+    tl.store(out_ptr + pid, s)                          # 每 Block 写回 1 个标量到 Global Memory</code></pre>
+
+  <h3>手算核算：上述 CUDA Kernel 在 A100 单 SM 上的真实 Occupancy</h3>
+  <p>假设编译器报告上面这段 <code>block_sum_kernel</code> 每个线程占用 <strong>24 个 32-bit 寄存器</strong>，每 Block 配置 <strong>256 线程（8 个 Warp）</strong>，每 Block 消耗 <strong>1 KB Shared Memory</strong>。对照 A100 单 SM 硬上限（65,536 寄存器、164 KB Shared Memory、最大 2048 线程 / 64 Warp、最大 32 Block），逐项查瓶：</p>
+  <ul>
+    <li>按寄存器限制：每 Block 用 \(256 \times 24 = 6{,}144\) 寄存器 \(\implies \lfloor 65{,}536 / 6{,}144 \rfloor = 10\) 个 Block；</li>
+    <li>按共享内存限制：\(\lfloor 164\;\mathrm{KB} / 1\;\mathrm{KB} \rfloor = 164\) 个 Block（极度充裕）；</li>
+    <li>按单 SM 最大线程数限制：\(\lfloor 2048 / 256 \rfloor = \mathbf{8}\) 个 Block（共 \(8 \times 8 = 64\) 个活跃 Warp）。</li>
+  </ul>
+  <p>取三者最小值：单个 SM 可同时驻留 <strong>8 个 Block = 64 个活跃 Warp</strong>，达到 <strong>\(64 / 64 = 100\%\) 理论满载 Occupancy</strong>！只要总输入长度 \(N \ge 108 \times 2048 = 221{,}184\)，整张 A100 的 108 个 SM 全部被海量就绪 Warp 填满，290+ 周期的 HBM 读取延迟被彻底淹没在并发波涛之中。</p>
+
+  <div class="paper-card" id="card-cuda-refresher">
+    <h3>CUDA Refresher Series &amp; Dissecting GPU Memory Hierarchy Microbenchmarks</h3>
+    <div class="paper-meta"><span class="org">NVIDIA Developer Blog / HKBU 等</span> · Pradeep Gupta (NVIDIA, 2020) · Mei &amp; Chu (IEEE TPDS 2017) · <a href="https://developer.nvidia.com/blog/cuda-refresher-reviewing-the-origins-of-gpu-computing/">NVIDIA CUDA Refresher</a> · <a href="https://arxiv.org/abs/1509.02308">arXiv:1509.02308</a></div>
+    <div class="tldr">一句话定位：NVIDIA 官方入门权威系列确立了“CPU 优化延迟 vs GPU 优化吞吐”的直觉坐标系；而微基准逆向测量论文（如 Mei &amp; Chu、Jia et al.）用指针追逐（pointer-chasing）实验亲手测出了 GPU 各级缓存的真实周期延迟，把黑盒芯片变成了白盒账本。</div>
+
+    <h4>背景与动机</h4>
+    <p>硬件厂商的白皮书通常大方公布峰值 TFLOP/s 与总显存容量，却极少公开各级缓存的精确延迟周期、L1/L2 替换策略或共享内存的真实 Bank 冲突行为。学术界与系统工程师通过极简的微基准内核（例如构造跨越不同数组尺寸的串行依赖链，防止编译器与硬件预取掩盖延迟），精确“敲”出了 PDF p.10 所示的延迟阶梯。</p>
+
+    <h4>核心要点与工程传承</h4>
+    <ul>
+      <li><strong>延迟阶梯的不可违抗性</strong>：无论芯片从 Volta 迭代到 Ampere、Hopper 还是 Blackwell，寄存器（~1 cycle）→ Shared/L1（~20–35 cycles）→ L2（~200 cycles）→ Global HBM（~300–500+ cycles）的跨数量级断层始终存在；</li>
+      <li><strong>Triton 等现代 DSL 的定位</strong>：Triton 虽然替你隐藏了 <code>laneId</code> 和 <code>__syncthreads()</code>，但它依然要求你显式决定 <code>BLOCK_SIZE</code>（决定 Shared Memory/寄存器消耗与 Occupancy）与加载/复用顺序——不懂本模块讲透的底层硬件，你连一个正确的 <code>BLOCK_SIZE</code> 都调不出来。</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=8">PDF p.8</a> <a class="chip" href="../../lecture_05.pdf#page=9">PDF p.9</a> <a class="chip" href="../../lecture_05.pdf#page=10">PDF p.10</a> <a class="chip" href="../../lecture_05.pdf#page=11">PDF p.11</a> <a class="chip" href="../../lecture_05.pdf#page=12">PDF p.12</a></div>
+
+  <h2 id="sec-quiz">6 · 自测题</h2>
+  <p>检验自己是否真正打通了硬件结构、SIMT 执行模型与存储层级：</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】在 CUDA 内存模型（PDF p.12）中，<code>Local Memory</code> 与 <code>Shared Memory</code> 的名字极具迷惑性。请从“逻辑可见作用域”和“物理硬件落点”两个维度严格区分二者，并说明什么编码失误会意外触发 Local Memory 导致性能雪崩。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ul>
+          <li><strong>Shared Memory</strong>：逻辑上是<strong>每 Block 内所有线程共享</strong>的读写空间；物理上位于 <strong>SM 内部的超高速片上 SRAM</strong>（延迟约 19–23 周期）。它是程序员主动管理的高速暂存区（Scratchpad）。</li>
+          <li><strong>Local Memory</strong>：逻辑上是<strong>单个线程私有</strong>的读写空间（“Local”指的是作用域局限于单线程）；但<strong>物理上它落于最慢的片外 Global Memory（HBM/DRAM）中</strong>（仅经过 L1/L2 缓存，未命中时延迟高达 300+ 周期）！</li>
+        </ul>
+        <p><strong>触发 Local Memory 的典型失误：</strong>① <strong>寄存器溢出（Register Spilling）</strong>——单线程定义的局部变量超过每线程最大寄存器限额（如 255 个）或超过用户设定的 <code>maxrregcount</code>，编译器被迫把溢出变量倒进片外 Local Memory；② <strong>动态下标的局部数组</strong>——例如声明 <code>float buf[32]</code> 后用运行期变量 <code>buf[threadIdx.x % 7]</code> 索引，因为 GPU 硬件寄存器文件不支持运行时动态寻址，编译器只能把整个数组搬到片外 Local Memory！</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【数学推导】基于 Little’s Law 推导隐藏片外显存延迟所需的最小活跃 Warp 数。假设某 GPU 的单个 SM 含有 4 个 Warp Scheduler（每周期每个调度器发射 1 条 Warp 指令），Global Memory 读取延迟为 \(L_{\text{mem}} = 360\) 个时钟周期。某内核的每个 Warp 在发起一次 Global Memory 读请求后，在真正依赖该数据前只能独立执行 \(k = 12\) 条算术指令。为了使所有 Warp Scheduler 满载不出现空泡，单个 SM 上至少需要驻留多少个活跃 Warp？这对应 A100（上限 64 Warp/SM）的多少 Occupancy？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>考虑单个 Warp Scheduler 管辖的一个子块（Sub-partition）：</p>
+        <p>当正在执行的 Warp 发出 Global Memory 读请求并继续跑完剩下的 \(k = 12\) 条不依赖指令后，该 Warp 必须停顿等待数据返回（总停顿窗口由 \(L_{\text{mem}} = 360\) 周期主导；在稳态流水线里，该 Warp 每次“算 \(k\) 拍 + 等 \(L_{\text{mem}}\) 拍”的大致周期，若按最严格完全覆盖 360 拍等待计算，期间调度器需要切换去执行其他就绪 Warp 的指令，每切到一个就绪 Warp 可以填满 \(k = 12\) 拍）。</p>
+        <div class="formula">\[W_{\text{sub}} \ge \frac{L_{\text{mem}}}{k} = \frac{360}{12} = 30\;\text{个活跃 Warp / 子块（严格含自身为 } 1 + \frac{360-12}{12} = 30 \text{）}\]</div>
+        <p>整颗 SM 有 4 个对称的 Warp Scheduler，因此整 SM 所需最小活跃 Warp 数为：</p>
+        <div class="formula">\[W_{\SM} = 4 \times 30 = \mathbf{120\;\text{个活跃 Warp / SM}}\]</div>
+        <p><strong>震撼结论：</strong>A100 单个 SM 的硬件物理上限仅有 <strong>64 个活跃 Warp</strong>！\(120 &gt; 64\)，意味着即便把 Occupancy 拉到 <strong>100%（64/64）</strong>，依然藏不住如此低算术密度的 HBM 延迟，SM 必然有约一半时间处于饥饿停顿！这也从数学上证明了为什么光靠“多开线程”无法拯救低算术强度算子——我们必须通过 Part 2 的算子融合、分块复用（提升 \(k\)）或减少 Global 访存来破局。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【手算核算】某 CUDA Kernel 配置为每 Block <code>256</code> 线程（8 个 Warp），经 <code>nvcc --ptxas-options=-v</code> 编译显示每线程消耗 <code>64</code> 个 32-bit 寄存器，且每 Block 静态申请 <code>48 KB</code> Shared Memory。在 A100 单 SM 上限（65,536 个 32-bit 寄存器、164 KB Shared Memory、最多 64 Warp、最多 32 Block）约束下：(a) 单个 SM 最多同时驻留几个 Block？(b) 此时理论 Occupancy 是多少？(c) 真正的资源瓶颈是寄存器还是共享内存？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>逐项计算每条硬件资源上限允许驻留的 Block 数：</p>
+        <ol>
+          <li><strong>寄存器约束</strong>：每 Block 消耗 \(256 \times 64 = 16{,}384\) 个 32-bit 寄存器。单 SM 共 65,536 个寄存器，因此最多容纳：\(\lfloor 65{,}536 / 16{,}384 \rfloor = \mathbf{4\;\text{Blocks}}\)。</li>
+          <li><strong>Shared Memory 约束</strong>：每 Block 消耗 48 KB。单 SM 最大可用 164 KB，因此最多容纳：\(\lfloor 164 / 48 \rfloor = \mathbf{3\;\text{Blocks}}\)（\(3 \times 48 = 144\;\mathrm{KB} \le 164\;\mathrm{KB}\)，若放 4 个则需 192 KB 溢出）。</li>
+          <li><strong>最大 Warp / 线程数约束</strong>：\(\lfloor 64 / 8 \rfloor = 8\;\text{Blocks}\)。</li>
+          <li><strong>最大 Block 数约束</strong>：32 Blocks。</li>
+        </ol>
+        <p><strong>最终核算结论：</strong></p>
+        <ul>
+          <li>(a) 取全部约束最小值：\(\min(4, 3, 8, 32) = \mathbf{3\;\text{Blocks / SM}}\)；</li>
+          <li>(b) 活跃 Warp 数 = \(3 \times 8 = 24\) Warp，理论 Occupancy = \(24 / 64 = \mathbf{37.5\%}\)；</li>
+          <li>(c) 真正的卡脖子瓶颈是 <strong>Shared Memory</strong>（而非寄存器；如果把每 Block 的 Shared Memory 从 48 KB 压缩到 40 KB，驻留 Block 数立刻从 3 跳到 4，Occupancy 直接跃升至 50%！）。</li>
+        </ul>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【系统权衡】既然片上 SRAM 延迟只有 ~20 周期、带宽高达几十 TB/s，为什么 NVIDIA 不在下一代芯片里干脆砍掉一半 SM，把每个 SM 的 Shared Memory 做到 64 MB，让整个大模型权重直接常驻片上 SRAM？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>这是一道直击芯片面积与经济学底线的架构权衡题，算一笔硅片面积账就全明白了：</p>
+        <ol>
+          <li><strong>物理面积完全装不下</strong>：在先进 4nm/5nm 工艺下，高密度 6T SRAM 位单元面积约 \(0.02\;\mu\mathrm{m}^2/\text{bit}\)，加上外围译码器、读写放大器与 ECC 纠错电路，每 MB 片上 SRAM 实际消耗约 \(0.3\text{–}0.5\;\mathrm{mm}^2\) 硅片面积。即便只给 64 个 SM 各配 64 MB，总计 <strong>4 GB 片上 SRAM</strong> 就需要至少 \(1{,}200\text{–}2{,}000\;\mathrm{mm}^2\) 的纯存储面积——这已超过单颗光刻机掩膜物理极限（\(858\;\mathrm{mm}^2\)）的两倍！而且哪怕真拼出 4 GB，面对 70B 参数模型（BF16 仅权重就要 140 GB），依然连 3% 都装不下。</li>
+          <li><strong>造价与静态漏电崩盘</strong>：正如 PDF p.10 所述，SRAM 单位字节造价约为 DRAM 的 <strong>100×</strong>，且海量常亮 6T 晶体管会带来巨额静态漏电功耗。因此，主流通用 GPU（NVIDIA/AMD）与 TPU 均选择“适度片上 SRAM（几十 MB 级，用于 Tiling 复用）+ 超大封装外 HBM 堆栈（上百 GB 级）”的黄金折中；而极少数走极端路线的晶圆级芯片（如 Cerebras WSE）或纯 SRAM 推理芯片（如 Groq LPU），则必须付出极高的每 GB 硬件成本，且服务大模型时需把几十张卡硬连在一起才能勉强装下权重。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】一位同学在写块内归约 CUDA 代码时犯了两个错误：(1) 在写完 <code>smem[tid] = val;</code> 后忘了加 <code>__syncthreads();</code> 就直接进入 <code>for</code> 循环读取 <code>smem[tid + stride]</code>；(2) 他还试图让 <code>Block 0</code> 的 0 号线程读取 <code>Block 1</code> 算好的 <code>smem[0]</code> 来做全局求和。请分别从 GPU 硬件执行模型与存储模型的角度解释为什么这两个写法会出错，以及分别如何修复。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>错误 (1) 漏写 <code>__syncthreads()</code> —— 跨 Warp 竞态条件（Race Condition）：</strong></p>
+        <ul>
+          <li><strong>硬件根因</strong>：一个 256 线程的 Block 包含 8 个独立的 Warp，它们被分配在 4 个 Warp Scheduler 上异步推进（某个 Warp 可能因为 Global 访存命中 L2 跑得飞快，另一个 Warp 还在苦等 HBM）。如果没有 <code>__syncthreads()</code> 硬件路障，先跑完的 <code>Warp 0</code> 会直接去读 <code>smem[128..159]</code>（本该由 <code>Warp 4</code> 写入），结果读到上一轮残留的垃圾值！</li>
+          <li><strong>修复</strong>：在任何“一个线程写入 Shared Memory、同块内其他 Warp 线程随后读取”的边界处，必须插入 <code>__syncthreads()</code>（且保证所有线程都能到达该路障，不能放在会分化的 <code>if</code> 分支里，否则永久死锁）。</li>
+        </ul>
+        <p><strong>错误 (2) 跨 Block 互访 <code>smem</code> —— 违反存储作用域与调度独立性：</strong></p>
+        <ul>
+          <li><strong>硬件根因</strong>：每个 Block 拥有彼此物理隔离的 Shared Memory（甚至 <code>Block 0</code> 和 <code>Block 1</code> 根本运行在两颗不同的 SM 上，或者 <code>Block 1</code> 还在队列里根本没开始跑！）。<code>Block 0</code> 的指针完全无法寻址 <code>Block 1</code> 的片上 SRAM。</li>
+          <li><strong>修复</strong>：遵循 PDF p.12 的跨块铁律——每个 Block 把自己的局部归约结果写入 <strong>Global Memory</strong>（或使用原子加 <code>atomicAdd</code> 写向全局累加器，或启动第二轮极小的 Reduction Kernel 对 <code>block_out</code> 数组再次汇总）。</li>
+        </ul>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_01.html"><span class="dir">← 上一模块</span>1 · 算力缩放与 GPU 崛起</a>
+    <a class="next" href="module_03.html"><span class="dir">下一模块 →</span>3 · TPU 对比、Tensor Core 与内存墙</a>
+  </div>
+</div></main>
+</body>
+</html>

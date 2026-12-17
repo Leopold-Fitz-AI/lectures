@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · TPU 对比、Tensor Core 与内存墙 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html" class="active">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 3 · 第一部分 · GPU 硬件与计算模型</div>
+  <h1>TPU 对比、Tensor Core 与内存墙：AI 加速器的殊途同归与物理宿命</h1>
+  <p class="lede">对应 Lecture 5 幻灯片第 13–19 页，是 Part 1（GPU 硬件与计算模型）的压轴收官。跳出 GPU 看 GPU，才能真正看懂 GPU：本模块先拉来 Google <strong>TPU</strong> 与 NVIDIA <strong>H100</strong> 逐项拆机对决，揭开“动态 Warp 调度 vs 静态块级编排”的深层架构哲学；接着沿着 2001 年把矩阵塞进像素纹理的极客往事，一路追到 <strong>Tensor Core</strong> 如何让矩阵乘法比标量运算暴快 <strong>10 倍以上</strong>；最后用 UC Berkeley RISELab 震撼人心的 <strong>60,000× vs 100× 二十年剪刀差</strong>，立起笼罩整个现代大模型系统的终极对手——<strong>内存墙（Memory Wall）</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-tpu">他山之石：GPU vs TPU 深度架构对决（JAX Scaling Book 深读）</a></li>
+      <li><a href="#sec-gpu-strengths">GPU 编程模型的三大优势与“易编程 (?)”的伏笔</a></li>
+      <li><a href="#sec-tensor-cores">从像素着色器 Hack 到 Tensor Core：矩阵乘为何独尊天下？</a></li>
+      <li><a href="#sec-memory-wall">内存墙：60,000× vs 100× 的二十年剪刀差（RISELab 深读）</a></li>
+      <li><a href="#sec-recap">Part 1 终极复盘：三条硬件铁律与 Part 2 优化总图谱</a></li>
+      <li><a href="#sec-quiz">自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-tpu">1 · 他山之石：GPU vs TPU 深度架构对决</h2>
+
+  <p>在解剖完 GPU 的 SM 与存储层级后，PDF 第 13–14 页特意开辟了一条极具含金量的支线：<strong>“Side thread – What about TPUs?”</strong>（如果换成 Google 专为深度学习白纸画图设计的 TPU，芯片会长成什么样？）。</p>
+
+  <p>第一眼看过去，讲师给出一个令人安心的大格局判断：<strong>“GPUs, TPUs, and many other accelerators are at a high level, similar.”</strong>无论 NVIDIA GPU、Google TPU 还是 AMD MI300、AWS Trainium，走到今天全部收敛到了同一个核心三件套：<strong>轻量级控制逻辑（lightweight control）+ 巨大且极快的矩阵乘法单元（fast big matmul unit）+ 高带宽显存（fast memory / HBM）</strong>。</p>
+
+  <h3>1.1 解剖一颗 TPU TensorCore（PDF p.13 图解）</h3>
+  <p>PDF 第 13 页引用了 Google DeepMind 开源系统名著 <em>How to Scale Your Model</em> 中的经典抽象布局图——<em>Abstract layout of a TPU TensorCore</em>。可以看到一颗 TPU 计算大核（TensorCore）内部干干净净，只有三个功能模块紧贴高速片上存储与片外 HBM：</p>
+  <ul>
+    <li><strong>Scalar Unit（标量单元）+ Smem（标量内存）</strong>：充当整颗核心的轻量级“小 CPU / 总调度员”，负责标量控制流并向 VPU 和 MXU 派发超长指令字（VLIW）指令；</li>
+    <li><strong>VPU（Vector Processing Unit，向量处理单元）+ VMEM（Vector Memory，向量片上 SRAM）</strong>：VPU 负责执行所有逐元素非矩阵操作（如激活函数、LayerNorm、Softmax）以及把数据送入 MXU；旁边的 <strong>VMEM</strong> 是极其庞大的片上显式高速 SRAM（通过极粗的双向数据总线直连片外 HBM）；</li>
+    <li><strong>MXU（Matrix Multiply Unit，矩阵乘法单元）</strong>：整颗芯片 FLOP/s 的绝对发动机！底层是一个庞大的 <strong>128×128（或新一代 256×256）脉动阵列（Systolic Array）</strong>——输入数据像心脏泵血一样在二维乘加网格间按拍流动、高度复用，几乎不消耗额外的寄存器端口带宽；</li>
+    <li><strong>HBM（High Bandwidth Memory）</strong>：片外高带宽显存，存放模型权重、激活、优化器状态与新 batch 数据；图中用醒目的红箭头标出：<em>HBM bandwidth 决定了数据进出计算引擎的速度上限</em>。</li>
+  </ul>
+
+  <div class="warn"><span class="tag">极易踩坑 · 跨厂家的“Tensor Core”同名陷阱！</span>读完下面这张对照表你一定要牢牢记住一个业内常让人张冠李戴的术语冲突：<strong>在 Google TPU 语境里，“TensorCore”指的是包含标量/向量/矩阵单元的<em>一整颗大核心</em>，它对应的是 NVIDIA GPU 的 <em>SM（Streaming Multiprocessor）</em>！</strong>而 <strong>NVIDIA GPU 里的“Tensor Core”</strong>仅仅是 SM 内部专职矩阵乘法的小电路，它在 TPU 里的真正对应物叫做 <strong>MXU（Matrix Multiply Unit）</strong>！如果把两家的 “Tensor Core” 混为一谈，看硬件参数表就会差出两个数量级。</div>
+
+  <h3>1.2 PDF p.14 两张黄金对照表：概念映射与 H100 vs TPU v5p 真实拆机账</h3>
+
+  <p>PDF 第 14 页直接摘录了 <a href="https://jax-ml.github.io/scaling-book/gpus/">JAX Scaling Book 的 GPU 章节</a> 中最具洞察力的两张表。表 3-1 给出组件语义的一一映射，表 3-2 给出旗舰代际 <strong>NVIDIA H100</strong> 与 <strong>Google TPU v5p</strong> 的真实硬件数量硬碰硬对比：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>NVIDIA GPU 部件</th><th>Google TPU 部件</th><th>本质角色（What is it?）</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Streaming Multiprocessor (SM)</strong></td><td><strong>Tensor Core</strong></td><td>包含计算、调度与局部存储的核心“大单元（Core cell）”</td></tr>
+      <tr><td><strong>Warp Scheduler</strong></td><td><strong>VPU</strong></td><td>SIMD 向量算术与指令发射单元</td></tr>
+      <tr><td><strong>CUDA Core</strong></td><td><strong>VPU ALU</strong></td><td>执行标量/向量运算的 SIMD ALU 通道</td></tr>
+      <tr><td><strong>SMEM (L1 Cache)</strong></td><td><strong>VMEM</strong></td><td>高速片上 SRAM 缓存 / 显式暂存区（Scratchpad）</td></tr>
+      <tr><td><strong>Tensor Core</strong></td><td><strong>MXU</strong></td><td>专用矩阵乘法电路（芯片峰值算力主体）</td></tr>
+      <tr><td><strong>HBM (aka GMEM)</strong></td><td><strong>HBM</strong></td><td>高带宽、大容量的片外主显存</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>GPU 部件</th><th>TPU 部件</th><th>NVIDIA H100 数量/容量</th><th>Google TPU v5p 数量/容量</th><th>数量级反差背后的深意</th></tr></thead>
+    <tbody>
+      <tr><td>SM</td><td>Tensor Core</td><td><strong>132</strong></td><td><strong>2</strong></td><td>GPU 走“海量小核（66× 核数）”，TPU 走“极少巨核”</td></tr>
+      <tr><td>Warp Scheduler</td><td>VPU slots</td><td><strong>528</strong>（132×4）</td><td><strong>8</strong></td><td>GPU 靠硬件细粒度动态调度 528 路 Warp 流</td></tr>
+      <tr><td>SMEM (L1 Cache)</td><td>VMEM</td><td><strong>32 MB</strong>（分散在 132 SM）</td><td><strong>128 MB</strong>（集中于 2 核！）</td><td>TPU 的 VMEM 是 H100 的 <strong>4×</strong>，且每核独享 64 MB 巨型片上池！</td></tr>
+      <tr><td>Registers</td><td>Vector Registers (VRegs)</td><td><strong>32 MB</strong>（每 SM 256 KB）</td><td><strong>256 kB</strong></td><td>H100 寄存器总量是 TPU v5p 的 <strong>128×</strong>！</td></tr>
+      <tr><td>Tensor Core</td><td>MXU</td><td><strong>528</strong>（132×4 小型 MMA）</td><td><strong>8</strong>（巨型 128×128 脉动阵列）</td><td>总 BF16 矩阵乘算力却处于同一量级（均达数百上千 TFLOP/s）！</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>1.3 第一性剖析：为什么 H100 堆了 32 MB 寄存器，TPU 却把面积全砸给了 128 MB VMEM？</h3>
+
+  <p>紧盯着表 3-2 里最魔幻的那两行数字：<strong>H100 拥有 32 MB 寄存器文件（TPU 的 128 倍），而 TPU v5p 拥有 128 MB 片上 VMEM（H100 SMEM 的 4 倍）！</strong>这不是巧合，而是 PDF 第 13 页点出的核心架构分野——<strong>“no warps（just blocks – tradeoffs in matmul vs non-matmul）”</strong>的必然物理投影：</p>
+
+  <ul>
+    <li><strong>GPU 路线：硬件动态 Warp 调度（SIMT + 海量寄存器）</strong>。GPU 假定程序员写出的内核可能包含数据相关分支、动态内存访问或复杂不规则逻辑，编译器无法在运行前把每条访存的精确时刻全部排死。因此 GPU 在硬件里投入 <strong>32 MB 超大寄存器文件</strong>和 <strong>528 个硬件 Warp 调度器</strong>，随时保持上万个线程上下文常驻片上，靠“哪个 Warp 的数据回来了就动态切过去算”来实时隐藏 HBM 延迟。</li>
+    <li><strong>TPU 路线：零 Warp + XLA 编译器静态块级编排（大 VMEM + 巨型 MXU）</strong>。Google 从第一张草图起就彻底抛弃了 Warp 和动态多线程！TPU 相信大模型绝大部分计算（尤其是稠密矩阵乘）的数据流在编译期就是完全确定、规整可预测的。于是 TPU 省下了海量硬件调度器与 32 MB 寄存器，把省下来的宝贵硅片面积全部换成了 <strong>128 MB 巨型集中式 VMEM</strong> 和 <strong>8 个 128×128 巨型脉动阵列 MXU</strong>。延迟怎么隐藏？全部交给 <strong>XLA 编译器</strong>在编译期通过显式异步 DMA 与双缓冲（Double Buffering）静态排程：当 MXU 正在啃第 \(k\) 块 VMEM 数据时，DMA 引擎早已在后台精准预取第 \(k+1\) 块到 VMEM！</li>
+  </ul>
+
+  <p>由此产生的 <strong>Matmul vs Non-matmul 架构权衡</strong>一眼洞明：</p>
+  <ol>
+    <li><strong>在规整大矩阵乘（GEMM）与静态图训练上</strong>：TPU 的巨型脉动阵列 + 巨型集中式 VMEM 控制开销极低、硅片能效比与成本效率极高（每核 64 MB VMEM 甚至能让超大分块和中间激活全程不下片）；</li>
+    <li><strong>在不规则、动态形状、稀疏分支多或重度非矩阵乘（Non-matmul）负载上</strong>：GPU 凭借 132 个独立 SM、528 个 Warp Scheduler 和灵活的线程级编程模型占据显著灵活性优势；一旦脱离规整 128×128 矩阵块（例如不规则变长核、细粒度条件跳转、低 batch 动态采样），TPU 巨型脉动阵列容易遭遇严重的填充浪费（padding）与编译期调度僵化。</li>
+  </ol>
+  <p><em>（补充注记：PDF p.13 还提到 GPU 与 TPU 的另一大差异在于<strong>多卡互联网络拓扑</strong>——GPU 依赖单机 NVSwitch 全互联 + 跨机 InfiniBand/RoCE 胖树，而 TPU 芯片间自带低成本高维 2D/3D Torus 光电直连 ICI，这部分将在后续专门的 Parallelism 讲座深度剖析。）</em></p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 800 315" width="800" height="315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="NVIDIA H100 GPU 与 Google TPU v5p 架构哲学对比图">
+      <rect x="0" y="0" width="800" height="315" rx="10" fill="#faf8f3"/>
+      <text x="400" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">殊途同归又各有千秋：NVIDIA H100（132 小核动态调度）vs Google TPU v5p（2 巨核静态编排）</text>
+
+      <!-- 左：GPU H100 -->
+      <rect x="20" y="42" width="370" height="258" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <rect x="20" y="42" width="370" height="30" rx="8" fill="#1f5a4c"/>
+      <rect x="20" y="60" width="370" height="12" fill="#1f5a4c"/>
+      <text x="205" y="62" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">NVIDIA H100 · 132 × SM（动态 Warp 调度）</text>
+
+      <!-- H100 内部网格示意：很多小 SM -->
+      <g>
+        <rect x="36" y="84" width="106" height="62" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+        <text x="89" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">SM #0</text>
+        <text x="89" y="114" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#2a251d">4×WarpSched</text>
+        <text x="89" y="127" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#9c7a2a">256KB Regs</text>
+        <text x="89" y="140" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#1f5a4c">4×TC + SMEM</text>
+
+        <rect x="152" y="84" width="106" height="62" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+        <text x="205" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">SM #1</text>
+        <text x="205" y="114" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#2a251d">4×WarpSched</text>
+        <text x="205" y="127" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#9c7a2a">256KB Regs</text>
+        <text x="205" y="140" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#1f5a4c">4×TC + SMEM</text>
+
+        <rect x="268" y="84" width="106" height="62" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="4,2"/>
+        <text x="321" y="108" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">... × 132 SM</text>
+        <text x="321" y="126" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">共 528 个小 TC</text>
+        <text x="321" y="139" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">528 WarpSched</text>
+      </g>
+
+      <!-- 片上资源条对比 -->
+      <rect x="36" y="158" width="338" height="24" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.1"/>
+      <text x="205" y="174" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">总寄存器：32 MB（128× TPU！支撑海量驻留线程上下文）</text>
+
+      <rect x="36" y="188" width="338" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="205" y="204" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#1f5a4c">分散 SMEM/L1：~32 MB + 50 MB 共享 L2</text>
+
+      <rect x="36" y="220" width="338" height="28" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+      <text x="205" y="238" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">片外 HBM3（80 GB · 3.35 TB/s）</text>
+
+      <text x="205" y="268" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">延迟隐藏机制：硬件按拍切换就绪 Warp（动态容错强）</text>
+      <text x="205" y="286" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">强项：通用灵活、不规则/动态非矩阵算子表现更佳</text>
+
+      <!-- 右：TPU v5p -->
+      <rect x="410" y="42" width="370" height="258" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.6"/>
+      <rect x="410" y="42" width="370" height="30" rx="8" fill="#605690"/>
+      <rect x="410" y="60" width="370" height="12" fill="#605690"/>
+      <text x="595" y="62" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">Google TPU v5p · 2 × TensorCore（静态块级编排）</text>
+
+      <!-- TPU TensorCore #0 与 #1 -->
+      <rect x="426" y="84" width="164" height="96" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="508" y="99" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#605690">TensorCore #0（巨核）</text>
+      <rect x="434" y="105" width="70" height="20" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.9"/>
+      <text x="469" y="118" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#2a251d">Scalar+Smem</text>
+      <rect x="510" y="105" width="72" height="20" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.9"/>
+      <text x="546" y="118" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#2a251d">VPU (4 slots)</text>
+      <rect x="434" y="129" width="70" height="44" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="469" y="148" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">64 MB</text>
+      <text x="469" y="162" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#1f5a4c">巨型 VMEM</text>
+      <rect x="510" y="129" width="72" height="44" rx="3" fill="#605690"/>
+      <text x="546" y="148" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">4 × MXU</text>
+      <text x="546" y="162" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#f0edf8">128×128 脉动</text>
+
+      <rect x="600" y="84" width="164" height="96" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="682" y="99" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#605690">TensorCore #1（巨核）</text>
+      <rect x="608" y="105" width="70" height="20" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.9"/>
+      <text x="643" y="118" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#2a251d">Scalar+Smem</text>
+      <rect x="684" y="105" width="72" height="20" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.9"/>
+      <text x="720" y="118" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#2a251d">VPU (4 slots)</text>
+      <rect x="608" y="129" width="70" height="44" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="643" y="148" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">64 MB</text>
+      <text x="643" y="162" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#1f5a4c">巨型 VMEM</text>
+      <rect x="684" y="129" width="72" height="44" rx="3" fill="#605690"/>
+      <text x="720" y="148" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">4 × MXU</text>
+      <text x="720" y="162" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#f0edf8">128×128 脉动</text>
+
+      <!-- 片上资源汇总 -->
+      <rect x="426" y="188" width="338" height="24" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+      <text x="595" y="204" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#605690">总 VMEM：128 MB（4× H100）· 向量寄存器仅 256 KB</text>
+
+      <rect x="426" y="220" width="338" height="28" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+      <text x="595" y="238" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">片外 HBM（95 GB · ~2.76 TB/s）</text>
+
+      <text x="595" y="268" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">延迟隐藏机制：无 Warp！靠 XLA 编译器异步 DMA 静态双缓冲</text>
+      <text x="595" y="286" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">强项：超大规整 Matmul 极高面积/能效比，大块常驻 VMEM</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-1：NVIDIA H100 与 Google TPU v5p 微架构与片上存储预算对比图。</strong>严格对应 PDF p.13–14 的两张架构与参数表：同样面积的硅片，GPU 把预算投向 132 个小 SM + 528 个调度器 + 32 MB 寄存器以换取硬件动态灵活性；TPU 则把预算集中给 2 个巨型 TensorCore + 128 MB VMEM + 8 个 128×128 脉动阵列，把调度责任彻底移交给 XLA 编译器。</div>
+  </div>
+
+  <div class="paper-card" id="card-scaling-book">
+    <h3>How to Scale Your Model: A Systems View of LLMs on TPUs &amp; GPUs</h3>
+    <div class="paper-meta"><span class="org">Google DeepMind</span> · Jacob Austin, Sholto Douglas, Roy Frostig, Anselm Levskaya, Charlie Chen, Sharad Vikram, Federico Lebron, Peter Choy, Vinay Ramasesh, Albert Webson, Reiner Pope* · 2025 · <a href="https://jax-ml.github.io/scaling-book/gpus/">jax-ml.github.io/scaling-book/gpus/</a></div>
+    <div class="tldr">一句话定位：当代大模型系统工程最硬核的免费开源专著，以第一性 Roofline 与硬件解剖视角将 TPU 与 NVIDIA GPU 放在同一套坐标系中逐螺丝对比，是本讲 PDF p.13–14 的直接文献源头。</div>
+
+    <h4>背景与动机</h4>
+    <p>长期以来，TPU 与 GPU 两个生态的话语体系高度割裂——写 CUDA 的人觉得 TPU 是黑盒编译器魔法，写 JAX/Pallas 的人又搞不清 GPU 的 Warp 与 Shared Memory 到底如何对应 VMEM 与 MXU。DeepMind 一线系统专家撰写此书，旨在把大模型在数千芯片上的训练与推理从“炼丹玄学”彻底还原为可手算的物理与通信账本。</p>
+
+    <h4>核心洞见与对比精华</h4>
+    <ul>
+      <li><strong>同一套硬件解剖词汇</strong>：确立了 SM ↔ TensorCore、Warp Scheduler ↔ VPU、SMEM ↔ VMEM、Tensor Core ↔ MXU 的精确词典，消除了跨平台性能分析的沟通鸿沟；</li>
+      <li><strong>动态硬件 vs 静态软件的本质权衡</strong>：指出 GPU 的复杂硬件（Warp 调度 + 32 MB 寄存器 + 缓存一致性）本质上是在用硅片面积购买“编程容错率与动态负载适应力”，而 TPU 用编译器复杂度换取了更极致的矩阵硅片密度；</li>
+      <li><strong>统一 Roofline 定律</strong>：无论跑在 H100 还是 TPU v5p 上，决定单卡极限速度的永远是算术强度与“峰值 Matmul FLOP/s ÷ HBM 带宽”的硬件脊点（均为 ~240–300 FLOP/byte 量级）。</li>
+    </ul>
+
+    <h4>影响与传承</h4>
+    <p>2025 年初发布后迅速成为 Stanford CS336 等顶尖高校和各大 AI 实验室系统工程师的必读案头书。除了本模块引用的硬件解剖章节外，书中关于 FSDP / Tensor Parallel / Pipeline Parallel 通信时间推导与 KV Cache 推理显存核算的部分，也是打通大模型全栈系统的极佳延伸读物。</p>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=13">PDF p.13</a> <a class="chip" href="../../lecture_05.pdf#page=14">PDF p.14</a></div>
+
+  <h2 id="sec-gpu-strengths">2 · GPU 编程模型的三大优势与“易编程 (?)”的伏笔</h2>
+
+  <p>既然 TPU 在规整矩阵乘上如此精炼高效，为什么 GPU 依然牢牢占据了学术界与绝大多数工业界的统治地位？PDF 第 15 页提炼了 <strong>GPU 模型的三大结构性优势</strong>：</p>
+
+  <ol>
+    <li><strong>通过堆叠 SM 实现近乎线性的透明扩展（Easily scales up hard workloads by adding more SMs）</strong>。在 CUDA 编程模型里，你把计算拆分成成千上万个互不依赖的 <code>Block</code>。当 NVIDIA 从 V100（80 SM）升级到 A100（108 SM）、H100（132 SM）乃至 Blackwell（148+ SM）时，硬件调度器会自动把同一份编译好的 Block 网格铺满更多 SM——<em>你的程序代码一行不改，就能自然吃满新一代芯片的算力红利</em>。</li>
+    <li><strong>SIMT 模型带来了“容易（？）”的编程入口（Easy (?) to program due to the SIMT model）</strong>。注意看讲师特意在 <code>Easy</code> 后面打的那个耐人寻味的问号 <strong><code>(?)</code></strong>！PDF 第 15 页中间配了一张 <code>Instruction Decoder and Warp Scheduler</code> 控制一整排 <code>CUDA Core + registers</code> 并圈出单个 <code>thread</code> 的示意图。问号的两面性非常真实：
+      <ul>
+        <li><em>为什么说它 Easy？</em>相比早年写 OpenGL 像素着色器或者面对 TPU 的静态 VLIW/DMA 排程约束，SIMT 允许程序员只站在<strong>单个标量线程</strong>的视角写常规 C/Python 代码（<code>y[i] = a * x[i] + b</code>），硬件自动把 32 个线程打包进一个 Warp 同步推进，入门门槛极低；</li>
+        <li><em>为什么又要打个问号？</em>一旦你要追求接近硬件峰值的极限性能（从“能跑”进化到“跑满 80% 算力”），SIMT 藏在幕后的所有硬件约束——Warp 分支分化（Control Divergence）、显存突发合并（Coalescing）、Shared Memory Bank 冲突、波次量化（Wave Quantization）——会全部跳出来咬你一口！</li>
+      </ul>
+    </li>
+    <li><strong>轻量级线程支持零开销挂起与重启（Threads are ‘lightweight’ and can be stopped and started）</strong>。PDF 第 15 页再次贴出了多线程交错执行时间线图。正因为所有驻留 Warp 的寄存器上下文已经静态焊死在片上寄存器文件里，遇到慢速访存时挂起当前 Warp、切去执行就绪 Warp 几乎不花任何额外周期。这使得 GPU 面对不规则访存或突发缓存未命中时，比纯静态编译排程的加速器具有更强的“抗颠簸韧性”。</li>
+  </ol>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=15">PDF p.15</a></div>
+
+  <h2 id="sec-tensor-cores">3 · 从像素着色器 Hack 到 Tensor Core：矩阵乘为何独尊天下？</h2>
+
+  <p>今天的 GPU 几乎成了“巨型矩阵乘法机”的代名词，但很多人忘了：<strong>GPU 名字里的 “G” 本来代表的是 Graphics（三维游戏图形渲染）！</strong>现代 AI 硬件的演化史，是一部从“极客硬核魔改”走向“芯片级全面献祭给矩阵乘法”的传奇。</p>
+
+  <h3>3.1 2001 年的极客考古：把矩阵伪装成像素纹理（PDF p.16）</h3>
+
+  <p>PDF 第 16 页翻出了一篇极具历史喜感的计算机图形学老论文——北卡罗来纳大学教堂山分校（UNC Chapel Hill）的 <strong>E. Scott Larsen 与 David McAllister</strong> 在 2001 年发表的 <em><strong>Fast Matrix Multiplies using Graphics Hardware</strong></em>。在那个还没有 CUDA、显卡只认 OpenGL 三角形与像素着色器（Programmable Shaders）的蛮荒年代，两位研究者硬是把两个矩阵塞进图像纹理、利用像素混合管线算出了矩阵乘法！</p>
+
+  <p>看看论文 <em>Implementation</em> 一节里令人捧腹又肃然起敬的调优秘籍（PDF p.16 完整截图）：</p>
+  <ul>
+    <li><strong>Refresh Rate（显示器刷新率）</strong>：把电脑显示器的刷新率调到<em>越低越好</em>，矩阵乘法居然凭空提速约 <strong>10%</strong>！（原因：显卡不再需要频繁扫描显存往显示器输出画面，省下了宝贵的显存带宽！）</li>
+    <li><strong>RGBA 通道打包</strong>：把 4 个浮点数塞进同一个像素的红（R）、绿（G）、蓝（B）、透明（A）四个通道里，手工实现 4-way 向量并行；</li>
+    <li><strong>Texture Format（纹理格式）</strong>：把 OpenGL 纹理创建与读回格式从标准 <code>RGBA</code> 改成显卡原生布局 <code>ABGR_EXT</code>，性能直接暴涨 <strong>40%</strong>（避免了显卡驱动在背后悄悄把字节顺序倒腾一遍）；</li>
+    <li><strong>Full Screen（全屏模式）</strong>：全屏运行比开着桌面窗口算得更快。</li>
+  </ul>
+
+  <p>正是这批早期科学计算极客（GPGPU，通用图形处理器计算浪潮）让 NVIDIA 嗅到了远超电子游戏的巨大市场，促使 NVIDIA 在 2006 年豪赌推出了 <strong>CUDA</strong> 编程平台——从此研究者再也不用为了算个矩阵去调低显示器刷新率了。</p>
+
+  <h3>3.2 分水岭：Volta / Turing Tensor Core 与 10× 性能裂变（PDF p.17）</h3>
+
+  <p>即便有了 CUDA，从 2006 年到 2016 年整整十年间，矩阵乘法依然是在通用 FP32 CUDA Core 上一拍一个标量乘加（FMA）慢慢磨出来的。直到深度学习彻底引爆，NVIDIA 在 2017 年的 <strong>Volta（V100）</strong> 与 2018 年的 <strong>Turing（T 系列）</strong> 架构中，往每个 SM 里硬生生焊入了专为深度学习定制的硬件怪物——<strong>Tensor Cores（张量核心）</strong>！</p>
+
+  <p>Tensor Core 只干一件事，但把它干到了物理极限——单条硬件指令直接吞下一整个矩阵小块，完成<strong>融合矩阵乘累加（Matrix Multiply-Accumulate, MMA）</strong>：</p>
+
+  <div class="formula">\[D = A \times B + C\]<small>例如 Volta 首代单拍完成 \(4 \times 4\) 半精度矩阵乘加（64 次 FMA = 128 FLOPs）；Ampere / Hopper 的 <code>mma.sync</code> / <code>wgmma</code> 单条指令甚至在 Warp / Warpgroup 级直接吞吐 \(16 \times 8 \times 16\) 乃至 \(64 \times 256 \times 16\) 的低精度矩阵块！</small></div>
+
+  <p>PDF 第 17 页那张 <strong><em>Matmul vs. non-matmul FLOPS across GPUs</em></strong> 对数曲线图，记录了 Tensor Core 问世后 GPU 内部发生的惊人“大分裂”（横轴为 GPU 代际 <code>K80 → M80 → P100 → V100 → A100 → H100</code>，纵轴为对数刻度 <code>TFLOP/S</code>，从 \(10^1\) 到 \(10^3\)；<em>注：原图横轴将 Maxwell 数据中心卡代号写为 <code>M80</code>，实际对应 M40/M60 家族，不影响代际曲线事实</em>）：</p>
+
+  <ul>
+    <li><strong>前 Tensor Core 时代（K80 → M40/M80 → P100）</strong>：代表矩阵乘的橙线与代表非矩阵标量浮点运算的蓝线<strong>严丝合缝地重合为一条线</strong>，都在 \(10^1\;\mathrm{TFLOP/s}\) 附近缓慢挪动。那时算一次矩阵乘和算一次逐元素 <code>exp/add</code> 的单 FLOP 硬件代价完全一样；</li>
+    <li><strong>Tensor Core 爆发时代（V100 → A100 → H100）</strong>：从 V100 起两条曲线猛然劈叉！
+      <ul>
+        <li><strong>蓝线（Non-matmul 标量 FP32 CUDA Core）</strong>：V100 约 15 TFLOP/s → A100 约 19.5 TFLOP/s → H100 约 60–67 TFLOP/s（6 年仅涨 ~4 倍）；</li>
+        <li><strong>橙线（Matmul 低精度 Tensor Core）</strong>：V100 跃升至 <strong>125 TFLOP/s</strong> → A100 飙至 <strong>312 TFLOP/s</strong> → H100 逼近 <strong>\(10^3\) TFLOP/s</strong>（稠密 BF16 989 TFLOP/s，稠密 FP8 更达 1979 TFLOP/s！）。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <p>这就是 PDF 第 17 页底部加粗刻下的铁律：<strong>“Matmuls are &gt;10× faster than other floating point ops!（矩阵乘法比其他浮点运算快了整整 10 倍以上！）”</strong>在 H100 上，BF16 矩阵乘与标量 FP32 的算力比高达 <strong>\(989 / 67 \approx 14.8\times\)</strong>，若用 FP8 更是达到惊人的 <strong>\(\approx 29.5\times\)</strong>！</p>
+
+  <h3>3.3 第一性物理推导：为什么专用矩阵乘电路能比标量 ALU 快 10 倍以上？</h3>
+
+  <p>同样是用晶体管做乘法和加法，Tensor Core 凭什么能凭空变出超过 10 倍的吞吐？根本原因在于<strong>计算密度与控制/寄存器开销的维度差（\(O(N^3)\) vs \(O(N^2)\)）</strong>：</p>
+
+  <ul>
+    <li><strong>标量 FMA（CUDA Core）的沉重“行政税”</strong>：执行一条 <code>c = a * b + c</code>，只做了 2 个 FLOP，硬件却必须付出<strong>1 次取指、1 次译码、1 次 Warp 调度发射、3 次读寄存器端口、1 次写寄存器端口</strong>的全部能量与电路面积！实测表明，通用标量计算中超过 <strong>70%–80% 的功耗和面积</strong>都花在了“取指令和搬运寄存器”上，真正做浮点的逻辑门只占一小块。</li>
+    <li><strong>块级矩阵乘（Tensor Core）的 \(O(N)\) 摊薄魔术</strong>：假设硬件电路一次吞进两个 \(N \times N\) 的小矩阵块 \(A, B\)（总计读取 \(2N^2\) 个元素），在 Tensor Core 内部通过点积树或脉动阵列直接算出 \(N \times N\) 乘积（共执行 \(2N^3\) 次 FLOP）。此时：
+      <div class="formula">\[\frac{\text{矩阵乘 FLOPs}}{\text{寄存器读取元素数}} = \frac{2N^3}{2N^2} = N \quad\text{vs}\quad \text{标量 FMA：}\;\frac{2}{3} \approx 0.67\]<small>哪怕只是 \(N = 16\) 的小矩阵块，每个从寄存器读出的元素都在硬件电路内部被重复使用 16 次，寄存器端口带宽压力直降 <strong>24 倍</strong>，且整整 \(2N^3\) 次运算只需发射寥寥几条 MMA 指令，几乎把“行政税”彻底归零！再加上低精度（BF16/FP8）乘法器面积按尾数位宽平方缩小，合起来便造就了 &gt;10× 甚至 30× 的吞吐鸿沟。</small></div>
+    </li>
+  </ul>
+
+  <div class="insight"><span class="tag">算法与架构的双向奔赴 · 大模型为什么偏爱大矩阵？</span>搞懂了“Matmul 比 Non-matmul 快 15–30 倍”，你就能一眼看透近年来无数大模型架构与内核演进的底层动机：<strong>如果一个网络层里哪怕只有 5% 的计算落在标量 CUDA Core 上（比如复杂的逐元素 Softmax、RoPE、非线性激活或自定义状态空间递推），这 5% 的“慢计算”在墙钟时间里就可能反客为主，吃掉接近一半的运行时间！</strong>因此，FlashAttention-2 极力压缩非矩阵乘 FLOPs、Mamba-2（SSD）千方百计把状态空间模型改写成块状矩阵乘法、现代架构尽量采用标准稠密 GEMM，全都是在向 Tensor Core 的物理霸权致敬。</div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=16">PDF p.16</a> <a class="chip" href="../../lecture_05.pdf#page=17">PDF p.17</a></div>
+
+  <h2 id="sec-memory-wall">4 · 内存墙：60,000× vs 100× 的二十年剪刀差</h2>
+
+  <p>读到这里，你可能会欢呼：“太棒了，GPU 算力十年暴涨 1000 倍，Tensor Core 又快了 15 倍，大模型训练岂不是要飞上天了？”</p>
+
+  <p>PDF 第 18 页兜头泼下一盆最清醒、也最决定整个现代 AI 系统命运的冷水：<strong>“Compute scaling is faster than memory scaling —— FLOPs scale faster than memory – it’s hard to keep our compute units fed with data!”</strong>算力引擎虽然进化成了喷气式火箭，但给它输油的油管（片外显存带宽与片间互联带宽），二十年来几乎是在原地爬行！</p>
+
+  <div class="paper-card" id="paper-memory-wall">
+    <h3>AI and Memory Wall</h3>
+    <div class="paper-meta"><span class="org">UC Berkeley RISELab</span> · Amir Gholami, Zhewei Yao, Sehoon Kim, Coleman Hooper, Michael W. Mahoney, Kurt Keutzer · 2021（博客）/ 2024（IEEE Micro 更新版）· <a href="https://medium.com/riselab/ai-and-memory-wall-2cb4265cb0b8">RISELab Medium 原文</a> · <a href="https://arxiv.org/abs/2403.14123">arXiv:2403.14123</a></div>
+    <div class="tldr">一句话定位：用 1996–2023 近三十年跨越 CPU/GPU/TPU 的硬核历史数据首次量化揭示——硬件峰值算力在 20 年间飙升了 60,000×，而 DRAM 带宽仅涨了 100×、片间互联带宽仅涨了 30×。决定现代 AI 系统真实速度的早已不是芯片能算多快，而是令人窒息的“内存墙”。</div>
+
+    <h4>背景与动机</h4>
+    <p>业界长期习惯用“峰值 TFLOP/s”作为衡量 AI 芯片实力的头号标尺，算法论文也常以“降低 FLOPs”作为加速卖点。Berkeley RISELab 团队系统梳理了自 1996 年以来的数十款标志性处理器（R10000、Pentium II Xeon、Itanium 2、GTX 580、K40、KNL、TPU v3、A100、TPU v4、H100）以及同期显存标准（GDDR3/4/5、HBM/HBM2/HBM2E）与互联总线（PCIe 1.0a–5.0、NVLink 1.0–4.0），证明了一个冷酷的事实：<strong>算力与内存带宽之间已经撕开了一道难以逾越的指数剪刀差</strong>。</p>
+
+    <h4>关键数字与结果（PDF p.18 曲线全还原）</h4>
+    <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>硬件指标（1996–2023 归一化趋势）</th><th>20 年累计增长倍率</th><th>每 2 年复合增长率</th><th>代表技术演进坐标</th></tr></thead>
+      <tbody>
+        <tr><td><strong>HW FLOPS（硬件峰值算力）</strong></td><td><strong>60,000× / 20 yrs</strong></td><td><strong>3.0× / 2 yrs</strong></td><td>R10000 → Itanium 2 → GTX 580 → K40 → KNL → TPUv3 → A100 → TPUv4 → H100</td></tr>
+        <tr><td><strong>DRAM BW（片外显存带宽）</strong></td><td><strong>100× / 20 yrs</strong></td><td><strong>1.6× / 2 yrs</strong></td><td>GDDR3 → GDDR4 → GDDR5 → HBM → HBM2 → HBM2E</td></tr>
+        <tr><td><strong>Interconnect BW（片间互联带宽）</strong></td><td><strong>30× / 20 yrs</strong></td><td><strong>1.4× / 2 yrs</strong></td><td>PCIe 1.0a → PCIe 2.0 → PCIe 3.0 → NVLink 1.0 → PCIe 5.0 → NVLink 4.0</td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h4>核心推论：硬件脊点（Ops:Byte）的宿命式狂飙</h4>
+    <p>把上面前两行相除，你会看到一个触目惊心的相对恶化倍数：</p>
+    <div class="formula">\[\frac{\text{HW FLOPS 增速}}{\text{DRAM BW 增速}} = \frac{60{,}000\times}{100\times} = \mathbf{600\times}\quad\text{（每 2 年恶化 }\frac{3.0}{1.6} = 1.875\times\text{）}\]<small>片间互联带宽相对算力的剪刀差更惨烈：\(60{,}000 / 30 = \mathbf{2{,}000\times}\)！这意味着每从显存（或跨卡网络）搬来 1 个字节的数据，新一代芯片要求你在片上对它做多出几百倍的浮点运算，否则昂贵的 Tensor Core 就会活活饿死在空转里！</small></div>
+
+    <h4>影响与传承</h4>
+    <p><em>AI and Memory Wall</em> 彻底重塑了大模型算法与系统的优化范式：在自回归推理（Decode）阶段、长上下文 Attention、稀疏激活与各类逐元素算子中，程序几乎 100% 撞在内存墙上。想要翻越内存墙，不再是“减少 FLOPs”就能解决的，而必须采用我们在 Part 2 与 Part 3 将要倾囊相授的<strong>IO-Aware（访存感知）六大武器</strong>——低精度压缩字节数、算子融合消灭中间写回、重计算以多余算力换稀缺带宽、内存合并榨干突发传输、以及分块 Tiling 把数据锁死在片上 SRAM 中反复压榨！</p>
+
+    <div class="note"><span class="tag">为什么 DRAM 带宽和互联带宽死活涨不动？</span>受限于芯片封装边缘的物理引脚/微凸点（Micro-bump）密度极限与高速电信号的趋肤效应/串扰衰减：在芯片内部把运算单元缩小塞进更多 Tensor Core 相对容易，但要把信号以每秒数 TB 的速率安全无误地送出硅片边界、穿过中介层或铜缆，正面临严酷的电磁学与功耗墙（传输 1 bit 出片的能耗远超在片上做一次浮点乘法几十倍！）。这正是 HBM 3D 堆叠、硅光互联（CPO）如今成为整个半导体行业攻关焦点的物理根源。</div>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 800 330" width="800" height="330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="1996-2023 硬件峰值算力、DRAM 带宽与互联带宽 20 年剪刀差趋势图">
+      <rect x="0" y="0" width="800" height="330" rx="10" fill="#faf8f3"/>
+      <text x="400" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">AI and Memory Wall：1996–2023 算力 vs 显存带宽 vs 互联带宽剪刀差（对数刻度）</text>
+
+      <!-- 绘图区背景 -->
+      <rect x="82" y="42" width="668" height="225" fill="#ffffff" stroke="#e5dfd0" stroke-width="1"/>
+
+      <!-- 水平对数网格线：10^0, 10^2, 10^4, 10^6 -->
+      <line x1="82" y1="245" x2="750" y2="245" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="82" y1="185" x2="750" y2="185" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="82" y1="125" x2="750" y2="125" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="82" y1="65" x2="750" y2="65" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3,3"/>
+
+      <!-- 坐标轴 -->
+      <line x1="82" y1="267" x2="750" y2="267" stroke="#2a251d" stroke-width="1.5"/>
+      <line x1="82" y1="42" x2="82" y2="267" stroke="#2a251d" stroke-width="1.5"/>
+
+      <!-- Y 轴标签 -->
+      <text x="74" y="249" text-anchor="end" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">1</text>
+      <text x="74" y="189" text-anchor="end" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">10²</text>
+      <text x="74" y="129" text-anchor="end" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">10⁴</text>
+      <text x="74" y="69" text-anchor="end" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">10⁶</text>
+      <text x="26" y="155" text-anchor="middle" transform="rotate(-90 26 155)" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">归一化缩放倍率（Log Scale）</text>
+
+      <!-- X 轴年份 -->
+      <text x="95" y="285" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">1996</text>
+      <text x="215" y="285" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">2002</text>
+      <text x="345" y="285" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">2008</text>
+      <text x="475" y="285" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">2014</text>
+      <text x="605" y="285" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">2020</text>
+      <text x="725" y="285" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">2023</text>
+
+      <!-- 剪刀差阴影区域 -->
+      <polygon points="220,245 725,182 725,58 220,205" fill="#fbf0e5" opacity="0.55"/>
+
+      <!-- 趋势线 1: HW FLOPS (60,000x / 20yrs, 3.0x/2yrs) -->
+      <line x1="95" y1="245" x2="725" y2="58" stroke="#2a251d" stroke-width="3.2"/>
+      <!-- 关键芯片数据点 -->
+      <circle cx="95" cy="245" r="4" fill="#2a251d"/>
+      <text x="102" y="238" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">R10000</text>
+      <circle cx="215" cy="202" r="4" fill="#2a251d"/>
+      <text x="208" y="193" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">Itanium 2</text>
+      <circle cx="388" cy="148" r="4" fill="#2a251d"/>
+      <text x="382" y="139" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">GTX 580</text>
+      <circle cx="475" cy="126" r="4" fill="#2a251d"/>
+      <text x="468" y="117" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">K40</text>
+      <circle cx="622" cy="84" r="4" fill="#2a251d"/>
+      <text x="615" y="75" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">A100</text>
+      <circle cx="725" cy="54" r="5" fill="#a1522c"/>
+      <text x="716" y="54" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">H100</text>
+
+      <!-- 趋势线 2: DRAM BW (100x / 20yrs, 1.6x/2yrs) -->
+      <line x1="230" y1="242" x2="725" y2="182" stroke="#1f5a4c" stroke-width="3"/>
+      <circle cx="240" cy="241" r="3.5" fill="#1f5a4c"/>
+      <text x="242" y="232" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#1f5a4c">GDDR3</text>
+      <circle cx="360" cy="224" r="3.5" fill="#1f5a4c"/>
+      <text x="360" y="216" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#1f5a4c">GDDR5</text>
+      <circle cx="520" cy="202" r="3.5" fill="#1f5a4c"/>
+      <text x="520" y="194" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#1f5a4c">HBM2</text>
+      <circle cx="715" cy="182" r="4" fill="#1f5a4c"/>
+      <text x="715" y="173" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">HBM2E/3</text>
+
+      <!-- 趋势线 3: Interconnect BW (30x / 20yrs, 1.4x/2yrs) -->
+      <line x1="215" y1="246" x2="725" y2="205" stroke="#605690" stroke-width="2.8"/>
+      <circle cx="220" cy="246" r="3.5" fill="#605690"/>
+      <text x="220" y="261" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#605690">PCIe 1.0a</text>
+      <circle cx="400" cy="233" r="3.5" fill="#605690"/>
+      <text x="400" y="248" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#605690">PCIe 3.0</text>
+      <circle cx="560" cy="220" r="3.5" fill="#605690"/>
+      <text x="560" y="236" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#605690">NVLink 1.0</text>
+      <circle cx="715" cy="205" r="4" fill="#605690"/>
+      <text x="712" y="222" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#605690">NVLink 4.0</text>
+
+      <!-- 右侧剪刀差双向标尺 -->
+      <line x1="680" y1="74" x2="680" y2="180" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="4,2"/>
+      <polygon points="676,80 680,71 684,80" fill="#a1522c"/>
+      <polygon points="676,174 680,183 684,174" fill="#a1522c"/>
+      <rect x="556" y="114" width="118" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.1"/>
+      <text x="615" y="129" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">600× 剪刀差！</text>
+      <text x="615" y="143" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c">内存墙 Memory Wall</text>
+
+      <!-- 左上核心图例卡 -->
+      <rect x="96" y="52" width="275" height="66" rx="6" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.1"/>
+      <line x1="108" y1="68" x2="128" y2="68" stroke="#2a251d" stroke-width="3"/>
+      <text x="135" y="72" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">HW FLOPS：60,000× / 20年 (3.0×/2年)</text>
+      <line x1="108" y1="88" x2="128" y2="88" stroke="#1f5a4c" stroke-width="3"/>
+      <text x="135" y="92" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">DRAM BW：100× / 20年 (1.6×/2年)</text>
+      <line x1="108" y1="108" x2="128" y2="108" stroke="#605690" stroke-width="2.8"/>
+      <text x="135" y="112" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#605690">Interconnect：30× / 20年 (1.4×/2年)</text>
+
+      <!-- 底部结论条 -->
+      <rect x="82" y="298" width="668" height="22" rx="5" fill="#f3efe5"/>
+      <text x="416" y="313" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4c4636">数据来源：Gholami et al. (UC Berkeley RISELab, AI and Memory Wall)，对照 PDF p.18 原图精准重绘</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-2：硬件算力、DRAM 带宽与片间互联带宽二十年对数剪刀差示意图。</strong>每经过两年，算力与显存带宽的缺口就再拉大近 1.9 倍；这就是为什么“给算力单元持续喂饱数据”成为当代深度学习系统工程的首要难题。</div>
+  </div>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=18">PDF p.18</a></div>
+
+  <h2 id="sec-recap">5 · Part 1 终极复盘：三条硬件铁律与 Part 2 优化总图谱</h2>
+
+  <p>走到 PDF 第 19 页，Part 1（GPU 硬件与计算模型，模块 1–3）正式画上句号。Tatsu 用三句千锤百炼的铁律总结了这前三分之一堂课的全部精华，而这三条铁律恰好像三把钥匙，精准打开了 Part 2（模块 4–10）的全部六大优化技巧与 Part 3（模块 11–12）的 FlashAttention 大门：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>Part 1 终极铁律（PDF p.19）</th><th>本部分已吃透的物理底座</th><th>直接催生的 Part 2 &amp; Part 3 核心优化</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>① GPUs are massively parallel – same instructions applied across many workers</strong></td>
+        <td>108–132 个 SM 各自运行独立 Block，每个 Warp 含 32 线程按 SIMT 同进同退</td>
+        <td><strong>控制分化优化（模块 4）</strong>：避免同 Warp 内出现分叉 <code>if/else</code>；<strong>波次量化（模块 10）</strong>：确保总 Block 数整除 SM 数不留尾巴</td>
+      </tr>
+      <tr>
+        <td><strong>② Compute (and esp. matmuls) have scaled faster than memory</strong></td>
+        <td>Tensor Core 让 Matmul 快 &gt;10×；20 年间算力涨 60,000× 而 DRAM 带宽只涨 100×</td>
+        <td><strong>Roofline 模型（模块 4）</strong>：量化算术强度避开内存墙；<strong>低精度 FP16/FP8/MXFP4（模块 5）</strong>：减少搬运字节并解锁 Tensor Core；<strong>激活重计算（模块 7）</strong>：拿廉价 FLOPs 换稀缺 HBM 带宽</td>
+      </tr>
+      <tr>
+        <td><strong>③ We have to respect the memory hierarchy to make things go fast</strong></td>
+        <td>寄存器 (~1 cyc) → Shared/L1 (~20–33 cyc) → L2 (~200 cyc) → HBM (290–500+ cyc)；SRAM 贵 100× 但快 8×</td>
+        <td><strong>算子融合（模块 6）</strong>：消灭中间结果写回 HBM；<strong>DRAM 突发合并（模块 8）</strong>：让同 Warp 32 线程落进同一突发段；<strong>分块 Tiling（模块 9）与 FlashAttention（模块 11–12）</strong>：把数据锁进片上 SRAM 反复榨干！</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>现在你手里已经握齐了 GPU 芯片的完整电路图与物理账本。下一模块（<strong>模块 4 · Roofline 模型与控制分化</strong>），我们将正式跨入 Part 2，拿出一把最锋利的定量标尺——Roofline 模型——亲手算清任意一个大模型算子究竟卡在“算力屋顶”还是“带宽斜坡”！</p>
+
+  <div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=19">PDF p.19</a></div>
+
+  <h2 id="sec-quiz">6 · 自测题</h2>
+  <p>用以下 5 道分层题检验你对 TPU/GPU 架构异同、Tensor Core 物理原理与内存墙剪刀差的掌控力：</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】对比 NVIDIA H100 与 Google TPU v5p（PDF p.14）：(a) 为什么说把两者的 “Tensor Core” 直接划等号是严重概念错误？正确的一一对应关系是什么？(b) 解释为何 H100 的总寄存器高达 32 MB 而 TPU v5p 仅 256 KB，但 TPU v5p 的片上 VMEM（128 MB）却是 H100 SMEM（32 MB）的 4 倍？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>(a) 同名术语纠偏：</strong></p>
+        <ul>
+          <li>Google TPU 里的 <strong>TensorCore</strong> 是指包含标量单元、VPU、VMEM 和 MXU 的一整颗计算大核（TPU v5p 每片仅 2 颗），它对应的实际上是 NVIDIA GPU 的 <strong>SM（Streaming Multiprocessor</strong>，H100 有 132 颗）；</li>
+          <li>NVIDIA GPU 里的 <strong>Tensor Core</strong> 是 SM 内部的专用矩阵乘法子单元（H100 共 528 个），它在 TPU 里的对应物是 <strong>MXU（Matrix Multiply Unit</strong>，TPU v5p 共 8 个大型脉动阵列）。</li>
+        </ul>
+        <p><strong>(b) 32 MB 寄存器 vs 128 MB VMEM 背后的调度哲学分歧：</strong></p>
+        <ul>
+          <li><strong>H100（动态硬件多线程）</strong>：依赖 528 个硬件 Warp Scheduler 在片上零开销切换成千上万个驻留线程以隐藏 HBM 延迟，必须用 32 MB 巨型寄存器文件为每个活跃线程常驻保存上下文；</li>
+          <li><strong>TPU v5p（无 Warp 静态块级编排）</strong>：彻底省去多线程硬件调度与海量线程上下文寄存器（只需 256 KB 向量寄存器服务当前活跃向量流），把晶体管预算倾注到 128 MB 集中式片上 VMEM，交由 XLA 编译器在编译期用异步 DMA 双缓冲提前把大块数据从 HBM 搬进 VMEM 持续喂给巨型脉动阵列 MXU。</li>
+        </ul>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【数学推导】某款 GPU 配备单条 <code>mma</code> Tensor Core 指令，可一次性对两个 \(16 \times 16\) 的半精度（BF16）矩阵块做乘加 \(D = A \times B + C\)（累加器为 FP32）。若忽略写回，请分别计算：(a) 用传统标量 FMA 指令完成同样计算量需要多少次指令逻辑运算与多少次标量操作数读取；(b) 用单条块级矩阵指令完成时，每次从寄存器读取一个 \(A/B\) 元素平均支撑了多少次 FLOP？相比标量 FMA，寄存器端口读取流量压缩了多少倍？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>一次 \(16 \times 16 \times 16\) 矩阵乘加的总浮点运算量（1 次乘法 + 1 次加法 = 2 FLOPs）为：</p>
+        <div class="formula">\[\text{Total FLOPs} = 2 \times 16 \times 16 \times 16 = \mathbf{8{,}192\;\text{FLOPs}}\]</div>
+        <p><strong>(a) 传统标量 FMA 路径：</strong>每次 FMA（\(c \leftarrow a \cdot b + c\)）仅完成 2 FLOPs，却要执行 1 条独立标量指令并读取 2 个乘数元素 \(a, b\)（加上累加器共 3 次读，此处先按乘数 \(A, B\) 口径对照以便直比复用度）。完成 8,192 FLOPs 需要 <strong>4,096 次标量 FMA 运算</strong>，需从寄存器读取 \(4{,}096 \times 2 = \mathbf{8{,}192}\) 次乘数操作数（含累加器 \(c\) 读回共 12,288 次操作数读取），平均每读 1 个 \(A/B\) 元素仅支撑 <strong>1 FLOP</strong>。</p>
+        <p><strong>(b) 块级 Tensor Core 路径：</strong>矩阵块 \(A\)（\(16\times 16 = 256\) 元素）与 \(B\)（\(16\times 16 = 256\) 元素）合计仅需从寄存器读入 \(256 + 256 = \mathbf{512}\) 个乘数元素！</p>
+        <ul>
+          <li>每读取 1 个 \(A/B\) 元素支撑的算力：\(8{,}192 / 512 = \mathbf{16\;\text{FLOPs / 元素}}\)；</li>
+          <li>乘数寄存器端口流量直接压缩了：\(8{,}192 / 512 = \mathbf{16\times}\)（若计入累加器 \(C\) 的 \(256\) 次读入，总读取仅 \(768\) 次 vs 标量 \(12{,}288\) 次，压缩倍数同样高达 <strong>16×</strong>！）；</li>
+          <li>同时指令取指/译码次数从数千条锐减到极少数块级 MMA 指令。这种 \(O(N)\) 的硬件数据复用红利，正是 Tensor Core 比标量浮点快 &gt;10× 的第一性电路底座。</li>
+        </ul>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【手算核算】假设你在 H100 上运行一个自定义 Transformer 层（忽略访存延迟，假设全程算力受限）：该层总计算量中 <strong>95% 的 FLOPs</strong> 落在 BF16 Tensor Core 上（有效吞吐 \(1{,}000\;\mathrm{TFLOP/s}\)），仅有 <strong>5% 的 FLOPs</strong> 落在标量 FP32 CUDA Core 上（例如复杂的自定义非线性激活与归一化，有效吞吐 \(60\;\mathrm{TFLOP/s}\)）。请计算：(a) 这区区 5% 的非矩阵乘计算占去了整层总墙钟时间的百分之多少？(b) 如果你把这 5% 的非矩阵乘算子也重构成矩阵乘或削减掉一半计算量，整层端到端速度能提升多少？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>设该层总计算量为 \(F\)（单位 TFLOP）。则两部分的纯计算耗时分别为：</p>
+        <div class="formula">\[t_{\text{matmul}} = \frac{0.95\,F}{1{,}000} = 0.00095\,F, \qquad t_{\text{non-matmul}} = \frac{0.05\,F}{60} \approx 0.0008333\,F\]</div>
+        <p><strong>(a) 非矩阵乘的时间占比：</strong></p>
+        <div class="formula">\[\text{占比} = \frac{t_{\text{non-matmul}}}{t_{\text{matmul}} + t_{\text{non-matmul}}} = \frac{0.0008333}{0.00095 + 0.0008333} = \frac{0.0008333}{0.0017833} \approx \mathbf{46.7\%}\]</div>
+        <p><strong>震撼直觉：</strong>仅仅占总计算量 <strong>5%</strong> 的非矩阵乘算子，竟然一口吞掉了将近 <strong>一半（46.7%）</strong>的训练墙钟时间！</p>
+        <p><strong>(b) 优化收益核算：</strong></p>
+        <ul>
+          <li>若将这 5% 削减一半（\(t'_{\text{non-matmul}} = 0.0004167\,F\)），总时间变为 \(0.0013667\,F\)，端到端加速比 \(= 0.0017833 / 0.0013667 \approx \mathbf{1.30\times}\)（直接提速 30%！）；</li>
+          <li>若将其彻底改写为 Tensor Core 矩阵乘（总耗时变为 \(1.00\,F / 1{,}000 = 0.001\,F\)），端到端加速比高达 \(0.0017833 / 0.001 \approx \mathbf{1.78\times}\)！这就是为什么现代架构与内核工程师谈“Non-matmul FLOPs”色变。</li>
+        </ul>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【系统权衡】依据 PDF p.18 Gholami et al. (RISELab) 统计的历史增速：硬件峰值算力每 2 年增长 \(3.0\times\)，而片外 DRAM 带宽每 2 年仅增长 \(1.6\times\)。(a) 如果该趋势再延续 10 年（5 个两年周期），硬件的“算力 / 显存带宽”比值（即 Roofline 脊点）将在今天的基础上再扩大多少倍？(b) 面对越来越陡峭的内存墙，这对未来大模型的权重精度、推理 Batch Size 以及架构稀疏性提出了怎样的倒逼方向？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>(a) 10 年后算力/带宽剪刀差再扩张倍数：</strong></p>
+        <p>每个 2 年周期，算力与 DRAM 带宽的比值扩大倍数为 \(3.0 / 1.6 = 1.875\times\)。连续经过 5 个两年周期（10 年）后，相对剪刀差将再扩大：</p>
+        <div class="formula">\[\left(\frac{3.0}{1.6}\right)^5 = 1.875^5 \approx \mathbf{23.2\times}\]</div>
+        <p>今天 H100/B200 的 BF16 脊点已经在 ~280–300 FLOP/byte；如果趋势延续 10 年，单字节显存读取必须撑起数千甚至上万次浮点运算才能不让算力单元饿死！</p>
+        <p><strong>(b) 对大模型算法与系统的倒逼方向：</strong></p>
+        <ol>
+          <li><strong>更极致的低精度表示（FP8 → FP4 / MXFP4 / 极低比特量化）</strong>：直接把每次从 HBM 搬运权重和 KV Cache 的字节数砍掉 2–4 倍，等效把内存带宽翻倍；</li>
+          <li><strong>增大计算复用度（更高 Batch Size、Speculative Decoding、GQA/MLA 压缩 KV Cache）</strong>：推理 Decode 阶段天然卡死在内存墙上，必须靠批量共享权重读取或投机解码一次验证多个 token，把一次 HBM 权重读取摊薄到更多计算上；</li>
+          <li><strong>重计算（Recomputation）与深度融合（Fusion / Tiling）常态化</strong>：用越来越“免费”的片上算力去替代越来越“昂贵”的 HBM 读写；同时警惕非结构化稀疏——若不规则稀疏破坏了合并访存与高复用率，反而可能在更陡峭的内存墙下越稀疏越慢！</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】一支算法团队在 NVIDIA GPU 上用 Triton 写了一个带动态提前退出（Early Exit）与不规则变长专家路由的自定义稀疏 MoE 内核，运行得相当流畅；后来公司把同套算法直接迁移到 TPU 上，结果发现 MFU 暴跌至不足 10%，且 XLA 编译频繁触发重编译卡顿。请结合 PDF p.13–14 的 TPU vs GPU 架构差异，诊断三大根因并给出面向 TPU 的算法重构建议。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>三大硬件根因诊断：</strong></p>
+        <ol>
+          <li><strong>动态变长形状撞上 XLA 静态编译墙</strong>：TPU 依赖 XLA 在编译期静态规划所有 VMEM 分配与异步 DMA 双缓冲排程；动态变长的专家 token 数与 Early Exit 会导致张量形状步步变化，频繁触发极其耗时的 XLA 重新编译与静态内存布局失效；</li>
+          <li><strong>细粒度条件分支遇上“无 Warp”架构</strong>：GPU 有 132 个独立 SM 与 528 个 Warp Scheduler，哪怕不同 Block 提前退出的步数各异，跑完的 SM 也能迅速动态领取队列里的新 Block；而 TPU 只有 2 颗巨型核心、没有 Warp 级动态抢占，不规则的 Early Exit 只能退化为全量算完再掩码丢弃，白烧算力；</li>
+          <li><strong>不规则小分块浪费 128×128 巨型 MXU</strong>：若某些冷门专家只分到 10 个 token，送入 TPU 的 128×128 脉动阵列 MXU 时必须补零填充（Zero-padding）到 128 的倍数，超过 90% 的 MXU 乘加器都在算无意义的零，MFU 瞬间暴跌！</li>
+        </ol>
+        <p><strong>面向 TPU 的工程重构方向：</strong>改为<strong>静态固定容量因子（Capacity Factor）的 Dropless / Token-Choice 分桶或 MegaBlocks 块稀疏分块</strong>，将所有专家的输入张量在编译期静态对齐到 <code>128</code> 的整数倍；取消细粒度单样本 Early Exit 或将其改为固定静态块级路由，从而彻底释放 TPU 巨型 MXU 与 128 MB VMEM 的巅峰算力。</p>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_02.html"><span class="dir">← 上一模块</span>2 · 执行单元、SIMT 与存储层级</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>4 · Roofline 模型与控制分化</a>
+  </div>
+</div></main>
+</body>
+</html>

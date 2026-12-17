@@ -1,0 +1,600 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 11 · Online Softmax 与分块数学底座 · CS336 L5 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L5</a><span>GPUs 深度导师讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · GPU 硬件与计算模型</div>
+    <a href="module_01.html">1 · 算力缩放与 GPU 崛起</a>
+    <a href="module_02.html">2 · 执行单元、SIMT 与存储层级</a>
+    <a href="module_03.html">3 · TPU 对比、Tensor Core 与内存墙</a>
+    <div class="nav-group">第二部分 · 性能模型与六大优化术</div>
+    <a href="module_04.html">4 · Roofline 模型与控制分化</a>
+    <a href="module_05.html">5 · 低精度、FP8 与 MXFP8/MXFP4</a>
+    <a href="module_06.html">6 · 算子融合与编译器生成</a>
+    <a href="module_07.html">7 · 激活重计算与最小割自动微分</a>
+    <a href="module_08.html">8 · DRAM 突发模式与内存合并</a>
+    <a href="module_09.html">9 · 分块 Tiling 与共享内存复用</a>
+    <a href="module_10.html">10 · 矩阵乘法之谜与 Wave Quantization</a>
+    <div class="nav-group">第三部分 · 集大成：FlashAttention</div>
+    <a href="module_11.html" class="active">11 · Online Softmax 与分块数学底座</a>
+    <a href="module_12.html">12 · FlashAttention 完整走查与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 5 (Tatsu Hashimoto)<br><a href="../../lecture_05.pdf">原始 PDF · 55 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a></div>
+</aside>
+<main><div class="content">
+
+<div class="kicker">MODULE 11 · 第三部分 · 集大成：FlashAttention</div>
+<h1>Online Softmax 与分块数学底座</h1>
+<p class="lede">经过前十个模块的层层铺垫，你已经集齐了 GPU 硬件架构与性能优化的全部兵器：Roofline 瓶颈定位、内存合并、算子融合、激活重计算、低精度 Tensor Core 以及片上 SRAM 分块复用。从本模块起，我们进入 Lecture 5 的终极压轴篇章——用第一性原理彻底拆解现代大模型系统中最璀璨的皇冠明珠：<strong>FlashAttention</strong>。你会看到，FlashAttention 的分块矩阵乘本身毫无神秘可言；真正卡住全人类工程师好几年的唯一拦路虎，是夹在两次矩阵乘正中间的 <strong>Softmax</strong>——而解开这道死结的钥匙，是一条优雅到令人屏息的代数恒等式：<strong>Online Softmax（望远镜缩放）</strong>。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-prelude">Part 3 序幕：为什么 FlashAttention 是整堂课的集大成之作？</a></li>
+    <li><a href="#sec-io-disaster">标准 Attention 的 HBM 灾难：算账看清真正的瓶颈</a></li>
+    <li><a href="#sec-tiling-wall">Tiling Part 1：剖析 Figure 1 与 Softmax 的“整行依赖”死结</a></li>
+    <li><a href="#card-milakov">论文深读卡片：Milakov &amp; Gimelshein (2018) Online Softmax</a></li>
+    <li><a href="#sec-telescoping">严格代数推导：从逐元素 Telescoping 到分块 Online Softmax</a></li>
+    <li><a href="#sec-hand-walk">6 元向量手算数值走查：小数点后零误差验证</a></li>
+    <li><a href="#sec-quiz">自测题</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-prelude">1 · Part 3 序幕：为什么 FlashAttention 是整堂课的集大成之作？</h2>
+
+<p>在幻灯片第 50 页的开篇，讲师先不谈算法公式，而是直接亮出了 Dao et al.（2022）原论文里最具冲击力的三组实测证据——如果你把前十个模块的知识融会贯通了，只需扫一眼这三组数字，就会拍案叫绝：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>实测指标（GPT-2 Attention 基准，PDF p.50）</th><th>标准 PyTorch Attention</th><th>FlashAttention</th><th>反直觉的物理真相</th></tr></thead>
+  <tbody>
+    <tr><td><strong>计算量（GFLOPs）</strong></td><td>66.6 GFLOPs</td><td><strong>75.2 GFLOPs（多算 +12.9%！）</strong></td><td>FlashAttention 并没有省掉任何矩阵乘，反而因反向重计算和在线重标定<strong>多做了更多浮点运算</strong>！</td></tr>
+    <tr><td><strong>HBM 读写总量（GB）</strong></td><td>40.3 GB</td><td><strong>4.4 GB（锐减 9.2×！）</strong></td><td>彻底消灭了 \(N \times N\) 注意力分数矩阵与概率矩阵在 HBM 中的往返物化。</td></tr>
+    <tr><td><strong>实测墙钟耗时（Runtime）</strong></td><td>41.7 ms</td><td><strong>7.3 ms（加速 5.7×！）</strong></td><td><strong>算力涨 13%、IO 降 9 倍 → 真实速度暴涨 5.7 倍！</strong> 这是 Lecture 5“内存墙主导一切”的最硬核铁证。</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>把目光移向幻灯片第 50 页另外两张图，同样处处闪耀着前文概念的光芒：</p>
+<ul>
+  <li><strong>左图（Attention on GPT-2 耗时堆叠柱状图）</strong>：标准 PyTorch 实现总耗时约 \(16.5\text{ ms}\)，从下到上拆开分别是：<code>Matmul</code>（\(QK^\top\)，约 \(2.2\text{ ms}\)）、<code>Mask</code>（约 \(4.5\text{ ms}\)）、<code>Softmax</code>（约 \(3.7\text{ ms}\)）、<code>Dropout</code>（约 \(4.7\text{ ms}\)）、<code>Matmul</code>（\(PV\)，约 \(1.6\text{ ms}\)）。请注意这个触目惊心的比例——<strong>真正承担超过 99% FLOPs 的两次 Matmul 加起来才花了不到 3.8 ms（约 23%），而几乎不做算术运算的 Mask + Softmax + Dropout 三个 memory-bound 逐元素算子竟然霸占了将近 13 ms（近 77%！）的运行时间！</strong>原因毫无悬念：PyTorch Eager 模式下每个算子都要把庞大的 \(N \times N\) 中间矩阵完整写回 HBM 再重新读出来。反观右侧的 <code>FlashAttention (Fused Kernel)</code>，一整条柱子被压扁到了仅约 <strong>2.2 ms</strong>（提速超过 7×）——几乎跟单跑一次 Matmul 一样快，相当于把 Mask、Softmax、Dropout 的 HBM 往返时间全部“变没了”！</li>
+  <li><strong>右图（Effect of Block Size 双纵轴曲线）</strong>：横轴是分块大小（Block Size：64、128、256、512），左纵轴（绿线）是 HBM 访问量（GB），右纵轴（蓝线）是前向耗时（ms）。当块尺寸从 64 增大到 128、256、512 时，正如模块 9 推导的 Tiling 复用规律（\(\text{HBM IO} \propto 1/B\)），绿色 HBM 读写曲线单调骤降（约 \(6.5 \to 3.4 \to 1.9 \to 1.0\text{ GB}\)）。而蓝色耗时曲线却展现出教科书般的 <strong>Roofline 转折</strong>：从 64 到 256，耗时紧贴 HBM 访问量一起陡降（此时 kernel 仍处于 memory-bound）；跨过 256 迈向 512 时，尽管 HBM 读写继续减半，耗时却几乎<strong>走平进入平台期</strong>——说明此时 kernel 已经越过脊点变成 compute-bound（同时过大的块还会压低 SM occupancy 与 SRAM 余量）。</li>
+</ul>
+
+<p>幻灯片最下方直接引用了论文原文的纲领句：“<em>We apply two established techniques (<strong>tiling, recomputation</strong>) to overcome the technical challenge of computing exact attention in sub-quadratic HBM accesses.</em>” 事实上，如果把视野放全，FlashAttention 正是整堂 Lecture 5 全部六大技术的集大成合奏：</p>
+<ol>
+  <li><strong>Tiling（模块 9）</strong>：把 \(Q, K, V\) 切块放进高速 SRAM，避免在 HBM 中物化 \(N \times N\) 矩阵；</li>
+  <li><strong>Operator Fusion（模块 6）</strong>：把 \(QK^\top\)、Mask、Softmax、Dropout、\(PV\) 全部融合进单一 CUDA/Triton kernel；</li>
+  <li><strong>Recomputation（模块 7）</strong>：反向传播不存 \(N\times N\) 激活，仅存 \(O(N)\) 统计量，反向逐块用廉价算力重算；</li>
+  <li><strong>Memory Coalescing（模块 8）</strong>：块加载与共享内存转置严格对齐 DRAM 突发边界；</li>
+  <li><strong>Low Precision + Tensor Core（模块 3、5）</strong>：核心 \(QK^\top\) 与 \(PV\) 分块在 FP16/BF16 Tensor Core 上全速狂奔，而 softmax 统计量与累加器保持 FP32 保障数值精度。</li>
+</ol>
+
+<h3>1.2 用 Roofline 亲手验算 p.50 表格里的两个惊人数字</h3>
+
+<p>作为一名合格的 CS336 系统工程师，看到幻灯片 p.50 中间那张表（<code>66.6 GFLOPs</code>、<code>40.3 GB HBM R/W</code>、<code>41.7 ms</code> vs <code>75.2 GFLOPs</code>、<code>4.4 GB</code>、<code>7.3 ms</code>），不应该只是点点头走过，而应该随手拿出 Roofline 模型核对一下它背后是否符合硅片物理定律！</p>
+<ul>
+  <li><strong>先看标准 Attention 的瓶颈归属</strong>：在 A100（HBM 实测有效带宽约 \(1.2\text{–}1.5\text{ TB/s}\)，FP16 Tensor Core 峰值 \(312\text{ TFLOP/s}\)）上，仅仅把 <strong>40.3 GB</strong> 数据在 HBM 里搬运一遍，硬件物理耗时下限就是 \(40.3\text{ GB} / 1.5\text{ TB/s} \approx \mathbf{26.9\text{ ms}}\)（如果再算上未融合的多次小 kernel 启动与非理想带宽利用率，实测 <strong>41.7 ms</strong> 恰好落在内存带宽极限附近！）。反观它的全部计算量 <strong>66.6 GFLOPs</strong>，交给 312 TFLOP/s 的 Tensor Core 满速运算只需要 \(66.6 \times 10^9 / (312 \times 10^{12}) \approx \mathbf{0.21\text{ ms}}\)！你没看错：<strong>算完所有数学题只要 0.21 毫秒，搬运数据却花了将近 41.5 毫秒——超过 99% 的时间全在等 HBM！</strong></li>
+  <li><strong>再看 FlashAttention 如何反转局势</strong>：它把 HBM 读写从 40.3 GB 狠狠削减到了 <strong>4.4 GB</strong>，此时 HBM 搬运的物理时间下限立刻骤降至 \(4.4\text{ GB} / 1.5\text{ TB/s} \approx \mathbf{2.9\text{ ms}}\)。于是整套算子的有效算术强度瞬间暴涨了超过 <strong>10 倍</strong>（从 \(66.6 / 40.3 \approx 1.65\text{ FLOP/byte}\) 飙升至 \(75.2 / 4.4 \approx 17.1\text{ FLOP/byte}\)——若计入完整训练含反向，更是大幅靠近脊点），最终端到端实测墙钟时间从 41.7 ms 飞降到 <strong>7.3 ms</strong>。这个验算极其有力地说明：为什么 p.50 右侧曲线里 Block Size 超过 256 后耗时便不再下降——因为此时瓶颈已经从“搬运数据”成功移交给了“片上计算与非矩阵乘开销”。</li>
+</ul>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=50">PDF p.50</a></div>
+
+<h2 id="sec-io-disaster">2 · 标准 Attention 的 HBM 灾难：算账看清真正的瓶颈</h2>
+
+<p>要动手改造 Attention，先得把标准实现的数据流与字节账本算得明明白白。幻灯片第 51 页画出了完整的多头自注意力（Multi-Head Attention，图中示意 3 个 head）的数据流：输入序列 \(X \in \mathbb{R}^{n \times d_{\text{model}}}\) 经过线性投影得到 \(XQ, XK, XV\)，计算所有 token 对之间的注意力分数矩阵 \(X Q K^\top X^\top \in \mathbb{R}^{3 \times n \times n}\)，经过 \(\softmax(\cdot)\) 归一化后右乘 \(XV\)，最后再经过输出混合投影矩阵 \(P\)（<code>mix</code>）映射回 \(\text{output} \in \mathbb{R}^{n \times d}\)。</p>
+
+<div class="note"><span class="tag">符号说明</span>为了与 FlashAttention 原论文及幻灯片 p.52–54 保持完全一致，从这里起我们把已经投影好的单个 attention head 的输入矩阵简记为 \(Q, K, V \in \mathbb{R}^{N \times d}\)（其中 \(N\) 为序列长度，\(d\) 为单头维度如 \(d=64\) 或 \(128\)），并把缩放因子 \(1/\sqrt{d}\) 吸收进 \(Q\) 或 \(S\) 中。外部的 \(W_Q, W_K, W_V, W_O\) 线性层本来就是规整的大矩阵乘（compute-bound），FlashAttention 聚焦优化的是夹在中间的三步核心 Attention 算子。</div>
+
+<p>下面逐行核对<strong>标准（非融合）Attention</strong> 在 GPU 上的三步执行轨迹与精确的 HBM 读写账本（假设元素类型占 \(b\) 字节，如 FP16/BF16 下 \(b = 2\)）：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>计算步骤（独立 Kernel）</th><th>数学公式与形状</th><th>HBM 读取（元素数）</th><th>HBM 写入（元素数）</th><th>FLOPs</th><th>Roofline 归属</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Step 1：分数矩阵乘</strong></td><td>\(S = Q K^\top \in \mathbb{R}^{N \times N}\)</td><td>\(Q(Nd) + K(Nd) = 2Nd\)</td><td><strong>\(S(N^2)\)</strong></td><td>\(2 N^2 d\)</td><td>大 \(d\) 时 Compute-bound</td></tr>
+    <tr><td><strong>Step 2：逐行 Softmax</strong><br><small>（含可选 Mask / Dropout）</small></td><td>\(P = \softmax(S) \in \mathbb{R}^{N \times N}\)</td><td><strong>\(S(N^2)\)</strong><br><small>（若未融合需读多遍！）</small></td><td><strong>\(P(N^2)\)</strong></td><td>\(\approx 5 N^2\)</td><td><strong>极度 Memory-bound！</strong>（\(\AI \approx 1\)）</td></tr>
+    <tr><td><strong>Step 3：加权值聚合</strong></td><td>\(O = P V \in \mathbb{R}^{N \times d}\)</td><td><strong>\(P(N^2)\)</strong> + \(V(Nd)\)</td><td>\(O(Nd)\)</td><td>\(2 N^2 d\)</td><td>\(N \gg d\) 时受读 \(P\) 拖累</td></tr>
+    <tr><td><strong>合计总账</strong></td><td>\(\Attention(Q,K,V)\)</td><td colspan="2"><strong>\(\text{HBM R/W} = 4Nd + 4N^2 = \Theta(Nd + N^2)\) 元素</strong><br><small>（若加上 Mask、Dropout 独立写回，系数高达 \(6N^2 \sim 10N^2\)！）</small></td><td>\(4N^2 d + O(N^2)\)</td><td><strong>长序列下彻底被 \(N^2\) IO 扼死</strong></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>让我们代入一组再普通不过的大模型训练数字，感受这笔 \(N^2\) 账单有多恐怖：设单头维度 \(d = 64\)，序列长度 \(N = 4096\)（还远不是今天常见的 32K/128K 长上下文！），精度 BF16（2 字节）：</p>
+<ul>
+  <li>输入输出矩阵 \(Q, K, V, O\) 每个大小仅为 \(4096 \times 64 \times 2\text{ B} = \mathbf{0.5\text{ MB}}\)，四张加起来才 \(2\text{ MB}\)。</li>
+  <li>而中间物化的单个 \(S\) 或 \(P\) 矩阵大小高达 \(4096 \times 4096 \times 2\text{ B} = \mathbf{32\text{ MB}}\)——是单个输入矩阵的 <strong>64 倍</strong>！如果一个 batch 里有 \(B=32\) 条样本、\(H=32\) 个头（共 1024 个 head），单层单步的 \(S\) 和 \(P\) 就需要 <strong>\(64\text{ GB}\)</strong> 的显存占位与超过 <strong>\(128\text{ GB}\)</strong> 的 HBM 往返读写！</li>
+  <li>更讽刺的是，单看 Step 2 的 Softmax，它的总计算量 \(5N^2\) 还不到两次矩阵乘 \(4N^2 d = 256 N^2\) 的 <strong>2%</strong>，但它的算术强度在 BF16 下只有 \(\frac{5N^2}{4N^2} = \mathbf{1.25\text{ FLOP/byte}}\)——距离 A100 的 ~200 FLOP/byte 脊点低了整整 <strong>160 倍</strong>！这就是为什么在 p.50 左图里，2% 的计算量反而霸占了近 80% 的耗时。</li>
+</ul>
+
+<div class="insight"><span class="tag">直击要害</span>为什么 2019–2021 年涌现出的几十种“线性注意力 / 稀疏注意力 / 低秩近似注意力”在论文里 FLOPs 降了 10 倍，一上真机跑起来却往往比标准 PyTorch 还慢？因为他们砍掉的是<strong>本来就极其廉价的矩阵乘 FLOPs</strong>，却保留了或者引入了更多不规则的 memory-bound 访存与中间张量！FlashAttention 之所以一鸣惊人，是因为它一分算力没省，而是直插真正的七寸——<strong>彻底消灭 \(O(N^2)\) 的 HBM 读写，绝不让 \(S\) 和 \(P\) 落盘到 HBM！</strong></div>
+
+<h3>2.2 长上下文时代的显存爆炸账本（1K → 128K）</h3>
+
+<p>在 2020 年 GPT-3 时代，上下文长度还只有 \(N = 2048\)；而今天的主流模型动辄支持 32K、128K 甚至 1M 上下文。下面这张精确核算表（取单条样本 \(B=1\)、\(H=32\) 个头、单头维 \(d=64\)、BF16 占 2 字节，仅计 <strong>1 个 Transformer 层</strong>）会让你直观体会为什么“没有 FlashAttention 就绝对不可能有长上下文大模型”：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>序列长度 \(N\)</th><th>\(Q, K, V, O\) 四张表总显存</th><th>标准 Attention 物化 \(S, P\) 显存占位</th><th>标准前向最低 HBM 流量（未计 Mask/Dropout）</th><th>单卡 80GB H100 能否装下这 1 层的 \(S, P\)？</th></tr></thead>
+  <tbody>
+    <tr><td>1,024（1K）</td><td>16.0 MB</td><td>128.0 MB（0.12 GB）</td><td>0.27 GB</td><td>轻松装下（但速度慢）</td></tr>
+    <tr><td>4,096（4K）</td><td>64.0 MB</td><td>2,048 MB（<strong>2.00 GB</strong>）</td><td>4.06 GB</td><td>32 层全存需要 64 GB，开始吃紧</td></tr>
+    <tr><td>16,384（16K）</td><td>256.0 MB</td><td>32,768 MB（<strong>32.0 GB</strong>）</td><td>64.25 GB</td><td>仅 3 层就彻底 OOM（显存溢出）！</td></tr>
+    <tr><td>65,536（64K）</td><td>1,024 MB（1.0 GB）</td><td>524,288 MB（<strong>512.0 GB</strong>）</td><td>1,025 GB</td><td><strong>连 1 层的 \(S, P\) 都超出一整台 80GB H100 6.4 倍！</strong></td></tr>
+    <tr><td>131,072（128K）</td><td>2,048 MB（2.0 GB）</td><td>2,097,152 MB（<strong>2,048 GB = 2 TB！</strong>）</td><td>4,098 GB</td><td><strong>1 层需要 26 张 H100 才能存下中间矩阵！</strong></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>请盯着最后一行数字发呆三秒钟：在 128K 上下文下，输入与输出张量 \(Q, K, V, O\) 全部加起来不过区区 <strong>2 GB</strong>，一张消费级显卡都放得下；可标准 Attention 非要在 HBM 里物化出 <strong>2 TB（整整大了一千倍！）</strong> 的中间分数与概率矩阵，并且哪怕用 3.35 TB/s 的 H100 满速读写这 4 TB 流量，光这一层就得硬耗超过 1.2 秒！而 FlashAttention 通过片上分块把中间显存压回 <strong>\(O(N)\) 级别（128K 下保存 \(L\) 仅占 16 MB！）</strong>，不仅让单卡跑 128K 成为可能，还把原本死于内存墙的长序列训练和推理重新拉回 Tensor Core 算力主干道。回望 2019–2021 年那些为了避开 \(O(N^2)\) 而设计复杂哈希桶（Reformer）或随机特征投影（Performer）的近似注意力方法：它们因为引入不规则随机访存破坏了内存合并（Coalescing）与规整矩阵乘，反而输给了完全精确、规整高吞吐的 FlashAttention——这是深度学习史上“算法与硬件协同设计完胜纯纸面复杂度优化”的最生动一课。</p>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=51">PDF p.51</a></div>
+
+<h2 id="sec-tiling-wall">3 · Tiling Part 1：剖析 Figure 1 与 Softmax 的“整行依赖”死结</h2>
+
+<p>既然病根是“\(S\) 和 \(P\) 不该写回 HBM”，那最自然的想法当然是用模块 9 刚学过的 <strong>Tiling（片上 SRAM 分块）</strong> 把它们锁死在 SM 内部！幻灯片第 52 页把 FlashAttention 原论文最著名的 <strong>Figure 1</strong> 原封不动地摆了出来。请仔细阅读图中的每一个数字和箭头：</p>
+
+<ul>
+  <li><strong>左侧存储金字塔（NVIDIA A100-40GB 实测层级）</strong>：
+    <ul>
+      <li>塔尖（橙色）：<strong>GPU SRAM（共享内存 + L1 缓存聚合）</strong>——带宽高达 <strong>19 TB/s</strong>，总容量仅 <strong>20 MB</strong>（108 个 SM × 每 SM 192 KB \(\approx 20.7\text{ MB}\)）；</li>
+      <li>中层（绿色）：<strong>GPU HBM（高带宽全局显存）</strong>——带宽 <strong>1.5 TB/s</strong>（A100 40GB PCIe/SXM4 标称 1.55 TB/s），容量 <strong>40 GB</strong>；</li>
+      <li>塔底（青色）：<strong>CPU Main Memory（主机 DRAM）</strong>——PCIe 带宽仅 <strong>12.8 GB/s</strong>，容量 <strong>&gt; 1 TB</strong>。</li>
+    </ul>
+    一眼可见 SRAM 与 HBM 之间那道超过 <strong>12.6 倍的带宽悬崖</strong>（19 TB/s vs 1.5 TB/s）与 <strong>2000 倍的容量反差</strong>（20 MB vs 40 GB）！
+  </li>
+  <li><strong>右侧分块执行流图（FlashAttention-1 经典循环结构）</strong>：
+    <ul>
+      <li>外部所有绿色块代表驻留在慢速 HBM 中的张量：\(Q \in \mathbb{R}^{N \times d}\)、\(K^\top \in \mathbb{R}^{d \times N}\)、\(V \in \mathbb{R}^{N \times d}\) 以及最终输出 \(O = \softmax(QK^\top)V \in \mathbb{R}^{N \times d}\)。</li>
+      <li>中央虚线框表示逻辑上的 \(QK^\top \in \mathbb{R}^{N \times N}\) 矩阵——之所以画成<strong>虚线</strong>，正是为了强调它<strong>从未在 HBM 中真实分配和存在过</strong>！</li>
+      <li>在 FlashAttention-1 中，红色 <strong>Outer Loop</strong> 遍历 \(K^\top\) 与 \(V\) 的列块（每次把大小 \(B_c \times d\) 的一小块 \(K_j, V_j\) 拷进片上 SRAM）；蓝色 <strong>Inner Loop</strong> 遍历 \(Q\) 与 \(O\) 的行块（每次把大小 \(B_r \times d\) 的一小块 \(Q_i\) 拷进 SRAM）。在 SRAM 内部，只物化一个极小的橙色计算块 \(S_{ij} = Q_i K_j^\top \in \mathbb{R}^{B_r \times B_c}\)，当场算完局部贡献并累加更新 \(O_i\)，立刻释放这块 SRAM 给下一个 tile 复用！（模块 12 我们将进一步看到 FlashAttention-2 如何巧妙对调内外循环，把 \(O_i\) 也留在片上，连 \(O_i\) 的 HBM 读写都省掉了！）</li>
+    </ul>
+  </li>
+</ul>
+
+<!-- 原创高清 SVG 1：标准 Attention O(N^2) HBM 往返 vs FlashAttention SRAM 融合流 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="标准 Attention 与 FlashAttention 的 HBM/SRAM 数据流对比">
+    <rect x="0" y="0" width="820" height="355" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">为什么标准 Attention 被内存墙扼死，而 FlashAttention 能破墙而出？</text>
+
+    <!-- 上半部分：标准 Attention -->
+    <rect x="18" y="42" width="784" height="136" rx="8" fill="#ffffff" stroke="#a1522c" stroke-opacity="0.5"/>
+    <rect x="18" y="42" width="784" height="25" rx="8" fill="#fbf0e5"/>
+    <text x="32" y="59" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#a1522c">A · 标准 PyTorch Attention（3+ 次独立 Kernel 启动，来回搬运巨型 N×N 矩阵）</text>
+
+    <!-- HBM 带状区域 -->
+    <rect x="32" y="76" width="756" height="44" rx="5" fill="#f3efe5" stroke="#e5dfd0"/>
+    <text x="44" y="102" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#78705d">HBM (1.5 TB/s)</text>
+
+    <!-- HBM 里的张量块 -->
+    <rect x="148" y="83" width="66" height="30" rx="4" fill="#ffffff" stroke="#78705d"/>
+    <text x="181" y="102" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#2a251d">Q, K</text>
+
+    <rect x="302" y="81" width="98" height="34" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+    <text x="351" y="96" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#a1522c">S (N×N)</text>
+    <text x="351" y="110" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#a1522c">写回 + 读出!</text>
+
+    <rect x="492" y="81" width="98" height="34" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+    <text x="541" y="96" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#a1522c">P (N×N)</text>
+    <text x="541" y="110" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#a1522c">写回 + 读出!</text>
+
+    <rect x="612" y="83" width="38" height="30" rx="4" fill="#ffffff" stroke="#78705d"/>
+    <text x="631" y="102" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#2a251d">V</text>
+
+    <rect x="720" y="83" width="54" height="30" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="747" y="102" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#1f5a4c">O</text>
+
+    <!-- 三个 Kernel 框（在下方） -->
+    <rect x="218" y="136" width="84" height="32" rx="5" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="260" y="156" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">K1: QKᵀ</text>
+
+    <rect x="404" y="136" width="84" height="32" rx="5" fill="#fbf0e5" stroke="#a1522c"/>
+    <text x="446" y="156" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">K2: Softmax</text>
+
+    <rect x="646" y="136" width="76" height="32" rx="5" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="684" y="156" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">K3: PV</text>
+
+    <!-- 上下往返箭头 -->
+    <path d="M 196 113 L 238 136" stroke="#a1522c" stroke-width="1.5" fill="none"/>
+    <path d="M 282 136 L 320 115" stroke="#a1522c" stroke-width="1.8" fill="none"/>
+    <path d="M 380 115 L 420 136" stroke="#a1522c" stroke-width="1.8" fill="none"/>
+    <path d="M 472 136 L 510 115" stroke="#a1522c" stroke-width="1.8" fill="none"/>
+    <path d="M 570 115 L 664 136" stroke="#a1522c" stroke-width="1.8" fill="none"/>
+    <path d="M 636 113 L 676 136" stroke="#78705d" stroke-width="1.4" fill="none"/>
+    <path d="M 706 136 L 736 113" stroke="#1f5a4c" stroke-width="1.6" fill="none"/>
+
+    <!-- 下半部分：FlashAttention -->
+    <rect x="18" y="192" width="784" height="148" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <rect x="18" y="192" width="784" height="25" rx="8" fill="#e9f2ee"/>
+    <text x="32" y="209" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">B · FlashAttention（单一融合 Kernel，N×N 矩阵全程不落盘 HBM！）</text>
+
+    <!-- 左侧 HBM 输入 -->
+    <rect x="34" y="232" width="136" height="92" rx="6" fill="#f3efe5" stroke="#e5dfd0"/>
+    <text x="102" y="250" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#78705d">HBM 输入（按块加载）</text>
+    <rect x="46" y="260" width="32" height="52" rx="4" fill="#ffffff" stroke="#1f5a4c"/>
+    <text x="62" y="290" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">Qᵢ</text>
+    <rect x="86" y="260" width="32" height="52" rx="4" fill="#ffffff" stroke="#9c7a2a"/>
+    <text x="102" y="290" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#9c7a2a">Kⱼ</text>
+    <rect x="126" y="260" width="32" height="52" rx="4" fill="#ffffff" stroke="#605690"/>
+    <text x="142" y="290" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#605690">Vⱼ</text>
+
+    <!-- 中间高速 SRAM 融合车间 -->
+    <rect x="206" y="228" width="436" height="100" rx="8" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.6" stroke-dasharray="5,3"/>
+    <text x="424" y="247" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">片上 SRAM / Registers（19 TB/s · 零 HBM 往返）</text>
+
+    <rect x="220" y="260" width="118" height="54" rx="5" fill="#ffffff" stroke="#1f5a4c"/>
+    <text x="279" y="280" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#1f5a4c">Sᵢⱼ = Qᵢ Kⱼᵀ</text>
+    <text x="279" y="298" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#78705d">小块 Bᵣ × B𝒸</text>
+
+    <rect x="356" y="260" width="136" height="54" rx="5" fill="#f0edf8" stroke="#605690"/>
+    <text x="424" y="280" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#605690">Online Softmax</text>
+    <text x="424" y="298" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#605690">更新 mᵢ, lᵢ 与 P̃ᵢⱼ</text>
+
+    <rect x="510" y="260" width="118" height="54" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="569" y="280" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.8" font-weight="700" fill="#1f5a4c">Oᵢ ← αOᵢ + P̃ᵢⱼVⱼ</text>
+    <text x="569" y="298" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#1f5a4c">望远镜重标定累加</text>
+
+    <!-- SRAM 内部流向箭头 -->
+    <line x1="170" y1="286" x2="218" y2="286" stroke="#1f5a4c" stroke-width="2"/>
+    <polygon points="218,282 225,286 218,290" fill="#1f5a4c"/>
+    <line x1="338" y1="286" x2="354" y2="286" stroke="#605690" stroke-width="1.8"/>
+    <polygon points="352,282 358,286 352,290" fill="#605690"/>
+    <line x1="492" y1="286" x2="508" y2="286" stroke="#1f5a4c" stroke-width="1.8"/>
+    <polygon points="506,282 512,286 506,290" fill="#1f5a4c"/>
+
+    <!-- 右侧 HBM 最终输出 -->
+    <line x1="642" y1="286" x2="674" y2="286" stroke="#1f5a4c" stroke-width="2"/>
+    <polygon points="672,282 679,286 672,290" fill="#1f5a4c"/>
+    <rect x="680" y="232" width="106" height="92" rx="6" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="733" y="253" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">一次性写回 HBM</text>
+    <text x="733" y="278" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#1f5a4c">O (N×d)</text>
+    <text x="733" y="298" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" fill="#605690">L (N×1)</text>
+    <text x="733" y="314" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">仅存 O(N) 统计量</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 11-1</strong> · 标准 Attention 与 FlashAttention 的硬件数据流本质差异。标准实现把 \(N \times N\) 的 \(S\) 与 \(P\) 反复写回、读出 1.5 TB/s 的 HBM；FlashAttention 将计算拆为小块锁在 19 TB/s 的片上 SRAM 车间里一步算完，仅将 \(O(Nd)\) 的输出与 \(O(N)\) 的 logsumexp 统计量写回 HBM。</div>
+</div>
+
+<p>讲师在幻灯片第 52 页末尾丢出了一句一针见血的点评：“<em>This figure 1 from the paper is literally just tiling for a KQV matrix multiply.. <strong>But what do we do about the softmax?</strong></em>”</p>
+
+<p>请停下来体会这道数学死结的棘手之处。对于普通矩阵乘法 \(C = A B\)，输出元素 \(C_{ik} = \sum_j A_{ij} B_{jk}\) 是<strong>纯粹的线性加法</strong>：先算左半边 \(j \in [1, N/2]\) 的部分和，再算右半边 \(j \in (N/2, N]\) 的部分和，最后直接一加就大功告成，左半边根本不需要知道右半边长什么样！</p>
+
+<p>但是，在 Attention 里，第 \(i\) 行的输出是：</p>
+<div class="formula">\[O_i = \sum_{j=1}^{N} \frac{e^{S_{ij} - m_i}}{\sum_{k=1}^{N} e^{S_{ik} - m_i}}\, V_j, \qquad m_i = \max_{1 \le k \le N} S_{ik}\]<small>为了避免指数 \(e^{S_{ij}}\) 上溢为 <code>inf</code>（在 FP16 下只要 \(S_{ij} &gt; 11.09\) 就会溢出！在 FP32 下 \(S_{ij} &gt; 88.7\) 也会溢出！），所有深度学习框架都必须先减去该行最大值 \(m_i\)（Safe Softmax）。</small></div>
+
+<p>问题立刻爆发了：当我们只加载了第 1 块 \(K^{(1)}, V^{(1)}\)、在 SRAM 里算出了第一小段分数 \(S_i^{(1)}\) 时，我们<strong>既不知道整行的全局最大值 \(m_i\)</strong>（万一后面的块 \(K^{(2)}\) 里蹦出一个比当前大得多的分数怎么办？），<strong>也不知道整行的全局归一化分母 \(d_i = \sum_{k=1}^N e^{S_{ik} - m_i}\)</strong>！直觉仿佛在告诉你：“没办法，你必须先把整行全部 \(N\) 个分数算完、找完最大、加完分母，才能回头算每个位置的概率并乘以 \(V\)——也就是说，你逃不掉把 \(N \times N\) 的 \(S\) 存进 HBM 的命运！”</p>
+
+<p>幸好，早在 FlashAttention 诞生前四年，NVIDIA 的两位工程师已经悄悄在另一篇研究大词表 Softmax 加速的论文里，铸造好了劈开这道死结的利剑。</p>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=52">PDF p.52</a></div>
+
+<h2 id="card-milakov">4 · 论文深读卡片：Milakov &amp; Gimelshein (2018) Online Softmax</h2>
+
+<div class="paper-card" id="paper-milakov">
+  <h3>Online normalizer calculation for softmax</h3>
+  <div class="paper-meta"><span class="org">NVIDIA</span> · Maxim Milakov, Natalia Gimelshein · 2018 · <a href="https://arxiv.org/abs/1805.02867">arXiv:1805.02867</a></div>
+  <div class="tldr">一句话定位：仅用 4 页篇幅，通过“同步追踪滑动最大值 \(m_j\) + 望远镜缩放维护分母 \(d_j\)”将数值安全的 Softmax 从 3 遍内存扫描压缩至 2 遍，并构造出满足结合律的分块归约算子——四年后直接成为 FlashAttention 的数学心脏。</div>
+
+  <h4>背景与动机</h4>
+  <p>2018 年的神经网络语言模型和神经机器翻译面临超大词表（如 \(V = 50{,}000 \sim 200{,}000\)）的输出层 Softmax 瓶颈。传统数值安全版 Softmax（即幻灯片 p.53 左侧的 <strong>Algorithm 2 Safe softmax</strong>）需要把长度为 \(V\) 的向量从 HBM 整整扫描 <strong>3 遍</strong>：</p>
+  <ul>
+    <li><strong>Pass 1（读 \(x\)）</strong>：遍历 \(k = 1 \dots V\)，求全局最大值 \(m_V = \max_k x_k\)；</li>
+    <li><strong>Pass 2（再读 \(x\)）</strong>：拿着 \(m_V\) 再遍历 \(j = 1 \dots V\)，累加分母 \(d_V = \sum_{j=1}^V e^{x_j - m_V}\)；</li>
+    <li><strong>Pass 3（三读 \(x\)、写 \(y\)）</strong>：再遍历 \(i = 1 \dots V\)，写出 \(y_i = e^{x_i - m_V} / d_V\)。</li>
+  </ul>
+  <p>由于大词表向量放不进片上缓存，这 3 遍全都要撞击 HBM——总访存量高达 <strong>3 读 + 1 写 = 4 次</strong>全向量扫描！作者问了一个极其朴素的问题：能不能把 Pass 1（找最大值）和 Pass 2（算指数和分母）合并成<strong>同一遍扫描</strong>？</p>
+
+  <h4>核心方法（对照幻灯片 p.53 Algorithm 2 vs Algorithm 3）</h4>
+  <p>核心洞见在于：计算第 \(j\) 个元素时，即使我们暂时不知道最终的 \(m_V\)，也可以用“截至目前的局部最大值 \(m_j = \max(m_{j-1}, x_j)\)”作为临时基准，维护截至目前的归一化分母 \(d_j\)。每当新元素 \(x_j\) 刷新了最大值（即 \(m_j &gt; m_{j-1}\)），只需把此前已经加好的旧分母 \(d_{j-1}\) 乘上一个严格小于 1 的<strong>修正因子 \(e^{m_{j-1} - m_j}\)</strong>，就能瞬间把历史所有项的基准从 \(m_{j-1}\) 齐刷刷平移到新基准 \(m_j\)！</p>
+  <div class="formula">\[\text{Algorithm 3（Online Softmax 核心递推）：}\quad m_j \leftarrow \max(m_{j-1}, x_j), \qquad d_j \leftarrow d_{j-1} \cdot e^{m_{j-1} - m_j} + e^{x_j - m_j}\]<small>初始化 \(m_0 = -\infty,\; d_0 = 0\)。循环结束时，\((m_V, d_V)\) 与 3-pass 算法在数学上严格恒等，且中间任何一步的指数自变量均 \(\le 0\)，绝不上溢！</small></div>
+  <p>更重要的是，作者在论文第 4 节进一步证明了二元状态 \((m, d)\) 的合并算子 \(\oplus\) 满足<strong>结合律与交换律</strong>，因此不仅能逐元素串行扫描，还能在 GPU 线程束、线程块乃至任意切分的 tile 上并行归约（parallel reduction）！</p>
+
+  <h4>关键数字与结果</h4>
+  <table class="kv">
+    <thead><tr><th>指标 / 场景</th><th>3-Pass Safe Softmax</th><th>2-Pass Online Softmax</th><th>收益说明</th></tr></thead>
+    <tbody>
+      <tr><td>内存总访问（长度 \(V\) 向量）</td><td>3 读 + 1 写 = <strong>\(4V\)</strong></td><td>2 读 + 1 写 = <strong>\(3V\)</strong></td><td>纯 Softmax 理论访存直接减少 <strong>25%</strong></td></tr>
+      <tr><td>大向量 GPU 实测加速（V100）</td><td>1.0× 基线</td><td><strong>~1.3×</strong> 实测加速</td><td>紧贴 \(4/3 \approx 1.33\times\) 内存带宽理论上限</td></tr>
+      <tr><td>并行同步轮次（Block Reduction）</td><td>2 次独立跨线程归约</td><td><strong>1 次融合归约</strong></td><td>把求 max 和求 sum 合并进同一轮 warp shuffle / shared memory 归约</td></tr>
+      <tr><td>与后续矩阵乘融合（FlashAttention）</td><td>无法单遍完成，必须物化 \(S\)</td><td><strong>1 遍流式完成 \(O = PV\)</strong></td><td>当目标不是输出 \(P\) 而是输出 \(PV\) 时，连第 2 遍都省掉了！</td></tr>
+    </tbody>
+  </table>
+
+  <h4>影响与传承</h4>
+  <p>在 2018 年，这篇仅 4 页的短文看起来只是 cuDNN / PyTorch 底层 Softmax kernel 的一次精巧微优化（提速 1.3×）。但 2021 年 Rabe &amp; Staats（<em>Self-attention Does Not Need \(O(n^2)\) Memory</em>）与 2022 年 Tri Dao 等人（<em>FlashAttention</em>）敏锐地意识到：<strong>如果把 Online Softmax 的递推规则再往前推半步——把线性加权和 \(O_j = \sum_{k \le j} P_k V_k\) 也纳入同一个望远镜重标定框架</strong>，那么整个 Attention 就不再需要第 2 遍扫描 \(S\)，连 \(S\) 本身都可以随算随扔！从此，这条两行递推式成为从 FlashAttention-1/2/3 到 FlashDecoding、RingAttention 全部现代长上下文引擎的共同数学底座。</p>
+
+  <div class="warn"><span class="tag">温和勘误（幻灯片 p.53）</span>幻灯片第 53 页标题处将第一作者姓氏拼写为 “<em>Mikailov</em> and Gimelshein 2018”。论文原名为 <strong>Maxim Milakov</strong> &amp; Natalia Gimelshein（NVIDIA, <code>arXiv:1805.02867</code>）。此外，幻灯片所截原算法中的上界字母 \(V\) 代表词表大小（Vocabulary size），在 Attention 语境中直接对应序列长度 \(N\)。</div>
+</div>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=53">PDF p.53</a></div>
+
+<h2 id="sec-telescoping">5 · 严格代数推导：从逐元素 Telescoping 到分块 Online Softmax</h2>
+
+<p>不要只背公式，我们花三分钟把这条“望远镜缩放（Telescoping）”恒等式彻底证穿，然后一步推广到 FlashAttention 真正使用的<strong>分块（Block-wise）合并形式</strong>。</p>
+
+<h3>5.1 逐元素递推的数学归纳法证明</h3>
+
+<p><strong>命题</strong>：给定任意实数序列 \(x_1, x_2, \dots, x_N\)，令 \(m_0 = -\infty,\; d_0 = 0\)，对 \(j = 1, \dots, N\) 按如下规则更新：</p>
+<div class="formula">\[m_j = \max(m_{j-1}, x_j), \qquad d_j = d_{j-1} \cdot e^{m_{j-1} - m_j} + e^{x_j - m_j}\]<small>（约定当 \(m_0 = -\infty\) 时 \(d_0 \cdot e^{-\infty - m_1} = 0\)）。</small></div>
+<p>则对任意 \(j \in \{1, \dots, N\}\)，必有精确恒等式：</p>
+<div class="formula">\[m_j = \max_{1 \le k \le j} x_k, \qquad d_j = \sum_{k=1}^{j} e^{x_k - m_j}\]</div>
+
+<p><strong>证明</strong>：</p>
+<ul>
+  <li><strong>基例（\(j = 1\)）</strong>：\(m_1 = \max(-\infty, x_1) = x_1\)，\(d_1 = 0 + e^{x_1 - m_1} = e^{0} = 1 = \sum_{k=1}^{1} e^{x_k - m_1}\)，显然成立。</li>
+  <li><strong>归纳步（假设对 \(j - 1\) 成立，证对 \(j\) 成立）</strong>：由归纳假设，\(d_{j-1} = \sum_{k=1}^{j-1} e^{x_k - m_{j-1}}\)。代入递推式并把公共修正因子 \(e^{m_{j-1} - m_j}\) 乘进求和号内的每一项：
+    <div class="formula">\[\begin{aligned}
+      d_j &= \left(\sum_{k=1}^{j-1} e^{x_k - m_{j-1}}\right) e^{m_{j-1} - m_j} + e^{x_j - m_j} \\
+          &= \sum_{k=1}^{j-1} e^{x_k \underbrace{- m_{j-1} + m_{j-1}}_{=\,0} - m_j} + e^{x_j - m_j} \\
+          &= \sum_{k=1}^{j} e^{x_k - m_j} \qquad \blacksquare
+    \end{aligned}\]<small>仔细看中间那一排被划掉的 \(-m_{j-1} + m_{j-1}\)！如果你展开连续多步缩放因子连乘，\(e^{m_1 - m_2} \cdot e^{m_2 - m_3} \cdots e^{m_{j-1} - m_j} = e^{m_1 - m_j}\)，所有中间临时最大值就像可伸缩望远镜的套筒一样层层相消——这就是讲师称它为 <strong>telescoping sum（望远镜缩放）</strong> 的几何与代数由来！</small></div>
+  </li>
+</ul>
+
+<p>同时检查<strong>数值安全性</strong>：因为 \(m_j = \max(m_{j-1}, x_j)\)，所以每一步都严格满足 \(m_{j-1} - m_j \le 0\) 且 \(x_j - m_j \le 0\)。这意味着算法全程调用的所有 \(\exp(\cdot)\) 的输入全都非正，输出值恒落在 \((0, 1]\) 区间内——<strong>永远不可能发生指数上溢（overflow）</strong>！为了更深地理解为什么“哪怕一步都不能省略安全平移”，我们对比一下三种主力浮点格式在未平移 \(\exp(x)\) 下的爆炸红线：</p>
+<ul>
+  <li><strong>FP16（IEEE 半精度，5 位指数）</strong>：最大正规数仅 \(65{,}504\)，因此只要注意力分数 \(x_j &gt; \ln(65504) \approx \mathbf{11.09}\)，直接算 \(e^{x_j}\) 就会瞬间溢出为 <code>+inf</code>，随后 \(\infty / \infty\) 直接把整行梯度染成 <code>NaN</code> 毁掉整次训练！而在未做 QK-Norm 的深层 Transformer 中，注意力 logits 轻松突破 20–50，不减最大值必炸无疑。</li>
+  <li><strong>BF16（脑浮点，8 位指数）</strong>：动态范围与 FP32 相同（最大 \(3.39 \times 10^{38}\)，阈值 \(\ln(3.39\times 10^{38}) \approx \mathbf{88.7}\)），看似宽裕不少，但在长训练后期依然常有 outlier logit 越过 89，而且 BF16 只有 7 位尾数（精度约 \(1\%\)），直接用 BF16 累加长序列分母会产生惨重的舍入误差。</li>
+  <li><strong>因此生产级黄金铁律是双保险</strong>：① 无论用什么输入精度，算法层面必须使用 Safe / Online Softmax 保证所有 \(\exp\) 自变量 \(\le 0\)；② 硬件寄存器层面，running max \(m_j\) 与 running sum \(d_j\) 必须全程维持 <strong>FP32</strong>！</li>
+</ul>
+
+<h3>5.3 硬件彩蛋：GPU Warp 如何用 5 条指令完成并行 Online Softmax 归约？</h3>
+
+<p>顺着结合律往前看一步：在真实 GPU 上，同一行 \(S_{ij}\) 的 \(B_c\) 个元素通常被分散存在同一个 Warp 的 <strong>32 个线程的私有寄存器</strong>里（例如 \(B_c = 64\) 时，每个线程手里攥着 2 个元素）。线程间怎么把各自的局部 \((m_t, d_t)\) 快速合并成整行的 \((m, d)\) 呢？</p>
+<p>在旧的 3-pass Safe Softmax 里，32 个线程必须先跑一轮全 Warp 蝴蝶归约（Butterfly Reduction，使用寄存器直连指令 <code>__shfl_xor_sync</code>，共 \(\log_2 32 = 5\) 步）求出全局最大 \(m\)；然后再回头算本地指数和；最后再跑<strong>第二轮</strong> 5 步蝴蝶归约求出全局和 \(d\)——需要两轮同步归约！</p>
+<p>而凭借 Milakov &amp; Gimelshein 的结合律算子 \(\oplus\)，每个线程先独立算出自己手里那 2 个数的局部 \((m_t, d_t)\)，然后只需跑<strong>唯一一轮</strong> 5 步蝴蝶归约：每步用 <code>__shfl_xor_sync</code> 把邻居线程的 \((m_{\text{peer}}, d_{\text{peer}})\) 直接从对方寄存器拉过来，就地执行一次 \((m, d) \leftarrow (m, d) \oplus (m_{\text{peer}}, d_{\text{peer}})\)。短短 5 轮寄存器级数据交换，全程零共享内存访存、零 bank conflict，整行精准的 \((m, d)\) 就同步广播到了 Warp 里全部 32 个线程的手中！</p>
+
+<h3>5.2 推广到分块（Block-wise）Online Softmax 与结合律</h3>
+
+<p>在 GPU 的 FlashAttention 中，我们每次不是处理 1 个标量，而是在片上 SRAM 里一次性用 Tensor Core 算出一个长度为 \(B_c\) 的分数块 \(S^{(b)} \in \mathbb{R}^{B_c}\)（对于矩阵块 \(S_{ij} \in \mathbb{R}^{B_r \times B_c}\)，每一行独立并行执行相同逻辑）。假设我们已经把一条长度为 \(N\) 的行向量切成两个互不相交的块 \(x = [x^{(1)},\; x^{(2)}]\)：</p>
+<ul>
+  <li>在 Block 1 上独立算出局部统计量：\(m^{(1)} = \max(x^{(1)})\)，\(d^{(1)} = \sum_{u \in x^{(1)}} e^{u - m^{(1)}}\)；</li>
+  <li>在 Block 2 上独立算出局部统计量：\(m^{(2)} = \max(x^{(2)})\)，\(d^{(2)} = \sum_{v \in x^{(2)}} e^{v - m^{(2)}}\)；</li>
+</ul>
+<p>如何只用 \((m^{(1)}, d^{(1)})\) 和 \((m^{(2)}, d^{(2)})\) 这区区 4 个标量，精确合成整条向量的全局 \((m, d)\)？同理应用望远镜平移：</p>
+
+<div class="formula">\[m_{\text{new}} = \max\!\big(m^{(1)},\; m^{(2)}\big), \qquad d_{\text{new}} = d^{(1)}\, e^{m^{(1)} - m_{\text{new}}} + d^{(2)}\, e^{m^{(2)} - m_{\text{new}}}\qquad (\text{对称分块合并})\]<small>或者等价地（FlashAttention 内循环中常见的非对称写法）：先算出 \(m_{\text{new}} = \max(m_{\text{old}}, \max(x^{(2)}))\)，再直接用 \(m_{\text{new}}\) 算新块指数和，则 \(d_{\text{new}} = d_{\text{old}}\, e^{m_{\text{old}} - m_{\text{new}}} + \sum_{v \in x^{(2)}} e^{v - m_{\text{new}}}\)，连第二项的额外乘法都省掉了！</small></div>
+
+<p>注意上面对称形式的一个极为深刻的代数性质：定义二元运算 \((m_A, d_A) \oplus (m_B, d_B) = \big(\max(m_A, m_B),\; d_A e^{m_A - m} + d_B e^{m_B - m}\big)\)，它严格满足<strong>结合律（associativity）</strong>与<strong>交换律（commutativity）</strong>！这意味着：</p>
+<ol>
+  <li>你可以把任意长的序列切成任意块大小（甚至不同块大小不等），按任意顺序一块一块流式吸收进 SRAM，最终得到的 \((m, d)\) 与全量 Safe Softmax <strong>100% 数学精确等价</strong>；</li>
+  <li>你甚至可以把不同分块发配给<strong>不同的 SM（FlashDecoding / Split-KV）</strong>或<strong>不同的 GPU（Ring Attention / Context Parallelism）</strong>并行计算，最后把各卡吐出的微小的 \((m, d, O)\) 汇总做一次 \(\oplus\) 归约即可！这就是超长上下文（128K–1M tokens）分布式推理与训练的共同基石。</li>
+</ol>
+
+<!-- 原创高清 SVG 2：Online Softmax 望远镜缩放与分块合并图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Online Softmax 望远镜缩放与分块合并原理图">
+    <rect x="0" y="0" width="820" height="320" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">Online Softmax 望远镜缩放（Telescoping）与分块合并图解</text>
+
+    <!-- Block 1 框 -->
+    <rect x="24" y="48" width="236" height="122" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <rect x="24" y="48" width="236" height="26" rx="8" fill="#e9f2ee"/>
+    <text x="142" y="65" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">Block 1：x⁽¹⁾ = [1, 3, 2]</text>
+    <text x="38" y="94" font-family="ui-monospace,Menlo,monospace" font-size="11" fill="#2a251d">局部最大 m⁽¹⁾ = 3.0</text>
+    <text x="38" y="114" font-family="ui-monospace,Menlo,monospace" font-size="10.8" fill="#4c4636">e¹⁻³ + e³⁻³ + e²⁻³</text>
+    <text x="38" y="132" font-family="ui-monospace,Menlo,monospace" font-size="10.8" fill="#4c4636">= 0.1353 + 1.0000 + 0.3679</text>
+    <text x="38" y="154" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">局部和 d⁽¹⁾ = 1.503215</text>
+
+    <!-- Block 2 框 -->
+    <rect x="24" y="184" width="236" height="122" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.4"/>
+    <rect x="24" y="184" width="236" height="26" rx="8" fill="#f0edf8"/>
+    <text x="142" y="201" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#605690">Block 2：x⁽²⁾ = [0, 5, 3]</text>
+    <text x="38" y="230" font-family="ui-monospace,Menlo,monospace" font-size="11" fill="#2a251d">局部最大 m⁽²⁾ = 5.0</text>
+    <text x="38" y="250" font-family="ui-monospace,Menlo,monospace" font-size="10.8" fill="#4c4636">e⁰⁻⁵ + e⁵⁻⁵ + e³⁻⁵</text>
+    <text x="38" y="268" font-family="ui-monospace,Menlo,monospace" font-size="10.8" fill="#4c4636">= 0.0067 + 1.0000 + 0.1353</text>
+    <text x="38" y="290" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#605690">局部和 d⁽²⁾ = 1.142073</text>
+
+    <!-- 缩放系数箭头 -->
+    <path d="M 260 109 L 330 109 L 330 148 L 368 148" fill="none" stroke="#a1522c" stroke-width="2"/>
+    <polygon points="366,144 374,148 366,152" fill="#a1522c"/>
+    <rect x="272" y="76" width="114" height="28" rx="4" fill="#fbf0e5" stroke="#a1522c"/>
+    <text x="329" y="94" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#a1522c">× e³⁻⁵ = 0.1353</text>
+
+    <path d="M 260 245 L 330 245 L 330 198 L 368 198" fill="none" stroke="#605690" stroke-width="2"/>
+    <polygon points="366,194 374,198 366,202" fill="#605690"/>
+    <rect x="272" y="254" width="114" height="28" rx="4" fill="#f0edf8" stroke="#605690"/>
+    <text x="329" y="272" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#605690">× e⁵⁻⁵ = 1.0000</text>
+
+    <!-- 中间合并核心框 -->
+    <rect x="376" y="106" width="210" height="134" rx="8" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.6"/>
+    <text x="481" y="128" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#9c7a2a">望远镜基准对齐（⊕ 归约）</text>
+    <text x="481" y="150" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#2a251d">m = max(3, 5) = 5.0</text>
+    <line x1="392" y1="162" x2="570" y2="162" stroke="#e5dfd0"/>
+    <text x="481" y="182" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" fill="#4c4636">d = 1.503215 × e⁻²</text>
+    <text x="481" y="199" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" fill="#4c4636">  + 1.142073 × e⁰</text>
+    <text x="481" y="218" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" fill="#4c4636">= 0.203438 + 1.142073</text>
+    <text x="481" y="233" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">= 1.345511</text>
+
+    <!-- 指向最终验证框 -->
+    <line x1="586" y1="173" x2="616" y2="173" stroke="#1f5a4c" stroke-width="2"/>
+    <polygon points="614,169 622,173 614,177" fill="#1f5a4c"/>
+
+    <!-- 右侧验证结果框 -->
+    <rect x="624" y="88" width="174" height="170" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="711" y="111" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">全量 Safe Softmax 核对</text>
+    <text x="711" y="133" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.8" fill="#2a251d">全局 m = 5.0</text>
+    <text x="711" y="153" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.8" fill="#2a251d">全局 d = 1.345511</text>
+    <rect x="638" y="168" width="146" height="40" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-opacity="0.4"/>
+    <text x="711" y="185" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">数学误差 = 0</text>
+    <text x="711" y="201" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#78705d">FP64 实测差 2.22e-16</text>
+    <text x="711" y="229" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#4c4636">无需回头重读 Block 1</text>
+    <text x="711" y="245" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#4c4636">只需乘一个标量 e^(m₁−m)</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 11-2</strong> · 以 6 元向量 \(x = [1, 3, 2, 0, 5, 3]\) 分为两块为例，展示 Online Softmax 如何把各自在局部基准（\(m^{(1)}=3\) 与 \(m^{(2)}=5\)）下算好的局部和，仅凭一次标量缩放 \(e^{3-5}\) 精准对齐到全局基准，得到与全量 Safe Softmax 分毫不差的归一化分母。</div>
+</div>
+
+<h2 id="sec-hand-walk">6 · 6 元向量手算数值走查：小数点后零误差验证</h2>
+
+<p>纸上谈兵千遍，不如亲手算穿一个算例。取 6 元输入向量 \(x = [1,\; 3,\; 2,\; 0,\; 5,\; 3]\)（故意把全局最大值 \(5\) 藏在后半段第 5 位，检验遇到突发新最大值时望远镜缩放是否精准），我们分别用<strong>全量 Safe Softmax</strong>、<strong>逐元素 Online Softmax</strong> 与<strong>分块 Online Softmax（\(B = 3\)）</strong>三种路径手算核对。</p>
+
+<h3>6.1 基准答案：全量 3-Pass Safe Softmax</h3>
+<ul>
+  <li><strong>Pass 1</strong>：扫描全部 6 个元素，得全局最大 \(m_6 = \max(1, 3, 2, 0, 5, 3) = \mathbf{5.0}\)。</li>
+  <li><strong>Pass 2</strong>：逐项减去 \(5.0\) 取指数并累加：
+    <ul>
+      <li>\(e^{1-5} = e^{-4} \approx 0.018316\)</li>
+      <li>\(e^{3-5} = e^{-2} \approx 0.135335\)</li>
+      <li>\(e^{2-5} = e^{-3} \approx 0.049787\)</li>
+      <li>\(e^{0-5} = e^{-5} \approx 0.006738\)</li>
+      <li>\(e^{5-5} = e^{0}  = 1.000000\)</li>
+      <li>\(e^{3-5} = e^{-2} \approx 0.135335\)</li>
+    </ul>
+    累加得全局分母 \(d_6 = 0.018316 + 0.135335 + 0.049787 + 0.006738 + 1.000000 + 0.135335 = \mathbf{1.345511}\)。
+  </li>
+  <li><strong>Pass 3</strong>：各自除以 \(d_6\)，得精确 Softmax 概率分布：
+    <div class="formula">\[y = [0.013612,\; 0.100583,\; 0.037002,\; 0.005008,\; 0.743212,\; 0.100583]\]<small>六项之和严格等于 \(1.000000\)。</small></div>
+  </li>
+</ul>
+
+<h3>6.2 逐元素 Online Softmax 步进走查（Algorithm 3）</h3>
+
+<p>初始化 \(m_0 = -\infty,\; d_0 = 0\)，只扫一遍 \(x\)，记录每一步的状态演变：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>步 \(j\)</th><th>读入 \(x_j\)</th><th>旧最大 \(m_{j-1}\)</th><th>新最大 \(m_j\)</th><th>缩放因子 \(e^{m_{j-1}-m_j}\)</th><th>新项 \(e^{x_j - m_j}\)</th><th>更新后分母 \(d_j = d_{j-1} e^{m_{j-1}-m_j} + e^{x_j - m_j}\)</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>1.0</td><td>\(-\infty\)</td><td><strong>1.0</strong></td><td>\(0\)</td><td>\(e^{0} = 1.000000\)</td><td>\(0 + 1.000000 = \mathbf{1.000000}\)</td></tr>
+    <tr><td>2</td><td>3.0</td><td>1.0</td><td><strong>3.0</strong>（刷新！）</td><td>\(e^{-2} = 0.135335\)</td><td>\(e^{0} = 1.000000\)</td><td>\(1.000000 \times 0.135335 + 1.000000 = \mathbf{1.135335}\)</td></tr>
+    <tr><td>3</td><td>2.0</td><td>3.0</td><td>3.0</td><td>\(e^{0} = 1.000000\)</td><td>\(e^{-1} = 0.367879\)</td><td>\(1.135335 \times 1 + 0.367879 = \mathbf{1.503215}\)</td></tr>
+    <tr><td>4</td><td>0.0</td><td>3.0</td><td>3.0</td><td>\(e^{0} = 1.000000\)</td><td>\(e^{-3} = 0.049787\)</td><td>\(1.503215 \times 1 + 0.049787 = \mathbf{1.553002}\)</td></tr>
+    <tr><td>5</td><td>5.0</td><td>3.0</td><td><strong>5.0</strong>（再次刷新！）</td><td>\(e^{-2} = 0.135335\)</td><td>\(e^{0} = 1.000000\)</td><td>\(1.553002 \times 0.135335 + 1.000000 = \mathbf{1.210176}\)</td></tr>
+    <tr><td>6</td><td>3.0</td><td>5.0</td><td>5.0</td><td>\(e^{0} = 1.000000\)</td><td>\(e^{-2} = 0.135335\)</td><td>\(1.210176 \times 1 + 0.135335 = \mathbf{1.345511}\)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>请特别留意第 5 步那一瞬间的魔力：前 4 步辛苦攒出来的 \(d_4 = 1.553002\) 竟然一下子被乘以 \(e^{-2} \approx 0.135335\) 压缩成了 \(0.210176\)（你不妨验算一下：前面基准答案里前四项之和 \(0.018316 + 0.135335 + 0.049787 + 0.006738\) <strong>恰好等于 \(0.210176\)</strong>！），接着加上 \(e^{5-5}=1\) 得 \(1.210176\)，最后第 6 步加上 \(e^{-2}\) 精确落到 <strong>1.345511</strong>——小数点后六位分毫不差！</p>
+
+<h3>6.3 分块（Block Size = 3）Online Softmax 核对与验证脚本</h3>
+
+<p>现在把 \(x\) 切成两块：Block 1 \(= [1, 3, 2]\)，Block 2 \(= [0, 5, 3]\)。如前文图 11-2 所示：</p>
+<ol>
+  <li><strong>Block 1 独立算完</strong>：\(m^{(1)} = 3.0\)，\(d^{(1)} = e^{-2} + e^{0} + e^{-1} = 1.503215\)（注意正好等于上面步进表第 3 步的值！）。</li>
+  <li><strong>Block 2 到达后合并</strong>：\(m^{(2)} = 5.0\)，\(d^{(2)} = e^{-5} + e^{0} + e^{-2} = 1.142073\)；取全局新最大 \(m = \max(3.0, 5.0) = 5.0\)，望远镜合并：
+    <div class="formula">\[d = 1.503215 \times e^{3 - 5} + 1.142073 \times e^{5 - 5} = 0.203438 + 1.142073 = \mathbf{1.345511}\]<small>双精度浮点下与全量 Safe Softmax 的绝对误差仅为 \(2.22 \times 10^{-16}\)（机器精度 \(\epsilon_{\text{mach}}\)）！</small></div>
+  </li>
+</ol>
+
+<pre class="code-block"><code>import math
+
+def block_online_softmax(x: list[float], block_size: int = 3) -&gt; list[float]:
+    # Pass 1: 单遍按块归约 (m, d)，全程无需保存中间 exp
+    m_run, d_run = -math.inf, 0.0
+    for start in range(0, len(x), block_size):
+        blk = x[start : start + block_size]
+        m_blk = max(blk)
+        m_new = max(m_run, m_blk)
+        # 望远镜缩放旧分母，同时以新最大值累加当前块
+        scale_old = 0.0 if m_run == -math.inf else math.exp(m_run - m_new)
+        d_blk = sum(math.exp(v - m_new) for v in blk)
+        d_run = d_run * scale_old + d_blk
+        m_run = m_new
+    # Pass 2: 若仅求 softmax，写出概率；在 FlashAttention 中连这遍都会融合进 O = PV！
+    return [math.exp(v - m_run) / d_run for v in x]
+
+x = [1.0, 3.0, 2.0, 0.0, 5.0, 3.0]
+y = block_online_softmax(x, block_size=3)
+# 输出: [0.013612, 0.100583, 0.037002, 0.005008, 0.743212, 0.100583]</code></pre>
+
+<p>看到代码最后那行注释了吗？这里已经露出了通往模块 12 的最后一座金桥。让我们把这“最后半步跨越”用三行代数提前点破，好让你带着完全透彻的直觉走进终章：</p>
+
+<h3>6.4 思想实验：为什么纯 Softmax 还要 2 遍，而 Attention 能压成 1 遍？</h3>
+
+<p>请仔细对比两个输出目标的根本差别：</p>
+<ul>
+  <li><strong>目标 A（纯 Softmax，需要输出概率向量 \(y \in \mathbb{R}^N\)）</strong>：因为每一个位置 \(y_k = e^{x_k - m_N} / d_N\) 都要单独写回 HBM，在你没看到最后一个元素 \(x_N\) 之前，你无法确定最终的 \(m_N\) 和 \(d_N\)，也就没法写出已经流过去的第 1 个元素 \(y_1\)——所以你<strong>必须</strong>回头把 \(x\) 再读一遍（2-pass 是纯 Softmax 的信息论下界）。</li>
+  <li><strong>目标 B（Attention，不需要输出 \(P\)，只需要输出线性加权和 \(O = \sum_{k=1}^N y_k V_k \in \mathbb{R}^d\)）</strong>：注意 \(O\) 是一个维度仅为 \(d\)（如 64）的小向量，全程稳稳坐在你的片上寄存器里！既然历史所有项都被你打包累加进了这一个向量里，那么当第 2 块带来新的最大值 \(m_{\text{new}}\) 时，你根本不需要回头去改已经扔掉的旧概率 \(P_1, P_2, \dots\)——你只需把寄存器里那一个打包好的部分加权和，乘上与分母<strong>完全相同的望远镜缩放因子 \(e^{m_{\text{old}} - m_{\text{new}}}\)</strong>，就等于在暗中把所有历史旧项的分子齐刷刷同时更新到了新基准！</li>
+</ul>
+
+<p>这正是 Tri Dao 等人在 2022 年完成的“临门一脚”：把 Online Softmax 的二元组 \((m, d)\) 扩充为三元组 \((m, d, O)\)，让原本需要两遍扫描的 Softmax 与紧随其后的矩阵乘 \(PV\) 在片上融为一体，彻底做到<strong>单遍流式遍历、零 \(N \times N\) 物化</strong>！请翻开最后一章——模块 12，亲手走通这份完整的杰作！</p>
+
+<div class="steps-line">对照幻灯片：<a class="chip" href="../../lecture_05.pdf#page=53">PDF p.53</a></div>
+
+<h2 id="sec-quiz">7 · 自测题</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [概念辨析] 幻灯片 p.50 的实测表格显示，FlashAttention 的总 GFLOPs（75.2）反而比标准 PyTorch Attention（66.6）高了 12.9%，为何端到端运行时间却从 41.7 ms 锐减到了 7.3 ms（快了 5.7 倍）？这说明了什么？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>因为标准 Attention 在 GPU 上是严重的 <strong>memory-bound（访存受限）</strong> 算子：虽然两次 GEMM 贡献了绝大部分 FLOPs 且跑得极快，但中间物化 \(N \times N\) 矩阵 \(S, P\) 以及未融合的 Mask、Softmax、Dropout 带来了高达 <strong>40.3 GB</strong> 的 HBM 读写，在 41.7 ms 里超过 80% 的时间 SM 都在等待 HBM 数据搬运而空转。</p>
+      <p>FlashAttention 通过 Tiling + Operator Fusion + 反向重计算，虽然额外多做了一些在线重标定与反向 \(QK^\top\) 重算（导致总计算量增加到 75.2 GFLOPs），却把 HBM 读写量砍掉了 <strong>9.2 倍</strong>（从 40.3 GB 降到 4.4 GB）。在算力严重过剩而 HBM 带宽极度稀缺的硬件现实下，<strong>用少量廉价 FLOPs 换取一个数量级的 HBM 流量削减</strong>，直接把墙钟时间压缩了 5.7 倍。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [数学推导] 证明 Online Softmax 的分块合并算子 \((m_1, d_1) \oplus (m_2, d_2) = \big(\max(m_1, m_2),\; d_1 e^{m_1 - m} + d_2 e^{m_2 - m}\big)\)（其中 \(m = \max(m_1, m_2)\)）严格满足结合律，即 \(\big((m_1, d_1) \oplus (m_2, d_2)\big) \oplus (m_3, d_3) = (m_1, d_1) \oplus \big((m_2, d_2) \oplus (m_3, d_3)\big)\)。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>令 \(m_{12} = \max(m_1, m_2)\)，\(m_{23} = \max(m_2, m_3)\)，以及三块全局最大值 \(M = \max(m_1, m_2, m_3) = \max(m_{12}, m_3) = \max(m_1, m_{23})\)（显然最大值运算满足结合律）。</p>
+      <p>先算左侧分母项：</p>
+      <div class="formula">\[\begin{aligned}
+        d_{(12)3} &= \big(d_1 e^{m_1 - m_{12}} + d_2 e^{m_2 - m_{12}}\big) e^{m_{12} - M} + d_3 e^{m_3 - M} \\
+                  &= d_1 e^{m_1 - M} + d_2 e^{m_2 - M} + d_3 e^{m_3 - M}
+      \end{aligned}\]</div>
+      <p>再算右侧分母项：</p>
+      <div class="formula">\[\begin{aligned}
+        d_{1(23)} &= d_1 e^{m_1 - M} + \big(d_2 e^{m_2 - m_{23}} + d_3 e^{m_3 - m_{23}}\big) e^{m_{23} - M} \\
+                  &= d_1 e^{m_1 - M} + d_2 e^{m_2 - M} + d_3 e^{m_3 - M}
+      \end{aligned}\]</div>
+      <p>两边最大值均为 \(M\)，分母均为 \(\sum_{k=1}^3 d_k e^{m_k - M}\)，严格相等，结合律得证！正是这条结合律允许任意切块并行归约（Tree Reduction、FlashDecoding、Ring Attention）。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [手算核算] 设输入向量为 \(x = [2.0,\; 0.0,\; 4.0,\; 4.0]\)，将其等分为两块 \(B_1 = [2.0, 0.0]\) 与 \(B_2 = [4.0, 4.0]\)。请用分块 Online Softmax 手算两块的局部 \((m^{(1)}, d^{(1)})\)、\((m^{(2)}, d^{(2)})\)，以及合并后的全局 \((m, d)\)（精确到 4 位小数，可使用 \(e^{-2} \approx 0.1353\)）。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>Block 1（\([2.0, 0.0]\)）</strong>：\(m^{(1)} = 2.0\)，\(d^{(1)} = e^{2-2} + e^{0-2} = 1 + e^{-2} \approx 1 + 0.1353 = \mathbf{1.1353}\)。</li>
+        <li><strong>Block 2（\([4.0, 4.0]\)）</strong>：\(m^{(2)} = 4.0\)，\(d^{(2)} = e^{4-4} + e^{4-4} = 1 + 1 = \mathbf{2.0000}\)。</li>
+        <li><strong>望远镜合并</strong>：全局最大 \(m = \max(2.0, 4.0) = \mathbf{4.0}\)。
+          <div class="formula">\[d = d^{(1)} e^{2.0 - 4.0} + d^{(2)} e^{4.0 - 4.0} = 1.1353 \times 0.1353 + 2.0000 \times 1 \approx 0.1536 + 2.0000 = \mathbf{2.1536}\]</div>
+        </li>
+        <li><strong>独立验算（全量 Safe Softmax）</strong>：\(e^{2-4} + e^{0-4} + e^{4-4} + e^{4-4} = e^{-2} + e^{-4} + 1 + 1 \approx 0.1353 + 0.0183 + 2 = \mathbf{2.1536}\)，完全吻合！</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [系统权衡] 观察幻灯片 p.50 右侧的 “Effect of Block Size” 曲线：增大 Block Size 可以让 HBM 访问量持续下降，为什么现实中 FlashAttention 不能把 Block Size 设成 512 或 1024，而是通常选 64 或 128？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>有三重硬件约束共同决定了最优 Block Size（通常在 64–128 之间）：</p>
+      <ol>
+        <li><strong>片上 SRAM 容量硬上限</strong>：A100 单个 SM 的共享内存最大仅 164 KB（H100 为 228 KB）。SRAM 需要同时容纳 \(Q_i(B_r \times d)\)、\(K_j(B_c \times d)\)、\(V_j(B_c \times d)\) 及中间块 \(S_{ij}(B_r \times B_c)\)（部分还在寄存器里，且若双缓冲流水线还需 2× 空间）。当 \(B_r = B_c = 512\) 时，光一个 FP16 的 \(S_{ij}\) 就要占 \(512 \times 512 \times 2\text{ B} = 512\text{ KB}\)，直接撑爆单个 SM 的全部 SRAM！</li>
+        <li><strong>SM Occupancy 与延迟隐藏</strong>：即便勉强塞进 SRAM，单个 block 吃光全部共享内存与寄存器会导致每 SM 只能驻留 1 个 block（甚至寄存器溢出到慢速 Local Memory / HBM），无法切换 warp 隐藏访存延迟。</li>
+        <li><strong>Roofline 收益递减</strong>：从 p.50 右图可见，当块大小到达 128–256 时，算术强度已经超过硬件脊点，kernel 转为 compute-bound；继续扩大块大小只会减少已经不是瓶颈的 HBM 访问，无法再降低墙钟耗时。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [工程诊断] 你在写一个 FP16 精度的自定义 Online Softmax kernel 时，为了节省寄存器，把中间维护的运行分母 \(d_j\) 和局部和都存成了 FP16，结果当序列长度达到 \(N = 8192\) 且 logits 分布较平坦时，输出出现大片 <code>NaN</code> 或严重精度漂移。原因是什么？应该如何修改？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>原因分析</strong>：</p>
+      <ol>
+        <li><strong>下溢归零与累加丢失</strong>：FP16 只有 10 bit 尾数（精度约 \(10^{-3}\)），且最小正规数为 \(2^{-14} \approx 6.1 \times 10^{-5}\)。当序列长度达 8192、且所有值都接近最大值（每项 \(e^{x_k - m} \approx 1\)）时，\(d_j\) 可累加到数千；此时 FP16 在 2048–4096 区间上的最小步长（ULP）已经高达 <strong>2.0–4.0</strong>，新加入的小于 1.0 的项 \(e^{x_j - m_j}\) 会被直接四舍五入吞掉（swamping），造成严重精度漂移！更糟的是，如果出现大量接近 1 的项累加超过 FP16 最大值 \(65504\)（当 \(N &gt; 65536\) 时极易发生），\(d_j\) 直接溢出成 <code>inf</code>，随后 \(e^{\cdot} / \text{inf}\) 或缩放相乘立刻产生 <code>NaN</code>。</li>
+        <li><strong>大跳变缩放因子的精度塌缩</strong>：若 \(m_{j-1} - m_j &lt; -10\)，\(e^{m_{j-1} - m_j}\) 在 FP16 下直接下溢成 0，导致历史贡献丢失。</li>
+      </ol>
+      <p><strong>修复方案（生产级标准实践）</strong>：输入矩阵 \(Q, K, V\) 保持 FP16/BF16 以享受 2× 带宽和 Tensor Core 峰值算力，但 <strong>Softmax 内部的统计量 \((m_j, d_j)\)、指数运算以及输出累加器 \(O_i\) 必须全程使用 FP32 寄存器</strong>（几乎不增加 HBM 流量，因为它们只在片上驻留！），仅在最后把成品 \(O_i\) 写回 HBM 前才向下转型回 FP16/BF16。</p>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_10.html"><span class="dir">← 上一模块</span>10 · 矩阵乘法之谜与 Wave Quantization</a>
+  <a class="next" href="module_12.html"><span class="dir">下一模块 →</span>12 · FlashAttention 完整走查与总复盘</a>
+</div>
+
+</div></main>
+</body>
+</html>

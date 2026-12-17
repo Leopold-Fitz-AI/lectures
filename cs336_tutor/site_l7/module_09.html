@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 9 · 流水线并行（PP）与气泡消除 · CS336 L7 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L7</a><span>分布式并行深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 分布式通信与硬件基础</div>
+    <a href="module_01.html">1 · 从单卡到多卡：并行统一视角</a>
+    <a href="module_02.html">2 · 集合通信（上）：基础原语与 All-Gather</a>
+    <a href="module_03.html">3 · 集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All</a>
+    <a href="module_04.html">4 · 互连硬件全景与 NCCL 底层栈</a>
+    <div class="nav-group">第二部分 · PyTorch 分布式实战与性能基准</div>
+    <a href="module_05.html">5 · torch.distributed 多进程实战走查</a>
+    <a href="module_06.html">6 · NCCL 带宽基准与 BusBW 数学推导</a>
+    <div class="nav-group">第三部分 · 分布式训练核心并行策略</div>
+    <a href="module_07.html">7 · 数据并行（DDP）与 ZeRO / FSDP 演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）与反向传播推导</a>
+    <a href="module_09.html" class="active">9 · 流水线并行（PP）与气泡消除</a>
+    <a href="module_10.html">10 · 通信计算重叠、前沿并行与全局选型</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 7<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a><br><a href="../site_l5/index.html">← 前往 Lecture 5 讲义</a></div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 9 · 第三部分 · 分布式训练核心并行策略</div>
+  <h1>流水线并行（PP）与气泡消除</h1>
+  <p class="lede">在模块 7 和模块 8 中，我们分别沿着 <strong>Batch 维（DP）</strong> 与 <strong>Width 特征维（TP）</strong> 切分了深度 MLP。当模型大到单机 8 卡（NVLink 域）已经塞不下、必须把模型本身切分到多台机器之间时，TP 每层高频的 <code>All-Reduce</code> 会瞬间把跨机 InfiniBand 拖垮。此时我们需要第三根正交轴——<strong>沿 Depth（网络深度 / 层数）切分的流水线并行（Pipeline Parallelism, PP）</strong>。本模块逐行剖析 <code>pipeline_parallelism_main</code> 与 4 卡实测输出，<strong>完整推导并实现讲稿留作课后作业的 PP 反向传播</strong>，并从第一性原理推导气泡占比 \(\frac{p-1}{m+p-1}\)，系统拆解 <strong>Naive → GPipe → 1F1B → Interleaved 1F1B → ZeroBubble</strong> 四代调度算法的演进。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-depth-sharding">沿深度切分：流水线并行的直觉与点对点通信</a></li>
+      <li><a href="#sec-walkthrough">源码逐行走查：pipeline_parallelism_main 与 stdout 实证</a></li>
+      <li><a href="#sec-backward">课后作业完整解答：流水线并行反向传播与激活缓存</a></li>
+      <li><a href="#sec-bubble-math">气泡数学与四代调度演进：GPipe / 1F1B / Interleaved / ZeroBubble</a></li>
+      <li><a href="#sec-comm-analysis">通信量定量核算：为什么 PP 能在慢速跨机 InfiniBand 上畅行？</a></li>
+      <li><a href="#sec-pitfalls">工程陷阱：死锁、负载均衡与词表/Embedding 绑定</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-depth-sharding">1 · 沿深度切分：流水线并行的直觉与点对点通信</h2>
+
+  <p>回顾一个 \(L\) 层的深度神经网络（如 80 层 Llama-70B 或讲稿中的 4 层 Deep MLP）：层与层之间天然存在<strong>串行数据依赖</strong>（第 \(\ell\) 层的输出恰好是第 \(\ell+1\) 层的输入）。<strong>流水线并行（Pipeline Parallelism, PP）</strong>把这 \(L\) 层连续切分成 \(p\) 个<strong>阶段（Stages）</strong>，每个 GPU（Rank \(r \in \{0, \dots, p-1\}\)）只持有其中的 \(L/p\) 层权重及其对应的梯度与优化器状态。</p>
+
+  <div class="diagram-box">
+    <img src="images/pipeline-parallelism.png" alt="Pipeline Parallelism Sharding Diagram" style="max-width:340px;width:100%;height:auto;border-radius:6px;">
+    <div class="diagram-cap">图 9-1 · 讲稿配图（<code>images/pipeline-parallelism.png</code>，<code>step 535</code>）：将模型沿深度（层数）切分为多个 Stage，每张卡仅保存连续的若干层参数，通过点对点通信在相邻 Stage 之间传递激活值。</div>
+  </div>
+
+  <p>与 DP、TP 依赖集合通信（<code>All-Reduce</code> / <code>All-Gather</code>）截然不同，PP 的通信模式有三大独特标志：</p>
+  <ul>
+    <li><strong>只用点对点通信（P2P: <code>dist.send</code> / <code>dist.recv</code>）</strong>：前向时 Rank \(r\) 只需把本阶段最后一层的输出激活发给 <strong>下一个邻居 Rank \(r+1\)</strong>；反向时只需把梯度发回 <strong>上一个邻居 Rank \(r-1\)</strong>，不存在全员广播或归约。</li>
+    <li><strong>参数、梯度、优化器状态直接按 \(1/p\) 线性切分</strong>：与 TP 一样，PP 真正把超大模型本身拆到了多张卡上，直接打破显存墙。</li>
+    <li><strong>核心敌人不是带宽，而是“流水线气泡（Pipeline Bubble）”</strong>：如果不做切分，Rank 0 算完整个 Batch 前，Rank 1..p-1 全部干坐着等！因此必须把一个 Global Batch 切成 \(m\) 个 <strong>Micro-batches（微批次）</strong>，像汽车装配线一样让不同 Stage 同时处理不同的微批次。</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=534">step 534</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=535">step 535</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=536">step 536</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=537">step 537</a></div>
+
+  <h2 id="sec-walkthrough">2 · 源码逐行走查：<code>pipeline_parallelism_main</code> 与 stdout 实证</h2>
+
+  <p>来看讲稿 <code>lecture_07.py:484-536</code> 的极简 2-Stage 流水线前向实现。配置参数为：<code>world_size = 2</code>（\(p = 2\)），<code>num_layers = 4</code>（每张卡负责 \(4 / 2 = 2\) 层），<code>batch_size = 128</code>，<code>num_dim = 1024</code>，以及 <code>num_micro_batches = 4</code>（\(m = 4\)，每个微批次形状 <code>32 × 1024</code>）：</p>
+
+<pre class="code-block"><code>def pipeline_parallelism():
+    image("images/pipeline-parallelism.png", width=300)
+    text("Sharding strategy: each rank gets subset of layers, transfer all data/activations")
+
+    data = generate_sample_data()  # shape: (128, 1024)
+    spawn(pipeline_parallelism_main, world_size=2, data=data, num_layers=4, num_micro_batches=4)
+
+
+def pipeline_parallelism_main(rank: int, world_size: int, data: tensor,
+                              num_layers: int, num_micro_batches: int):
+    setup(rank, world_size)
+
+    # 1. 准备输入元数据与本地层切分
+    data = data.to(cuda_if_available(rank))
+    batch_size = data.size(0)                              # 128
+    num_dim = data.size(1)                                 # 1024
+    local_num_layers = int_divide(num_layers, world_size)  # 4 // 2 = 2 层/卡
+
+    # 2. 每张卡只创建并持有属于自己 Stage 的 2 层权重（1024 × 1024）
+    local_params = [get_init_params(num_dim, num_dim, rank) for layer in range(local_num_layers)]
+
+    # 3. 将 Batch 切分为 num_micro_batches = 4 个微批次以压缩流水线气泡
+    micro_batch_size = int_divide(batch_size, num_micro_batches)  # 128 // 4 = 32
+    if rank == 0:
+        # 只有第一个 Stage 直接切分原始输入数据
+        micro_batches = data.chunk(chunks=num_micro_batches, dim=0)  # 4 个 (32, 1024)
+    else:
+        # 后续 Stage 预先分配空的接收缓冲区，等待上游 dist.recv 填入激活值
+        micro_batches = [
+            torch.empty(micro_batch_size, num_dim, device=cuda_if_available(rank))
+            for _ in range(num_micro_batches)
+        ]
+
+    # 4. 逐微批次流水线前向：收上游 → 算本地层 → 发下游
+    for x in micro_batches:
+        if rank - 1 >= 0:
+            dist.recv(tensor=x, src=rank - 1)   # 阻塞等待上游 Stage 发来激活
+
+        for param in local_params:
+            x = x @ param
+            x = F.gelu(x)
+
+        if rank + 1 < world_size:
+            print(f"[pipeline_parallelism] Rank {rank}: sending {summarize_tensor(x)} to rank {rank + 1}", flush=True)
+            dist.send(tensor=x, dst=rank + 1)   # 发送给下游 Stage
+
+    text("Not handled: overlapping communication/computation to eliminate pipeline bubbles")
+    # Backward pass: homework exercise
+    cleanup()</code></pre>
+
+  <h3>2.1 对照 <code>lecture_07_stdout.txt</code> 真实多卡输出（第 72–75 行）</h3>
+<pre class="code-block"><code>[pipeline_parallelism] Rank 0: sending 32x1024[0.2459...] to rank 1
+[pipeline_parallelism] Rank 0: sending 32x1024[0.1663...] to rank 1
+[pipeline_parallelism] Rank 0: sending 32x1024[0.7809...] to rank 1
+[pipeline_parallelism] Rank 0: sending 32x1024[-0.1654...] to rank 1</code></pre>
+
+  <p>四行日志虽短，却精确验证了流水线的 3 个核心机械事实：</p>
+  <ol>
+    <li><strong>微批次维度精确切分</strong>：每次发送的激活张量形状都是 <code>32x1024</code>（即 <code>128 / 4 = 32</code>），共发送 4 次，对应 <code>data.chunk(4, dim=0)</code> 切出的 4 块数据。</li>
+    <li><strong>4 个微批次首元素各不相同</strong>（<code>0.2459</code>, <code>0.1663</code>, <code>0.7809</code>, <code>-0.1654</code>）：因为每块来自随机输入 <code>data</code> 的不同切片。在 Rank 0 刚把第 1 块 <code>32x1024</code> 发给 Rank 1 后，Rank 0 立刻开始算第 2 块，同时 Rank 1 收到第 1 块并开始算后两层——<strong>两个 Stage 在时间上实现了真正并行</strong>！</li>
+    <li><strong>为何只有 Rank 0 打印？</strong>：因为 <code>world_size = 2</code>，只有满足 <code>rank + 1 &lt; 2</code> 的 Rank 0 会执行 <code>dist.send</code>；Rank 1 作为最后一个 Stage（<code>rank == 1</code>）收到激活并算完最后两层即得出最终输出（在实际训练中紧接着计算 loss）。</li>
+  </ol>
+
+  <div class="note">
+    <span class="tag">源码小细节 · 阻塞式 <code>dist.send</code> 的隐含限制</span>
+    上面教学代码使用的是<strong>同步阻塞式</strong> <code>dist.send</code> 和 <code>dist.recv</code>。在单向纯前向循环（所有数据只从左向右流）里，只要下游一直在 <code>recv</code> 就不会死锁；但到了下一节的<strong>双向交替调度（如 1F1B 中 Rank 0 同时想给 Rank 1 发前向激活、Rank 1 同时想给 Rank 0 发反向梯度）</strong>，同步 <code>send/recv</code> 极易导致互等死锁！生产代码必须改用非阻塞的 <code>dist.isend</code> / <code>dist.irecv</code> 或 <code>dist.batch_isend_irecv</code>。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=550">step 550</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=559">step 559</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=571">step 571</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=586">step 586</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=598">step 598</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=613">step 613</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=615">step 615</a></div>
+
+  <h2 id="sec-backward">3 · 课后作业完整解答：流水线并行反向传播与激活缓存</h2>
+
+  <p>讲稿第 534 行留下了本课第二道核心作业题：<code># Backward pass: homework exercise</code>。下面我们从链式法则出发，补全整个 2-Stage（推广到任意 \(p\)-Stage）流水线的反向传播逻辑与完整 PyTorch 实现！</p>
+
+  <h3>3.1 跨 Stage 链式法则与激活缓存（Activation Caching）</h3>
+  <p>设整个模型被切分为 \(p\) 个 Stage，第 \(r\) 个 Stage 的映射记为 \(Y^{(r,k)} = f_r(X^{(r,k)}; \theta_r)\)，其中 \(k \in \{0, \dots, m-1\}\) 表示第 \(k\) 个微批次。那么对第 \(k\) 个微批次：</p>
+  <ul>
+    <li><strong>前向流向（Rank \(0 \to 1 \to \dots \to p-1\)）</strong>：每个 Stage 算完 \(Y^{(r,k)}\) 后将其发给 Rank \(r+1\)；同时，<strong>必须把输入张量 \(X^{(r,k)}\)（开启 <code>requires_grad=True</code>）和输出张量 \(Y^{(r,k)}\)（及其 PyTorch 计算图 / 中间激活）缓存到列表中</strong>，供反向传播时使用！</li>
+    <li><strong>反向流向（Rank \(p-1 \to \dots \to 1 \to 0\)）</strong>：
+      <ol>
+        <li><strong>最后一级（Rank \(p-1\)）</strong>：拿到第 \(k\) 个微批次的输出 \(Y^{(p-1,k)}\)，计算微批次损失 \(\mathcal{L}_k = \frac{1}{m} \operatorname{loss}(Y^{(p-1,k)})\)（注意除以 \(m\) 以等价于全批次平均损失！），直接调用 <code>loss_k.backward()</code>。PyTorch 自动算出本地参数梯度 \(\nabla_{\theta_{p-1}} \mathcal{L}_k\) 并累加到 <code>param.grad</code>，同时算出对 Stage 输入的梯度 \(g_X^{(p-1,k)} = \frac{\partial \mathcal{L}_k}{\partial X^{(p-1,k)}}\)，通过 <code>dist.send(g_X, dst=rank - 1)</code> 发给上游！</li>
+        <li><strong>非最后一级（Rank \(r &lt; p-1\)）</strong>：通过 <code>dist.recv(g_Y, src=rank + 1)</code> 收到下游传回的损失对本级输出的梯度 \(g_Y^{(r,k)} = \frac{\partial \mathcal{L}_k}{\partial Y^{(r,k)}}\)，然后调用 PyTorch 的向量-雅可比积接口 <strong><code>Y_cached[k].backward(g_Y)</code></strong>！这一行会同时完成两件事：（a）把本地参数梯度累加到 <code>local_params</code> 的 <code>.grad</code> 上；（b）把传播到本级输入的梯度写入 <code>X_cached[k].grad</code>。若 <code>rank &gt; 0</code>，继续把 <code>X_cached[k].grad</code> 通过 <code>dist.send(..., dst=rank - 1)</code> 传给更上游！</li>
+      </ol>
+    </li>
+    <li><strong>权重更新</strong>：全部 \(m\) 个微批次的反向梯度累加完毕后，每个 Stage 各自独立调用 <code>optimizer.step()</code> 和 <code>optimizer.zero_grad()</code>——完全无需跨卡同步权重梯度！</li>
+  </ul>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 740 235" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="流水线并行前向与反向数据及梯度流向图">
+      <defs>
+        <marker id="arr-fw" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,1 L9,5 L0,9 Z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="arr-bw" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0,1 L9,5 L0,9 Z" fill="#a1522c"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="740" height="235" rx="8" fill="#faf8f3"/>
+
+      <!-- Stage 0 Box -->
+      <rect x="30" y="34" width="260" height="172" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="160" y="56" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c" text-anchor="middle">Rank 0（Stage 0：Layer 0–1）</text>
+      <rect x="52" y="70" width="216" height="36" rx="4" fill="#1f5a4c"/>
+      <text x="160" y="92" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#fff" text-anchor="middle">Forward: Y₀ = f₀(X₀; W₀, W₁)</text>
+      <rect x="52" y="114" width="216" height="30" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-dasharray="4,2"/>
+      <text x="160" y="133" font-family="sans-serif" font-size="10.5" fill="#9c7a2a" text-anchor="middle">Activation Cache：暂存 Y₀ 与中间图</text>
+      <rect x="52" y="152" width="216" height="38" rx="4" fill="#a1522c"/>
+      <text x="160" y="175" font-family="sans-serif" font-size="11" font-weight="700" fill="#fff" text-anchor="middle">Backward: Y₀.backward(dY₀) → 累加 dW₀,₁</text>
+
+      <!-- Stage 1 Box -->
+      <rect x="450" y="34" width="260" height="172" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="1.6"/>
+      <text x="580" y="56" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#605690" text-anchor="middle">Rank 1（Stage 1：Layer 2–3 + Loss）</text>
+      <rect x="472" y="70" width="216" height="36" rx="4" fill="#605690"/>
+      <text x="580" y="92" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#fff" text-anchor="middle">Forward: Y₁ = f₁(X₁; W₂, W₃) → Loss</text>
+      <rect x="472" y="114" width="216" height="30" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-dasharray="4,2"/>
+      <text x="580" y="133" font-family="sans-serif" font-size="10.5" fill="#9c7a2a" text-anchor="middle">Cache：X₁ (requires_grad=True) &amp; Loss</text>
+      <rect x="472" y="152" width="216" height="38" rx="4" fill="#a1522c"/>
+      <text x="580" y="175" font-family="sans-serif" font-size="11" font-weight="700" fill="#fff" text-anchor="middle">Backward: (Loss/m).backward() → X₁.grad</text>
+
+      <!-- Forward Arrow -->
+      <line x1="292" y1="88" x2="442" y2="88" stroke="#1f5a4c" stroke-width="2.4" marker-end="url(#arr-fw)"/>
+      <text x="370" y="79" font-family="sans-serif" font-size="11" font-weight="700" fill="#1f5a4c" text-anchor="middle">dist.send(Y₀) → recv(X₁)</text>
+      <text x="370" y="104" font-family="monospace" font-size="10" fill="#78705d" text-anchor="middle">激活值 (32×1024)</text>
+
+      <!-- Backward Arrow -->
+      <line x1="448" y1="171" x2="298" y2="171" stroke="#a1522c" stroke-width="2.4" marker-end="url(#arr-bw)"/>
+      <text x="370" y="162" font-family="sans-serif" font-size="11" font-weight="700" fill="#a1522c" text-anchor="middle">recv(dY₀) ← dist.send(X₁.grad)</text>
+      <text x="370" y="187" font-family="monospace" font-size="10" fill="#78705d" text-anchor="middle">激活梯度 (32×1024)</text>
+
+      <text x="370" y="224" font-family="sans-serif" font-size="11" fill="#78705d" text-anchor="middle">全部 m 个微批次累加完参数梯度后，各 Stage 本地独立执行 optimizer.step()，全程无需 All-Reduce</text>
+    </svg>
+    <div class="diagram-cap">图 9-2 · 流水线并行前向与反向双流图：前向向右传激活、反向向左传输入梯度；每级 Stage 必须缓存未完成反向的微批次激活图。</div>
+  </div>
+
+  <h3>3.2 完整可运行的 PyTorch 解答（GPipe 风格前向 + 反向）</h3>
+<pre class="code-block"><code>def pipeline_parallelism_full_step(
+    rank: int, world_size: int, data: torch.Tensor,
+    local_params: list[nn.Parameter], optimizer: torch.optim.Optimizer,
+    num_micro_batches: int,
+):
+    device = cuda_if_available(rank)
+    batch_size, num_dim = data.size(0), data.size(1)
+    micro_batch_size = int_divide(batch_size, num_micro_batches)
+    optimizer.zero_grad()
+
+    # 缓存每个微批次的 (输入张量, 输出张量) 以供反向传播使用
+    cached_inputs: list[torch.Tensor] = []
+    cached_outputs: list[torch.Tensor] = []
+
+    if rank == 0:
+        input_chunks = data.to(device).chunk(chunks=num_micro_batches, dim=0)
+
+    # ========== 阶段 1：All-Forward（所有微批次顺序前向） ==========
+    for k in range(num_micro_batches):
+        if rank == 0:
+            x_in = input_chunks[k]
+        else:
+            # 必须为接收到的激活显式设置 requires_grad=True，否则 autograd 不会计算 x_in.grad！
+            x_in = torch.empty(micro_batch_size, num_dim, device=device)
+            dist.recv(tensor=x_in, src=rank - 1)
+            x_in.requires_grad_(True)
+
+        x = x_in
+        for param in local_params:
+            x = F.gelu(x @ param)
+
+        cached_inputs.append(x_in)
+        cached_outputs.append(x)
+
+        if rank + 1 < world_size:
+            # 发送 detach 后的连续张量数据给下游 Stage
+            dist.send(tensor=x.detach().contiguous(), dst=rank + 1)
+
+    # ========== 阶段 2：All-Backward（按相反顺序或 FIFO 依次反向） ==========
+    for k in range(num_micro_batches):
+        x_in = cached_inputs[k]
+        y_out = cached_outputs[k]
+
+        if rank == world_size - 1:
+            # 最后一个 Stage 计算微批次损失（除以 num_micro_batches 以匹配全局平均）
+            loss_k = y_out.square().mean() / num_micro_batches
+            loss_k.backward()
+        else:
+            # 非最后 Stage 接收下游传回的 dL/dY，触发本地 autograd 链式反传
+            grad_y = torch.empty_like(y_out)
+            dist.recv(tensor=grad_y, src=rank + 1)
+            y_out.backward(grad_y)
+
+        if rank > 0:
+            # 把计算得到的 dL/dX_in 传回上游 Stage
+            dist.send(tensor=x_in.grad.contiguous(), dst=rank - 1)
+
+    # 全部 m 个微批次的梯度已累加在 local_params[*].grad 中，本地直接更新权重
+    optimizer.step()</code></pre>
+
+  <div class="warn">
+    <span class="tag">手写 PP 反向传播必踩的两大暗坑</span>
+    <ol>
+      <li><strong>忘记 <code>x_in.requires_grad_(True)</code></strong>：通过 <code>dist.recv</code> 收进 <code>torch.empty</code> 的张量默认 <code>requires_grad=False</code>。如果不手动打开，PyTorch 算完本地 <code>param.grad</code> 后根本不会算出 <code>x_in.grad</code>（它是 <code>None</code>），导致下游传不回梯度给上游！</li>
+      <li><strong>忘记把 <code>loss_k</code> 除以 <code>num_micro_batches</code></strong>：如果直接对每个微批次求 <code>mean()</code> 再累加梯度，最终得到的总梯度会比等价单卡训练大 \(m\) 倍！必须除以 <code>num_micro_batches</code>（或者最后对梯度统一除以 \(m\)），才能与单卡大 Batch 训练在数学上严格等价。</li>
+    </ol>
+  </div>
+
+  <h2 id="sec-bubble-math">4 · 气泡数学与四代调度演进：GPipe / 1F1B / Interleaved / ZeroBubble</h2>
+
+  <p>上面的解答虽然完全正确，但如果你把它的执行时间线画成甘特图，就会一眼发现两大痛点：<strong>气泡（Bubble）</strong>与<strong>激活显存爆炸</strong>。让我们用严格的数学公式和可视化甘特图把四代流水线调度彻底打通。</p>
+
+  <h3>4.1 气泡占比（Bubble Fraction）精确推导</h3>
+  <p>设流水线共有 \(p\) 个 Stage，每个 Global Batch 切分为 \(m\) 个 Micro-batches。为方便分析，设每个微批次在单个 Stage 上的一次前向耗时为 \(t_F\)、一次反向耗时为 \(t_B\)（通常 \(t_B \approx 2 t_F\)）。</p>
+  <ul>
+    <li><strong>有效计算总时长（每张卡）</strong>：每张卡都要把全部 \(m\) 个微批次的前向和反向各算一遍，耗时 \(T_{\text{compute}} = m (t_F + t_B)\)。</li>
+    <li><strong>流水线装填与排空引入的气泡总时长（每张卡）</strong>：在 GPipe 中，前向启动时最后一级要等前 \(p-1\) 级传过来（气泡 \((p-1)t_F\)），反向结束时最后一级已算完而前面 \(p-1\) 级还在回传（气泡 \((p-1)t_B\)）。总气泡耗时 \(T_{\text{bubble}} = (p - 1)(t_F + t_B)\)！</li>
+  </ul>
+
+  <div class="formula">
+    \[\text{Bubble Fraction} = \frac{T_{\text{bubble}}}{T_{\text{compute}} + T_{\text{bubble}}} = \frac{(p - 1)(t_F + t_B)}{m(t_F + t_B) + (p - 1)(t_F + t_B)} = \frac{p - 1}{m + p - 1}\]
+    <small>神奇的约分：分子分母中的 \((t_F + t_B)\) 精确消去！无论反向耗时是前向的 2 倍还是 3 倍，GPipe 与标准 1F1B 的理论气泡占比永远是 \(\frac{p-1}{m+p-1}\)！</small>
+  </div>
+
+  <p>代入具体数字感受一下：</p>
+  <ul>
+    <li><strong>Naive（\(m = 1\)，不切微批次）</strong>：气泡占比 \(\frac{p-1}{p}\)。若 \(p = 4\)，高达 <strong>75%</strong> 的 GPU 算力在空转！</li>
+    <li><strong>切分微批次（\(m = 4, p = 4\)）</strong>：气泡占比降到 \(\frac{3}{4+3} = \mathbf{42.9\%}\)。</li>
+    <li><strong>工业经验法则（\(m \ge 4p\)）</strong>：若取 \(m = 4p\)（例如 \(p=8, m=32\)），气泡占比压低到 \(\frac{7}{39} \approx \mathbf{17.9\%}\)；取 \(m = 8p\) 可压到约 <strong>10%</strong>。</li>
+  </ul>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 760 390" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Naive vs GPipe vs 1F1B 流水线调度甘特图对比">
+      <rect x="0" y="0" width="760" height="390" rx="8" fill="#faf8f3"/>
+
+      <!-- Legend -->
+      <rect x="460" y="10" width="14" height="14" rx="2" fill="#1f5a4c"/>
+      <text x="480" y="21" font-family="sans-serif" font-size="11" fill="#2a251d">Forward (F)</text>
+      <rect x="562" y="10" width="14" height="14" rx="2" fill="#a1522c"/>
+      <text x="582" y="21" font-family="sans-serif" font-size="11" fill="#2a251d">Backward (B)</text>
+      <rect x="670" y="10" width="14" height="14" rx="2" fill="#f3efe5" stroke="#a49a83" stroke-dasharray="3,2"/>
+      <text x="690" y="21" font-family="sans-serif" font-size="11" fill="#78705d">Bubble</text>
+
+      <!-- ===== 1. Naive (p=4, m=1) ===== -->
+      <text x="20" y="24" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">① Naive（p=4, m=1）：气泡占比 75%，极度浪费</text>
+      <g transform="translate(65,34)">
+        <text x="-44" y="15" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 0</text>
+        <text x="-44" y="35" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 1</text>
+        <text x="-44" y="55" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 2</text>
+        <text x="-44" y="75" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 3</text>
+        <!-- Background bubble tracks (width 560) -->
+        <rect x="0" y="2" width="560" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <rect x="0" y="22" width="560" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <rect x="0" y="42" width="560" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <rect x="0" y="62" width="560" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <!-- F = 50px, B = 90px -->
+        <rect x="0" y="2" width="50" height="17" rx="2" fill="#1f5a4c"/><text x="25" y="14" font-family="monospace" font-size="10" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="50" y="22" width="50" height="17" rx="2" fill="#1f5a4c"/><text x="75" y="34" font-family="monospace" font-size="10" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="100" y="42" width="50" height="17" rx="2" fill="#1f5a4c"/><text x="125" y="54" font-family="monospace" font-size="10" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="150" y="62" width="50" height="17" rx="2" fill="#1f5a4c"/><text x="175" y="74" font-family="monospace" font-size="10" fill="#fff" text-anchor="middle">F0</text>
+
+        <rect x="200" y="62" width="90" height="17" rx="2" fill="#a1522c"/><text x="245" y="74" font-family="monospace" font-size="10" fill="#fff" text-anchor="middle">B0</text>
+        <rect x="290" y="42" width="90" height="17" rx="2" fill="#a1522c"/><text x="335" y="54" font-family="monospace" font-size="10" fill="#fff" text-anchor="middle">B0</text>
+        <rect x="380" y="22" width="90" height="17" rx="2" fill="#a1522c"/><text x="425" y="34" font-family="monospace" font-size="10" fill="#fff" text-anchor="middle">B0</text>
+        <rect x="470" y="2" width="90" height="17" rx="2" fill="#a1522c"/><text x="515" y="14" font-family="monospace" font-size="10" fill="#fff" text-anchor="middle">B0</text>
+      </g>
+
+      <!-- ===== 2. GPipe (p=4, m=4) ===== -->
+      <text x="20" y="138" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#9c7a2a">② GPipe / AFAB（p=4, m=4）：气泡降至 3/7 (42.9%)，但峰值需同时缓存全部 m=4 份激活（O(m) 显存）</text>
+      <g transform="translate(65,148)">
+        <text x="-44" y="15" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 0</text>
+        <text x="-44" y="35" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 1</text>
+        <text x="-44" y="55" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 2</text>
+        <text x="-44" y="75" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 3</text>
+        <!-- F = 32px, B = 64px; total = 7*32 + 7*64 = 224 + 448 = 672px -->
+        <rect x="0" y="2" width="672" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <rect x="0" y="22" width="672" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <rect x="0" y="42" width="672" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <rect x="0" y="62" width="672" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <!-- GPU 0 F0..3 & B3..0 -->
+        <rect x="0" y="2" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="15" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="32" y="2" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="47" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F1</text>
+        <rect x="64" y="2" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="79" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F2</text>
+        <rect x="96" y="2" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="111" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F3</text>
+        <!-- GPU 1 F -->
+        <rect x="32" y="22" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="47" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="64" y="22" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="79" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F1</text>
+        <rect x="96" y="22" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="111" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F2</text>
+        <rect x="128" y="22" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="143" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F3</text>
+        <!-- GPU 2 F -->
+        <rect x="64" y="42" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="79" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="96" y="42" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="111" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F1</text>
+        <rect x="128" y="42" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="143" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F2</text>
+        <rect x="160" y="42" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="175" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F3</text>
+        <!-- GPU 3 F -->
+        <rect x="96" y="62" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="111" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="128" y="62" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="143" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F1</text>
+        <rect x="160" y="62" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="175" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F2</text>
+        <rect x="192" y="62" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="207" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F3</text>
+        <!-- Backwards start at x=224 -->
+        <!-- GPU 3 B -->
+        <rect x="224" y="62" width="63" height="17" rx="2" fill="#a1522c"/><text x="255" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B3</text>
+        <rect x="288" y="62" width="63" height="17" rx="2" fill="#a1522c"/><text x="319" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B2</text>
+        <rect x="352" y="62" width="63" height="17" rx="2" fill="#a1522c"/><text x="383" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B1</text>
+        <rect x="416" y="62" width="63" height="17" rx="2" fill="#a1522c"/><text x="447" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B0</text>
+        <!-- GPU 2 B -->
+        <rect x="288" y="42" width="63" height="17" rx="2" fill="#a1522c"/><text x="319" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B3</text>
+        <rect x="352" y="42" width="63" height="17" rx="2" fill="#a1522c"/><text x="383" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B2</text>
+        <rect x="416" y="42" width="63" height="17" rx="2" fill="#a1522c"/><text x="447" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B1</text>
+        <rect x="480" y="42" width="63" height="17" rx="2" fill="#a1522c"/><text x="511" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B0</text>
+        <!-- GPU 1 B -->
+        <rect x="352" y="22" width="63" height="17" rx="2" fill="#a1522c"/><text x="383" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B3</text>
+        <rect x="416" y="22" width="63" height="17" rx="2" fill="#a1522c"/><text x="447" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B2</text>
+        <rect x="480" y="22" width="63" height="17" rx="2" fill="#a1522c"/><text x="511" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B1</text>
+        <rect x="544" y="22" width="63" height="17" rx="2" fill="#a1522c"/><text x="575" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B0</text>
+        <!-- GPU 0 B -->
+        <rect x="416" y="2" width="63" height="17" rx="2" fill="#a1522c"/><text x="447" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B3</text>
+        <rect x="480" y="2" width="63" height="17" rx="2" fill="#a1522c"/><text x="511" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B2</text>
+        <rect x="544" y="2" width="63" height="17" rx="2" fill="#a1522c"/><text x="575" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B1</text>
+        <rect x="608" y="2" width="63" height="17" rx="2" fill="#a1522c"/><text x="639" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B0</text>
+      </g>
+
+      <!-- ===== 3. 1F1B (p=4, m=4) ===== -->
+      <text x="20" y="256" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">③ 1F1B（p=4, m=4）：气泡同为 3/7，但尽早执行 B 释放激活，峰值显存从 O(m) 骤降至 O(p)！</text>
+      <g transform="translate(65,266)">
+        <text x="-44" y="15" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 0</text>
+        <text x="-44" y="35" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 1</text>
+        <text x="-44" y="55" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 2</text>
+        <text x="-44" y="75" font-family="sans-serif" font-size="10.5" fill="#2a251d">GPU 3</text>
+        <rect x="0" y="2" width="672" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <rect x="0" y="22" width="672" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <rect x="0" y="42" width="672" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <rect x="0" y="62" width="672" height="17" fill="#f3efe5" stroke="#e5dfd0"/>
+        <!-- GPU 3: F0(96) B0(128) F1(192) B1(224) F2(288) B2(320) F3(384) B3(416) -->
+        <rect x="96" y="62" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="111" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="128" y="62" width="63" height="17" rx="2" fill="#a1522c"/><text x="159" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B0</text>
+        <rect x="192" y="62" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="207" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F1</text>
+        <rect x="224" y="62" width="63" height="17" rx="2" fill="#a1522c"/><text x="255" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B1</text>
+        <rect x="288" y="62" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="303" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F2</text>
+        <rect x="320" y="62" width="63" height="17" rx="2" fill="#a1522c"/><text x="351" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B2</text>
+        <rect x="384" y="62" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="399" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F3</text>
+        <rect x="416" y="62" width="63" height="17" rx="2" fill="#a1522c"/><text x="447" y="74" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B3</text>
+        <!-- GPU 2: F0(64) F1(96) B0(192) F2(256) B1(288) F3(352) B2(384) B3(480) -->
+        <rect x="64" y="42" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="79" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="96" y="42" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="111" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F1</text>
+        <rect x="192" y="42" width="63" height="17" rx="2" fill="#a1522c"/><text x="223" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B0</text>
+        <rect x="256" y="42" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="271" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F2</text>
+        <rect x="288" y="42" width="63" height="17" rx="2" fill="#a1522c"/><text x="319" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B1</text>
+        <rect x="352" y="42" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="367" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F3</text>
+        <rect x="384" y="42" width="63" height="17" rx="2" fill="#a1522c"/><text x="415" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B2</text>
+        <rect x="480" y="42" width="63" height="17" rx="2" fill="#a1522c"/><text x="511" y="54" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B3</text>
+        <!-- GPU 1: F0(32) F1(64) F2(96) B0(256) F3(320) B1(352) B2(448) B3(544) -->
+        <rect x="32" y="22" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="47" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="64" y="22" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="79" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F1</text>
+        <rect x="96" y="22" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="111" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F2</text>
+        <rect x="256" y="22" width="63" height="17" rx="2" fill="#a1522c"/><text x="287" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B0</text>
+        <rect x="320" y="22" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="335" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F3</text>
+        <rect x="352" y="22" width="63" height="17" rx="2" fill="#a1522c"/><text x="383" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B1</text>
+        <rect x="448" y="22" width="63" height="17" rx="2" fill="#a1522c"/><text x="479" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B2</text>
+        <rect x="544" y="22" width="63" height="17" rx="2" fill="#a1522c"/><text x="575" y="34" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B3</text>
+        <!-- GPU 0: F0(0) F1(32) F2(64) F3(96) B0(320) B1(416) B2(512) B3(608) -->
+        <rect x="0" y="2" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="15" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F0</text>
+        <rect x="32" y="2" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="47" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F1</text>
+        <rect x="64" y="2" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="79" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F2</text>
+        <rect x="96" y="2" width="31" height="17" rx="2" fill="#1f5a4c"/><text x="111" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">F3</text>
+        <rect x="320" y="2" width="63" height="17" rx="2" fill="#a1522c"/><text x="351" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B0</text>
+        <rect x="416" y="2" width="63" height="17" rx="2" fill="#a1522c"/><text x="447" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B1</text>
+        <rect x="512" y="2" width="63" height="17" rx="2" fill="#a1522c"/><text x="543" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B2</text>
+        <rect x="608" y="2" width="63" height="17" rx="2" fill="#a1522c"/><text x="639" y="14" font-family="monospace" font-size="9.5" fill="#fff" text-anchor="middle">B3</text>
+      </g>
+      <text x="380" y="376" font-family="sans-serif" font-size="11" fill="#78705d" text-anchor="middle">注意 1F1B 当 m=32、p=4 时优势最为悬殊：GPipe 必须缓存 32 份微批次激活，而 1F1B 最多只需缓存 p=4 份！</text>
+    </svg>
+    <div class="diagram-cap">图 9-3 · Naive、GPipe（AFAB）与 1F1B 流水线调度甘特图（设 \(t_B = 2 t_F\)）。1F1B 通过尽早启动反向传播，在不增加气泡的前提下把峰值激活显存与微批次数 \(m\) 彻底解耦。</div>
+  </div>
+
+  <h3>4.2 四代流水线调度算法全景对比</h3>
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>调度算法</th>
+          <th>气泡占比（Bubble）</th>
+          <th>峰值激活显存（Stage 0）</th>
+          <th>P2P 通信量</th>
+          <th>核心机制与权衡</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>GPipe（AFAB）</strong><br>Google 2018</td>
+          <td>\(\dfrac{p-1}{m+p-1}\)</td>
+          <td><strong>\(O(m)\)</strong>（存全部 \(m\) 份）</td>
+          <td>\(1\times\)</td>
+          <td>先跑完全部 \(m\) 个前向再跑全部反向；为了压气泡必须增大 \(m\)，却导致激活显存线性爆炸</td>
+        </tr>
+        <tr>
+          <td><strong>1F1B（PipeDream-Flush）</strong><br>Megatron-LM</td>
+          <td>\(\dfrac{p-1}{m+p-1}\)</td>
+          <td><strong>\(O(p)\)</strong>（至多 \(p\) 份）</td>
+          <td>\(1\times\)</td>
+          <td>Warmup → 稳态 <strong>1 次前向 + 1 次反向交替</strong> → Cooldown；反向完立刻释放对应微批次激活，允许任意增大 \(m\) 而不爆显存！</td>
+        </tr>
+        <tr>
+          <td><strong>Interleaved 1F1B</strong><br>Megatron-LM 2</td>
+          <td><strong>\(\dfrac{p-1}{v \cdot m + p - 1}\)</strong></td>
+          <td>\(O(p)\)（略增至 \(\approx (1+\frac{p-1}{p v})p\)）</td>
+          <td><strong>\(v\times\)</strong></td>
+          <td>每张 GPU 持有 \(v\) 个不连续的<strong>虚拟阶段（Virtual Stages）</strong>（如 4 卡 16 层，GPU 0 拿层 0–1 与 8–9），把气泡压缩 \(v\) 倍，代价是 P2P 通信量放大 \(v\) 倍</td>
+        </tr>
+        <tr>
+          <td><strong>ZeroBubble（ZB-H1/H2）</strong><br>Qi et al. 2024</td>
+          <td><strong>\(\approx 0\%\)</strong>（趋近零气泡）</td>
+          <td>\(O(p)\) ~ \(O(2p)\)</td>
+          <td>\(1\times\)</td>
+          <td><strong>天才洞察</strong>：将反向传播 \(B\) 拆成 <strong>\(B_x\)（对输入的梯度，在跨 Stage 关键路径上）</strong>与 <strong>\(B_w\)（对权重的梯度，纯本地计算、无任何跨卡依赖！）</strong>——把 \(B_w\) 灵活塞进原本闲置的气泡空隙中，把 MFU 推到物理极限！</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">前沿注脚 · DeepSeek-V3 的 DualPipe</span>
+    2024 年底发布的 DeepSeek-V3 在 ZeroBubble 思想之上更进一步，提出了双向流水线 <strong>DualPipe</strong>：同时从流水线两端喂入微批次，把前向/反向计算与 MoE 的跨机 <code>All-to-All</code> 通信严丝合缝地成对重叠，在 2,048 张 H800 上将流水线气泡与跨机通信延迟几乎完全隐藏。
+  </div>
+
+  <h2 id="sec-comm-analysis">5 · 通信量定量核算：为什么 PP 能在慢速跨机 InfiniBand 上畅行？</h2>
+
+  <p>我们在模块 4 和模块 8 反复强调“TP 必须留在单机 NVLink 域内，PP 可以跨机走 InfiniBand”。现在用同一套符号把 PP 与 TP 的跨卡通信量放上天平称一称：</p>
+  <p>考虑一个全局批次大小 \(B\)、序列长度 \(s\)、隐藏维度 \(d\)、总层数 \(L\)、bf16（2 字节/元素）的 Transformer 模型，切分到 \(p = 8\) 个 Stage（每 Stage 含 \(L/p\) 层）：</p>
+
+  <div class="formula">
+    \[\text{PP 单 Stage 每步 P2P 通信量（前向激活 + 反向梯度）} = \underbrace{2 B s d}_{\text{前向发送 } Y} + \underbrace{2 B s d}_{\text{反向发送 } dX} = 4 B s d\;\text{bytes}\]
+    <small>对比同规模 TP=8（每层 4 次 All-Reduce，共 \(L\) 层）：单卡总通信量高达 \(4 L \cdot 2 \frac{7}{8} \cdot (2 B s d) \approx 14 L \cdot B s d\) bytes——<strong>TP 的总通信量比 PP 大了整整 \(3.5 L\) 倍</strong>（对 80 层大模型来说，是 <strong>280 倍</strong>）！</small>
+  </div>
+
+  <p>再来算一笔真实的<strong>跨机 InfiniBand 时间账</strong>（以 70B 模型 \(d = 8192, L = 80, p = 8\)，每 Stage 含 10 层，微批次 \(b = 1, s = 4096\) 为例）：</p>
+  <ul>
+    <li><strong>一次微批次 P2P 传输量</strong>：\(1 \times 4096 \times 8192 \times 2\text{ B} = \mathbf{64\text{ MB}}\)。</li>
+    <li><strong>在 50 GB/s（400 Gb/s）InfiniBand 上的传输时间</strong>：\(64\text{ MB} \div 50\text{ GB/s} \approx \mathbf{1.28\text{ ms}}\)。</li>
+    <li><strong>该微批次在本地 10 层的前向计算量</strong>：每层 \(\approx 24 b s d^2\) FLOPs（参数量 \(\approx 12 d^2\)），10 层共 \(240 \times 4096 \times 8192^2 \approx 6.6 \times 10^{13}\) FLOPs；在 B200（1.1 PFLOP/s 有效算力）上需约 <strong>60 ms</strong>！</li>
+    <li><strong>通信占比</strong>：\(1.28\text{ ms} \div 60\text{ ms} \approx \mathbf{2.1\%}\)——而且这区区 2% 还能通过异步 <code>isend/irecv</code> 彻底藏进计算后面！这就是为什么讲稿在 <code>step 631</code> 断言：“<em>Pipeline parallelism: can work with slow interconnects, but need to work to reduce pipeline bubbles.</em>”</li>
+  </ul>
+
+  <h2 id="sec-pitfalls">6 · 工程陷阱：死锁、负载均衡与 Embedding 绑定</h2>
+
+  <p>把 PP 搬进真实大模型训练代码时，除了气泡之外，还有三个经典的工程陷阱需要提前布防：</p>
+  <ol>
+    <li><strong>同步 <code>send/recv</code> 死锁（Deadlock）</strong>：在 1F1B 稳态阶段，Rank 0 和 Rank 1 需要<strong>同时互发</strong>数据（Rank 0 发 F 给 Rank 1，Rank 1 发 B 给 Rank 0）。如果两边都先调同步阻塞的 <code>dist.send</code>，一旦消息超过底层缓冲区就会永久互等卡死！标准解法是：（a）按奇偶 Rank 错开顺序（偶数先发后收、奇数先收后发），或（b）统一使用 <code>dist.batch_isend_irecv([P2POp(dist.isend, ...), P2POp(dist.irecv, ...)])</code> 一次性提交并发异步通信。</li>
+    <li><strong>Stage 间计算不均衡（Embedding &amp; LM-Head 重尾）</strong>：把 80 层均分给 8 张卡（每卡 10 层）看似完美，但别忘了 <strong>Stage 0 还要多算 Embedding 层</strong>，而 <strong>Stage 7 还要多算庞大的 LM-Head（词表 \(V \approx 128\text{K}\) 的线性投影 + Cross-Entropy Loss）</strong>！结果 Stage 7 每步慢一截，拖着前面 7 张卡一起产生额外气泡。工业界（如 Llama 3 / Megatron-LM）通常让首尾 Stage 少分配 1–2 个 Transformer 层，或者使用独立 Embedding 切分来拉平各 Stage 耗时。</li>
+    <li><strong>权重共享（Tied Embeddings）同步</strong>：若输入 Embedding（在 Stage 0）与输出 LM-Head（在 Stage \(p-1\)）共享同一份权重矩阵，则每次 <code>optimizer.step()</code> 前必须在 Stage 0 与 Stage \(p-1\) 之间单独做一次小范围的 2-Rank <code>All-Reduce</code> 来同步它们的梯度。</li>
+  </ol>
+
+  <h2 id="sec-quiz">7 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 在 <code>pipeline_parallelism_main</code> 的课后作业（反向传播实现）中，为什么下游 Stage 用 <code>dist.recv</code> 收到上游激活张量 <code>x_in</code> 后，必须显式调用 <code>x_in.requires_grad_(True)</code>？另外，为什么每个微批次的 loss 必须除以 <code>num_micro_batches</code>？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<code>torch.empty</code> 创建并经 <code>dist.recv</code> 填充的张量默认 <code>requires_grad=False</code>，它是新生成的叶子张量；若不手动开启 <code>requires_grad_(True)</code>，PyTorch autograd 在反向传播时不会为 <code>x_in</code> 计算梯度（<code>x_in.grad</code> 将为 <code>None</code>），从而无法把激活梯度传回上游 Stage。（2）标准大 Batch 训练的损失是对全部 \(B\) 个样本求平均；拆成 \(m\) 个微批次后，若每个微批次各自求 <code>mean()</code> 并直接累加 <code>.backward()</code>，总梯度会比单卡大 Batch 大 \(m\) 倍。将每个微批次 loss 除以 \(m\)（或更新前把累加梯度除以 \(m\)）才能保证数学严格等价。</div>
+    </details>
+
+    <details>
+      <summary>2. 一个流水线并行训练任务使用 \(p = 8\) 个 Stage、每个 Global Batch 切分为 \(m = 16\) 个 Micro-batches。请计算：（a）GPipe 与标准 1F1B 的理论气泡占比；（b）若改用 Interleaved 1F1B（每张卡持有 \(v = 2\) 个虚拟阶段），气泡占比降至多少，代价是什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（a）GPipe 与 1F1B 的气泡占比均为 \(\frac{p-1}{m+p-1} = \frac{7}{16+7} = \frac{7}{23} \approx \mathbf{30.4\%}\)。（b）改用 \(v = 2\) 的 Interleaved 1F1B 后，气泡占比降至 \(\frac{p-1}{v \cdot m + p - 1} = \frac{7}{32+7} = \frac{7}{39} \approx \mathbf{17.9\%}\)（几乎减半！）。代价是每个微批次要多穿越 \(v = 2\) 倍的 Stage 边界，因此 <strong>P2P 跨卡通信量放大为原来的 2 倍</strong>（且需要略多一点的激活缓存与通信调度复杂度）。</div>
+    </details>
+
+    <details>
+      <summary>3. 1F1B 调度和 GPipe 的理论气泡占比完全一样（都是 \(\frac{p-1}{m+p-1}\)），那为什么工业界几乎全面用 1F1B 淘汰了 GPipe？</summary>
+      <div class="answer"><span class="tag">参考答案</span>核心胜负手在<strong>峰值激活显存</strong>！GPipe（All-Forward All-Backward）必须把全部 \(m\) 个微批次的前向都算完才开始第一个反向，因此 Stage 0 必须同时在显存中保存 <strong>\(O(m)\) 份</strong>激活——想要增大 \(m\) 来压缩气泡，显存立刻爆炸（OOM）。而 1F1B 在极短的 Warmup 后就进入“1 次前向 + 1 次反向”的稳态交替，每算完一个反向就立刻释放该微批次的激活，把峰值激活显存锁死在 <strong>\(O(p)\)</strong>（与 \(m\) 完全无关！）。于是你可以放心地把 \(m\) 开到 \(4p\) 甚至 \(8p\) 来把气泡压到 10% 以下，而不会增加一字节的峰值显存。</div>
+    </details>
+
+    <details>
+      <summary>4. ZeroBubble（ZB-H1/H2）是如何打破“\(\frac{p-1}{m+p-1}\) 气泡下界”并将气泡推向 0% 的？其核心数学拆分是什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>传统 1F1B 把每个微批次的反向传播 \(B\) 当成一个不可分割的黑盒。ZeroBubble 指出，线性层 \(Y = XW\) 的反向传播天然包含两个独立矩阵乘：<strong>\(B_x = dY \cdot W^\top\)（对输入激活求导）</strong>与 <strong>\(B_w = X^\top \cdot dY\)（对本层权重求导）</strong>。只有 \(B_x\) 处于跨 Stage 的关键依赖链上（上游 Stage 必须等它）；而 <strong>\(B_w\) 是纯本地计算，没有任何跨卡依赖</strong>！因此 ZeroBubble 优先执行 \(B_x\) 尽早把梯度传给上游，把 \(B_w\) 延迟并精准填进原本空闲的流水线气泡中，从而逼近零气泡。</div>
+    </details>
+
+    <details>
+      <summary>5. 为什么 80 层大模型跨节点部署时，用 PP 跨 50 GB/s InfiniBand 轻松维持高 MFU，而把 TP 跨出节点就会遭遇灾难性性能悬崖？请从通信频次与通信量对比作答。</summary>
+      <div class="answer"><span class="tag">参考答案</span>在 \(L = 80\) 层、\(p = 8\) 的切分下，PP 仅在相邻 Stage 边界（每 10 层才通信一次）传递一次前向激活和一次反向激活梯度，单 Stage 每步总通信量仅 \(4 B s d\) bytes，通信时间仅占本地 10 层计算时间的 ~2%，极易被 50 GB/s InfiniBand 消化并重叠；而 TP 在<strong>每一层</strong>内部的前向与反向都要做 <code>All-Reduce</code>（共 \(4L = 320\) 次跨卡同步），单卡通信量高达 \(\approx 14 L B s d\) bytes，比 PP 大出 <strong>280 倍</strong>，且位于单层计算的关键路径上，在慢 36 倍的 InfiniBand 上会让 GPU 陷入严重的通信等待。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_08.html"><span class="dir">← 上一模块</span>模块 8 · 张量并行（TP）与反向传播推导</a>
+    <a class="next" href="module_10.html"><span class="dir">下一模块 →</span>模块 10 · 通信计算重叠、前沿并行与全局选型</a>
+  </div>
+
+</div></main>
+</body>
+</html>

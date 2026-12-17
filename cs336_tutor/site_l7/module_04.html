@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · 互连硬件全景与 NCCL 底层栈 · CS336 L7 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L7</a><span>分布式并行深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 分布式通信与硬件基础</div>
+    <a href="module_01.html">1 · 从单卡到多卡：并行统一视角</a>
+    <a href="module_02.html">2 · 集合通信（上）：基础原语与 All-Gather</a>
+    <a href="module_03.html">3 · 集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All</a>
+    <a href="module_04.html" class="active">4 · 互连硬件全景与 NCCL 底层栈</a>
+    <div class="nav-group">第二部分 · PyTorch 分布式实战与性能基准</div>
+    <a href="module_05.html">5 · torch.distributed 多进程实战走查</a>
+    <a href="module_06.html">6 · NCCL 带宽基准与 BusBW 数学推导</a>
+    <div class="nav-group">第三部分 · 分布式训练核心并行策略</div>
+    <a href="module_07.html">7 · 数据并行（DDP）与 ZeRO / FSDP 演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）与反向传播推导</a>
+    <a href="module_09.html">9 · 流水线并行（PP）与气泡消除</a>
+    <a href="module_10.html">10 · 通信计算重叠、前沿并行与全局选型</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 7<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a><br><a href="../site_l5/index.html">← 前往 Lecture 5 讲义</a></div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 4 · 第一部分 · 分布式通信与硬件基础</div>
+  <h1>互连硬件全景与 NCCL 底层栈</h1>
+  <p class="lede">前面两个模块我们学会了集合通信的“逻辑语言”，但同一行 <code>dist.all_reduce(grad)</code>，在家里两张插在 PCIe 上的消费卡里跑，与在数据中心 72 卡 NVLink 机柜里跑，速度可以相差<strong>上千倍</strong>。本模块对应 <code>lecture_07.py:209-237</code>（trace steps 112–136），从家用机器（PCIe + 以太网）一路拆解到现代超算数据中心（NVLink 5.0 / NVSwitch、InfiniBand、GPUDirect RDMA、GB200/GB300 NVL72 与 RoCE），最后掀开 <strong>NCCL（NVIDIA Collective Communication Library）</strong> 的引擎盖，看懂它如何把抽象的集合原语翻译成贴地飞行的底层硬件数据包。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-classic">经典家用 / 实验室形态：PCIe 总线与普通以太网</a></li>
+      <li><a href="#sec-modern">现代数据中心三层织网：NVSwitch → InfiniBand → 跨 Pod</a></li>
+      <li><a href="#sec-rdma">绕过 CPU：传统 TCP/IP 路径 vs. GPUDirect RDMA</a></li>
+      <li><a href="#sec-advancements">前沿硬件演进：GB200/GB300 NVL72 与 RoCE vs. InfiniBand</a></li>
+      <li><a href="#sec-nccl">NCCL 底层栈：拓扑探测、路径优化与 GPU 通信核</a></li>
+      <li><a href="#sec-bw-table">全硬件互连带宽与延迟定量对照表</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-classic">1 · 经典家用 / 实验室形态：PCIe 总线与普通以太网</h2>
+
+  <p><code>hardware()</code> 开篇先对照了个人工作站/普通实验室机器的“经典互连形态”（steps 113–116），它只有两条最朴素的通路：</p>
+
+  <ul>
+    <li><strong>机内多卡：PCIe（PCI Express）总线</strong>——主板上的通用扩展总线。讲师引用了最新一代标准 <strong>PCIe v7.0 x16</strong>：16 条通道（lanes）可达约 <strong>242 GB/s</strong>（按单向约 242 GB/s 计；注意当前广泛部署的 H100 服务器多为 PCIe Gen 5.0 x16，单向仅约 64 GB/s，双向 128 GB/s）。更糟的是，在传统主板上，多张 GPU 往往要经过 CPU 的 Root Complex 或共享 PCIe Switch 才能互相访问，容易发生总线争用；</li>
+    <li><strong>跨机多卡：标准以太网（Ethernet）</strong>——常见千兆/双千兆家用网卡带宽仅约 <strong>200 MB/s</strong>（约 1.6 Gb/s），即使办公万兆网（10 GbE）也不过 1.25 GB/s，比单卡 HBM（8,000 GB/s）慢了<strong>四个数量级</strong>！</li>
+  </ul>
+
+  <div class="note">
+    <span class="tag">直觉校准 · 为什么家用宽带训不了大模型？</span>
+    在 200 MB/s 的普通以太网上对一个 7B 模型（bf16 梯度 14 GB）做一次 All-Reduce（每卡发送约 28 GB），光是把梯度发完就要 \(28,000 \div 200 = \mathbf{140\;\text{秒}}\)！而一张旗舰 GPU 算完一步前向+反向可能只需要 0.5 秒——99.6% 的时间 GPU 都在干等网络。这就是为什么现代 AI 数据中心必须彻底重构互连硬件。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=112">step 112</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=113">step 113</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=114">step 114</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=115">step 115</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=116">step 116</a></div>
+
+  <h2 id="sec-modern">2 · 现代数据中心三层织网：NVSwitch → InfiniBand → 跨 Pod</h2>
+
+  <p>进入现代 AI 数据中心（steps 117–122），讲师再次亮出 <code>images/gpu-node-overview.png</code>，并给出一个高度典型的万卡集群三层物理架构：</p>
+
+  <div class="diagram-box">
+    <img src="images/gpu-node-overview.png" alt="现代 GPU 服务器节点硬件架构原图">
+    <div class="diagram-cap">图 4-1 · 讲座原图（<code>images/gpu-node-overview.png</code>，step 118）：单节点内部 8 卡通过 NVSwitch 全交换、再经由 PCIe 与 HCA 网卡接入跨机 InfiniBand 网络的物理总览。</div>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 760 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="现代 AI 数据中心三层互连拓扑图">
+      <rect x="0" y="0" width="760" height="320" rx="8" fill="#faf8f3"/>
+      <text x="380" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">现代 AI 数据中心三层互连织网（Node → Pod → Datacenter）</text>
+
+      <!-- Level 3: Inter-Pod Ethernet / Spine -->
+      <rect x="190" y="42" width="380" height="42" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.8"/>
+      <text x="380" y="61" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#8b411e">Cluster / Multi-Pod 骨干网（Ethernet / RoCE）</text>
+      <text x="380" y="77" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#4d4736">N 个 Pod 互连 · 跨 Pod 带宽最低（适合慢速 DP / 异步同步）</text>
+
+      <!-- Connectors Pod to Spine -->
+      <line x1="250" y1="84" x2="210" y2="112" stroke="#a1522c" stroke-width="1.8"/>
+      <line x1="510" y1="84" x2="550" y2="112" stroke="#a1522c" stroke-width="1.8"/>
+
+      <!-- Level 2: Pod 0 & Pod 1 (InfiniBand) -->
+      <rect x="35" y="112" width="335" height="48" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.8"/>
+      <text x="202" y="133" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#7c5f18">Pod 0 · InfiniBand Fat-Tree（256 节点/Pod）</text>
+      <text x="202" y="150" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#4d4736">GPU → PCIe → HCA 网卡 → IB 光缆（~50 GB/s = 0.05 TB/s）</text>
+
+      <rect x="390" y="112" width="335" height="48" rx="6" fill="#f3efe5" stroke="#b8ae96" stroke-width="1.5" stroke-dasharray="5,3"/>
+      <text x="557" y="133" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="600" fill="#78705d">Pod 1 … Pod N-1（同构 256 节点/Pod）</text>
+      <text x="557" y="150" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">总规模可达数千至数十万张 GPU</text>
+
+      <!-- Connectors Node to IB -->
+      <line x1="140" y1="160" x2="140" y2="188" stroke="#9c7a2a" stroke-width="2"/>
+      <line x1="270" y1="160" x2="500" y2="188" stroke="#9c7a2a" stroke-width="1.6" stroke-dasharray="4,3"/>
+
+      <!-- Level 1: Single Node Detail (Left) -->
+      <rect x="35" y="188" width="410" height="114" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="2"/>
+      <text x="240" y="208" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">单个计算节点（DGX B200 · 8 张 GPU + NVSwitch）</text>
+
+      <!-- NVSwitch Bar -->
+      <rect x="55" y="220" width="370" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="240" y="236" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#1f5a4c">NVSwitch 全交换芯片（NVLink 5.0 · 1.8 TB/s 双向/卡）</text>
+
+      <!-- 8 GPUs -->
+      <g font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#1f5a4c">
+        <rect x="55" y="258" width="40" height="28" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="75" y="276" text-anchor="middle">G0</text>
+        <rect x="102" y="258" width="40" height="28" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="122" y="276" text-anchor="middle">G1</text>
+        <rect x="149" y="258" width="40" height="28" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="169" y="276" text-anchor="middle">G2</text>
+        <rect x="196" y="258" width="40" height="28" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="216" y="276" text-anchor="middle">G3</text>
+        <rect x="243" y="258" width="40" height="28" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="263" y="276" text-anchor="middle">G4</text>
+        <rect x="290" y="258" width="40" height="28" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="310" y="276" text-anchor="middle">G5</text>
+        <rect x="337" y="258" width="40" height="28" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="357" y="276" text-anchor="middle">G6</text>
+        <rect x="384" y="258" width="40" height="28" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="404" y="276" text-anchor="middle">G7</text>
+      </g>
+      <!-- Tiny vertical NVLink lines -->
+      <g stroke="#1f5a4c" stroke-width="1.5">
+        <line x1="75" y1="244" x2="75" y2="258"/><line x1="122" y1="244" x2="122" y2="258"/>
+        <line x1="169" y1="244" x2="169" y2="258"/><line x1="216" y1="244" x2="216" y2="258"/>
+        <line x1="263" y1="244" x2="263" y2="258"/><line x1="310" y1="244" x2="310" y2="258"/>
+        <line x1="357" y1="244" x2="357" y2="258"/><line x1="404" y1="244" x2="404" y2="258"/>
+      </g>
+
+      <!-- Right Box: GB200 NVL72 Upgrade Callout -->
+      <rect x="465" y="188" width="260" height="114" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="1.8"/>
+      <text x="595" y="210" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#4f457a">新一代突破：GB200 / GB300 NVL72</text>
+      <text x="595" y="232" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#2a251d">8 GPUs/tray × 9 trays/rack</text>
+      <text x="595" y="252" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">= 72 GPUs 共享一个 NVLink 域！</text>
+      <text x="595" y="274" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4d4736">打破 8 卡单机限制，72 张卡</text>
+      <text x="595" y="291" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4d4736">全部以 1.8 TB/s 全交换直连</text>
+    </svg>
+    <div class="diagram-cap">图 4-2 · 现代数据中心三层互连拓扑与 GB200/GB300 NVL72 机柜级 NVLink 域演进。</div>
+  </div>
+
+  <ul>
+    <li><strong>第一层 · 节点内（Intra-Node）</strong>：典型配置为 <strong>8 张 GPU / 节点</strong>，每张卡通过高速私有总线 <strong>NVLink</strong> 连接到板载 <strong>NVSwitch</strong> 交换芯片，实现任意两张卡之间的无阻塞全交换（all-to-all full bisection）。在 NVIDIA B200 上，<strong>NVLink 5.0</strong> 单卡双向带宽高达 <strong>1.8 TB/s</strong>（对比单卡 HBM3e 带宽 8 TB/s，差距仅 ~4.4×）；</li>
+    <li><strong>第二层 · Pod 内跨节点（Intra-Pod）</strong>：典型规模为 <strong>256 个节点 / Pod</strong>（即 2,048 张 GPU），通过 <strong>InfiniBand（IB）</strong> 交换网络互连。数据路径为 <code>GPU → PCIe → HCA（Host Channel Adapter / InfiniBand NIC）→ InfiniBand 光缆</code>，单口 NDR 400 Gb/s 网卡理论单向带宽约 <strong>50 GB/s（0.05 TB/s）</strong>（8 卡节点通常配 8 块 HCA 实现 1:1 轨道优化，单机总外发 400 GB/s）；</li>
+    <li><strong>第三层 · 跨 Pod / 数据中心级（Inter-Pod）</strong>：多个 Pod 之间常通过更廉价的通用 <strong>Ethernet</strong> 连接，带宽最低、延迟最高，因此在编排 3D/4D 并行时应尽量将高频通信锁在 Pod 内甚至节点内。</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=117">step 117</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=118">step 118</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=119">step 119</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=120">step 120</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=121">step 121</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=122">step 122</a></div>
+
+  <h2 id="sec-rdma">3 · 绕过 CPU：传统 TCP/IP 路径 vs. GPUDirect RDMA</h2>
+
+  <p>为什么 InfiniBand 比传统以太网快那么多？除了线缆速率更高，更本质的架构革命是<strong>彻底绕过 CPU 与操作系统内核（Bypassing the CPU）</strong>（steps 123–126）。看懂下面这张双路径对比图，你就明白了“为什么传统 Socket 通信是 AI 集群的天敌”：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 760 275" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="传统 TCP/IP 内核路径与 GPUDirect RDMA 路径对比图">
+      <defs>
+        <marker id="ar-tcp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+        <marker id="ar-rdma" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="760" height="275" rx="8" fill="#faf8f3"/>
+
+      <!-- Top Half: Traditional TCP/IP -->
+      <rect x="18" y="16" width="724" height="114" rx="8" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="34" y="37" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#8b411e">❌ 传统以太网 TCP/IP 路径（多次拷贝 + CPU 中断 + 内核协议栈）</text>
+
+      <rect x="34" y="54" width="90" height="44" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="79" y="73" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#2a251d">GPU A</text><text x="79" y="89" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">HBM</text>
+      <rect x="148" y="54" width="128" height="44" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="212" y="72" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">CPU / OS 内核</text><text x="212" y="88" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">Socket 缓冲 + TCP 封包</text>
+      <rect x="300" y="54" width="72" height="44" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="336" y="73" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#2a251d">NIC A</text><text x="336" y="89" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#78705d">Ring Buf</text>
+      <rect x="404" y="54" width="72" height="44" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="440" y="73" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#2a251d">NIC B</text><text x="440" y="89" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#78705d">Ring Buf</text>
+      <rect x="500" y="54" width="124" height="44" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="562" y="72" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">CPU / OS 内核</text><text x="562" y="88" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">解包 + 拷贝用户态</text>
+      <rect x="646" y="54" width="82" height="44" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="687" y="73" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#2a251d">GPU B</text><text x="687" y="89" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">HBM</text>
+
+      <line x1="124" y1="76" x2="144" y2="76" stroke="#a1522c" stroke-width="1.8" marker-end="url(#ar-tcp)"/>
+      <line x1="276" y1="76" x2="296" y2="76" stroke="#a1522c" stroke-width="1.8" marker-end="url(#ar-tcp)"/>
+      <line x1="372" y1="76" x2="400" y2="76" stroke="#a1522c" stroke-width="1.8" marker-end="url(#ar-tcp)"/>
+      <line x1="476" y1="76" x2="496" y2="76" stroke="#a1522c" stroke-width="1.8" marker-end="url(#ar-tcp)"/>
+      <line x1="624" y1="76" x2="642" y2="76" stroke="#a1522c" stroke-width="1.8" marker-end="url(#ar-tcp)"/>
+      <text x="380" y="118" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#8b411e">痛点：全程 4+ 次冗余内存拷贝、CPU 100% 忙于 TCP 封包/拆包、延迟高达数十 µs</text>
+
+      <!-- Bottom Half: GPUDirect RDMA -->
+      <rect x="18" y="145" width="724" height="114" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="34" y="166" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">✅ GPUDirect RDMA 路径（InfiniBand / RoCE：零拷贝、完全绕过 CPU 与内核！）</text>
+
+      <rect x="34" y="183" width="110" height="44" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/><text x="89" y="202" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">GPU A HBM</text><text x="89" y="218" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#4d4736">直接 DMA 读出</text>
+      <rect x="198" y="183" width="120" height="44" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/><text x="258" y="202" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#1f5a4c">HCA / RDMA NIC A</text><text x="258" y="218" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#4d4736">硬件卸载协议栈</text>
+      <rect x="442" y="183" width="120" height="44" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/><text x="502" y="202" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#1f5a4c">HCA / RDMA NIC B</text><text x="502" y="218" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#4d4736">硬件直写远端显存</text>
+      <rect x="616" y="183" width="112" height="44" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/><text x="672" y="202" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">GPU B HBM</text><text x="672" y="218" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#4d4736">直接 DMA 写入</text>
+
+      <line x1="144" y1="205" x2="192" y2="205" stroke="#1f5a4c" stroke-width="2.4" marker-end="url(#ar-rdma)"/>
+      <text x="168" y="196" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#1f5a4c">PCIe</text>
+      <line x1="318" y1="205" x2="436" y2="205" stroke="#1f5a4c" stroke-width="2.4" marker-end="url(#ar-rdma)"/>
+      <text x="377" y="196" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#1f5a4c">InfiniBand / RoCE</text>
+      <line x1="562" y1="205" x2="610" y2="205" stroke="#1f5a4c" stroke-width="2.4" marker-end="url(#ar-rdma)"/>
+      <text x="586" y="196" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#1f5a4c">PCIe</text>
+
+      <text x="380" y="247" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#1f5a4c">优势：零主机内存拷贝、零 CPU 干预、端到端微秒级延迟（~2–5 µs），跑满 400/800 Gb/s 线速</text>
+    </svg>
+    <div class="diagram-cap">图 4-3 · 传统 TCP/IP 内核路径（上）与 GPUDirect RDMA 路径（下）对比（对应 <code>lecture_07.py:223-226</code>）。</div>
+  </div>
+
+  <ul>
+    <li><strong>传统以太网（TCP/IP Socket）的噩梦</strong>（step 124）：数据必须先从 GPU 显存拷到主机内存，再拷进内核 Socket 缓冲区，由 CPU 逐个构造 TCP/IP 数据包并写入网卡环形缓冲区（NIC ring buffer），到达对端后再反向经历一次中断、拆包、拷贝。在 400 Gb/s 速率下，哪怕把整颗 Xeon CPU 烧满也处理不过来；</li>
+    <li><strong>GPUDirect RDMA（Remote Direct Memory Access）</strong>（steps 125–126）：允许网卡硬件直接通过 PCIe 交换机读取本机 GPU 的 HBM 显存，经由网络直接写入远端另一台机器上 GPU 的 HBM 显存，<strong>全程不需要两端 CPU 或操作系统内核参与</strong>。InfiniBand 原生支持 RDMA，而传统标准以太网不支持。</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=123">step 123</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=124">step 124</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=125">step 125</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=126">step 126</a></div>
+
+  <h2 id="sec-advancements">4 · 前沿硬件演进：GB200/GB300 NVL72 与 RoCE vs. InfiniBand</h2>
+
+  <p>硬件格局正在飞速改写并行策略的边界。讲师在 steps 127–129 点出了当下工业界最具颠覆性的两项硬件进展：</p>
+
+  <h3>4.1 GB200 / GB300 NVL72：把 72 张卡焊进同一个 NVLink 域</h3>
+  <p>过去十年，“单机 8 卡”几乎是铁律——一旦张量并行（TP）或专家并行（EP）超过 8 卡，就不得不跨出 NVLink、跌落到慢 30 倍的 InfiniBand 悬崖。NVIDIA <strong>GB200 / GB300 NVL72</strong> 彻底打破了这道墙：</p>
+  <ul>
+    <li>物理架构：每个计算托盘（compute tray）装 <strong>8 张 GPU</strong>（或 4 颗 GB200 超级芯片含 4 GPU × 18 托盘的变体配置；讲座中以 <code>8 GPUs per tray, 9 trays per rack → 72 GPUs</code> 概括其 72 卡整机柜组织），通过机柜背部密集的铜缆背板（NVLink Spine）与 9 个 NVSwitch 托盘实现全交换；</li>
+    <li>系统革命：全部 <strong>72 张 GPU</strong> 共享同一个高达 <strong>1.8 TB/s/卡</strong>（整机柜聚合 <strong>130 TB/s</strong>）的 NVLink 5.0 域与 <strong>13.8 TB</strong> 快速显存池！这意味着你可以把 <strong>TP=16/32</strong> 或 <strong>EP=72（MoE All-to-All 全在 NVLink 域内完成！）</strong> 跑在机柜级高速互连上，极大提升万亿参数 MoE 模型的训练与推理吞吐。</li>
+  </ul>
+
+  <h3>4.2 RoCE（RDMA over Converged Ethernet）vs. InfiniBand：生态与成本的博弈</h3>
+  <p>既然 InfiniBand 又快又好，为什么 Meta（训练 Llama-3 24,576 卡集群）等超大规模云厂商依然重押以太网？答案是 <strong>RoCE（RDMA over Converged Ethernet，现主流为 RoCEv2）</strong>：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>对比维度</th>
+          <th>InfiniBand（NVIDIA / Mellanox 主导）</th>
+          <th>RoCEv2（RDMA over Converged Ethernet，Meta 等大厂主推）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>是否绕过 CPU（RDMA）</strong></td>
+          <td>✅ 原生支持 GPUDirect RDMA</td>
+          <td>✅ 支持（将 RDMA 封装在 UDP/IP 报文中跑在以太网上）</td>
+        </tr>
+        <tr>
+          <td><strong>无损与拥塞控制</strong></td>
+          <td>硬件级 <strong>Credit-based 流控</strong> + 自适应路由，天然无丢包、尾延迟极低</td>
+          <td>依赖 <strong>PFC（优先级流控）+ ECN / DCQCN</strong> 精细调参；调不好容易出现 PFC 死锁或队头阻塞</td>
+        </tr>
+        <tr>
+          <td><strong>成本与供应链</strong></td>
+          <td>高昂，基本由 NVIDIA 单一供应商垄断</td>
+          <td>更便宜，多厂商开放以太网交换机生态（Broadcom / Arista / Cisco）</td>
+        </tr>
+        <tr>
+          <td><strong>适用定位</strong></td>
+          <td>开箱即用的极限性能，学术超算与 NVIDIA 交钥匙集群首选</td>
+          <td>拥有顶尖网络工程团队的超大规模厂商（如 Meta、阿里、字节）降本利器</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=127">step 127</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=128">step 128</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=129">step 129</a></div>
+
+  <h2 id="sec-nccl">5 · NCCL 底层栈：拓扑探测、路径优化与 GPU 通信核</h2>
+
+  <p>硬件再强大，如果每换一台服务器（PCIe 拓扑变了、NVSwitch 数量变了、网卡插槽变了）就要重写一遍通信代码，分布式训练根本玩不转。站在硬件与 <code>torch.distributed</code> 之间的超级翻译官，就是 <strong>NCCL（NVIDIA Collective Communication Library，读作 “nickel”）</strong>（steps 130–134）。</p>
+
+  <p>当你调用一行 <code>dist.all_reduce(grad)</code> 时，NCCL 在幕后完成了三件高度精密的工作（<code>lecture_07.py:234-236</code>）：</p>
+
+  <ol>
+    <li><strong>自动硬件拓扑探测（Detects topology of hardware）</strong>：进程组初始化时，NCCL 扫描整机与跨机的物理图谱——有几个节点、几张 GPU、哪些 GPU 之间有 NVLink/NVSwitch、哪些挂在同一个 PCIe Switch 下、哪块 HCA 网卡与哪张 GPU 共享同一个 CPU NUMA 节点（避免跨 QPI/UPI 总线绕路）；</li>
+    <li><strong>路径与算法动态优化（Optimizes the path between GPUs）</strong>：基于探测出的拓扑图与当前张量大小 \(M\)、卡数 \(W\)，NCCL 通过内置代价模型自动搜索最优逻辑环（Ring）或双二叉树（Double Binary Tree），并选择最优传输协议——小消息用低延迟的 <strong>LL（Low-Latency）</strong>，中等消息用 <strong>LL128</strong>，大消息用高带宽的 <strong>Simple</strong> 协议；如果硬件支持 NVSwitch SHARP，还会启用 <strong>NVLS / CollNet</strong> 网内归约；</li>
+    <li><strong>启动专用 GPU 通信核（Launches GPU kernels to send/receive data）</strong>：机内 NVLink 传输直接由运行在 GPU SM 上的 NCCL CUDA Kernel 通过 P2P 内存读写指令（Load/Store）驱动，并顺手在片上寄存器里完成求和归约；跨机传输则由 GPU Kernel 与 CPU 侧的 <strong>NCCL Proxy Thread</strong> 协同，通过 InfiniBand Verbs 触发 GPUDirect RDMA 零拷贝收发。</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 760 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="NCCL 分层架构与执行栈示意图">
+      <defs>
+        <marker id="ar-nc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="760" height="220" rx="8" fill="#faf8f3"/>
+      <text x="380" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#2a251d">NCCL 底层翻译栈：从 PyTorch 一行调用到物理光缆</text>
+
+      <!-- Layer 1: PyTorch -->
+      <rect x="40" y="38" width="680" height="32" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="380" y="59" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">PyTorch API: dist.all_reduce / dist.reduce_scatter_tensor / dist.all_gather_into_tensor</text>
+
+      <line x1="380" y1="70" x2="380" y2="86" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#ar-nc)"/>
+
+      <!-- Layer 2: 3 NCCL Pillars -->
+      <rect x="40" y="90" width="212" height="58" rx="6" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="146" y="111" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#7c5f18">① 硬件拓扑自动探测</text>
+      <text x="146" y="131" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">NVLink / PCIe 树 / HCA / NUMA</text>
+
+      <rect x="274" y="90" width="212" height="58" rx="6" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+      <text x="380" y="111" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#4f457a">② 路径与协议优化器</text>
+      <text x="380" y="131" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">Ring / Tree / NVLS · LL / Simple</text>
+
+      <rect x="508" y="90" width="212" height="58" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="614" y="111" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#8b411e">③ GPU 通信核与代理</text>
+      <text x="614" y="131" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">SM P2P Load/Store + Proxy RDMA</text>
+
+      <line x1="252" y1="119" x2="270" y2="119" stroke="#78705d" stroke-width="1.6" marker-end="url(#ar-nc)"/>
+      <line x1="486" y1="119" x2="504" y2="119" stroke="#78705d" stroke-width="1.6" marker-end="url(#ar-nc)"/>
+
+      <!-- Layer 3: Physical Hardware -->
+      <line x1="180" y1="148" x2="180" y2="168" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#ar-nc)"/>
+      <line x1="580" y1="148" x2="580" y2="168" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#ar-nc)"/>
+
+      <rect x="40" y="172" width="328" height="32" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="204" y="193" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#7c5f18">机内路径：NVLink / NVSwitch / PCIe P2P</text>
+
+      <rect x="392" y="172" width="328" height="32" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="556" y="193" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#8b411e">机间路径：InfiniBand / RoCE (GPUDirect RDMA)</text>
+    </svg>
+    <div class="diagram-cap">图 4-4 · NCCL 三层翻译机制（对应 <code>lecture_07.py:232-236</code>）：屏蔽异构拓扑差异，向上提供统一的集合通信抽象。</div>
+  </div>
+
+  <div class="paper-card" id="card-interconnect-evo">
+    <h3>专题卡片 · 互连代际演进速览（NVLink 1.0 → 5.0 &amp; PCIe Gen 4 → 7）</h3>
+    <div class="paper-meta"><span class="org">NVIDIA / PCI-SIG</span> · 硬件架构演进参考 · 与 B200 / H100 / A100 对应</div>
+    <div class="tldr">过去十年，单卡算力暴涨超 100 倍，互连硬件也在以每 2–3 年翻倍的节奏狂奔——但跨节点网络与片内 HBM 之间的“剪刀差”从未消失。</div>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead>
+          <tr><th>架构代际</th><th>代表 GPU</th><th>HBM 带宽</th><th>机内 NVLink 双向带宽</th><th>NVLink 域规模</th><th>HBM / NVLink 比值</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Volta (2017)</td><td>V100</td><td>0.9 TB/s</td><td>300 GB/s (NVLink 2.0)</td><td>8 卡</td><td>3.0×</td></tr>
+          <tr><td>Ampere (2020)</td><td>A100</td><td>2.0 TB/s</td><td>600 GB/s (NVLink 3.0)</td><td>8 卡</td><td>3.3×</td></tr>
+          <tr><td>Hopper (2022)</td><td>H100</td><td>3.35 TB/s</td><td>900 GB/s (NVLink 4.0)</td><td>8 卡（GH200 256）</td><td>3.7×</td></tr>
+          <tr><td><strong>Blackwell (2024–26)</strong></td><td><strong>B200 / GB200</strong></td><td><strong>8.0 TB/s</strong></td><td><strong>1,800 GB/s (NVLink 5.0)</strong></td><td><strong>8 卡 / NVL72 (72 卡)</strong></td><td><strong>4.4×</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>注意最右列：从 V100 到 B200，HBM 带宽与机内 NVLink 带宽的比值始终稳定维持在 <strong>3×–4.5×</strong> 之间，而跨机单口 InfiniBand（50 GB/s）与 HBM 的比值却拉大到了 <strong>160×</strong>。这从物理上解释了讲师在全讲结尾的预言：<em>“Hardware is getting faster, but will always want bigger models, so will have this hierarchical structure.”</em></p>
+  </div>
+
+  <div class="insight">
+    <span class="tag">实战调试锦囊 · 一行环境变量看穿 NCCL</span>
+    以后你在集群上发现训练速度异常慢（比如实测带宽只有 10 GB/s 而不是 400 GB/s），第一时间在启动命令前加上 <code>NCCL_DEBUG=INFO</code>！NCCL 会在启动日志里清清楚楚打印出它探测到的每一条通道：是走了 <code>NET/IB/GDRDMA</code>（满血 RDMA），还是不幸退化成了 <code>NET/Socket</code>（慢如蜗牛的 TCP/IP CPU 路径），或者是跨了 PCIe / NVLink。这是排查分布式性能 bug 最锋利的 X 光机。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=130">step 130</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=131">step 131</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=132">step 132</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=133">step 133</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=134">step 134</a></div>
+
+  <h2 id="sec-bw-table">6 · 全硬件互连带宽与延迟定量对照表</h2>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>互连介质</th>
+          <th>作用域</th>
+          <th>典型带宽（单卡）</th>
+          <th>典型延迟</th>
+          <th>CPU 旁路</th>
+          <th>匹配的并行策略</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>B200 HBM3e</strong></td>
+          <td>单卡片外显存</td>
+          <td><strong>8 TB/s</strong>（8,000 GB/s）</td>
+          <td>~0.2–0.5 µs</td>
+          <td>N/A（片内）</td>
+          <td>Fusion / Tiling / FlashAttention</td>
+        </tr>
+        <tr>
+          <td><strong>NVLink 5.0 + NVSwitch</strong></td>
+          <td>8 卡单机 / NVL72 机柜</td>
+          <td><strong>1.8 TB/s</strong> 双向（900 GB/s 单向）</td>
+          <td>~1–2 µs</td>
+          <td>✅ GPU 直连</td>
+          <td><strong>TP / SP / 机柜内 EP</strong></td>
+        </tr>
+        <tr>
+          <td><strong>PCIe v7.0 x16</strong>（最新标准）</td>
+          <td>单机主板扩展槽</td>
+          <td><strong>~242 GB/s</strong> 单向（Gen5 为 64 GB/s）</td>
+          <td>~1–3 µs</td>
+          <td>部分（P2P）</td>
+          <td>小规模多卡 / GPU ↔ HCA 桥接</td>
+        </tr>
+        <tr>
+          <td><strong>InfiniBand NDR (400G)</strong></td>
+          <td>256 节点 Pod 内</td>
+          <td><strong>~50 GB/s</strong>（0.05 TB/s）/ 口</td>
+          <td>~2–5 µs</td>
+          <td>✅ GPUDirect RDMA</td>
+          <td><strong>DP / FSDP / PP / 跨机 EP</strong></td>
+        </tr>
+        <tr>
+          <td><strong>RoCEv2 (400G)</strong></td>
+          <td>大规模以太网集群</td>
+          <td><strong>~50 GB/s</strong> / 口（受拥塞影响略弱于 IB）</td>
+          <td>~3–10 µs</td>
+          <td>✅ RDMA over UDP</td>
+          <td>超大规模 DP / FSDP / PP</td>
+        </tr>
+        <tr>
+          <td><strong>普通家用以太网</strong></td>
+          <td>局域网跨机</td>
+          <td><strong>~200 MB/s</strong>（0.0002 TB/s）</td>
+          <td>~50–500 µs</td>
+          <td>❌ 必须经 CPU/TCP</td>
+          <td>几乎不可用于同步大模型训练</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="sec-recap">7 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    硬件互连全景（从家用走向超算）<br>
+    &nbsp;&nbsp;├─ 经典家用：PCIe（v7.0 x16 ~242 GB/s）+ 普通以太网（~200 MB/s，经 CPU/TCP）<br>
+    &nbsp;&nbsp;├─ 现代数据中心三层织网<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;├─ 机内：8 GPU + NVLink 5.0（1.8 TB/s 双向）+ NVSwitch（对比 HBM 8 TB/s）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;├─ Pod 内：256 节点 + InfiniBand（PCIe → HCA → IB，~0.05 TB/s/口）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;└─ 跨 Pod：N Pod + Ethernet<br>
+    &nbsp;&nbsp;├─ 架构革命：GPUDirect RDMA 彻底绕过 CPU 与内核 Socket 拷贝<br>
+    &nbsp;&nbsp;├─ 前沿演进：GB200/GB300 NVL72（72 GPU 共享 NVLink 域）&amp; RoCE（低成本以太网 RDMA）<br>
+    &nbsp;&nbsp;└─ 底层翻译官 NCCL：拓扑探测 → Ring/Tree 路径优化 → 启动 GPU 通信 Kernel
+    <small>第一部分（概念与硬件）全部收官！接下来进入第二部分（模块 5）：亲手用 <code>torch.distributed</code> 把这些集合原语跑在 4 张真实 GPU 上。</small>
+  </div>
+
+  <h2 id="sec-quiz">8 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 为什么传统标准以太网（TCP/IP）即使升级到很高线速，依然极难胜任大规模 GPU 集群的同步训练？GPUDirect RDMA 消除了哪些开销？</summary>
+      <div class="answer"><span class="tag">参考答案</span>传统 TCP/IP 路径必须经过主机 CPU 和操作系统内核：GPU 显存 → 主机内存 → 内核 Socket 缓冲 → CPU 构造 TCP/IP 报文 → 网卡 Ring Buffer，接收端再反向经历中断、拆包与多次拷贝。这导致 CPU 成为严重瓶颈、产生多次冗余内存拷贝以及数十微秒的高延迟。<strong>GPUDirect RDMA</strong> 允许本机 HCA 网卡直接通过 PCIe 读取本机 GPU 显存，并经由网络直接写入远端 GPU 显存，实现了<strong>零主机内存拷贝、零 CPU 干预、微秒级延迟</strong>。</div>
+    </details>
+    <details>
+      <summary>2. GB200 / GB300 NVL72 把 NVLink 域从单机 8 卡扩展到了整机柜 72 卡。这项硬件突破对大模型并行策略（特别是 TP 和 MoE 的 EP）意味着什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>在传统 8 卡节点上，TP（每层两次 All-Reduce）和 EP（每层两次高并发 All-to-All）一旦超过 8 卡就会跨出 NVLink 跌落到慢 30 倍的 InfiniBand，导致严重通信瓶颈。NVL72 让 72 张 GPU 全部处于同一个 1.8 TB/s 双向全交换的 NVLink 5.0 域内（13.8 TB 高速显存池），使得 <strong>TP 可以突破 8 卡限制</strong>，更重要的是 <strong>MoE 模型可以把多达 72 个专家分片全部装进 NVLink 域内执行 All-to-All 路由</strong>，彻底消除跨节点 All-to-All 拥塞。</div>
+    </details>
+    <details>
+      <summary>3. 对比 InfiniBand 与 RoCEv2：为什么 Meta 在训练 Llama-3 时选择了 RoCE，而它相比 InfiniBand 有哪些工程代价？</summary>
+      <div class="answer"><span class="tag">参考答案</span>RoCEv2（RDMA over Converged Ethernet）把 RDMA 零拷贝、CPU 旁路的能力搬到了标准以太网硬件上，打破了 NVIDIA 对 InfiniBand 交换机和线缆的单一供应垄断，显著降低了超大规模集群的采购与运维成本。代价在于：InfiniBand 原生具备硬件级 credit-based 无损流控和自适应路由；而以太网天生允许丢包，RoCEv2 必须依赖 PFC（优先级流控）与 ECN/DCQCN 拥塞控制做极其精细的网络调参，否则容易在大规模 All-to-All 或 All-Reduce 突发流量下出现丢包重传、尾延迟飙升甚至 PFC 死锁。</div>
+    </details>
+    <details>
+      <summary>4. 简要说明 NCCL 在执行一次 <code>dist.all_reduce</code> 之前和之中所做的三件核心工作。在排查集群通信变慢时，应如何验证 NCCL 是否正确使用了高速硬件？</summary>
+      <div class="answer"><span class="tag">参考答案</span>三件核心工作：(1) <strong>硬件拓扑探测</strong>（识别 GPU、NVLink/NVSwitch、PCIe 树、HCA 网卡与 NUMA 亲和性）；(2) <strong>路径与算法优化</strong>（结合拓扑和消息尺寸选择 Ring / Double Binary Tree / NVLS 以及 LL / LL128 / Simple 协议）；(3) <strong>启动 GPU 通信 Kernel</strong>（机内通过 SM 直接驱动 NVLink 传输与片上归约，机间协同 Proxy Thread 触发 RDMA）。排查时设置环境变量 <code>NCCL_DEBUG=INFO</code>，检查日志中是否启用了 <code>NVL</code>（机内）与 <code>NET/IB/GDRDMA</code>（机间），确认未退化为慢速 <code>NET/Socket</code>。</div>
+    </details>
+    <details>
+      <summary>5. <code>lecture_07.py:220</code> 提到 InfiniBand 带宽约为 <code>0.05 TB/s</code>，而网卡厂商常把同一块 NDR InfiniBand 网卡宣传为 <code>400 Gb/s</code>。这两个数字矛盾吗？如果一台 8 卡节点配备 8 块 400 Gb/s 网卡，整机聚合跨机发送带宽是多少 GB/s？</summary>
+      <div class="answer"><span class="tag">参考答案</span>完全不矛盾！\(400\;\text{Gb/s}\) 的单位是 <strong>gigabits per second（小 b）</strong>，除以 8 换算成字节（大 B）即为 \(400 \div 8 = 50\;\text{GB/s} = \mathbf{0.05\;\text{TB/s}}\)。如果一台 8 卡节点配备 8 块 400 Gb/s HCA 网卡（每张 GPU 配 1 块专属网卡），整机聚合单向跨机发送带宽为 \(8 \times 50 = \mathbf{400\;\text{GB/s}}\)（双向 800 GB/s）——但即便如此，单卡外发带宽（50 GB/s）仍比单卡 NVLink 5.0 单向带宽（900 GB/s）慢 <strong>18 倍</strong>。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_03.html"><span class="dir">← 上一模块</span>模块 3 · 集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>模块 5 · torch.distributed 多进程实战走查</a>
+  </div>
+
+</div></main>
+</body>
+</html>

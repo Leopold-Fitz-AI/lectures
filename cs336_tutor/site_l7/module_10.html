@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 10 · 通信计算重叠、前沿并行与全局选型 · CS336 L7 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L7</a><span>分布式并行深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 分布式通信与硬件基础</div>
+    <a href="module_01.html">1 · 从单卡到多卡：并行统一视角</a>
+    <a href="module_02.html">2 · 集合通信（上）：基础原语与 All-Gather</a>
+    <a href="module_03.html">3 · 集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All</a>
+    <a href="module_04.html">4 · 互连硬件全景与 NCCL 底层栈</a>
+    <div class="nav-group">第二部分 · PyTorch 分布式实战与性能基准</div>
+    <a href="module_05.html">5 · torch.distributed 多进程实战走查</a>
+    <a href="module_06.html">6 · NCCL 带宽基准与 BusBW 数学推导</a>
+    <div class="nav-group">第三部分 · 分布式训练核心并行策略</div>
+    <a href="module_07.html">7 · 数据并行（DDP）与 ZeRO / FSDP 演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）与反向传播推导</a>
+    <a href="module_09.html">9 · 流水线并行（PP）与气泡消除</a>
+    <a href="module_10.html" class="active">10 · 通信计算重叠、前沿并行与全局选型</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 7<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a><br><a href="../site_l5/index.html">← 前往 Lecture 5 讲义</a></div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 10 · 第三部分 · 分布式训练核心并行策略</div>
+  <h1>通信计算重叠、前沿并行与全局选型</h1>
+  <p class="lede">在 <code>lecture_07.py:59–73</code>（trace <code>step 620–633</code>）的尾声中，讲师先用“What's missing?”坦诚列出了教学版 MLP 骨架与工业级万卡训练之间的五道鸿沟，再用“Summary”把整讲浓缩为一条永恒的三元权衡：<strong>重计算（Recompute）· 存显存（Memory）· 跨卡通信（Communicate）</strong>。本收官模块将这五道鸿沟全部补齐到生产级掌控力：通信/计算异步重叠（CUDA Stream、DDP 分桶、FSDP 预取）、从 MLP 推广到完整 Transformer（RMSNorm、GQA、词表并行）、序列并行（SP）与上下文并行（CP / Ring Attention）、专家并行（EP / MoE）、映射到四层硬件阶梯的 4D/5D 混合并行实战（Llama 3 / DeepSeek-V3 级拓扑）、JAX/Levanter 声明式分片范式，最后给出全局并行选型决策矩阵与全讲综合自测。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-overlap">通信与计算重叠：把网络耗时藏在 Tensor Core 背后</a></li>
+      <li><a href="#sec-transformer">从 4 层 MLP 走向完整 Transformer</a></li>
+      <li><a href="#sec-sp-cp">序列并行（Megatron SP）与上下文并行（Ring Attention）</a></li>
+      <li><a href="#sec-ep">专家并行（EP）：MoE 与 All-to-All 负载均衡</a></li>
+      <li><a href="#sec-hybrid">3D / 4D / 5D 混合并行：把并行维度精准映射到四层硬件</a></li>
+      <li><a href="#sec-jax">声明式分片（JAX / GSPMD / Levanter）vs 命令式原语（PyTorch）</a></li>
+      <li><a href="#sec-triad">终极统一权衡与全局并行选型决策矩阵</a></li>
+      <li><a href="#sec-quiz">全讲综合自测题（Capstone Exam）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-overlap">1 · 通信与计算重叠：把网络耗时藏在 Tensor Core 背后</h2>
+
+  <p>回顾我们在模块 7–9 中手写的教学版代码，所有集合通信都写着 <code>async_op=False</code>——这相当于让昂贵的 Tensor Core 算完一整轮后停下来干等网络传完数据，再开始下一步。现代 GPU 内部拥有<strong>独立的计算引擎（SM / Tensor Cores）与独立的通信引擎（NVLink Copy Engine / RDMA NIC / 少量通信 SM）</strong>，它们可以通过不同的 <strong>CUDA Stream</strong> 并发运转！理想状态下，单步端到端耗时从相加变成取最大值：</p>
+
+  <div class="formula">
+    \[T_{\text{naive}} = T_{\text{compute}} + T_{\text{comm}} \quad \longrightarrow \quad T_{\text{overlap}} \approx \max\!\bigl(T_{\text{compute}},\; T_{\text{comm}}\bigr)\]
+    <small>只要 \(T_{\text{comm}} \le T_{\text{compute}}\)，通信延迟就从关键路径上完全消失（MFU 几乎无损）；这也是为什么生产框架不惜一切代价追求 Overlap。</small>
+  </div>
+
+  <h3>1.1 底层原语：<code>async_op=True</code> 与 <code>Work</code> 句柄</h3>
+  <p>在 PyTorch 中，实现异步重叠的第一步是把 <code>async_op=False</code> 改为 <code>async_op=True</code>。调用会立刻在后台 NCCL Stream 上发射通信 kernel 并返回一个 <code>Work</code> 句柄，CPU 线程马不停蹄地继续往默认计算 Stream 发射下一层矩阵乘；直到真正需要消费通信结果之前，再调用 <code>handle.wait()</code> 插入流间同步事件：</p>
+
+  <pre class="code-block"><code># 典型异步重叠模式（以 DDP 梯度分桶为例）
+handles = []
+
+def grad_hook(param):
+    # 当某一层/某一桶参数的梯度刚算完，立即在 NCCL stream 上异步发射 All-Reduce
+    handle = dist.all_reduce(param.grad, op=dist.ReduceOp.AVG, async_op=True)
+    handles.append(handle)
+
+# 反向传播期间：第 L 层的 All-Reduce 与第 L-1, L-2... 层的反向 GEMM 并行执行！
+loss.backward()
+
+# 仅在 optimizer.step() 前统一等待所有后台通信完成
+for h in handles:
+    h.wait()
+optimizer.step()</code></pre>
+
+  <h3>1.2 三大经典生产级 Overlap 机制</h3>
+  <ul>
+    <li><strong>DDP 梯度分桶（Gradient Bucketing）与 Autograd Hook</strong>：如果对几百个小参数张量逐一发射 <code>all_reduce</code>，每次都要交一笔固定延迟 \(\alpha\) 且填不满 NVLink/IB 带宽。PyTorch DDP 按反向传播的逆序把相邻参数打包成固定大小的连续 <strong>Bucket（默认 25 MB）</strong>，通过 <code>register_post_accumulate_grad_hook</code> 监听——每当一个 Bucket 内所有参数的梯度就绪，立刻异步发射 <code>all_reduce(bucket, async_op=True)</code>，与浅层的反向传播完全重叠！最终只有最靠近输入层的第 1 个 Bucket 通信会暴露在反向末尾。</li>
+    <li><strong>FSDP / ZeRO-3 预取（Prefetch）与异步归约</strong>：
+      <ul>
+        <li>前向计算第 \(l\) 层时，在独立 NCCL Stream 上提前发射第 \(l+1\) 层参数的 <strong><code>All-Gather</code> 预取</strong>；</li>
+        <li>反向计算第 \(l\) 层时，同时并发三件事：① 计算第 \(l\) 层梯度、② 预取第 \(l-1\) 层完整参数（<code>All-Gather</code>）、③ 把刚算完的第 \(l+1\) 层梯度异步 <strong><code>Reduce-Scatter</code></strong> 出去！</li>
+      </ul>
+    </li>
+    <li><strong>TP + SP 分块重叠（Chunked GEMM–Comm Overlap）</strong>：标准 TP 中，<code>Y = X @ W</code> 与后续的 <code>All-Reduce / Reduce-Scatter</code> 存在严格数据依赖，无法直接整块重叠。前沿方案（如 NVIDIA Transformer Engine / CoCoNet）把输入沿 batch/seq 维切成 \(K\) 个微块：在计算第 \(k+1\) 个微块的 GEMM 时，同步把第 \(k\) 个微块的输出送入 <code>Reduce-Scatter</code>，打破“层内无法重叠”的魔咒。</li>
+  </ul>
+
+  <!-- Inline SVG: Sequential vs Overlapped Execution Timeline -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 265" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;">
+      <text x="410" y="22" text-anchor="middle" font-size="14" font-weight="700" fill="#1e293b">串行通信 vs 异步流重叠（以 4 层模型 DDP 反向梯度分桶为例）</text>
+
+      <!-- Section 1: Naive Sequential -->
+      <text x="20" y="54" font-size="12" font-weight="700" fill="#991b1b">① 教学版串行（async_op=False）</text>
+      <text x="20" y="76" font-size="10.5" fill="#475569">Compute Stream</text>
+      <text x="20" y="106" font-size="10.5" fill="#475569">NCCL Stream</text>
+
+      <!-- Compute blocks -->
+      <rect x="125" y="59" width="105" height="24" rx="4" fill="#0f766e"/>
+      <text x="177" y="75" text-anchor="middle" font-size="10.5" font-weight="600" fill="#fff">Bwd L3</text>
+      <rect x="234" y="59" width="105" height="24" rx="4" fill="#0f766e"/>
+      <text x="286" y="75" text-anchor="middle" font-size="10.5" font-weight="600" fill="#fff">Bwd L2</text>
+      <rect x="343" y="59" width="105" height="24" rx="4" fill="#0f766e"/>
+      <text x="395" y="75" text-anchor="middle" font-size="10.5" font-weight="600" fill="#fff">Bwd L1</text>
+      <rect x="452" y="59" width="105" height="24" rx="4" fill="#0f766e"/>
+      <text x="504" y="75" text-anchor="middle" font-size="10.5" font-weight="600" fill="#fff">Bwd L0</text>
+      <!-- Idle compute gap -->
+      <rect x="561" y="59" width="215" height="24" rx="4" fill="#fee2e2" stroke="#dc2626" stroke-dasharray="4,3"/>
+      <text x="668" y="75" text-anchor="middle" font-size="10.5" font-weight="600" fill="#991b1b">SM 空转干等网络！</text>
+      <rect x="780" y="59" width="32" height="24" rx="4" fill="#2563eb"/>
+      <text x="796" y="75" text-anchor="middle" font-size="9.5" font-weight="600" fill="#fff">Opt</text>
+
+      <!-- NCCL blocks (serial after backward) -->
+      <rect x="561" y="90" width="51" height="24" rx="4" fill="#d97706"/>
+      <text x="586" y="106" text-anchor="middle" font-size="9.5" font-weight="600" fill="#fff">AR L3</text>
+      <rect x="615" y="90" width="51" height="24" rx="4" fill="#d97706"/>
+      <text x="640" y="106" text-anchor="middle" font-size="9.5" font-weight="600" fill="#fff">AR L2</text>
+      <rect x="669" y="90" width="51" height="24" rx="4" fill="#d97706"/>
+      <text x="694" y="106" text-anchor="middle" font-size="9.5" font-weight="600" fill="#fff">AR L1</text>
+      <rect x="723" y="90" width="53" height="24" rx="4" fill="#d97706"/>
+      <text x="749" y="106" text-anchor="middle" font-size="9.5" font-weight="600" fill="#fff">AR L0</text>
+
+      <!-- Divider -->
+      <line x1="20" y1="130" x2="800" y2="130" stroke="#cbd5e1" stroke-width="1"/>
+
+      <!-- Section 2: Overlapped -->
+      <text x="20" y="154" font-size="12" font-weight="700" fill="#0f766e">② 生产级异步重叠（async_op=True + Autograd Bucket Hook）</text>
+      <text x="20" y="178" font-size="10.5" fill="#475569">Compute Stream</text>
+      <text x="20" y="208" font-size="10.5" fill="#475569">NCCL Stream</text>
+
+      <rect x="125" y="161" width="105" height="24" rx="4" fill="#0f766e"/>
+      <text x="177" y="177" text-anchor="middle" font-size="10.5" font-weight="600" fill="#fff">Bwd L3</text>
+      <rect x="234" y="161" width="105" height="24" rx="4" fill="#0f766e"/>
+      <text x="286" y="177" text-anchor="middle" font-size="10.5" font-weight="600" fill="#fff">Bwd L2</text>
+      <rect x="343" y="161" width="105" height="24" rx="4" fill="#0f766e"/>
+      <text x="395" y="177" text-anchor="middle" font-size="10.5" font-weight="600" fill="#fff">Bwd L1</text>
+      <rect x="452" y="161" width="105" height="24" rx="4" fill="#0f766e"/>
+      <text x="504" y="177" text-anchor="middle" font-size="10.5" font-weight="600" fill="#fff">Bwd L0</text>
+      <rect x="561" y="161" width="53" height="24" rx="4" fill="#fef3c7" stroke="#d97706" stroke-dasharray="3,2"/>
+      <text x="587" y="177" text-anchor="middle" font-size="9.5" fill="#92400e">仅等 L0</text>
+      <rect x="618" y="161" width="38" height="24" rx="4" fill="#2563eb"/>
+      <text x="637" y="177" text-anchor="middle" font-size="9.5" font-weight="600" fill="#fff">Opt</text>
+
+      <!-- Overlapped NCCL blocks -->
+      <rect x="234" y="192" width="70" height="24" rx="4" fill="#d97706"/>
+      <text x="269" y="208" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">AR L3</text>
+      <rect x="343" y="192" width="70" height="24" rx="4" fill="#d97706"/>
+      <text x="378" y="208" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">AR L2</text>
+      <rect x="452" y="192" width="70" height="24" rx="4" fill="#d97706"/>
+      <text x="487" y="208" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">AR L1</text>
+      <rect x="561" y="192" width="53" height="24" rx="4" fill="#d97706"/>
+      <text x="587" y="208" text-anchor="middle" font-size="10" font-weight="600" fill="#fff">AR L0</text>
+
+      <!-- Saved time bracket -->
+      <rect x="665" y="161" width="147" height="55" rx="6" fill="#ecfdf5" stroke="#0f766e" stroke-width="1.3"/>
+      <text x="738" y="184" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f766e">省掉 75% 通信暴露！</text>
+      <text x="738" y="203" text-anchor="middle" font-size="10" fill="#134e4a">AR L3/L2/L1 完全隐藏</text>
+
+      <text x="410" y="248" text-anchor="middle" font-size="10.5" fill="#64748b">同理：FSDP 前向时用 NCCL Stream 预取下一层 All-Gather，反向时同时重叠预取参数 + Reduce-Scatter 梯度</text>
+    </svg>
+    <div class="diagram-cap">图 10.1：通过独立 NCCL Stream 与 Autograd Hook，把深层梯度的 All-Reduce 藏在浅层反向计算背后，仅暴露最后 1 个 Bucket 的通信尾延迟。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=621">step 621</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=622">step 622</a></div>
+
+  <h2 id="sec-transformer">2 · 从 4 层 MLP 走向完整 Transformer</h2>
+
+  <p>把模块 7–9 的 4 层 MLP 升级为真实的现代 Decoder-only Transformer（如 LLaMA-3 / Qwen / DeepSeek），新增的三大组件在分布式切分时各有专属规则：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>Transformer 组件</th><th>在 TP 中的切分方式</th><th>核心工程细节与避坑点</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Multi-Head / Grouped-Query Attention（MHA / GQA）</strong></td>
+          <td>按 <strong>Head 维</strong>切分：\(W_Q, W_K, W_V\) 列并行（Column-Parallel），输出投影 \(W_O\) 行并行（Row-Parallel）</td>
+          <td>每个 Head 的 Q/K/V 点积与 Softmax 完全独立，层内仅在 \(W_O\) 后做 <strong>1 次 <code>All-Reduce</code></strong>！<strong>GQA 约束</strong>：KV Head 数 \(n_{\text{kv}}\) 必须能被 TP 度整除（如 Llama 3 70B 有 8 个 KV Head，刚好支持 TP=8；若 TP &gt; \(n_{\text{kv}}\)，则只能复制 KV Head）</td>
+        </tr>
+        <tr>
+          <td><strong>RMSNorm / LayerNorm 与 Dropout</strong></td>
+          <td>在纯 TP 中参数 \(\gamma\) <strong>全卡复制</strong>；开启 Megatron SP 后沿序列维切分激活（见 §3）</td>
+          <td>虽然每个 Norm 只有 \(d_{\text{model}}\) 个参数，但若启用了 SP，各卡只算出自己那 \(S/\text{TP}\) 段序列的局部 \(\gamma\) 梯度，必须在优化器更新前对 Norm 权重梯度做一次极小的 <code>All-Reduce</code>（否则各卡 \(\gamma\) 会漂移失步！）</td>
+        </tr>
+        <tr>
+          <td><strong>Embedding 与 LM Head（词表并行）</strong></td>
+          <td>沿<strong>词表维 \(V\)</strong> 切分（<code>VocabParallelEmbedding</code>）：每卡持 \(V/\text{TP}\) 行</td>
+          <td>现代 LLM 词表高达 128K–256K，单一个 LM Head 权重（\(128\text{K} \times 8192 \times 2\text{B} \approx 2.1\text{GB}\)）及 logits 激活极其庞大！词表并行下：① Embedding 查表时屏蔽非本卡词 ID、再 <code>All-Reduce</code> 拼接；② LM Head 算局部 logits 后，用 <strong>Vocab-Parallel Cross-Entropy</strong>（仅通信标量级局部 <code>max</code> 与 <code>sum_exp</code>）直接算全局 loss，完全避免把庞大的 <code>[B, S, V]</code> logits 汇聚到单卡！</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=623">step 623</a></div>
+
+  <h2 id="sec-sp-cp">3 · 序列并行（Megatron SP）与上下文并行（Ring Attention）</h2>
+
+  <p>随着上下文长度从 4K 飙升到 128K 甚至 1M tokens，即便静态权重靠 TP/FSDP 切碎了，<strong>激活显存（Activations）</strong>也会率先把显存打爆。工业界针对序列维度演化出了两种互补且名字极易混淆的并行技术：</p>
+
+  <h3>3.1 序列并行（Megatron Sequence Parallelism, SP）—— 零额外通信消灭 TP 激活冗余</h3>
+  <p>在标准 Megatron-LM TP 中，Attention 和 MLP 内部矩阵虽然切开了，但它们之间的 <strong>LayerNorm/RMSNorm、Dropout、Residual Add</strong> 区域在所有 TP 卡上却是<strong>完整复制</strong>的（每张卡都存着完整的 <code>[B, S, D]</code> 激活，白白浪费显存！）。</p>
+  <p>Korthikanti et al.（NVIDIA, 2022）用我们熟悉的恒等式 <strong><code>All-Reduce = Reduce-Scatter + All-Gather</code></strong> 完美解决了这个问题：</p>
+  <ul>
+    <li>把原来 Row-Parallel 结束时的 <code>All-Reduce</code> 换成 <strong><code>Reduce-Scatter</code>（沿序列维 \(S\) 切分）</strong>——离开 MLP/Attention 后，每张卡只保留 <code>[B, S/TP, D]</code> 的激活，独立执行逐 token 的 RMSNorm / Residual / Dropout（这些算子在序列维上完全独立！）；</li>
+    <li>在进入下一个 Column-Parallel 之前，执行一次 <strong><code>All-Gather</code>（沿序列维拼回）</strong> 恢复 <code>[B, S, D]</code>！</li>
+    <li><strong>惊人结论</strong>：总通信量从 <code>All-Reduce</code>（\(2\frac{P-1}{P}\)）变成 <code>Reduce-Scatter + All-Gather</code>（\(\frac{P-1}{P} + \frac{P-1}{P}\)），<strong>通信量一字节没多</strong>，却把非 TP 区域的激活显存和计算量全部压缩为原来的 \(1/\text{TP}\)！因此今天 <strong>TP + SP 几乎总是绑定开启</strong>。</li>
+  </ul>
+
+  <h3>3.2 上下文并行（Context Parallelism, CP / Ring Attention）—— 攻克 128K–1M 超长上下文</h3>
+  <p>Megatron SP 只切分了 Norm/Dropout 区域，而 Attention 内部每张卡仍然要面对全长序列 \(S\)。当 \(S = 128\text{K}\) 甚至 \(1\text{M}\) 时，单卡连一条序列的 Q/K/V 激活都放不下，此时必须动用 <strong>Context Parallelism（CP，典型实现为 Ring Attention）</strong>：</p>
+  <ul>
+    <li><strong>切分方式</strong>：把长度为 \(S\) 的序列切成 \(P_{\text{CP}}\) 段（每卡仅存 \(S/P_{\text{CP}}\) 的 \(Q_r, K_r, V_r\)）；</li>
+    <li><strong>环形流转 + 在线 Softmax</strong>：每张卡固定自己的局部 \(Q_r\)，而把 \((K_r, V_r)\) 块像传菜一样沿逻辑环逐跳发送给相邻 GPU；每收到一个远端 \((K_j, V_j)\)，就在本地用 FlashAttention 的 <strong>Online Softmax</strong> 增量更新输出累加器，同时在后台异步发送下一块 \((K, V)\)——只要块足够大，\(O(S^2/P_{\text{CP}}^2)\) 的 Attention 计算完全盖过 \(O(S/P_{\text{CP}})\) 的 KV 通信！</li>
+    <li><strong>因果掩码负载均衡（Zig-Zag / Striped Ring Attention）</strong>：在因果（Causal）Attention 中，序列末尾的 token 要计算全部前缀，而开头 token 几乎全被 mask 掉，直接顺序切分会导致严重负载不均。Llama 3 与 Megatron-CP 的解法是 <strong>Zig-Zag（折返）切分</strong>：Rank 0 拿第 0 块 + 最后 1 块，Rank 1 拿第 1 块 + 倒数第 2 块，让每张卡承担的有效非零三角面积<strong>精确相等</strong>！</li>
+  </ul>
+
+  <h2 id="sec-ep">4 · 专家并行（EP）：MoE 与 All-to-All 负载均衡</h2>
+
+  <p>现代旗舰模型（Mixtral、DeepSeek-V3 671B、Qwen3-MoE）广泛采用 <strong>稀疏混合专家（Mixture of Experts, MoE）</strong>：把稠密 FFN 替换为 \(E\) 个独立专家（例如 256 个），每个 token 经 Router 只激活 Top-\(k\)（如 \(k=8\)）个专家——实现“总参数量极大、单 token 激活 FLOPs 很小”的效率奇迹。</p>
+
+  <p>当专家数量多到单卡装不下时，自然引入 <strong>专家并行（Expert Parallelism, EP）</strong>：每张卡只存 \(E / P_{\text{EP}}\) 个专家。如模块 3 所述，EP 的标志性通信原语是 <strong>两次 <code>All-to-All</code></strong>：</p>
+  <ol>
+    <li><strong>Dispatch（分发）<code>All-to-All</code></strong>：每张卡根据 Router 路由结果，把本地 batch 的 token 发送到对应专家所在的 GPU；</li>
+    <li><strong>本地专家计算</strong>：每张卡对自己收到的所有 token 并行执行 Grouped GEMM；</li>
+    <li><strong>Combine（回传）<code>All-to-All</code></strong>：把专家输出按原路发回源 GPU，并按 Router 门控权重加权求和。</li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">MoE 系统第一大敌 · 负载不均衡与木桶效应</span>
+    还记得 <code>lecture_07.py:201</code> 的提醒吗？<em>“Also handles unbalanced splits (but want splits to be as balanced as possible)”</em>。在同步训练中，如果某一个“热门专家”吸引了 30% 的 token，它所在的 GPU 就会成为整群的木桶短板——其余所有 GPU 都在干等它算完！工程上用三板斧对抗不均衡：
+    <ul>
+      <li><strong>辅助负载均衡损失（Auxiliary Load-Balancing Loss）</strong> 或 DeepSeek-V3 提出的<strong>无辅助损失动态偏置（Auxiliary-Loss-Free Bias）</strong>，从算法侧引导 Router 均匀分配 token；</li>
+      <li><strong>容量因子（Capacity Factor）与 Token Dropping / Dropless（MegaBlocks）</strong>：平衡显存上限与训练质量；</li>
+      <li><strong>计算-通信深度重叠（如 DeepSeek-V3 DualPipe）</strong>：把一个 micro-batch 拆成两半，前一半在做 <code>All-to-All</code> 跨节点分发时，后一半正在做 Attention/共享专家的本地计算，几乎彻底隐藏昂贵的跨机 All-to-All 延迟！</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=624">step 624</a></div>
+
+  <h2 id="sec-hybrid">5 · 3D / 4D / 5D 混合并行：把并行维度精准映射到四层硬件</h2>
+
+  <p>现在，把模块 4 的<strong>四层硬件带宽阶梯</strong>与模块 7–10 的<strong>所有并行策略</strong>叠在一起，万卡集群的架构蓝图瞬间清晰！黄金法则只有一句：<strong>通信最频繁、延迟最敏感的并行维度，放进带宽最高的最内层硬件域；通信最稀疏的维度，放进最外层网络。</strong></p>
+
+  <div class="formula">
+    \[\text{总 GPU 数 } N_{\text{GPU}} = \underbrace{\text{TP}}_{\text{节点内 NVLink}} \times \underbrace{\text{CP}}_{\text{节点内/近邻 IB}} \times \underbrace{\text{PP}}_{\text{跨节点 IB}} \times \underbrace{\text{DP / FSDP}}_{\text{跨节点 / 跨 Pod}}\quad\text{（MoE 叠加 EP）}\]
+    <small>典型标杆案例：Meta <strong>Llama 3 405B</strong> 在 <strong>16,384 张 H100</strong> 上采用 4D 并行——单机内 \(\text{TP}=8\)（+SP），长上下文阶段开启 \(\text{CP}=16\)，跨机 \(\text{PP}=16\)（交错调度），最外层 \(\text{FSDP}=128\)（\(8 \times 16 \times 128 = 16,384\)，短上下文阶段 \(\text{CP}=1, \text{PP}=16, \text{FSDP}=128\)）；<strong>DeepSeek-V3</strong>（671B MoE，2048 张 H800）则以 \(\text{PP}=16 \times \text{EP}=64\)（跨 8 节点 NVLink/IB 组合）\(\times \text{ZeRO-1 DP}\) 配合 DualPipe 调度，避开了跨节点 TP！</small>
+  </div>
+
+  <!-- Inline SVG: 4D Hybrid Parallelism mapped to 4-tier Hardware Hierarchy -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 340" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;">
+      <text x="410" y="22" text-anchor="middle" font-size="14" font-weight="700" fill="#1e293b">万卡训练蓝图：5D 混合并行如何精准对齐四层硬件带宽阶梯</text>
+
+      <!-- Outer Tier: Cluster / Multi-Pod (DP / ZeRO-1) -->
+      <rect x="20" y="38" width="780" height="286" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="1.6" stroke-dasharray="6,4"/>
+      <text x="38" y="60" font-size="12" font-weight="700" fill="#334155">最外层 · 跨 Pod / 集群（Ethernet / 跨层 IB · 带宽最低）→ 数据并行 DP / ZeRO-1（每步仅同步 1 次梯度，易重叠）</text>
+
+      <!-- Mid Tier: Pod / Multi-Node IB (PP + FSDP + EP) -->
+      <rect x="40" y="74" width="740" height="232" rx="9" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+      <text x="58" y="96" font-size="12" font-weight="700" fill="#1d4ed8">中层 · Pod 内多节点（InfiniBand / RoCE RDMA · ~50–400 GB/s）→ 流水线并行 PP（点对点传激活）+ FSDP + 跨机 EP</text>
+
+      <!-- Node 0 -->
+      <rect x="60" y="112" width="335" height="176" rx="8" fill="#ecfdf5" stroke="#0f766e" stroke-width="1.8"/>
+      <text x="227" y="133" text-anchor="middle" font-size="12" font-weight="700" fill="#0f766e">单节点 Node 0 · 8× GPU（NVLink / NVSwitch · 900–1800 GB/s）</text>
+      <text x="227" y="150" text-anchor="middle" font-size="10.5" font-weight="600" fill="#134e4a">内层必选：TP = 8（+ Megatron SP）· 或 CP / 节点内 EP</text>
+
+      <!-- 4 representative GPUs in Node 0 -->
+      <rect x="76" y="164" width="68" height="58" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.3"/>
+      <text x="110" y="182" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">GPU 0</text>
+      <text x="110" y="198" text-anchor="middle" font-size="9" fill="#475569">HBM 8 TB/s</text>
+      <text x="110" y="212" text-anchor="middle" font-size="9" fill="#0f766e">SRAM 融合</text>
+
+      <rect x="154" y="164" width="68" height="58" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.3"/>
+      <text x="188" y="182" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">GPU 1</text>
+      <text x="188" y="198" text-anchor="middle" font-size="9" fill="#475569">HBM 8 TB/s</text>
+      <text x="188" y="212" text-anchor="middle" font-size="9" fill="#0f766e">FlashAttn</text>
+
+      <rect x="232" y="164" width="68" height="58" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.3"/>
+      <text x="266" y="182" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">GPU 2..6</text>
+      <text x="266" y="198" text-anchor="middle" font-size="9" fill="#475569">TP 切片</text>
+      <text x="266" y="212" text-anchor="middle" font-size="9" fill="#0f766e">SP 序列片</text>
+
+      <rect x="310" y="164" width="68" height="58" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.3"/>
+      <text x="344" y="182" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">GPU 7</text>
+      <text x="344" y="198" text-anchor="middle" font-size="9" fill="#475569">TP 切片</text>
+      <text x="344" y="212" text-anchor="middle" font-size="9" fill="#0f766e">SP 序列片</text>
+
+      <rect x="76" y="232" width="302" height="22" rx="4" fill="#ccfbf1" stroke="#0f766e"/>
+      <text x="227" y="247" text-anchor="middle" font-size="10" font-weight="600" fill="#0f766e">NVSwitch 全双工：每层 2× RS + 2× AG（PP Stage 0）</text>
+      <text x="227" y="274" text-anchor="middle" font-size="10" fill="#64748b">注：GB200 NVL72 可将此域扩展至 72 卡</text>
+
+      <!-- Arrow between Node 0 and Node 1 -->
+      <line x1="398" y1="200" x2="422" y2="200" stroke="#2563eb" stroke-width="2.2"/>
+      <polygon points="424,200 416,195 416,205" fill="#2563eb"/>
+      <text x="410" y="188" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1d4ed8">PP</text>
+      <text x="410" y="217" text-anchor="middle" font-size="9" fill="#1d4ed8">P2P</text>
+
+      <!-- Node 1 -->
+      <rect x="425" y="112" width="335" height="176" rx="8" fill="#ecfdf5" stroke="#0f766e" stroke-width="1.8"/>
+      <text x="592" y="133" text-anchor="middle" font-size="12" font-weight="700" fill="#0f766e">单节点 Node 1 · 8× GPU（NVLink / NVSwitch · 900–1800 GB/s）</text>
+      <text x="592" y="150" text-anchor="middle" font-size="10.5" font-weight="600" fill="#134e4a">内层必选：TP = 8（+ Megatron SP）· 或 CP / 节点内 EP</text>
+
+      <rect x="441" y="164" width="68" height="58" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.3"/>
+      <text x="475" y="182" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">GPU 0</text>
+      <text x="475" y="198" text-anchor="middle" font-size="9" fill="#475569">PP Stage 1</text>
+      <text x="475" y="212" text-anchor="middle" font-size="9" fill="#0f766e">SRAM 融合</text>
+
+      <rect x="519" y="164" width="68" height="58" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.3"/>
+      <text x="553" y="182" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">GPU 1</text>
+      <text x="553" y="198" text-anchor="middle" font-size="9" fill="#475569">PP Stage 1</text>
+      <text x="553" y="212" text-anchor="middle" font-size="9" fill="#0f766e">FlashAttn</text>
+
+      <rect x="597" y="164" width="68" height="58" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.3"/>
+      <text x="631" y="182" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">GPU 2..6</text>
+      <text x="631" y="198" text-anchor="middle" font-size="9" fill="#475569">TP 切片</text>
+      <text x="631" y="212" text-anchor="middle" font-size="9" fill="#0f766e">SP 序列片</text>
+
+      <rect x="675" y="164" width="68" height="58" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.3"/>
+      <text x="709" y="182" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">GPU 7</text>
+      <text x="709" y="198" text-anchor="middle" font-size="9" fill="#475569">TP 切片</text>
+      <text x="709" y="212" text-anchor="middle" font-size="9" fill="#0f766e">SP 序列片</text>
+
+      <rect x="441" y="232" width="302" height="22" rx="4" fill="#ccfbf1" stroke="#0f766e"/>
+      <text x="592" y="247" text-anchor="middle" font-size="10" font-weight="600" fill="#0f766e">NVSwitch 全双工：每层 2× RS + 2× AG（PP Stage 1）</text>
+      <text x="592" y="274" text-anchor="middle" font-size="10" fill="#64748b">最内层单卡内：融合（Fusion）/ 分块（Tiling）省 HBM 访存</text>
+    </svg>
+    <div class="diagram-cap">图 10.2：从单卡片上 SRAM → 单机 NVLink → 跨机 InfiniBand → 跨 Pod 网络，每一层硬件带宽精确匹配对应通信频率的并行策略。</div>
+  </div>
+
+  <h2 id="sec-jax">6 · 声明式分片（JAX / GSPMD / Levanter）vs 命令式原语（PyTorch）</h2>
+
+  <p>在 <code>lecture_07.py:63–64</code> 中，讲师特意点出了另一种截然不同的分布式编程哲学——<strong>JAX / TPU 与 Stanford CRFM 自研的 <a href="https://crfm.stanford.edu/2023/06/16/levanter-1_0-release.html">Levanter</a></strong>：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>维度</th><th>命令式原语（PyTorch <code>torch.distributed</code> / Megatron）</th><th>声明式分片（JAX + XLA GSPMD / Levanter）</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>心智模型</strong></td><td><strong>局部视角（Per-Rank）</strong>：程序员显式写 <code>if rank == ...</code>、手动切分张量、手动插入 <code>all_reduce</code> / <code>all_gather</code> / <code>send</code> / <code>recv</code></td><td><strong>全局视角（Global Single-Program）</strong>：像写单机代码一样定义完整模型，只给张量标上分片注解（如 <code>PartitionSpec("data", "model")</code>）</td></tr>
+        <tr><td><strong>通信生成</strong></td><td>由工程师手动编排，稍有不慎就死锁或梯度漏同步</td><td>由 <strong>XLA GSPMD 编译器</strong>根据输入输出分片约束自动推导并插入最优集合通信（All-Reduce / Reduce-Scatter / All-Gather）与重叠调度</td></tr>
+        <tr><td><strong>Levanter 特色</strong></td><td>—</td><td>Stanford CRFM 基于 JAX 打造，用 <strong><code>NamedArray</code>（命名轴）</strong>彻底告别 <code>dim=1</code> 猜维度的痛苦——把逻辑轴名（<code>batch</code>、<code>embed</code>、<code>mlp</code>）直接映射到物理设备网格（<code>data</code>、<code>model</code>）</td></tr>
+        <tr><td><strong>为什么 CS336 仍用 PyTorch 讲？</strong></td><td colspan="2">讲师原话：<em>“But we're doing PyTorch so you can see how one builds up from the primitives.”</em> 编译器是极佳的生产力工具，但在遇到性能瓶颈或通信爆炸时，<strong>只有亲手从原语搭过系统的人，才能看懂编译器生成了什么通信、以及该怎么改分片注解</strong>。（注：PyTorch 如今也在通过 <code>DTensor</code> + <code>DeviceMesh</code> 吸收声明式分片理念。）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=625">step 625</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=626">step 626</a></div>
+
+  <h2 id="sec-triad">7 · 终极统一权衡与全局并行选型决策矩阵</h2>
+
+  <p>在整讲最后两行（<code>lecture_07.py:71–72</code>），讲师把分布式系统的全部设计空间浓缩成了两句哲学级总结：</p>
+
+  <div class="formula formula-quote no-mathjax">
+    1. "Can <strong>re-compute</strong> or store in <strong>memory</strong> or store in another GPU's memory and <strong>communicate</strong>."<br>
+    2. "Hardware is getting faster, but we will always want bigger models, so we will always have this <strong>hierarchical structure</strong>."
+    <small>一切单卡与多卡系统优化，本质上都是在 <strong>计算（FLOPs）· 显存（Memory）· 通信（Communication）</strong> 三角之间做货币兑换；而只要模型野心的增速超过单芯片物理极限，四层存储/互连阶梯就永远不会消失。</small>
+  </div>
+
+  <p>对照三元货币兑换的典型实例：</p>
+  <ul>
+    <li><strong>重计算换显存（Recompute ↔ Memory）</strong>：Activation Checkpointing（梯度检查点）与 FlashAttention 反向重算——多花 ~33% 计算量，换取激活显存从 \(O(L)\) 骤降到 \(O(\sqrt{L})\) 甚至 \(O(1)\)；</li>
+    <li><strong>通信换显存（Communicate ↔ Memory）</strong>：FSDP / ZeRO-3 与 TP——用多 50% 的参数 <code>All-Gather</code> 或层内 <code>All-Reduce</code>，换取静态状态显存按 \(1/W\) 线性缩减；</li>
+    <li><strong>显存换通信（Memory ↔ Communicate）</strong>：DDP 与 ZeRO-1/2——每卡多留一份完整权重（\(2\Psi\)），换取前向与反向零参数通信。</li>
+  </ul>
+
+  <h3>全局并行选型决策矩阵（实战速查表）</h3>
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>并行策略</th><th>切分维度</th><th>核心通信原语</th><th>单卡显存收益</th><th>互联带宽要求</th><th>适用场景与首选时机</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>DDP</strong></td><td>Batch 维</td><td>梯度 <code>All-Reduce</code>（\(2\Psi\)）</td><td>仅切激活；静态 \(16\Psi\) 不变</td><td>低（可跨机/跨 Pod）</td><td>模型静态状态可轻松塞进单卡（如 ≤ 3B @ 80GB）</td></tr>
+        <tr><td><strong>ZeRO-1 / ZeRO-2</strong></td><td>Batch + 优化器/梯度</td><td><code>RS</code> + <code>AG</code>（\(2\Psi\)）</td><td>静态降至 \(2\Psi + 14\Psi/W\)</td><td>低（与 DDP 同通信量）</td><td><strong>几乎无脑替代纯 DDP</strong>：零额外通信，省掉 75%+ 静态显存</td></tr>
+        <tr><td><strong>ZeRO-3 / FSDP</strong></td><td>Batch + 全模型状态</td><td>前向 <code>AG</code> + 反向 <code>AG+RS</code>（\(3\Psi\)）</td><td>静态降至 \(16\Psi/W\)</td><td>中（单机极佳，跨机可 Hybrid）</td><td>7B–70B 中大模型首选：代码改造成本最低，配合预取 MFU 极高</td></tr>
+        <tr><td><strong>TP（+ Megatron SP）</strong></td><td>层内宽度维（+序列激活）</td><td>每层 <code>RS</code> + <code>AG</code>（随 \(BSD\) 涨）</td><td>权重、梯度、激活均按 \(1/\text{TP}\)</td><td><strong>极高（必锁 NVLink 域内）</strong></td><td>单卡放不下或单步延迟过高；<strong>永远优先限于单机 8 卡内</strong></td></tr>
+        <tr><td><strong>PP（1F1B / Interleaved）</strong></td><td>模型深度维（层）</td><td>相邻 Stage <code>send/recv</code> 激活</td><td>权重、优化器按 \(1/\text{PP}\)</td><td><strong>最低（最适合跨机 IB）</strong></td><td>百 B 至万亿模型跨节点扩展；需足够大 global batch 压小气泡</td></tr>
+        <tr><td><strong>CP（Ring Attention）</strong></td><td>上下文序列长度维 \(S\)</td><td>环形 P2P 传递 \(K, V\) 块</td><td>超长序列激活按 \(1/\text{CP}\)</td><td>中高（NVLink / 高速 IB）</td><td>长上下文训练（64K–1M tokens），激活爆炸时的救星</td></tr>
+        <tr><td><strong>EP（MoE）</strong></td><td>专家维 \(E\)</td><td>Dispatch / Combine <code>All-to-All</code></td><td>稀疏专家权重按 \(1/\text{EP}\)</td><td>高（NVLink 或高对分带宽 IB）</td><td>仅用于 MoE 架构，必须配负载均衡与计算通信重叠</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=627">step 627</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=628">step 628</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=629">step 629</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=630">step 630</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=631">step 631</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=632">step 632</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=633">step 633</a></div>
+
+  <h2 id="sec-quiz">8 · 全讲综合自测题（Capstone Exam）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 为什么 PyTorch DDP 要把梯度打包成 ~25 MB 的 Bucket 而不是每个参数张量算完就立刻发射 <code>all_reduce(..., async_op=True)</code>？如果把 Bucket 设成整个模型那么大（例如 10 GB）又会有什么问题？</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>Bucket 太小（逐参数发射）</strong>：每次 <code>all_reduce</code> 都要支付固定的内核发射与网络延迟 \(\alpha\)，小张量无法打满 NVLink/IB 带宽（陷入 latency-bound）。<strong>Bucket 太大（整模型一个桶）</strong>：必须等整轮反向传播全部算完才能发射通信，彻底丧失了“浅层反向计算与深层梯度通信重叠”的收益，退化回串行等待！25 MB 左右的桶大小恰好是延迟摊薄与重叠粒度之间的工程甜点。</div>
+    </details>
+    <details>
+      <summary>2. Megatron Sequence Parallelism（SP）声称“在不增加一字节额外通信量的前提下，把 LayerNorm/Dropout 区域的激活显存降低 \(\text{TP}\) 倍”。请从集合通信恒等式的角度解释它是如何做到的。</summary>
+      <div class="answer"><span class="tag">参考答案</span>标准 Megatron TP 在每个 MLP/Attention 子层末尾做一次 <code>All-Reduce</code>（单卡通信量 \(2\frac{P-1}{P}S_{\text{act}}\)），随后所有卡在完整的 <code>[B, S, D]</code> 激活上重复执行 LayerNorm/Dropout。SP 利用 <strong><code>All-Reduce = Reduce-Scatter + All-Gather</code></strong>，把子层末尾的 <code>All-Reduce</code> 拆成：① 子层结束时做沿序列维的 <code>Reduce-Scatter</code>（\(\frac{P-1}{P}S_{\text{act}}\)），让每张卡只持 <code>[B, S/TP, D]</code> 并独立完成逐 token 的 Norm/Dropout；② 进入下一子层前做 <code>All-Gather</code>（\(\frac{P-1}{P}S_{\text{act}}\)）拼回全序列。两次通信之和恰好等于原来的 <code>All-Reduce</code>，零额外通信却把非 TP 区域激活显存压为 \(1/\text{TP}\)！</div>
+    </details>
+    <details>
+      <summary>3. 在 128K 超长上下文的因果语言模型训练中，如果用 Ring Attention（CP=8）把序列按顺序切成 8 段分给 8 张卡，会出现什么严重性能问题？如何解决？</summary>
+      <div class="answer"><span class="tag">参考答案</span>会出现严重的<strong>因果掩码计算负载不均衡</strong>：Rank 0 负责最前面 \(1/8\) 的 token，由于因果掩码只需关注很短的前缀，几乎立刻算完并进入空转；而 Rank 7 负责最后 \(1/8\) 的 token，必须关注前面全部 128K token，计算量是 Rank 0 的约 15 倍，拖慢整个同步集群。<strong>解法（Zig-Zag / Striped 切分）</strong>：把序列切成 \(2 \times \text{CP} = 16\) 块，让 Rank \(r\) 同时拿第 \(r\) 块和倒数第 \(r\) 块（如 Rank 0 拿块 0 和块 15），使每张卡承担的有效因果三角计算量严格相等！</div>
+    </details>
+    <details>
+      <summary>4. 【系统设计题】你手上有 64 台 DGX H100 节点（共 512 张 80 GB H100，机内 NVSwitch 900 GB/s 双向，机间 400 GB/s InfiniBand），要预训练一个 <strong>70B 参数稠密模型（GQA：64 Q-heads, 8 KV-heads，上下文 8K）</strong>。请给出你的 3D 并行配置方案，并逐条说明每个维度选值的依据。</summary>
+      <div class="answer"><span class="tag">参考答案</span>一种经典生产方案：<strong>\(\text{TP} = 8\)（+SP）\(\times\; \text{PP} = 4\)（Interleaved 1F1B）\(\times\; \text{DP} = 16\)（配合 ZeRO-1）</strong>（\(8 \times 4 \times 16 = 512\)），或者 <strong>\(\text{TP} = 8\)（+SP）\(\times\; \text{FSDP} = 64\)（Hybrid/Full Shard）</strong>。<br>
+      <strong>依据</strong>：① <strong>TP=8</strong> 刚好填满单台 DGX 的 NVLink/NVSwitch 域，且恰好整除 8 个 KV-head（不浪费复制 KV）；② <strong>PP=4 跨机</strong>（每 stage 20 层）只走极轻量的点对点激活通信，配合 Interleaved 1F1B 压小气泡；③ <strong>DP=16 + ZeRO-1</strong> 跨节点仅做 \(2\Psi\) 梯度同步（可与反向完全重叠），此时单卡静态显存仅为 \(\frac{4\Psi}{8 \times 4} + \frac{12\Psi}{8 \times 4 \times 16} = \frac{280}{32} + \frac{840}{512} \approx 8.75 + 1.64 \approx \mathbf{10.4\;\text{GB}}\)，剩余 ~70 GB 充裕空间留给激活与大 micro-batch，轻松跑出 50%+ MFU！</div>
+    </details>
+    <details>
+      <summary>5. 为什么 DeepSeek-V3（671B MoE）在 2048 卡上几乎不使用跨节点 TP，而是重度依赖 EP + PP + ZeRO-1 DP，并设计了 DualPipe 调度？</summary>
+      <div class="answer"><span class="tag">参考答案</span>第一，跨节点 TP 需要在每层前向和反向做多次同步 <code>All-Reduce</code>，受制于机间 InfiniBand 带宽（比机内 NVLink 低一个数量级），一旦跨机 TP 通信就会成为致命瓶颈；第二，MoE 架构天然把绝大部分参数分散在大量稀疏专家中，用 <strong>EP</strong> 切分专家天然就能大幅压缩单卡静态显存，而无需用 TP 强切稠密矩阵；第三，EP 跨节点的 <code>All-to-All</code> 通信本身也不便宜，通过 <strong>DualPipe</strong> 双向流水调度把一个 micro-batch 的通信与另一个反向/前向微批的计算深度重叠，把跨机 All-to-All 延迟近乎完全隐藏，从而在弱互联集群（如 H800）上依然拿到极高的 MFU。</div>
+    </details>
+    <details>
+      <summary>6. 回顾整讲 Lecture 7：请用“Recompute · Memory · Communicate”三元权衡框架，分别定位 FlashAttention（Lecture 6）、Activation Checkpointing、DDP、FSDP/ZeRO-3 四项技术各自“用什么换什么”。</summary>
+      <div class="answer"><span class="tag">参考答案</span><br>
+      • <strong>FlashAttention</strong>：用少量额外计算（反向重算 \(QK^\top\) 与 softmax）+ 片上 SRAM 分块，换取 <strong>HBM 内存访存量</strong>（单卡内通信）的大幅下降与显存 \(O(N^2) \to O(N)\) 压缩；<br>
+      • <strong>Activation Checkpointing</strong>：纯<strong>重计算换显存</strong>（多 ~33% FLOPs，大幅压低激活显存）；<br>
+      • <strong>DDP</strong>：纯<strong>显存换通信</strong>（每卡冗余存完整 \(16\Psi\)，换取前向零通信、每步仅 \(2\Psi\) 梯度同步）；<br>
+      • <strong>FSDP / ZeRO-3</strong>：纯<strong>通信换显存</strong>（前向/反向按层多做 \(1\Psi\) 的参数 All-Gather，换取静态显存按 \(1/W\) 线性缩减）。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_09.html"><span class="dir">← 上一模块</span>9 · 流水线并行（PP）与气泡消除</a>
+    <a class="next" href="index.html"><span class="dir">完成全讲 →</span>返回总览与路线</a>
+  </div>
+
+</div></main>
+</body>
+</html>

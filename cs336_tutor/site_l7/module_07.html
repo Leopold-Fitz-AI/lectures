@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · 数据并行（DDP）与 ZeRO / FSDP 演进 · CS336 L7 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L7</a><span>分布式并行深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 分布式通信与硬件基础</div>
+    <a href="module_01.html">1 · 从单卡到多卡：并行统一视角</a>
+    <a href="module_02.html">2 · 集合通信（上）：基础原语与 All-Gather</a>
+    <a href="module_03.html">3 · 集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All</a>
+    <a href="module_04.html">4 · 互连硬件全景与 NCCL 底层栈</a>
+    <div class="nav-group">第二部分 · PyTorch 分布式实战与性能基准</div>
+    <a href="module_05.html">5 · torch.distributed 多进程实战走查</a>
+    <a href="module_06.html">6 · NCCL 带宽基准与 BusBW 数学推导</a>
+    <div class="nav-group">第三部分 · 分布式训练核心并行策略</div>
+    <a href="module_07.html" class="active">7 · 数据并行（DDP）与 ZeRO / FSDP 演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）与反向传播推导</a>
+    <a href="module_09.html">9 · 流水线并行（PP）与气泡消除</a>
+    <a href="module_10.html">10 · 通信计算重叠、前沿并行与全局选型</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 7<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a><br><a href="../site_l5/index.html">← 前往 Lecture 5 讲义</a></div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 7 · 第三部分 · 分布式训练核心并行策略</div>
+  <h1>数据并行（DDP）与 ZeRO / FSDP 演进</h1>
+  <p class="lede">从本模块开始，我们进入 Lecture 7 的 Part 2（<code>lecture_07.py:375–437</code>，trace <code>step 386–464</code>）：用最精简的 4 层深层 MLP（Transformer 的核心算力瓶颈），从零手写三大并行策略。第一站是几乎所有分布式训练的底座——<strong>数据并行（Data Parallelism, DDP）</strong>：沿 Batch 维度切分数据，每卡复制完整模型，在反向传播后做一次梯度 All-Reduce。我们将逐行剖析 <code>data_parallelism_main</code>、证明其与单卡大 Batch 训练的数学等价性、核对 4-GPU 实测日志（为什么 4 张卡的 loss 各不相同，更新后的参数却完全一致？），随后算清 <strong>16 bytes/param 显存账</strong>，并一路推演到 <strong>ZeRO-1 / ZeRO-2 / ZeRO-3 与 FSDP</strong> 如何利用 <code>All-Reduce = Reduce-Scatter + All-Gather</code> 消灭显存冗余。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-idea">核心思想：沿 Batch 维切分与数学等价性证明</a></li>
+      <li><a href="#sec-walkthrough">逐行代码走查：<code>data_parallelism_main</code>（4 层 MLP）</a></li>
+      <li><a href="#sec-stdout">实测核对：为什么 Loss 各异而参数逐位一致？</a></li>
+      <li><a href="#sec-memory">显存账本：16 bytes/param 规则与 DDP 的天花板</a></li>
+      <li><a href="#sec-zero">深度演进：ZeRO-1 / ZeRO-2 / ZeRO-3 与 PyTorch FSDP</a></li>
+      <li><a href="#sec-compare">全景对比表：DDP vs ZeRO-1/2/3（FSDP）显存与通信量</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-idea">1 · 核心思想：沿 Batch 维切分与数学等价性证明</h2>
+
+  <p>在 Part 2 开篇，讲师特意解释了为什么接下来的 DP、TP、PP 都只用一个简单的 4 层 MLP 来演示（<code>lecture_07.py:52–53</code>）：<em>“Recall that MLPs are the compute bottleneck in Transformers, so this is representative.”</em> 剥离掉词嵌入、位置编码与因果掩码的样板代码后，并行切分的数学本质一览无余。</p>
+
+  <div class="diagram-box">
+    <img src="images/data-parallelism.png" alt="Data parallelism sharding diagram" style="max-width:340px;">
+    <div class="diagram-cap">图 7.1：讲座原图 <code>data-parallelism.png</code>——沿 Batch 维把输入切分为多份分给不同 Rank，每张卡持有完整模型参数。</div>
+  </div>
+
+  <p>设全局小批量数据为 \(\mathcal{B}\)（大小为 \(B\)），均匀切分为 \(W\) 份互不相交的子集 \(\mathcal{B}_0, \mathcal{B}_1, \dots, \mathcal{B}_{W-1}\)，每份大小为 \(B_{\text{local}} = B / W\)。单卡全量训练的损失与梯度分别为：</p>
+
+  <div class="formula">
+    \[\mathcal{L}(\theta) = \frac{1}{B} \sum_{i \in \mathcal{B}} \ell(x_i; \theta) = \frac{1}{W} \sum_{r=0}^{W-1} \underbrace{\left(\frac{1}{B_{\text{local}}} \sum_{i \in \mathcal{B}_r} \ell(x_i; \theta)\right)}_{\mathcal{L}_r(\theta)\text{：Rank } r \text{ 的局部损失}}\]
+    <small>利用求导的线性性，立刻得到数据并行的核心恒等式：</small>
+  </div>
+
+  <div class="formula">
+    \[\nabla_\theta \mathcal{L}(\theta) = \frac{1}{W} \sum_{r=0}^{W-1} \nabla_\theta \mathcal{L}_r(\theta) = \AllReduce_{\mathrm{AVG}}\!\bigl(\nabla_\theta \mathcal{L}_r(\theta)\bigr)\]
+    <small>只要满足两个前提：(1) 初始参数 \(\theta^{(0)}\) 在所有 Rank 上完全相同；(2) 各 Rank 的子批大小 \(B_{\text{local}}\) 相等，那么每步对局部梯度做一次 <code>AllReduce(AVG)</code> 并用相同的确定性优化器更新，就能保证任意步 \(t\) 后所有 Rank 的参数 \(\theta^{(t)}\) 与单卡跑大 Batch \(B\) <strong>数学完全等价</strong>！</small>
+  </div>
+
+  <div class="note">
+    <span class="tag">易混淆点 · 什么时候等价性会失效？</span>
+    1. <strong>各卡有效 token 数不相等</strong>：例如变长序列场景下，如果 Rank 0 含 1000 个非 padding token 而 Rank 1 含 200 个，直接对各卡局部平均梯度做 <code>AVG</code> 会给短序列赋予 5 倍的异常权重——此时应做 <code>AllReduce(SUM)</code> 再除以全局总有效 token 数。<br>
+    2. <strong>跨样本统计层（如 BatchNorm）</strong>：BatchNorm 的均值/方差只看单卡局部 batch，会破坏与单卡大 batch 的严格等价性（需要 <code>SyncBatchNorm</code>）。好在大语言模型普遍使用 LayerNorm / RMSNorm（逐 token 归一化），天然不受影响！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=382">step 382</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=386">step 386</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=387">step 387</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=388">step 388</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=390">step 390</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=394">step 394</a></div>
+
+  <h2 id="sec-walkthrough">2 · 逐行代码走查：<code>data_parallelism_main</code>（4 层 MLP）</h2>
+
+  <p>下面完整对照 <code>lecture_07.py:390–436</code> 与 <code>594–598</code> 的源码，看一个极简但五脏俱全的 DDP 训练循环是如何从零写出来的：</p>
+
+  <pre class="code-block"><code>def generate_sample_data():
+    batch_size = 128
+    num_dim = 1024
+    data = torch.randn(batch_size, num_dim)
+    return data
+
+def get_init_params(num_inputs: int, num_outputs: int, rank: int) -> nn.Parameter:
+    """Create parameters and put them on the `rank`-th GPU."""
+    torch.random.manual_seed(0)  # For reproducibility
+    return nn.Parameter(torch.randn(num_inputs, num_outputs, device=cuda_if_available(rank)) / math.sqrt(num_outputs))
+
+def data_parallelism_main(rank: int, world_size: int, data: tensor, num_layers: int, num_steps: int):
+    setup(rank, world_size)  # @stepover
+
+    # 1) 沿 batch 维切片（batch_size=128, world_size=4 -> local_batch_size=32）
+    batch_size = data.size(0)
+    num_dim = data.size(1)
+    local_batch_size = int_divide(batch_size, world_size)
+    start_index = rank * local_batch_size
+    end_index = start_index + local_batch_size
+    data = data[start_index:end_index].to(cuda_if_available(rank))
+
+    # 2) 初始化 4 层 MLP 参数（每张卡持有全部 4 个 1024×1024 矩阵与完整 AdamW 状态）
+    params = [get_init_params(num_dim, num_dim, rank) for layer in range(num_layers)]
+    optimizer = torch.optim.AdamW(params, lr=1e-3)
+
+    for step in range(num_steps):
+        # 3) 前向传播（仅在各自 32×1024 数据分片上计算）
+        x = data
+        for param in params:
+            x = x @ param
+            x = F.gelu(x)
+        loss = x.square().mean()
+
+        # 4) 反向传播（计算局部梯度 param.grad）
+        loss.backward()
+
+        # 5) 梯度同步（这是 DDP 与单卡标准训练唯一的区别！）
+        for param in params:
+            dist.all_reduce(tensor=param.grad, op=dist.ReduceOp.AVG, async_op=False)
+
+        # 6) 参数更新（各卡收到相同的平均梯度 -> 执行完全相同的 AdamW 更新）
+        optimizer.step()
+
+        print(f"[data_parallelism] Rank {rank}: step = {step}, loss = {loss.item()}, "
+              f"params = {[summarize_tensor(params[layer]) for layer in range(num_layers)]}", flush=True)
+
+    cleanup()</code></pre>
+
+  <p>逐段提炼五个不容错过的工程细节：</p>
+  <ol>
+    <li><strong>数据切片与真实 I/O 差异</strong>：讲义为了演示简洁，先在主进程生成了完整的 <code>128 × 1024</code> 张量再传给各进程切片（Rank 0 取 <code>0:32</code>，Rank 1 取 <code>32:64</code>，Rank 2 取 <code>64:96</code>，Rank 3 取 <code>96:128</code>）。正如注释提醒：<em>“in practice, each rank should load only its own data”</em>——生产环境中每个 Rank 直接按 <code>rank</code> 偏移读取磁盘/对象存储的独立 shard，绝不把全量数据先拷进主进程内存。</li>
+    <li><strong>参数初始化同步的两种写法</strong>：这里 <code>get_init_params</code> 通过在每张卡上调用 <code>torch.random.manual_seed(0)</code> 来保证 4 张卡的初始权重一致（顺带一提：因为每次调用 <code>get_init_params</code> 都重置了 <code>seed=0</code>，4 层初始权重矩阵其实彼此也相同，不过反向传播后各层梯度不同，更新后就分道扬镳了）。但在真实生产框架（如 PyTorch DDP）中，由于不同 GPU 型号或 CUDA 版本下 <code>torch.randn</code> 在不同设备上的随机数生成流未必逐位一致，更稳妥的做法是 <strong>Rank 0 初始化后执行一次 <code>dist.broadcast(param, src=0)</code></strong>，强制同步初始权重。</li>
+    <li><strong><code>1 / math.sqrt(num_outputs)</code> 缩放</strong>：经典的 Xavier/LeCun 风格方差控制——保证 <code>x @ param</code> 的输出方差维持在 \(O(1)\)，避免 4 层连乘后激活爆炸或消失。</li>
+    <li><strong>唯一的分布式改动（第 428–429 行）</strong>：讲师用大写注释强调 <em>“ONLY difference between standard training and DDP”</em>——把 <code>param.grad</code> 全部做一遍 <code>dist.all_reduce(..., op=dist.ReduceOp.AVG)</code>。注意这里逐参数同步且 <code>async_op=False</code>，没有做梯度分桶（bucketing）和计算/通信重叠（这些生产优化会在模块 10 详述）。</li>
+    <li><strong>多步训练提醒（<code>optimizer.zero_grad()</code>）</strong>：代码因为只跑 <code>num_steps=1</code> 所以省略了 <code>optimizer.zero_grad()</code>。如果你自己改写成 <code>num_steps=10</code> 做实验，务必在每步开头加上 <code>optimizer.zero_grad()</code>，否则 <code>loss.backward()</code> 会把新梯度不断累加到旧的 <code>param.grad</code> 上！</li>
+  </ol>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=405">step 405</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=410">step 410</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=411">step 411</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=441">step 441</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=443">step 443</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=449">step 449</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=451">step 451</a></div>
+
+  <h2 id="sec-stdout">3 · 实测核对：为什么 Loss 各异而参数逐位一致？</h2>
+
+  <p>打开 <code>var/traces/lecture_07_stdout.txt</code> 第 64–67 行，检验 4 卡真实运行结果：</p>
+
+  <pre class="code-block"><code>[data_parallelism] Rank 2: step = 0, loss = 0.011991873383522034, params = ['1024x1024[-0.0299...]', '1024x1024[-0.0299...]', '1024x1024[-0.0279...]', '1024x1024[-0.0299...]']
+[data_parallelism] Rank 0: step = 0, loss = 0.01151061337441206,  params = ['1024x1024[-0.0299...]', '1024x1024[-0.0299...]', '1024x1024[-0.0279...]', '1024x1024[-0.0299...]']
+[data_parallelism] Rank 3: step = 0, loss = 0.012755745090544224, params = ['1024x1024[-0.0299...]', '1024x1024[-0.0299...]', '1024x1024[-0.0279...]', '1024x1024[-0.0299...]']
+[data_parallelism] Rank 1: step = 0, loss = 0.012116298079490662, params = ['1024x1024[-0.0299...]', '1024x1024[-0.0299...]', '1024x1024[-0.0279...]', '1024x1024[-0.0299...]']</code></pre>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>Rank</th><th>数据切片</th><th>局部 Loss（<code>loss.item()</code>）</th><th>更新后 4 层参数首元素 <code>[0, 0]</code></th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Rank 0</strong></td><td><code>data[0:32]</code></td><td><code>0.0115106</code></td><td><code>-0.0299, -0.0299, -0.0279, -0.0299</code></td></tr>
+        <tr><td><strong>Rank 1</strong></td><td><code>data[32:64]</code></td><td><code>0.0121163</code></td><td><code>-0.0299, -0.0299, -0.0279, -0.0299</code></td></tr>
+        <tr><td><strong>Rank 2</strong></td><td><code>data[64:96]</code></td><td><code>0.0119919</code></td><td><code>-0.0299, -0.0299, -0.0279, -0.0299</code></td></tr>
+        <tr><td><strong>Rank 3</strong></td><td><code>data[96:128]</code></td><td><code>0.0127557</code></td><td><code>-0.0299, -0.0299, -0.0279, -0.0299</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>这条实测日志完美印证了讲义的三条核心结论（<code>lecture_07.py:383–385</code>）：</p>
+  <ul>
+    <li><strong>Loss 互不相同</strong>（从 <code>0.01151</code> 到 <code>0.01276</code>）：因为每张卡只看到了自己那 32 条样本，算出的只是局部损失 \(\mathcal{L}_r\)（若要在日志面板监控全局真实 loss，可以额外对标量 <code>loss.detach()</code> 做一次轻量级 <code>all_reduce(AVG)</code>，本例全局均值 \(\approx 0.01209\)）；</li>
+    <li><strong>梯度完全同步</strong>：经过 <code>dist.all_reduce(param.grad, op=AVG)</code> 后，4 张卡拿到了完全一致的平均梯度；</li>
+    <li><strong>参数与优化器状态保持锁步一致</strong>：在相同初始参数、相同平均梯度与相同 AdamW（<code>lr=1e-3</code>）作用下，更新后的 4 层权重首元素（<code>-0.0299, -0.0299, -0.0279, -0.0299</code>）在全部 4 张 GPU 上分毫不差！注意第 2 层权重变成 <code>-0.0279</code> 而第 0/1/3 层为 <code>-0.0299</code>——恰恰说明初始值相同的 4 层，因为所处深度不同梯度符号相反（AdamW 第一步更新幅度约为 \(\pm \text{lr} = \pm 0.001\)，一加一减恰好差了 <code>0.002</code>！），各层已经开始学到不同的特征。</li>
+  </ul>
+
+  <h2 id="sec-memory">4 · 显存账本：16 bytes/param 规则与 DDP 的天花板</h2>
+
+  <p>DDP 代码如此简洁、扩展性又好，为什么不能靠它一路训到 70B、405B 甚至 1T 参数？把显存账本摊开一算便知。设模型总参数量为 \(\Psi\)，采用当今大模型最标准的 <strong>BF16 / FP16 混合精度 + FP32 AdamW</strong> 训练：</p>
+
+  <div class="formula">
+    \[\text{单卡静态模型状态（DDP）} = \underbrace{2\Psi}_{\text{BF16 权重}} + \underbrace{2\Psi}_{\text{BF16 梯度}} + \underbrace{\bigl(\,4\Psi_{\text{FP32 master}} + 4\Psi_{m} + 4\Psi_{v}\,\bigr)}_{12\Psi\text{：FP32 AdamW 优化器状态}} = \mathbf{16\Psi\;\text{bytes}}\]
+    <small>注：① 若采用纯 FP32 训练，则为 \(4\Psi(\text{权重}) + 4\Psi(\text{梯度}) + 8\Psi(m, v) = 16\Psi\)，同样是 16 bytes/param！② 若梯度保留 FP32 累加缓冲区（如部分 Megatron/DeepSpeed 配置），则总计 \(18\Psi\)；Lecture 1 中速算的 \(14\Psi\) 未计入 \(2\Psi\) 梯度缓冲，这里我们完整列出各分量，做到一目了然。</small>
+  </div>
+
+  <p>把一个 <strong>70B 参数模型</strong>（\(\Psi = 70 \times 10^9\)）代入这笔账：</p>
+  <ul>
+    <li><strong>静态模型状态</strong>：\(70 \times 10^9 \times 16\;\text{bytes} = \mathbf{1120\;\text{GB} \approx 1.12\;\text{TB}}\)！哪怕是最新的 NVIDIA B200（单卡 192 GB HBM3e）或 H100（单卡 80 GB HBM3），连静态模型状态都塞不进去，更别提中间激活（activations）和显存碎片！</li>
+    <li><strong>DDP 的致命浪费</strong>：在 64 卡 DDP 中，<strong>静态模型状态被原封不动复制了 64 份</strong>——每张卡都在存完全相同的 \(16\Psi\)，集群总计消耗 \(64 \times 1.12\;\text{TB} = 71.7\;\text{TB}\) 显存去存同一份信息！</li>
+    <li><strong>DDP 唯一帮我们省下的显存是什么？</strong>是<strong>激活值（Activations）</strong>！因为每张卡只处理 \(B / W\) 条样本，激活显存随 \(W\) 线性下降为原来的 \(1/W\)。但当模型大到连静态状态都装不下时，纯 DDP 彻底撞墙。</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=458">step 458</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=459">step 459</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=460">step 460</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=461">step 461</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=462">step 462</a></div>
+
+  <h2 id="sec-zero">5 · 深度演进：ZeRO-1 / ZeRO-2 / ZeRO-3 与 PyTorch FSDP</h2>
+
+  <p>在 <code>data_parallelism()</code> 结尾，讲师抛出了一个贯穿整讲的伏笔（<code>lecture_07.py:387</code>）：</p>
+  <div class="formula formula-quote no-mathjax">
+    "Next time: FSDP/ZeRO: use <strong>all-gather</strong> and <strong>reduce-scatter</strong> to avoid holding all parameters in memory."
+    <small>还记得模块 3 和模块 5 反复强调的那句恒等式吗？<strong>All-Reduce = Reduce-Scatter + All-Gather</strong>！正是把 DDP 的 All-Reduce 拆开，才诞生了整个 ZeRO / FSDP 家族！</small>
+  </div>
+
+  <p>Microsoft DeepSpeed 团队在 <strong>ZeRO（Zero Redundancy Optimizer）</strong> 中提出了一个极其犀利的洞察：在 DDP 里，每张卡都在用完全相同的平均梯度，各自重复执行一遍完全相同的 AdamW 更新——<strong>既然每张卡算出来的结果一模一样，为什么不让 \(W\) 张卡各自分工更新 \(1/W\) 的参数？</strong>顺着这个思路，把静态状态的三大块（优化器状态 \(12\Psi\)、梯度 \(2\Psi\)、参数 \(2\Psi\)）逐级切分，就得到了三个演进阶段：</p>
+
+  <h3>5.1 ZeRO-1（\(P_{os}\)：切分优化器状态，零额外通信！）</h3>
+  <ul>
+    <li><strong>切什么</strong>：把占显存大头（75%！）的 <strong>FP32 优化器状态（\(12\Psi\)）均匀切成 \(W\) 份</strong>，每卡只保存自己负责的那 \(1/W\) 参数的 master weights 与 \(m, v\)（显存从 \(16\Psi\) 骤降至 \(4\Psi + \frac{12\Psi}{W}\)）。</li>
+    <li><strong>怎么通信</strong>：原本 DDP 在反向后做一次完整梯度 <code>All-Reduce</code>（通信量 \(2\Psi\)）；现在拆成两半——
+      <ol>
+        <li>反向结束后，对梯度做 <strong><code>Reduce-Scatter</code></strong>（通信量 \(1\Psi\)），每张卡只拿到自己负责的那 \(1/W\) 完整平均梯度；</li>
+        <li>每张卡仅在本地更新自己负责的 \(1/W\) 参数切片（计算量也降为 \(1/W\)！）；</li>
+        <li>更新完毕后，对更新后的 BF16 参数做一次 <strong><code>All-Gather</code></strong>（通信量 \(1\Psi\)），让每张卡恢复完整参数以进行下一步前向传播！</li>
+      </ol>
+    </li>
+    <li><strong>总通信量</strong>：\(1\Psi + 1\Psi = \mathbf{2\Psi}\)——<strong>与标准 DDP 完全相同，几乎是“免费的午餐”！</strong>（CS336 Assignment 2 要求亲手实现的正是 Optimizer State Sharding！）</li>
+  </ul>
+
+  <h3>5.2 ZeRO-2（\(P_{os+g}\)：再切分梯度，依旧零额外通信！）</h3>
+  <ul>
+    <li><strong>切什么</strong>：既然每张卡在 <code>step()</code> 时只需要自己负责的那 \(1/W\) 梯度，那为什么还要在显存里同时囤积全模型 \(2\Psi\) 的完整梯度？ZeRO-2 改为<strong>反向传播逐层（逐桶）触发 <code>Reduce-Scatter</code></strong>：某一层的梯度一算完就立刻做 <code>Reduce-Scatter</code>，只留下自己负责的 \(1/W\) 切片，把其余 \(\frac{W-1}{W}\) 的梯度显存当场释放！</li>
+    <li><strong>显存与通信</strong>：显存进一步降至 \(2\Psi + \frac{14\Psi}{W}\)；通信原语仍是 <code>Reduce-Scatter</code>（\(1\Psi\)）+ 更新后参数 <code>All-Gather</code>（\(1\Psi\)），<strong>总通信量依然是 \(2\Psi\)，与 DDP 持平！</strong></li>
+  </ul>
+
+  <h3>5.3 ZeRO-3 / PyTorch FSDP（\(P_{os+g+p}\)：连参数也切分，用 1.5× 通信换 \(W\times\) 显存！）</h3>
+  <ul>
+    <li><strong>切什么</strong>：如果连 \(2\Psi\) 的 BF16 权重本身也塞不进单卡（例如单卡 80 GB 训 70B 甚至 405B 模型），ZeRO-3（即 PyTorch <strong>FSDP，Fully Sharded Data Parallel</strong>）把<strong>模型参数本身也切成 \(W\) 份</strong>，每张卡常驻显存只剩 \(\mathbf{16\Psi / W}\)！</li>
+    <li><strong>怎么跑前向与反向（按层即时拉取、用完即焚）</strong>：
+      <ol>
+        <li><strong>前向传播（逐层）</strong>：计算第 \(l\) 层前，执行一次该层参数的 <strong><code>All-Gather</code></strong>（把所有卡上的 \(1/W\) 拼成完整层权重），算完 <code>x @ W_l</code> 后，<strong>立刻释放</strong>非本卡负责的 \(\frac{W-1}{W}\) 参数显存！整轮前向累计通信量：<strong>\(1\Psi\)</strong>。</li>
+        <li><strong>反向传播（逐层）</strong>：反向经过第 \(l\) 层时，由于前向时已经丢掉了完整权重，必须再做一次该层参数的 <strong><code>All-Gather</code></strong>（累计通信量：<strong>\(+1\Psi\)</strong>），算完局部梯度后立刻释放完整权重，同时对局部梯度执行 <strong><code>Reduce-Scatter</code></strong>（累计通信量：<strong>\(+1\Psi\)</strong>），只保留本卡的 \(1/W\) 梯度切片。</li>
+        <li><strong>优化器更新</strong>：各卡直接用本地 \(1/W\) 梯度更新本地 \(1/W\) 参数切片与优化器状态——<strong>无需任何额外通信！</strong></li>
+      </ol>
+    </li>
+    <li><strong>总通信量</strong>：前向 All-Gather（\(1\Psi\)）+ 反向 All-Gather（\(1\Psi\)）+ 反向 Reduce-Scatter（\(1\Psi\)）\(= \mathbf{3\Psi}\)（准确计入环因子为 \(3 \cdot \frac{W-1}{W}\Psi\)），相比 DDP 的 \(2\Psi\) <strong>只增加了 50% 的通信量</strong>，却换来了<strong>随卡数 \(W\) 线性缩小的静态显存占用</strong>！而且在生产实现（FSDP2 / DeepSpeed）中，下一层的 <code>All-Gather</code> 可以预取（prefetch）并与当前层计算重叠，把大部分额外通信藏在计算背后（详见模块 10）。</li>
+  </ul>
+
+  <!-- Inline SVG: DDP vs ZeRO-1/2/3 Memory & Comm Timeline -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 385" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;">
+      <text x="410" y="22" text-anchor="middle" font-size="14" font-weight="700" fill="#1e293b">DDP → ZeRO-1 → ZeRO-2 → ZeRO-3 / FSDP：单卡显存切分（以 W = 4 为例）与通信演化</text>
+
+      <!-- Legend -->
+      <rect x="130" y="36" width="14" height="14" rx="2" fill="#0f766e"/>
+      <text x="150" y="47" font-size="11" fill="#334155">BF16 参数 (2Ψ)</text>
+      <rect x="275" y="36" width="14" height="14" rx="2" fill="#d97706"/>
+      <text x="295" y="47" font-size="11" fill="#334155">BF16 梯度 (2Ψ)</text>
+      <rect x="420" y="36" width="14" height="14" rx="2" fill="#2563eb"/>
+      <text x="440" y="47" font-size="11" fill="#334155">FP32 优化器状态 (12Ψ)</text>
+      <rect x="605" y="36" width="14" height="14" rx="2" fill="#e2e8f0" stroke="#94a3b8" stroke-dasharray="3,2"/>
+      <text x="625" y="47" font-size="11" fill="#64748b">已切分释放的冗余显存</text>
+
+      <!-- Left Section: Memory Bars (scale: 1Ψ = 26px, 16Ψ = 416px) -->
+      <!-- Row 1: DDP -->
+      <text x="22" y="88" font-size="12.5" font-weight="700" fill="#0f172a">DDP</text>
+      <text x="22" y="104" font-size="10.5" fill="#64748b">全量复制</text>
+      <rect x="115" y="72" width="52" height="34" rx="3" fill="#0f766e"/>
+      <text x="141" y="93" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ffffff">2Ψ</text>
+      <rect x="169" y="72" width="52" height="34" rx="3" fill="#d97706"/>
+      <text x="195" y="93" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ffffff">2Ψ</text>
+      <rect x="223" y="72" width="312" height="34" rx="3" fill="#2563eb"/>
+      <text x="379" y="93" text-anchor="middle" font-size="11" font-weight="600" fill="#ffffff">12Ψ（全部复制）</text>
+      <text x="550" y="86" font-size="11.5" font-weight="700" fill="#0f172a">16Ψ / 卡</text>
+      <text x="550" y="103" font-size="10.5" fill="#475569">通信：AllReduce (2Ψ)</text>
+
+      <!-- Row 2: ZeRO-1 -->
+      <text x="22" y="144" font-size="12.5" font-weight="700" fill="#0f172a">ZeRO-1</text>
+      <text x="22" y="160" font-size="10.5" fill="#64748b">切优化器</text>
+      <rect x="115" y="128" width="52" height="34" rx="3" fill="#0f766e"/>
+      <text x="141" y="149" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ffffff">2Ψ</text>
+      <rect x="169" y="128" width="52" height="34" rx="3" fill="#d97706"/>
+      <text x="195" y="149" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ffffff">2Ψ</text>
+      <rect x="223" y="128" width="78" height="34" rx="3" fill="#2563eb"/>
+      <text x="262" y="149" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ffffff">12Ψ/4</text>
+      <rect x="303" y="128" width="232" height="34" rx="3" fill="#f1f5f9" stroke="#cbd5e1" stroke-dasharray="4,3"/>
+      <text x="419" y="149" text-anchor="middle" font-size="10.5" fill="#64748b">省下 9Ψ（-56%）</text>
+      <text x="550" y="142" font-size="11.5" font-weight="700" fill="#0f172a">7Ψ / 卡（W=4）</text>
+      <text x="550" y="159" font-size="10.5" fill="#0f766e">通信：RS(1Ψ)+AG(1Ψ) = 2Ψ</text>
+
+      <!-- Row 3: ZeRO-2 -->
+      <text x="22" y="200" font-size="12.5" font-weight="700" fill="#0f172a">ZeRO-2</text>
+      <text x="22" y="216" font-size="10.5" fill="#64748b">+ 切梯度</text>
+      <rect x="115" y="184" width="52" height="34" rx="3" fill="#0f766e"/>
+      <text x="141" y="205" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ffffff">2Ψ</text>
+      <rect x="169" y="184" width="14" height="34" rx="2" fill="#d97706"/>
+      <rect x="185" y="184" width="78" height="34" rx="3" fill="#2563eb"/>
+      <text x="224" y="205" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ffffff">12Ψ/4</text>
+      <rect x="265" y="184" width="270" height="34" rx="3" fill="#f1f5f9" stroke="#cbd5e1" stroke-dasharray="4,3"/>
+      <text x="400" y="205" text-anchor="middle" font-size="10.5" fill="#64748b">省下 10.5Ψ（-66%）</text>
+      <text x="550" y="198" font-size="11.5" font-weight="700" fill="#0f172a">5.5Ψ / 卡（W=4）</text>
+      <text x="550" y="215" font-size="10.5" fill="#0f766e">通信：逐层 RS(1Ψ)+AG(1Ψ) = 2Ψ</text>
+
+      <!-- Row 4: ZeRO-3 / FSDP -->
+      <text x="22" y="256" font-size="12.5" font-weight="700" fill="#0f766e">ZeRO-3</text>
+      <text x="22" y="272" font-size="10.5" font-weight="600" fill="#0f766e">FSDP 全切</text>
+      <rect x="115" y="240" width="14" height="34" rx="2" fill="#0f766e"/>
+      <rect x="131" y="240" width="14" height="34" rx="2" fill="#d97706"/>
+      <rect x="147" y="240" width="78" height="34" rx="3" fill="#2563eb"/>
+      <text x="186" y="261" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ffffff">12Ψ/4</text>
+      <rect x="227" y="240" width="308" height="34" rx="3" fill="#f1f5f9" stroke="#cbd5e1" stroke-dasharray="4,3"/>
+      <text x="381" y="261" text-anchor="middle" font-size="10.5" fill="#0f766e" font-weight="600">省下 12Ψ（-75%，随 W 线性缩减！）</text>
+      <text x="550" y="254" font-size="11.5" font-weight="700" fill="#0f766e">4Ψ / 卡（16Ψ/W）</text>
+      <text x="550" y="271" font-size="10.5" fill="#b45309">通信：AG(1Ψ)+AG(1Ψ)+RS(1Ψ) = 3Ψ</text>
+
+      <!-- Bottom Box: FSDP Step Timeline -->
+      <rect x="22" y="298" width="776" height="72" rx="7" fill="#f8fafc" stroke="#334155" stroke-width="1.2"/>
+      <text x="410" y="317" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1e293b">FSDP / ZeRO-3 单步生命周期（按层即时组装、用完即焚）</text>
+
+      <rect x="38" y="328" width="165" height="30" rx="4" fill="#ccfbf1" stroke="#0f766e"/>
+      <text x="120" y="347" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0f766e">① Forward: AG(W_l) → 算 → 弃</text>
+
+      <text x="216" y="347" text-anchor="middle" font-size="13" fill="#475569">→</text>
+
+      <rect x="228" y="328" width="175" height="30" rx="4" fill="#fef3c7" stroke="#b45309"/>
+      <text x="315" y="347" text-anchor="middle" font-size="10.5" font-weight="600" fill="#92400e">② Backward: 再 AG(W_l) → 算梯</text>
+
+      <text x="416" y="347" text-anchor="middle" font-size="13" fill="#475569">→</text>
+
+      <rect x="428" y="328" width="170" height="30" rx="4" fill="#ffedd5" stroke="#c2410c"/>
+      <text x="513" y="347" text-anchor="middle" font-size="10.5" font-weight="600" fill="#9a3412">③ 弃 W_l + RS(grad_l) → 留 1/W</text>
+
+      <text x="611" y="347" text-anchor="middle" font-size="13" fill="#475569">→</text>
+
+      <rect x="623" y="328" width="160" height="30" rx="4" fill="#dbeafe" stroke="#1d4ed8"/>
+      <text x="703" y="347" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1e40af">④ 本地 AdamW 更新 1/W 分片</text>
+    </svg>
+    <div class="diagram-cap">图 7.2：DDP 到 ZeRO-3 / FSDP 的单卡静态显存压缩对比（\(W=4\)）及 FSDP 逐层 All-Gather / Reduce-Scatter 生命周期。</div>
+  </div>
+
+  <div class="paper-card" id="card-zero-fsdp">
+    <h3>ZeRO &amp; PyTorch FSDP：把数据并行推向万亿参数</h3>
+    <div class="paper-meta"><span class="org">Microsoft / Meta</span> · Rajbhandari et al. (2019, <a href="https://arxiv.org/abs/1910.02054">arXiv:1910.02054</a>) · Zhao et al. (2023, <a href="https://arxiv.org/abs/2304.11277">arXiv:2304.11277</a>)</div>
+    <div class="tldr">ZeRO 证明“数据并行 ≠ 必须复制全量模型状态”；PyTorch FSDP 将 ZeRO-3 工程化为 PyTorch 原生组件，并支持灵活的 Hybrid Sharding（节点内 FSDP、跨节点 DDP）。</div>
+    <h4>为什么工业界常把 FSDP 称为“带有参数分片的数据并行”？</h4>
+    <p>从激活视角看，FSDP 与 DDP 一样，每张卡只处理不同的数据分片（\(B / W\)）；但在静态模型状态视角下，它通过 <code>All-Gather</code> 与 <code>Reduce-Scatter</code> 把 \(16\Psi\) 均摊到了全部 \(W\) 张卡上。值得注意的是，FSDP 也支持 <strong><code>NO_SHARD</code>（等价 DDP）</strong>、<strong><code>SHARD_GRAD_OP</code>（等价 ZeRO-2）</strong> 与 <strong><code>FULL_SHARD</code>（等价 ZeRO-3）</strong> 三种策略无缝切换；当跨节点网络较慢时，还可以用 <strong><code>HYBRID_SHARD</code></strong>——单机 8 卡 NVLink 内做 FSDP（消掉 8× 显存），跨节点之间只做标准 DDP 梯度同步，把高频的逐层 <code>All-Gather</code> 锁死在高速 NVLink 域内！</p>
+  </div>
+
+  <h2 id="sec-compare">6 · 全景对比表：DDP vs ZeRO-1/2/3（FSDP）显存与通信量</h2>
+
+  <p>下表汇总了四种方案的严格显存公式、每步单卡通信量（忽略 \(\frac{W-1}{W}\) 常数因子，大 \(W\) 下趋近 1），并以 <strong>70B 参数模型（\(\Psi = 70\text{B}\)）部署在 \(W = 64\) 张 GPU 上</strong>给出直观对比：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>策略</th>
+          <th>切分对象</th>
+          <th>单卡静态显存公式</th>
+          <th>70B @ 64 卡单卡静态显存</th>
+          <th>单步单卡通信原语</th>
+          <th>单步总通信量（渐近）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>DDP</strong></td>
+          <td>仅数据（Batch）</td>
+          <td>\(2\Psi + 2\Psi + 12\Psi = 16\Psi\)</td>
+          <td><strong>1120 GB</strong>（❌ 装不下）</td>
+          <td>梯度 <code>All-Reduce</code></td>
+          <td>\(2\Psi\)</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO-1</strong></td>
+          <td>+ 优化器状态</td>
+          <td>\(2\Psi + 2\Psi + \dfrac{12\Psi}{W}\)</td>
+          <td>\(280 + 13.1 = \mathbf{293\;\text{GB}}\)（❌ 80G 装不下）</td>
+          <td>梯度 <code>Reduce-Scatter</code> + 参数 <code>All-Gather</code></td>
+          <td>\(2\Psi\)（+0%）</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO-2</strong></td>
+          <td>+ 梯度</td>
+          <td>\(2\Psi + \dfrac{14\Psi}{W}\)</td>
+          <td>\(140 + 15.3 = \mathbf{155\;\text{GB}}\)（⚠️ 仅 B200 勉强）</td>
+          <td>逐层 <code>Reduce-Scatter</code> + 参数 <code>All-Gather</code></td>
+          <td>\(2\Psi\)（+0%）</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO-3 / FSDP</strong></td>
+          <td>+ 模型参数</td>
+          <td>\(\dfrac{16\Psi}{W}\)（另加当前 1 层临时缓冲）</td>
+          <td><strong>17.5 GB</strong>（✅ H100 80G 游刃有余！）</td>
+          <td>前向 <code>All-Gather</code> + 反向 <code>All-Gather</code> + <code>Reduce-Scatter</code></td>
+          <td>\(3\Psi\)（+50%）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 看懂 1120 GB → 17.5 GB 的跃迁</span>
+    仅仅通过把 <code>All-Reduce</code> 拆解为 <code>Reduce-Scatter</code> 与 <code>All-Gather</code> 并在前向/反向按层调度，70B 模型的单卡静态显存就从不可思议的 <strong>1120 GB</strong> 一路压到 <strong>17.5 GB</strong>（64× 压缩！），而通信总量仅仅从 \(2\Psi\) 涨到 \(3\Psi\)（且与单卡处理多少 token、batch 多大无关！只要局部 batch 够大，算力时间就能把 \(3\Psi\) 的通信完全掩盖掉）。<br>
+    但请注意：ZeRO-3 / FSDP <strong>没有切分单样本的激活值</strong>，也不能减少单层矩阵乘的计算延迟——当你的 batch size 已经不能再大（比如长上下文导致激活爆炸）或者你需要把单步前向延迟压到更低时，就必须切分模型本身的计算维度：这就是下两讲<strong>张量并行（TP，切宽度）</strong>与<strong>流水线并行（PP，切深度）</strong>的用武之地！
+  </div>
+
+  <h2 id="sec-recap">7 · 全模块逻辑串联</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    数据并行（DDP）与 ZeRO / FSDP 演进<br>
+    &nbsp;&nbsp;├─ DDP 核心机制：沿 Batch 维切分输入（B → B/W），每卡复制完整权重与 AdamW 状态<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 数学等价性：∇L(θ) = (1/W) Σ ∇L_r(θ) = AllReduce_AVG(param.grad)<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 4-GPU 实测核对（lecture_07_stdout.txt）：局部 loss 各不相同（0.0115..0.0128），更新后 4 层参数逐位一致<br>
+    &nbsp;&nbsp;├─ DDP 显存天花板：混合精度 + AdamW = 2Ψ(权重) + 2Ψ(梯度) + 12Ψ(优化器) = 16Ψ/卡（70B 需 1.12 TB！）<br>
+    &nbsp;&nbsp;└─ 破局钥匙（All-Reduce = Reduce-Scatter + All-Gather）：<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ ZeRO-1（切优化器）：显存 4Ψ + 12Ψ/W，通信 2Ψ（免费午餐！）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ ZeRO-2（+ 切梯度）：显存 2Ψ + 14Ψ/W，通信 2Ψ（依旧免费！）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ ZeRO-3 / FSDP（+ 切参数）：显存 16Ψ/W（70B@64卡仅 17.5 GB），通信 3Ψ（仅 +50%）
+    <small>下一模块（模块 8）：如果我们连单层权重矩阵和激活都想切开——深入张量并行（TP）与 Lecture 7 课后作业：TP 反向传播完整推导！</small>
+  </div>
+
+  <h2 id="sec-quiz">8 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 在 <code>data_parallelism_main</code> 的真实输出中，4 个 Rank 打印的 <code>loss</code> 分别是 0.01151、0.01212、0.01199、0.01276，互不相同；但更新后的 4 层 <code>params</code> 首元素在 4 张卡上却完全一样（<code>[-0.0299, -0.0299, -0.0279, -0.0299]</code>）。请解释为什么，以及如果忘了 <code>manual_seed(0)</code>（且未做 <code>broadcast</code>）会发生什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>每张卡只在自己的 32 条局部样本上做前向传播，因此局部 loss 各异；但反向传播后，<code>dist.all_reduce(param.grad, op=AVG)</code> 使所有卡拿到完全一致的全局平均梯度，加上初始权重相同且 AdamW 确定性更新，所以更新后的权重逐位一致。如果忘了同步初始权重（未固定 seed 且未 broadcast），每张卡就会在参数空间里各自不同位置计算梯度并做平均，导致所有模型副本彻底跑偏、无法收敛（训练崩溃）。</div>
+    </details>
+    <details>
+      <summary>2. 写出 BF16 混合精度 + FP32 AdamW 训练下 <code>16 bytes/param</code> 规则的四项组成。在纯 DDP 中，增大 GPU 数量 \(W\)（保持全局 batch 不变）会减少哪部分显存，不会减少哪部分显存？</summary>
+      <div class="answer"><span class="tag">参考答案</span>四项组成：BF16 权重 \(2\Psi\) + BF16 梯度 \(2\Psi\) + FP32 master 权重 \(4\Psi\) + FP32 AdamW 一阶动量 \(m\)（\(4\Psi\)）+ 二阶动量 \(v\)（\(4\Psi\)），合计 \(2 + 2 + 12 = 16\Psi\) bytes。在纯 DDP 下，保持全局 batch \(B\) 不变而增大 \(W\)，每卡处理样本数 \(B/W\) 缩小，因此<strong>激活值（activations）显存会按 \(1/W\) 线性减少</strong>；但上述 \(16\Psi\) 的<strong>静态模型状态显存完全不会减少</strong>。</div>
+    </details>
+    <details>
+      <summary>3. 为什么 ZeRO-1 和 ZeRO-2 能在大幅削减显存的同时，做到与标准 DDP <strong>完全相同的总通信量（\(2\Psi\)）</strong>？</summary>
+      <div class="answer"><span class="tag">参考答案</span>标准 DDP 的单步梯度 <code>All-Reduce</code> 本身就由 <code>Reduce-Scatter</code>（\(1\Psi\)）+ <code>All-Gather</code>（\(1\Psi\)）组成，总通信量 \(2\Psi\)。ZeRO-1/2 只是把 <code>optimizer.step()</code> 夹到了这两步中间：反向后先用 <code>Reduce-Scatter</code>（\(1\Psi\)）让每卡只拿到自己负责的 \(1/W\) 平均梯度，在本地更新 \(1/W\) 参数切片，再对更新后的参数做一次 <code>All-Gather</code>（\(1\Psi\)）恢复完整权重。两次通信之和依然是 \(1\Psi + 1\Psi = 2\Psi\)，没有增加任何额外字节。</div>
+    </details>
+    <details>
+      <summary>4. 相比 DDP 的 \(2\Psi\)，ZeRO-3 / FSDP 多出来的那 \(1\Psi\) 通信量具体发生在训练的哪个阶段？为什么不能省掉它？</summary>
+      <div class="answer"><span class="tag">参考答案</span>多出来的 \(1\Psi\) 发生在<strong>反向传播阶段的第二次参数 <code>All-Gather</code></strong>。因为在 ZeRO-3 / FSDP 中，前向传播算完第 \(l\) 层后为了节省显存必须立刻释放非本卡的参数切片（只保留 \(1/W\)），等反向传播回到第 \(l\) 层计算输入梯度 \(dX_l = dY_l W_l^\top\) 时，完整权重 \(W_l\) 已经不在显存里了，因此必须再 <code>All-Gather</code> 一次（\(1\Psi\)）。再加上前向的 <code>All-Gather</code>（\(1\Psi\)）与反向梯度的 <code>Reduce-Scatter</code>（\(1\Psi\)），合计 \(3\Psi\)。（注：如果显存有富余，FSDP 也提供“前向后不释放参数”的 <code>reshard_after_forward=False</code> 选项，此时即退化回 ZeRO-2 的 \(2\Psi\) 通信量。）</div>
+    </details>
+    <details>
+      <summary>5. 假设你要在 16 张 80 GB H100 上用 BF16 + FP32 AdamW 训练一个 30B 参数模型（忽略激活与碎片）。请计算 DDP、ZeRO-1、ZeRO-2、ZeRO-3/FSDP 各自的单卡静态显存占用，并判断哪些策略能够装下？</summary>
+      <div class="answer"><span class="tag">参考答案</span>\(\Psi = 30\;\text{B}\)，\(W = 16\)：<br>
+      • <strong>DDP</strong>：\(16 \times 30 = \mathbf{480\;\text{GB}}\)（❌ 装不下）；<br>
+      • <strong>ZeRO-1</strong>：\(4 \times 30 + \frac{12 \times 30}{16} = 120 + 22.5 = \mathbf{142.5\;\text{GB}}\)（❌ 装不下）；<br>
+      • <strong>ZeRO-2</strong>：\(2 \times 30 + \frac{14 \times 30}{16} = 60 + 26.25 = \mathbf{86.25\;\text{GB}}\)（❌ 仍超 80 GB）；<br>
+      • <strong>ZeRO-3 / FSDP</strong>：\(\frac{16 \times 30}{16} = \mathbf{30\;\text{GB}}\)（✅ 轻松装下，且剩余 ~50 GB 显存可用于激活值与梯度累积缓冲！）。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_06.html"><span class="dir">← 上一模块</span>6 · NCCL 带宽基准与 BusBW 数学推导</a>
+    <a class="next" href="module_08.html"><span class="dir">下一模块 →</span>8 · 张量并行（TP）与反向传播推导</a>
+  </div>
+
+</div></main>
+</body>
+</html>

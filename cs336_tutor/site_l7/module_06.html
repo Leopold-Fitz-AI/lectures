@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · NCCL 带宽基准与 BusBW 数学推导 · CS336 L7 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L7</a><span>分布式并行深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 分布式通信与硬件基础</div>
+    <a href="module_01.html">1 · 从单卡到多卡：并行统一视角</a>
+    <a href="module_02.html">2 · 集合通信（上）：基础原语与 All-Gather</a>
+    <a href="module_03.html">3 · 集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All</a>
+    <a href="module_04.html">4 · 互连硬件全景与 NCCL 底层栈</a>
+    <div class="nav-group">第二部分 · PyTorch 分布式实战与性能基准</div>
+    <a href="module_05.html">5 · torch.distributed 多进程实战走查</a>
+    <a href="module_06.html" class="active">6 · NCCL 带宽基准与 BusBW 数学推导</a>
+    <div class="nav-group">第三部分 · 分布式训练核心并行策略</div>
+    <a href="module_07.html">7 · 数据并行（DDP）与 ZeRO / FSDP 演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）与反向传播推导</a>
+    <a href="module_09.html">9 · 流水线并行（PP）与气泡消除</a>
+    <a href="module_10.html">10 · 通信计算重叠、前沿并行与全局选型</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 7<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a><br><a href="../site_l5/index.html">← 前往 Lecture 5 讲义</a></div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 6 · 第二部分 · PyTorch 分布式实战与性能基准</div>
+  <h1>NCCL 带宽基准与 BusBW 数学推导</h1>
+  <p class="lede">系统优化的第一条铁律是“先测量，再优化”（<em>measure, don't guess</em>）。本模块完整拆解 <code>lecture_07.py:287–373</code>（trace <code>step 317–385</code>）的 <code>benchmarking()</code>、<code>all_reduce()</code> 与 <code>reduce_scatter()</code> 实测代码：为什么分布式计时必须同时凑齐 <strong>Warmup + <code>torch.cuda.synchronize()</code> + <code>dist.barrier()</code></strong> 三件套？为什么直接拿“张量字节数 ÷ 耗时”算出来的算法带宽（\(\AlgBW\)）会严重低估硬件利用率？我们将严格推导 NVIDIA <code>nccl-tests</code> 的总线带宽（\(\BusBW\)）公式，证明它为何与 <code>world_size</code> 和底层拓扑（Ring / Tree）无关，并逐行验算 Modal 4-GPU 实测日志里的每一个毫秒与 GB/s 数字——还会揭开讲义代码中一个极易被忽略的 <strong>4× 张量尺寸彩蛋</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-timing">分布式计时的“三件套”：缺一不可的物理原因</a></li>
+      <li><a href="#sec-busbw">核心推导：算法带宽（AlgBW）vs 总线带宽（BusBW）</a></li>
+      <li><a href="#sec-ring-svg">图解：Ring All-Reduce 的 \(2(W-1)\) 步时序与带宽守恒</a></li>
+      <li><a href="#sec-invariance">为什么 BusBW 独立于 <code>world_size</code> 与拓扑（Ring / Tree）？</a></li>
+      <li><a href="#sec-code-audit">代码走查与实测核对：4-GPU 日志逐数验算（含 4× 尺寸彩蛋）</a></li>
+      <li><a href="#sec-refs">权威参考卡片：<code>nccl-tests</code> 与 <code>stas00</code> 基准脚本</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-timing">1 · 分布式计时的“三件套”：缺一不可的物理原因</h2>
+
+  <p>先看 <code>lecture_07.py:301–319</code> 中 <code>all_reduce</code> 基准测试的计时骨架（<code>reduce_scatter</code> 采用完全相同的结构）：</p>
+
+  <pre class="code-block"><code># Warmup
+dist.all_reduce(tensor=data, op=dist.ReduceOp.SUM, async_op=False)
+torch.cuda.synchronize()  # Wait for CUDA kernels to finish
+dist.barrier()            # Wait for all the processes to get here
+
+# Perform all-reduce
+start_time = time.time()
+dist.all_reduce(tensor=data, op=dist.ReduceOp.SUM, async_op=False)
+torch.cuda.synchronize()  # Wait for CUDA kernels to finish
+dist.barrier()            # Wait for all the processes to get here
+end_time = time.time()
+
+duration = end_time - start_time</code></pre>
+
+  <p>这短短 10 行代码里藏着 GPU 分布式性能测试最核心的三道防线。删掉任意一行，测出来的数字都会彻底失真：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>防线</th><th>作用机制</th><th>如果删掉它，会发生什么灾难？</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>① Warmup（预热）</strong></td>
+          <td>在计时前先跑一遍完整的集合通信，触发 NCCL 通信器懒初始化（lazy init）、通道建立、显存池分配与 GPU 升频</td>
+          <td>首次调用会混入几十到几百毫秒的 NCCL 初始化与上下文加载开销，测出的耗时比真实稳态慢一个数量级，带宽严重偏低</td>
+        </tr>
+        <tr>
+          <td><strong>② <code>torch.cuda.synchronize()</code></strong></td>
+          <td>阻塞 CPU 线程，直到当前 GPU 上所有已入队的 CUDA/NCCL kernel <strong>真正执行完毕</strong></td>
+          <td>PyTorch/CUDA 的 kernel 发射是异步的——即使 <code>async_op=False</code>，在 NCCL 下 CPU 也可能在 kernel 刚入队就返回！删掉 <code>synchronize()</code> 后，<code>time.time()</code> 测到的只是“CPU 发射指令的耗时（几十微秒）”，会算出 <strong>10,000+ GB/s</strong> 的荒谬假带宽</td>
+        </tr>
+        <tr>
+          <td><strong>③ <code>dist.barrier()</code></strong></td>
+          <td>计时前对齐所有 Rank 的起跑线；计时后确保最慢的 Rank 也已经完成通信</td>
+          <td><strong>删掉前一个 barrier</strong>：早到的 Rank 提前按下 <code>start_time</code>，把“干等慢 Rank 结束 warmup”的时间也算进了 <code>duration</code>；<strong>删掉后一个 barrier</strong>：不同 Rank 在 Ring/Tree 里的收尾时间有微小先后，早退出的 Rank 会低估整个集合操作的端到端耗时</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">进阶细节 · 为什么加了 barrier，各 Rank 测出的耗时还是略有差异？</span>
+    在后面的实测日志中，你会看到同一轮 <code>all_reduce</code> 里，Rank 2/3 测出 <code>1.38ms</code>，而 Rank 0 测出 <code>1.60ms</code>（差了约 <code>0.22ms</code>）。这是因为 <code>dist.barrier()</code> 只能保证所有 Rank 都<em>进入</em>了同步点，但各进程收到同步完成信号后被操作系统唤醒、执行 <code>start_time = time.time()</code> 以及结尾处跨过第二个 <code>dist.barrier()</code> 存在几十到几百微秒的抖动（jitter）。因此，工业界基准测试（如 <code>nccl-tests</code>）通常会<strong>连续循环执行多次（如 20–50 次迭代）取总时间除以迭代次数</strong>，把单次 barrier 抖动摊薄到可忽略不计。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=317">step 317</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=318">step 318</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=319">step 319</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=328">step 328</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=329">step 329</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=330">step 330</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=331">step 331</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=334">step 334</a></div>
+
+  <h2 id="sec-busbw">2 · 核心推导：算法带宽（AlgBW）vs 总线带宽（BusBW）</h2>
+
+  <p>测出一次 <code>all_reduce</code> 处理大小为 \(S\) 字节的张量耗时 \(t\) 秒后，如何评估硬件带宽利用率？这里存在两个完全不同但极易混淆的指标——它们出自 NVIDIA 官方基准库 <code>nccl-tests</code> 的 <a href="https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md">PERFORMANCE.md</a>：</p>
+
+  <h3>2.1 算法带宽（Algorithm Bandwidth，\(\AlgBW\)）</h3>
+  <p>最直觉的定义是“张量大小除以耗时”：</p>
+  <div class="formula">
+    \[\AlgBW = \frac{S}{t}\]
+    <small>\(S\) 为单卡参与集合操作的张量字节数（如 All-Reduce 的输入/输出大小），\(t\) 为端到端耗时。</small>
+  </div>
+  <p><strong>\(\AlgBW\) 的局限</strong>：它回答的是“从应用视角看，每秒钟归约了多少字节的模型梯度”，但<strong>不能直接拿去和 NVLink / InfiniBand 的物理硬件带宽对比</strong>！因为完成一次 All-Reduce 并不是把 \(S\) 字节只搬一次——每张卡在网络线上实际发送和接收的字节数远不止 \(S\)。</p>
+
+  <h3>2.2 总线带宽（Bus Bandwidth，\(\BusBW\)）的严格推导</h3>
+  <p>设集群共有 \(W\) 张 GPU（<code>world_size</code> \(= W\)），每张 GPU 持有大小为 \(S\) 字节的张量。回想模块 3 中经典的 <strong>Ring All-Reduce</strong> 算法：它把张量切分为 \(W\) 个等大切片（每片大小 \(S/W\)），分两个阶段执行：</p>
+  <ol>
+    <li><strong>阶段一：Reduce-Scatter（\(W - 1\) 步）</strong>。每一步，每张 GPU 向环上下游发送 1 个切片（\(S/W\) 字节），同时从上游接收 1 个切片并做规约累加。经过 \(W-1\) 步后，每张 GPU 拥有其中 1 个切片的完整求和结果。本阶段单卡发送字节数：
+      \[B_{\text{RS}}^{\text{per-GPU}} = (W - 1) \cdot \frac{S}{W} = \frac{W - 1}{W}\, S\]
+    </li>
+    <li><strong>阶段二：All-Gather（\(W - 1\) 步）</strong>。每一步，每张 GPU 把自己已就绪的切片传给下游，同时从上游接收新的完整切片。经过 \(W-1\) 步后，每张 GPU 都拼齐了全部 \(W\) 个完整切片。本阶段单卡发送字节数：
+      \[B_{\text{AG}}^{\text{per-GPU}} = (W - 1) \cdot \frac{S}{W} = \frac{W - 1}{W}\, S\]
+    </li>
+  </ol>
+
+  <p>把两个阶段相加，<strong>每张 GPU 在其出向物理链路（或入向链路）上实际传输的总字节数</strong>为：</p>
+  <div class="formula">
+    \[B_{\text{AllReduce}}^{\text{per-GPU}} = 2 \cdot \frac{W - 1}{W}\, S\]
+    <small>由于现代 NVLink / InfiniBand 为全双工（full-duplex），发送与接收同时并发，瓶颈取单向（发送或接收）传输量即可。</small>
+  </div>
+
+  <p>因此，硬件链路实际跑出的有效总线带宽 \(\BusBW\) 为单卡传输字节数除以耗时 \(t\)：</p>
+  <div class="formula">
+    \[\BusBW_{\AllReduce} = \frac{B_{\text{AllReduce}}^{\text{per-GPU}}}{t} = 2 \cdot \frac{W - 1}{W} \cdot \frac{S}{t} = 2 \cdot \frac{W - 1}{W} \cdot \AlgBW\]
+    <small>同理，对于只有单阶段的 Reduce-Scatter 或 All-Gather，系数少一个 2：\(\BusBW_{\ReduceScatter} = \BusBW_{\AllGather} = \dfrac{W - 1}{W} \cdot \dfrac{S_{\text{full}}}{t}\)。</small>
+  </div>
+
+  <h3>2.3 核对 <code>lecture_07.py</code> 的集群总和写法</h3>
+  <p>现在回头看 <code>lecture_07.py:324–327</code> 和 <code>362–365</code> 的代码，你会瞬间看懂讲师为什么把分子分母都乘以了 <code>world_size</code>：</p>
+  <pre class="code-block"><code># All-reduce (lecture_07.py:324-327)
+size_bytes = data.element_size() * data.numel()
+sent_bytes = size_bytes * 2 * (world_size - 1)  # 全集群 W 张卡合计发送的总字节数！
+total_duration = world_size * duration          # 全集群 W 张卡合计占用的 GPU·秒！
+bandwidth = sent_bytes / total_duration         # 恰好等于单卡 BusBW！
+
+# Reduce-scatter (lecture_07.py:362-365)
+data_bytes = input.element_size() * input.numel()
+sent_bytes = data_bytes * (world_size - 1)      # 无 2× 系数！
+total_duration = world_size * duration
+bandwidth = sent_bytes / total_duration</code></pre>
+
+  <p>代数上一约分，立刻和 <code>nccl-tests</code> 标准公式完全等价：</p>
+  <div class="formula">
+    \[\text{bandwidth}_{\text{all\_reduce}} = \frac{\text{sent\_bytes}}{\text{total\_duration}} = \frac{S \cdot 2(W-1)}{W \cdot t} = 2 \cdot \frac{W-1}{W} \cdot \frac{S}{t} = \BusBW_{\AllReduce}\]
+    \[\text{bandwidth}_{\text{reduce\_scatter}} = \frac{\text{sent\_bytes}}{\text{total\_duration}} = \frac{S_{\text{in}} \cdot (W-1)}{W \cdot t} = \frac{W-1}{W} \cdot \frac{S_{\text{in}}}{t} = \BusBW_{\ReduceScatter}\]
+    <small>物理直觉：全集群 \(W\) 张卡每张发送 \(2\frac{W-1}{W}S\)，合计发送 \(2(W-1)S\)；除以 \(W\) 张卡的总耗时 \(W \cdot t\)，正是单卡平均物理链路总线带宽 \(\BusBW\)。</small>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>集合操作</th><th>基准张量大小 \(S\) 定义</th><th>\(\AlgBW\)</th><th>\(\BusBW / \AlgBW\) 换算系数</th><th>\(W=4\) 系数</th><th>\(W \to \infty\) 极限</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>All-Reduce</strong></td><td>单卡输入/输出大小</td><td>\(S/t\)</td><td>\(2 \cdot \frac{W-1}{W}\)</td><td>\(1.50\)</td><td>\(2.00\)</td></tr>
+        <tr><td><strong>Reduce-Scatter</strong></td><td>单卡<strong>输入</strong>（完整）大小</td><td>\(S/t\)</td><td>\(\frac{W-1}{W}\)</td><td>\(0.75\)</td><td>\(1.00\)</td></tr>
+        <tr><td><strong>All-Gather</strong></td><td>单卡<strong>输出</strong>（完整）大小</td><td>\(S/t\)</td><td>\(\frac{W-1}{W}\)</td><td>\(0.75\)</td><td>\(1.00\)</td></tr>
+        <tr><td><strong>All-to-All</strong></td><td>单卡总发送大小</td><td>\(S/t\)</td><td>\(\frac{W-1}{W}\)</td><td>\(0.75\)</td><td>\(1.00\)</td></tr>
+        <tr><td><strong>Broadcast / Reduce</strong></td><td>单卡张量大小</td><td>\(S/t\)</td><td>\(1\)</td><td>\(1.00\)</td><td>\(1.00\)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="sec-ring-svg">3 · 图解：Ring All-Reduce 的 \(2(W-1)\) 步时序与带宽守恒</h2>
+
+  <p>下面这张图把 \(W=4\) 张 GPU 上 Ring All-Reduce 的 6 步（3 步 Reduce-Scatter + 3 步 All-Gather）展开在时间轴上，直观展示为什么每条链路上累计流过 \(2 \cdot \frac{3}{4} S = 1.5 S\) 字节，以及为什么 All-Reduce 的数据量和时间都是同尺寸 Reduce-Scatter 的恰好 2 倍：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 330" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;">
+      <defs>
+        <marker id="arr-b6" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+        </marker>
+        <marker id="arr-o6" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
+        </marker>
+      </defs>
+
+      <text x="410" y="22" text-anchor="middle" font-size="14" font-weight="700" fill="#1e293b">W = 4 环状时序图：All-Reduce = Reduce-Scatter (3 步) + All-Gather (3 步)</text>
+
+      <!-- Phase Banners -->
+      <rect x="110" y="38" width="320" height="28" rx="5" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.2"/>
+      <text x="270" y="56" text-anchor="middle" font-size="12" font-weight="700" fill="#0f766e">Phase 1: Reduce-Scatter（W-1 = 3 步 · 每卡发 3S/4）</text>
+
+      <rect x="445" y="38" width="320" height="28" rx="5" fill="#fef3c7" stroke="#b45309" stroke-width="1.2"/>
+      <text x="605" y="56" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">Phase 2: All-Gather（W-1 = 3 步 · 每卡发 3S/4）</text>
+
+      <!-- Step column headers -->
+      <text x="163" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">Step 1</text>
+      <text x="270" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">Step 2</text>
+      <text x="377" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">Step 3</text>
+      <text x="498" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">Step 4</text>
+      <text x="605" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">Step 5</text>
+      <text x="712" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">Step 6</text>
+
+      <!-- Rank Labels -->
+      <text x="58" y="119" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Rank 0</text>
+      <text x="58" y="167" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Rank 1</text>
+      <text x="58" y="215" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Rank 2</text>
+      <text x="58" y="263" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Rank 3</text>
+
+      <!-- Divider line between phases -->
+      <line x1="437" y1="74" x2="437" y2="282" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5,4"/>
+
+      <!-- Row 0 (Rank 0) -->
+      <rect x="114" y="98" width="98" height="32" rx="4" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
+      <text x="163" y="118" text-anchor="middle" font-size="10.5" fill="#134e4a">发 c0 → R1 (S/4)</text>
+      <rect x="221" y="98" width="98" height="32" rx="4" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
+      <text x="270" y="118" text-anchor="middle" font-size="10.5" fill="#134e4a">加并传 c3 (S/4)</text>
+      <rect x="328" y="98" width="98" height="32" rx="4" fill="#99f6e4" stroke="#0f766e" stroke-width="1.5"/>
+      <text x="377" y="118" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">得完整 c1 ★</text>
+
+      <rect x="449" y="98" width="98" height="32" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
+      <text x="498" y="118" text-anchor="middle" font-size="10.5" fill="#78350f">传完整 c1 (S/4)</text>
+      <rect x="556" y="98" width="98" height="32" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
+      <text x="605" y="118" text-anchor="middle" font-size="10.5" fill="#78350f">传完整 c0 (S/4)</text>
+      <rect x="663" y="98" width="98" height="32" rx="4" fill="#fde68a" stroke="#b45309" stroke-width="1.5"/>
+      <text x="712" y="118" text-anchor="middle" font-size="10.5" font-weight="700" fill="#78350f">全量 [c0..c3] ✓</text>
+
+      <!-- Row 1 (Rank 1) -->
+      <rect x="114" y="146" width="98" height="32" rx="4" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
+      <text x="163" y="166" text-anchor="middle" font-size="10.5" fill="#134e4a">发 c1 → R2 (S/4)</text>
+      <rect x="221" y="146" width="98" height="32" rx="4" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
+      <text x="270" y="166" text-anchor="middle" font-size="10.5" fill="#134e4a">加并传 c0 (S/4)</text>
+      <rect x="328" y="146" width="98" height="32" rx="4" fill="#99f6e4" stroke="#0f766e" stroke-width="1.5"/>
+      <text x="377" y="166" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">得完整 c2 ★</text>
+
+      <rect x="449" y="146" width="98" height="32" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
+      <text x="498" y="166" text-anchor="middle" font-size="10.5" fill="#78350f">传完整 c2 (S/4)</text>
+      <rect x="556" y="146" width="98" height="32" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
+      <text x="605" y="166" text-anchor="middle" font-size="10.5" fill="#78350f">传完整 c1 (S/4)</text>
+      <rect x="663" y="146" width="98" height="32" rx="4" fill="#fde68a" stroke="#b45309" stroke-width="1.5"/>
+      <text x="712" y="166" text-anchor="middle" font-size="10.5" font-weight="700" fill="#78350f">全量 [c0..c3] ✓</text>
+
+      <!-- Row 2 (Rank 2) -->
+      <rect x="114" y="194" width="98" height="32" rx="4" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
+      <text x="163" y="214" text-anchor="middle" font-size="10.5" fill="#134e4a">发 c2 → R3 (S/4)</text>
+      <rect x="221" y="194" width="98" height="32" rx="4" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
+      <text x="270" y="214" text-anchor="middle" font-size="10.5" fill="#134e4a">加并传 c1 (S/4)</text>
+      <rect x="328" y="194" width="98" height="32" rx="4" fill="#99f6e4" stroke="#0f766e" stroke-width="1.5"/>
+      <text x="377" y="214" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">得完整 c3 ★</text>
+
+      <rect x="449" y="194" width="98" height="32" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
+      <text x="498" y="214" text-anchor="middle" font-size="10.5" fill="#78350f">传完整 c3 (S/4)</text>
+      <rect x="556" y="194" width="98" height="32" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
+      <text x="605" y="214" text-anchor="middle" font-size="10.5" fill="#78350f">传完整 c2 (S/4)</text>
+      <rect x="663" y="194" width="98" height="32" rx="4" fill="#fde68a" stroke="#b45309" stroke-width="1.5"/>
+      <text x="712" y="214" text-anchor="middle" font-size="10.5" font-weight="700" fill="#78350f">全量 [c0..c3] ✓</text>
+
+      <!-- Row 3 (Rank 3) -->
+      <rect x="114" y="242" width="98" height="32" rx="4" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
+      <text x="163" y="262" text-anchor="middle" font-size="10.5" fill="#134e4a">发 c3 → R0 (S/4)</text>
+      <rect x="221" y="242" width="98" height="32" rx="4" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.2"/>
+      <text x="270" y="262" text-anchor="middle" font-size="10.5" fill="#134e4a">加并传 c2 (S/4)</text>
+      <rect x="328" y="242" width="98" height="32" rx="4" fill="#99f6e4" stroke="#0f766e" stroke-width="1.5"/>
+      <text x="377" y="262" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">得完整 c0 ★</text>
+
+      <rect x="449" y="242" width="98" height="32" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
+      <text x="498" y="262" text-anchor="middle" font-size="10.5" fill="#78350f">传完整 c0 (S/4)</text>
+      <rect x="556" y="242" width="98" height="32" rx="4" fill="#fffbeb" stroke="#b45309" stroke-width="1.2"/>
+      <text x="605" y="262" text-anchor="middle" font-size="10.5" fill="#78350f">传完整 c3 (S/4)</text>
+      <rect x="663" y="242" width="98" height="32" rx="4" fill="#fde68a" stroke="#b45309" stroke-width="1.5"/>
+      <text x="712" y="262" text-anchor="middle" font-size="10.5" font-weight="700" fill="#78350f">全量 [c0..c3] ✓</text>
+
+      <!-- Bottom Summary Bar -->
+      <rect x="110" y="290" width="655" height="28" rx="5" fill="#f1f5f9" stroke="#475569" stroke-width="1"/>
+      <text x="437" y="308" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1e293b">单卡每步发 S/4 × 共 6 步 = 1.5S 字节  ⇒  BusBW = 1.5S / t = 2·((W-1)/W)·AlgBW（约等于物理链路带宽 B）</text>
+    </svg>
+    <div class="diagram-cap">图 6.1：4 卡 Ring All-Reduce 的 6 步流水时序。每张卡在每一步都满载发送 \(S/4\) 字节，6 步共发送 \(1.5S\) 字节；如果只做 Phase 1（Reduce-Scatter），数据量减半为 \(0.75S\)，在理想无延迟抖动下耗时也减半，因此两者测出的物理 \(\BusBW\) 相同。</div>
+  </div>
+
+  <h2 id="sec-invariance">4 · 为什么 BusBW 独立于 <code>world_size</code> 与拓扑（Ring / Tree）？</h2>
+
+  <p>在 <code>lecture_07.py:330–333</code> 的注释中，讲师写下了三条极其凝练的结论，我们把每条背后的数学原理彻底展开：</p>
+
+  <ol>
+    <li><strong>“Effective bandwidth \(\approx 2 \cdot \text{size\_bytes} / t\)”</strong>：当 \(W\) 较大时（例如 64 卡、1024 卡），\(\frac{W-1}{W} \to 1\)，因此 \(\BusBW_{\AllReduce} = 2\frac{W-1}{W}\frac{S}{t} \approx \frac{2S}{t}\)。</li>
+    <li><strong>“Independent of <code>world_size</code>（与卡数无关）”</strong>：假设每张 GPU 的单向物理链路带宽为 \(B\)（例如 H100 NVLink 4.0 单向 450 GB/s）。在带宽受限的大张量场景下，Ring All-Reduce 耗时为：
+      <div class="formula">
+        \[t_{\text{ring}} = \underbrace{2(W - 1)\alpha}_{\text{延迟项（大张量可忽略）}} + \underbrace{2 \cdot \frac{W - 1}{W} \cdot \frac{S}{B}}_{\text{带宽项}} \approx 2 \cdot \frac{W - 1}{W} \cdot \frac{S}{B}\]
+        <small>代入 \(\BusBW\) 定义，因子 \(2\frac{W-1}{W}\) 与 \(S\) 完美消去，直接得到 \(\BusBW \approx B\)——无论你是 4 卡、8 卡还是 512 卡，只要链路打满，\(\BusBW\) 永远收敛到硬件物理带宽 \(B\)！</small>
+      </div>
+    </li>
+    <li><strong>“Independent of topology (ring or tree)（与底层拓扑无关）”</strong>：为什么即便 NCCL 在多机大模型上自动把算法从 Ring 切换成 <strong>Double Binary Tree（双二叉树）</strong>，我们依然用同一个 \(2\frac{W-1}{W}\) 系数去算 \(\BusBW\)？因为 \(2\frac{W-1}{W} S\) 是信息论意义上<strong>任意拓扑完成 All-Reduce 的单卡理论最小通信量下界</strong>（每个张量元素都必须至少离开原卡一次参与归约、再回传给所有需要它的卡一次）。<code>nccl-tests</code> 刻意把 \(\BusBW\) 定义为“相对于理论最优下界的等效总线带宽”：
+      <ul>
+        <li>如果你用更差的算法（比如所有卡先发给 Rank 0 再广播），耗时 \(t\) 变长，算出来的 \(\BusBW\) 就会远低于物理带宽 \(B\)，一眼暴露低效；</li>
+        <li>如果你用树形拓扑（Double Binary Tree）在大集群上把延迟项从 \(O(W\alpha)\) 降到 \(O(\log W \cdot \alpha)\)，耗时 \(t\) 变短，\(\BusBW\) 就更贴近物理上限 \(B\)。</li>
+      </ul>
+      因此，\(\BusBW\) 就像一把<strong>与算法、拓扑、卡数解耦的统一标尺</strong>——拿到一台新集群，跑一遍 <code>all_reduce</code> 看到 \(\BusBW\) 达到物理标称带宽的 80%–90%，就可以放心地开始训练。
+    </li>
+  </ol>
+
+  <h2 id="sec-code-audit">5 · 代码走查与实测核对：4-GPU 日志逐数验算（含 4× 尺寸彩蛋）</h2>
+
+  <p>现在打开 <code>var/traces/lecture_07_stdout.txt</code> 第 48–63 行，把 Modal 4-GPU 集群跑出来的真实数据逐一拿来做算术验算！先看原始日志：</p>
+
+  <pre class="code-block"><code>[all_reduce] Rank 0: all_reduce(world_size=4, num_elements=104857600) took 1.60ms
+[all_reduce] Rank 2: all_reduce(world_size=4, num_elements=104857600) took 1.38ms
+[all_reduce] Rank 1: all_reduce(world_size=4, num_elements=104857600) took 1.50ms
+[all_reduce] Rank 3: all_reduce(world_size=4, num_elements=104857600) took 1.38ms
+[all_reduce] Rank 1: all_reduce measured bandwidth = 390 GB/s
+[all_reduce] Rank 2: all_reduce measured bandwidth = 426 GB/s
+[all_reduce] Rank 0: all_reduce measured bandwidth = 366 GB/s
+[all_reduce] Rank 3: all_reduce measured bandwidth = 425 GB/s
+[reduce_scatter] Rank 0: reduce_scatter(world_size=4, num_elements=104857600) took 2.61ms
+[reduce_scatter] Rank 1: reduce_scatter(world_size=4, num_elements=104857600) took 2.47ms
+[reduce_scatter] Rank 2: reduce_scatter(world_size=4, num_elements=104857600) took 2.39ms
+[reduce_scatter] Rank 3: reduce_scatter(world_size=4, num_elements=104857600) took 2.39ms
+[reduce_scatter] Rank 1: reduce_scatter measured bandwidth = 475 GB/s
+[reduce_scatter] Rank 0: reduce_scatter measured bandwidth = 450 GB/s
+[reduce_scatter] Rank 2: reduce_scatter measured bandwidth = 490 GB/s
+[reduce_scatter] Rank 3: reduce_scatter measured bandwidth = 490 GB/s</code></pre>
+
+  <div class="warn">
+    <span class="tag">极易踩坑的真相 · 为什么 Reduce-Scatter 耗时（2.39ms）反而比 All-Reduce（1.38ms）更长？！</span>
+    如果你刚背完“All-Reduce 耗时是 Reduce-Scatter 的 2 倍”，看到上面日志一定会愣住：<code>all_reduce</code> 只花了 <code>1.38ms</code>，怎么 <code>reduce_scatter</code> 反而花了 <code>2.39ms</code>（几乎是 2 倍长而不是一半）？<br>
+    <strong>回到源码 <code>lecture_07.py:305</code> vs <code>342</code> 一看便知！</strong>
+    <ul>
+      <li>在 <code>all_reduce</code> 中：<code>data = torch.randn(num_elements, ...)</code> → 形状为 <code>(104,857,600,)</code>，float32 下单卡张量大小 \(S_{\text{AR}} = 100 \times 2^{20} \times 4 = \mathbf{400\;\text{MiB}}\)。</li>
+      <li>在 <code>reduce_scatter</code> 中：<code>input = torch.randn(world_size, num_elements, ...)</code> → 形状为 <code>(4, 104,857,600)</code>，float32 下单卡输入大小 \(S_{\text{RS}} = 4 \times 400\;\text{MiB} = \mathbf{1600\;\text{MiB}}\)（<strong>恰好是 <code>all_reduce</code> 张量的 4 倍大！</strong>）。</li>
+    </ul>
+    再算单卡实际链路发送量：
+    <ul>
+      <li><code>all_reduce</code>：\(2 \cdot \frac{3}{4} \times 400\;\text{MiB} = \mathbf{600\;\text{MiB}}\)（全集群 <code>sent_bytes</code> \(= 2400\;\text{MiB} = 2.34375\;\text{GiB}\)）；</li>
+      <li><code>reduce_scatter</code>：\(1 \cdot \frac{3}{4} \times 1600\;\text{MiB} = \mathbf{1200\;\text{MiB}}\)（全集群 <code>sent_bytes</code> \(= 4800\;\text{MiB} = 4.6875\;\text{GiB}\)）！</li>
+    </ul>
+    <code>reduce_scatter</code> 在这段代码里实际搬运的总字节数是 <code>all_reduce</code> 的 <strong>2 倍</strong>（1200 MiB vs 600 MiB），所以耗时接近 2 倍（2.39ms vs 1.38ms）完全合乎物理规律！
+  </div>
+
+  <h3>5.1 逐卡精确验算表</h3>
+  <p>注意代码第 328 行与第 366 行除以的是 <code>1024**3</code>（即 GiB/s，日志里习惯标为 <code>GB/s</code>）。让我们把每个 Rank 的耗时带入公式验算：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>实验</th><th>单卡张量 \(S\)</th><th>单卡链路流量 \(B^{\text{per-GPU}}\)</th><th>Rank</th><th>实测耗时 \(t\)</th><th>公式验算 \(\BusBW = B^{\text{per-GPU}}/t\)</th><th>stdout 打印值</th></tr>
+      </thead>
+      <tbody>
+        <tr><td rowspan="4"><strong>All-Reduce</strong><br><code>(100M,)</code> fp32</td><td rowspan="4">400 MiB<br>(0.390625 GiB)</td><td rowspan="4">600 MiB<br>(0.5859375 GiB)</td><td>Rank 0</td><td>1.60 ms</td><td>\(0.5859375 / 0.00160 = 366.2\) GiB/s</td><td><strong>366 GB/s</strong> ✓</td></tr>
+        <tr><td>Rank 1</td><td>1.50 ms</td><td>\(0.5859375 / 0.00150 = 390.6\) GiB/s</td><td><strong>390 GB/s</strong> ✓</td></tr>
+        <tr><td>Rank 2</td><td>1.38 ms</td><td>\(0.5859375 / 0.00138 = 424.6\) GiB/s</td><td><strong>426 GB/s</strong> ✓</td></tr>
+        <tr><td>Rank 3</td><td>1.38 ms</td><td>\(0.5859375 / 0.00138 = 424.6\) GiB/s</td><td><strong>425 GB/s</strong> ✓</td></tr>
+        <tr><td rowspan="4"><strong>Reduce-Scatter</strong><br><code>(4, 100M)</code> fp32</td><td rowspan="4">1600 MiB<br>(1.5625 GiB)</td><td rowspan="4">1200 MiB<br>(1.171875 GiB)</td><td>Rank 0</td><td>2.61 ms</td><td>\(1.171875 / 0.00261 = 449.0\) GiB/s</td><td><strong>450 GB/s</strong> ✓</td></tr>
+        <tr><td>Rank 1</td><td>2.47 ms</td><td>\(1.171875 / 0.00247 = 474.4\) GiB/s</td><td><strong>475 GB/s</strong> ✓</td></tr>
+        <tr><td>Rank 2</td><td>2.39 ms</td><td>\(1.171875 / 0.00239 = 490.3\) GiB/s</td><td><strong>490 GB/s</strong> ✓</td></tr>
+        <tr><td>Rank 3</td><td>2.39 ms</td><td>\(1.171875 / 0.00239 = 490.3\) GiB/s</td><td><strong>490 GB/s</strong> ✓</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 从 490 GB/s 反推底层硬件 + 为什么 Reduce-Scatter 带宽更高？</span>
+    1. <strong>微小舍入差来源</strong>：表格中 Rank 2 的 <code>1.38ms</code> 是 <code>render_duration</code> 保留两位小数后的显示值（真实未截断的 <code>duration</code> 约为 <code>1.375ms</code>，\(0.5859375 / 0.001375 = 426.1 \to 426\text{ GB/s}\)），与日志分毫不差。<br>
+    2. <strong>为什么 Reduce-Scatter（450–490 GB/s）比 All-Reduce（366–426 GB/s）更高？</strong>两个叠加原因：(a) Reduce-Scatter 的单卡传输量高达 1200 MiB（是 All-Reduce 的 2 倍），固定延迟项 \(\alpha\) 与单次 <code>dist.barrier()</code> 的 ~0.15ms 抖动在 2.4ms 里的占比显著低于在 1.4ms 里的占比；(b) Reduce-Scatter 只有一轮同步阶段，而 All-Reduce 需要两轮（Reduce-Scatter + All-Gather）流水衔接。<br>
+    3. <strong>硬件画像</strong>：450–490 GB/s 的单向有效 BusBW 已经非常接近 H100/B200 级别 NVLink + NVSwitch 的实测单向带宽水平（作为对照，PCIe Gen5 x16 单向仅 ~64 GB/s，InfiniBand NDR 单口仅 ~50 GB/s）——这正是 NVLink 比跨机网络快一个数量级的铁证！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=338">step 338</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=342">step 342</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=343">step 343</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=354">step 354</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=361">step 361</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=372">step 372</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=373">step 373</a></div>
+
+  <h2 id="sec-refs">6 · 权威参考卡片</h2>
+
+  <div class="paper-card" id="card-nccl-perf">
+    <h3>NCCL-Tests Performance Formula &amp; Production Benchmarking</h3>
+    <div class="paper-meta"><span class="org">NVIDIA &amp; Stas Bekman</span> · 官方文档与开源基准 · <a href="https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md#allreduce">NVIDIA nccl-tests PERFORMANCE.md</a> · <a href="https://github.com/stas00/ml-engineering/blob/master/network/benchmarks/all_reduce_bench.py">stas00 all_reduce_bench.py</a></div>
+    <div class="tldr">工业界验收新 GPU 集群互连健康度的两份必备参考：一份定义了所有集合操作的官方 BusBW 换算表，一份给出了可直接上生产集群跑的 PyTorch <code>all_reduce_bench.py</code> 模板。</div>
+    <h4>工程实践要点</h4>
+    <ul>
+      <li><strong>多尺寸扫描（Sweep）</strong>：单测一个 400 MiB 只能反映大消息带宽（bandwidth-bound）；完整的 NCCL 体检需要从 8 KB 扫到 4 GB——小消息看延迟 \(\alpha\)（latency-bound），大消息看 \(\BusBW\) 平台期（bandwidth-bound）。</li>
+      <li><strong>多轮平均 + CUDA Events</strong>：生产脚本用 <code>torch.cuda.Event(enable_timing=True)</code> 或连续跑 20+ 次 <code>all_reduce</code> 取平均，消除单次 Python/barrier 抖动。</li>
+      <li><strong>多机体检必看</strong>：如果 8 卡单机内 \(\BusBW\) 有 450 GB/s，但跨 2 机 16 卡骤降到 5 GB/s（远低于 IB 50 GB/s 标称值），通常意味着 RDMA 没生效、流量回退到了 TCP/Ethernet，立刻排查 <code>NCCL_IB_DISABLE</code>、<code>NCCL_SOCKET_IFNAME</code> 与 GPUDirect 驱动！</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=378">step 378</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=379">step 379</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=380">step 380</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=382">step 382</a></div>
+
+  <h2 id="sec-recap">7 · 全模块逻辑串联</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    NCCL 通信性能基准测试（如何测准 + 如何换算）<br>
+    &nbsp;&nbsp;├─ 计时三件套：Warmup（消冷启动）+ cuda.synchronize（等 GPU 核真完成）+ dist.barrier（齐起跑与收尾）<br>
+    &nbsp;&nbsp;├─ 算法带宽 AlgBW = S / t（应用视角，不能直接对标硬件带宽）<br>
+    &nbsp;&nbsp;├─ 总线带宽 BusBW（硬件归一化标尺）：<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ All-Reduce：BusBW = 2·((W-1)/W)·(S/t) = sent_bytes / (W·t)<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ Reduce-Scatter / All-Gather：BusBW = ((W-1)/W)·(S/t)<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 核心性质：独立于 world_size 与拓扑（Ring/Tree），大张量下直接收敛到单卡物理链路带宽 B<br>
+    &nbsp;&nbsp;└─ 4-GPU 实测验算（lecture_07_stdout.txt）：<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ All-Reduce（400 MiB，单卡发 600 MiB）：1.38–1.60ms → 366–426 GB/s<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ Reduce-Scatter（1600 MiB，单卡发 1200 MiB）：2.39–2.61ms → 450–490 GB/s
+    <small>Part 1 通信与硬件底座全部就绪！下一模块正式进入 Part 2：分布式训练的基石——数据并行（DDP）与 ZeRO / FSDP 演进。</small>
+  </div>
+
+  <h2 id="sec-quiz">8 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 如果在 <code>all_reduce</code> 基准测试中删掉 <code>torch.cuda.synchronize()</code>，保留 <code>async_op=False</code> 和 <code>time.time()</code>，测出来的带宽会偏高还是偏低？为什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>会严重偏高（可能出现上万 GB/s 的荒谬数字）。</strong>因为 PyTorch 调用 NCCL kernel 是异步入队到 GPU Stream 的，即便 <code>async_op=False</code>，CPU 线程也可能在 GPU 真正完成 NVLink 数据传输之前就从函数返回并执行 <code>end_time = time.time()</code>。此时测到的只是 CPU 发射指令的微秒级耗时，而非 GPU 通信的实际耗时。</div>
+    </details>
+    <details>
+      <summary>2. 在一个 \(W = 8\) 张 GPU 的节点上，对一个 <code>1 GiB</code> 的张量做 All-Reduce，实测耗时 \(t = 4.0\;\text{ms}\)。请分别计算 \(\AlgBW\) 和 \(\BusBW\)。</summary>
+      <div class="answer"><span class="tag">参考答案</span><br>
+      • \(\AlgBW = \dfrac{S}{t} = \dfrac{1\;\text{GiB}}{0.004\;\text{s}} = \mathbf{250\;\text{GiB/s}}\)。<br>
+      • \(\BusBW = 2 \cdot \dfrac{W-1}{W} \cdot \AlgBW = 2 \cdot \dfrac{7}{8} \times 250 = 1.75 \times 250 = \mathbf{437.5\;\text{GiB/s}}\)。<br>
+      可以看到，单看 \(\AlgBW\)（250 GiB/s）会误以为只用了一半的 H100 NVLink 带宽（450 GB/s），而换算成 \(\BusBW\)（437.5 GiB/s）才反映出链路几乎已经打满！</div>
+    </details>
+    <details>
+      <summary>3. 为什么 <code>lecture_07.py</code> 中 <code>all_reduce</code> 写 <code>sent_bytes = size_bytes * 2 * (world_size - 1)</code> 且 <code>total_duration = world_size * duration</code>？这和 <code>nccl-tests</code> 的 \(\BusBW = 2 \frac{W-1}{W} \frac{S}{t}\) 是一回事吗？</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>完全是一回事。</strong>全集群 \(W\) 张卡中，每张卡在 Ring All-Reduce 的 \(2(W-1)\) 步里每步发 \(S/W\) 字节，单卡发 \(2\frac{W-1}{W}S\) 字节，全集群 \(W\) 张卡总发送字节数恰好是 \(W \times 2\frac{W-1}{W}S = 2(W-1)S\)（即 <code>sent_bytes</code>）；全集群总耗时是 \(W \cdot t\)（即 <code>total_duration</code>）。两者相除 \(\frac{2(W-1)S}{W \cdot t} = 2\frac{W-1}{W}\frac{S}{t}\)，与 <code>nccl-tests</code> 的单卡 \(\BusBW\) 公式恒等。</div>
+    </details>
+    <details>
+      <summary>4. 既然理论上同尺寸张量的 Reduce-Scatter 耗时应是 All-Reduce 的一半，为什么 <code>lecture_07_stdout.txt</code> 里 <code>reduce_scatter</code> 花了 <code>2.39ms</code> 而 <code>all_reduce</code> 只花了 <code>1.38ms</code>？</summary>
+      <div class="answer"><span class="tag">参考答案</span>因为两段基准代码构造的输入张量尺寸不同！<code>all_reduce</code> 构造的是一维张量 <code>(num_elements,)</code> = 400 MiB（单卡链路发 \(1.5 \times 400 = 600\;\text{MiB}\)）；而 <code>reduce_scatter</code> 构造的是二维张量 <code>(world_size, num_elements)</code> = \(4 \times 400 = 1600\;\text{MiB}\)（单卡链路发 \(0.75 \times 1600 = 1200\;\text{MiB}\)）。后者实际搬运的数据量是前者的 <strong>2 倍</strong>，因此耗时接近 2 倍，且两者换算后的 \(\BusBW\) 均处于同一硬件带宽量级（425 vs 490 GB/s）。</div>
+    </details>
+    <details>
+      <summary>5. 当你在 128 卡集群上使用 Tree All-Reduce（而非 Ring All-Reduce）时，计算 \(\BusBW\) 的系数是否应该改变？为什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>不应该改变</strong>，依然使用 \(2\frac{W-1}{W}\)。因为 \(\BusBW\) 的设计初衷是提供一把<strong>与底层算法和拓扑无关</strong>的硬件性能标尺：分子 \(2\frac{W-1}{W}S\) 代表任意算法完成 All-Reduce 必须跨链路传输的理论最小数据量下界。Tree 算法通过把延迟步数从 \(O(W)\) 降为 \(O(\log W)\) 来缩短实测耗时 \(t\)，从而让测得的 \(\BusBW\) 更接近物理链路带宽上限 \(B\)，而不是靠改系数来“美化”数字。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_05.html"><span class="dir">← 上一模块</span>5 · torch.distributed 多进程实战走查</a>
+    <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · 数据并行（DDP）与 ZeRO / FSDP 演进</a>
+  </div>
+
+</div></main>
+</body>
+</html>

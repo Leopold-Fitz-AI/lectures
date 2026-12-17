@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8 · 张量并行（TP）与反向传播推导 · CS336 L7 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L7</a><span>分布式并行深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 分布式通信与硬件基础</div>
+    <a href="module_01.html">1 · 从单卡到多卡：并行统一视角</a>
+    <a href="module_02.html">2 · 集合通信（上）：基础原语与 All-Gather</a>
+    <a href="module_03.html">3 · 集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All</a>
+    <a href="module_04.html">4 · 互连硬件全景与 NCCL 底层栈</a>
+    <div class="nav-group">第二部分 · PyTorch 分布式实战与性能基准</div>
+    <a href="module_05.html">5 · torch.distributed 多进程实战走查</a>
+    <a href="module_06.html">6 · NCCL 带宽基准与 BusBW 数学推导</a>
+    <div class="nav-group">第三部分 · 分布式训练核心并行策略</div>
+    <a href="module_07.html">7 · 数据并行（DDP）与 ZeRO / FSDP 演进</a>
+    <a href="module_08.html" class="active">8 · 张量并行（TP）与反向传播推导</a>
+    <a href="module_09.html">9 · 流水线并行（PP）与气泡消除</a>
+    <a href="module_10.html">10 · 通信计算重叠、前沿并行与全局选型</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 7<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a><br><a href="../site_l5/index.html">← 前往 Lecture 5 讲义</a></div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 8 · 第三部分 · 分布式训练核心并行策略</div>
+  <h1>张量并行（TP）与反向传播完全推导</h1>
+  <p class="lede">数据并行（模块 7）沿 <strong>Batch 维度</strong>切分数据，但面对单个矩阵乘就大到装不进显存、或追求极低单步延迟的场景时，我们必须把手术刀直接伸进每一层神经网络的内部——沿<strong>宽度（Width / Hidden Dimension）维度</strong>把权重矩阵劈开，这就是<strong>张量并行（Tensor Parallelism, TP）</strong>。本模块对应 <code>lecture_07.py:439-482</code>（trace steps 465–533），逐行剖析课堂的列切分 MLP 前向实现与 Modal 4 卡实测输出，<strong>完整解答讲座留作课后作业的 TP 反向传播推导与 <code>torch.autograd.Function</code> 共轭算子 \(f, g\) 实现</strong>，拆解 Megatron-LM 列并行 + 行并行省去一半通信的经典技巧与多头注意力切分，最后用严格的计算通信比公式定量证明：<strong>为什么 TP 必须锁死在单机 NVLink / NVSwitch 域内</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-idea">核心思想：沿宽度维度切分单层矩阵乘</a></li>
+      <li><a href="#sec-walkthrough">源码逐行走查：tensor_parallelism_main 与 4 卡实测验证</a></li>
+      <li><a href="#sec-homework">课后作业完全解答：TP 反向传播链式法则与共轭算子 f / g</a></li>
+      <li><a href="#sec-megatron-mlp">Megatron-LM 经典绝技：列并行 + 行并行省去一半通信</a></li>
+      <li><a href="#sec-mha-tp">推广到 Multi-Head Attention 与 GQA 的按头切分</a></li>
+      <li><a href="#sec-comm-math">定量证明：为什么 TP 必须锁死在 NVLink 域内？</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-idea">1 · 核心思想：沿宽度维度切分单层矩阵乘</h2>
+
+  <p>在 <code>tensor_parallelism()</code> 开场（steps 465–467），讲师用一句话概括了张量并行的分片策略：<em>“Sharding strategy: each rank gets part of each layer, transfer all data/activations.”</em> 与 DDP 恰好相反——DDP 是“数据切分、权重复制”，而 TP 是<strong>“数据（输入激活）复制、层内权重切分”</strong>。</p>
+
+  <div class="diagram-box">
+    <img src="images/tensor-parallelism.png" alt="张量并行宽度维度切分示意图">
+    <div class="diagram-cap">图 8-1 · 讲座原图（<code>images/tensor-parallelism.png</code>，step 466）：每张 GPU 持有每一层权重矩阵的 \(1/W\) 列分片，并行计算局部输出激活，再汇总拼合。</div>
+  </div>
+
+  <p>从线性代数角度看，矩阵乘法的分块性质是张量并行能够做到<strong>数学上 100% 精确等价</strong>的基石。给定输入激活 \(X \in \mathbb{R}^{B \times D}\) 和权重矩阵 \(W \in \mathbb{R}^{D \times D}\)，把 \(W\) 沿列（输出特征维）均匀切成 \(W_{\text{size}}\) 份（为避免与权重符号混淆，本模块用 \(P\) 表示 TP 并行度 <code>world_size</code>）：</p>
+
+  <div class="formula">
+    \[W = \begin{bmatrix} W_0 & W_1 & \cdots & W_{P-1} \end{bmatrix}, \qquad W_r \in \mathbb{R}^{D \times (D/P)}\]
+    \[X W = X \begin{bmatrix} W_0 & W_1 & \cdots & W_{P-1} \end{bmatrix} = \begin{bmatrix} X W_0 & X W_1 & \cdots & X W_{P-1} \end{bmatrix}\]
+    <small>由于激活函数 \(\GELU\) 是逐元素（element-wise）运算，它与按列拼接完全可交换：\(\GELU([XW_0, \dots, XW_{P-1}]) = [\GELU(XW_0), \dots, \GELU(XW_{P-1})]\)！</small>
+  </div>
+
+  <p>这就意味着：只要所有 \(P\) 张卡都持有相同的输入 \(X\)，每张卡只需用自己本地的 \(1/P\) 权重 \(W_r\) 算完 \(Y_r = \GELU(X W_r) \in \mathbb{R}^{B \times (D/P)}\)，最后通过一次 <strong>All-Gather + 按列拼接（<code>torch.cat(..., dim=1)</code>）</strong>，就能让每张卡恢复出完整的下一层输入 \(Y \in \mathbb{R}^{B \times D}\)！</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=465">step 465</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=466">step 466</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=467">step 467</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=468">step 468</a></div>
+
+  <h2 id="sec-walkthrough">2 · 源码逐行走查：<code>tensor_parallelism_main</code> 与 4 卡实测验证</h2>
+
+  <p>下面逐行精读 <code>lecture_07.py:447-481</code>（trace steps 481–528），模型依然是 4 层深度 MLP（\(B = 128\)，\(D = 1024\)，\(P = 4\)，故每卡宽度 <code>local_num_dim = 256</code>）：</p>
+
+  <pre class="code-block"><code># lecture_07.py:447-481（关键行注释）
+def tensor_parallelism_main(rank: int, world_size: int, data: tensor, num_layers: int):
+    setup(rank, world_size)
+
+    # 1. 所有 Rank 都拿到完整的输入数据 (128 x 1024) —— 注意与 DDP 不同，这里不切 batch！
+    data = data.to(cuda_if_available(rank))
+    batch_size = data.size(0)                      # 128
+    num_dim = data.size(1)                         # 1024
+    local_num_dim = int_divide(num_dim, world_size) # 1024 // 4 = 256
+
+    # 2. 每张卡只分配 1/world_size 的列分片参数：每层形状 (1024, 256)
+    params = [get_init_params(num_dim, local_num_dim, rank) for layer in range(num_layers)]
+
+    # 3. 逐层前向传播
+    x = data
+    for layer in range(num_layers):
+        # 本地矩阵乘：(128, 1024) @ (1024, 256) -> (128, 256)
+        x = x @ params[layer]
+        x = F.gelu(x)                              # 逐元素非线性，完全本地执行！
+
+        # 为 All-Gather 预分配 4 个 (128, 256) 的接收张量列表
+        activations = [
+            torch.empty(batch_size, local_num_dim, device=cuda_if_available(rank))
+            for _ in range(world_size)
+        ]
+
+        # 集合通信：把 4 张卡的 (128, 256) 局部激活收集到每张卡
+        dist.all_gather(tensor_list=activations, tensor=x, async_op=False)
+
+        # 沿特征维 dim=1 拼接还原为 (128, 1024)，供下一层输入
+        x = torch.cat(activations, dim=1)
+
+    print(f"[tensor_parallelism] Rank {rank}: forward pass produced activations {summarize_tensor(x)}", flush=True)
+    # Backward pass: homework exercise
+    cleanup()</code></pre>
+
+  <h3>对照 Modal 4 卡真实 <code>lecture_07_stdout.txt</code> 输出</h3>
+  <pre class="code-block"><code># var/traces/lecture_07_stdout.txt:68-71
+[tensor_parallelism] Rank 0: forward pass produced activations 128x1024[4.0669...]
+[tensor_parallelism] Rank 1: forward pass produced activations 128x1024[4.0669...]
+[tensor_parallelism] Rank 2: forward pass produced activations 128x1024[4.0669...]
+[tensor_parallelism] Rank 3: forward pass produced activations 128x1024[4.0669...]</code></pre>
+
+  <p>四张卡输出的激活形状全部精确为 <code>128x1024</code>，且首元素完全一致为 <code>4.0669...</code>——说明每一层的列分片计算 + <code>all_gather</code> + <code>torch.cat(dim=1)</code> 在 4 张卡上保持了严格同步。</p>
+
+  <div class="warn">
+    <span class="tag">火眼金睛 · 抓出教学代码里的隐藏细节</span>
+    请仔细看 <code>get_init_params(num_dim, local_num_dim, rank)</code>（<code>lecture_07.py:594-597</code>）：它内部写死了 <code>torch.random.manual_seed(0)</code>！在 DDP 里这很正确（所有卡必须有相同初始权重）；但在 TP 里，这会导致 4 张卡初始化出<strong>一模一样的 4 份 \(1024 \times 256\) 权重列分片</strong>（对称性破缺失效）。真实生产框架中，TP 初始化必须让每个 rank 使用不同的随机种子（如 <code>seed + rank</code>），或者在全局生成完整 \(D \times D\) 矩阵后再按列切片分发给各卡！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=481">step 481</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=487">step 487</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=499">step 499</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=506">step 506</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=507">step 507</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=524">step 524</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=525">step 525</a></div>
+
+  <h2 id="sec-homework">3 · 课后作业完全解答：TP 反向传播链式法则与共轭算子 \(f / g\)</h2>
+
+  <p><code>lecture_07.py:479</code> 留了一行令无数学生挠头的注释：<code># Backward pass: homework exercise</code>。为什么不能直接对上面的代码调 <code>loss.backward()</code>？因为 <strong><code>dist.all_gather</code> 默认是不可微的通信原语</strong>（不会自动注册反向传播梯度规则），而且更致命的是：<strong>输入 \(X\) 被复制到了全部 \(P\) 张卡上，反向传播时 \(X\) 必须把来自所有 \(P\) 个分支的梯度加起来！</strong></p>
+
+  <h3>3.1 严格链式法则推导</h3>
+
+  <p>考虑任意一层列并行线性变换：输入 \(X \in \mathbb{R}^{B \times D}\) 在所有 \(P\) 张卡上完全相同，Rank \(r\) 持有权重分片 \(W_r \in \mathbb{R}^{D \times (D/P)}\)，前向计算局部线性输出 \(Z_r = X W_r \in \mathbb{R}^{B \times (D/P)}\)，随后拼接成完整输出 \(Z = [Z_0, Z_1, \dots, Z_{P-1}]\)。假设上游传回给完整输出 \(Z\) 的梯度为 \(\frac{\partial L}{\partial Z} = \bigl[\frac{\partial L}{\partial Z_0}, \dots, \frac{\partial L}{\partial Z_{P-1}}\bigr]\)（记 \(\overline{Z}_r = \frac{\partial L}{\partial Z_r} \in \mathbb{R}^{B \times (D/P)}\)）：</p>
+
+  <ol>
+    <li><strong>对 <code>All-Gather + Cat</code> 求反向（Split / Slice）</strong>：既然前向是把各卡的 \(Z_r\) 拼成完整 \(Z\)，那么反向时 Rank \(r\) 只需从完整上游梯度 \(\overline{Z}\) 中切出属于自己的第 \(r\) 段 \(\overline{Z}_r\)（若是多卡独立算下游损失，需先用 <code>Reduce-Scatter</code> 合并来自各卡下游的梯度再切分，见下文注记）；</li>
+    <li><strong>对本卡权重分片 \(W_r\) 求梯度（完全本地，零通信！）</strong>：
+      <div class="formula">
+        \[\frac{\partial L}{\partial W_r} = X^\top \overline{Z}_r \in \mathbb{R}^{D \times (D/P)}\]
+        <small>因为 \(W_r\) 只影响本卡的 \(Z_r\)，且 \(X\) 与 \(\overline{Z}_r\) 都在本卡显存里，因此权重梯度 <strong>不需要任何跨卡通信</strong>！</small>
+      </div>
+    </li>
+    <li><strong>对共享输入激活 \(X\) 求梯度（必须执行 <code>All-Reduce(SUM)</code>！）</strong>：
+      因为同一份 \(X\) 同时流向了全部 \(P\) 个分片 \(Z_0 = X W_0, \dots, Z_{P-1} = X W_{P-1}\)，由多元微积分全微分链式法则，\(X\) 的总梯度等于全部 \(P\) 条分支贡献的局部梯度之和：
+      <div class="formula">
+        \[\frac{\partial L}{\partial X} = \sum_{r=0}^{P-1} \frac{\partial L}{\partial Z_r} W_r^\top = \underbrace{\overline{Z}_0 W_0^\top}_{\text{Rank 0 计算}} + \underbrace{\overline{Z}_1 W_1^\top}_{\text{Rank 1 计算}} + \cdots + \underbrace{\overline{Z}_{P-1} W_{P-1}^\top}_{\text{Rank } P-1 \text{ 计算}}\]
+        <small>每张卡先在本地算出局部偏梯度 \(\overline{X}^{(r)} = \overline{Z}_r W_r^\top \in \mathbb{R}^{B \times D}\)，然后必须通过一次 <strong><code>dist.all_reduce(grad_x, op=SUM)</code></strong> 把所有卡的局部偏梯度相加，才能得到正确的完整 \(\frac{\partial L}{\partial X}\) 继续往更浅的层反向传播！</small>
+      </div>
+    </li>
+  </ol>
+
+  <h3>3.2 共轭算子 \(f\) 与 \(g\) 的完整可运行 PyTorch 实现</h3>
+
+  <p>Megatron-LM 论文（Shoeybi et al., 2019）把张量并行全部的前向与反向通信，优雅地浓缩为一对互为共轭的 <code>torch.autograd.Function</code> 算子 <strong>\(f\)</strong> 和 <strong>\(g\)</strong>（以及用于本讲 <code>all_gather</code> 版朴素列并行的 <strong>\(h\)</strong>）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>算子</th><th>前向传播（Forward）</th><th>反向传播（Backward）</th><th>适用位置</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>\(f\)（Copy to TP region）</strong></td>
+          <td>恒等映射（Identity，无通信）</td>
+          <td><strong><code>All-Reduce(SUM)</code></strong></td>
+          <td>列并行层（Column-Parallel）<strong>输入端</strong>：将复制的输入梯度汇总</td>
+        </tr>
+        <tr>
+          <td><strong>\(g\)（Reduce from TP region）</strong></td>
+          <td><strong><code>All-Reduce(SUM)</code></strong></td>
+          <td>恒等映射（Identity，无通信）</td>
+          <td>行并行层（Row-Parallel）<strong>输出端</strong>：将部分和汇总为完整输出</td>
+        </tr>
+        <tr>
+          <td><strong>\(h\)（Gather from TP region）</strong></td>
+          <td><strong><code>All-Gather + Cat</code></strong></td>
+          <td>按 Rank 切分（Split）</td>
+          <td><code>lecture_07.py</code> 朴素每层列并行输出端（若上游梯度已复制且一致）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>下面给出可直接接在 <code>lecture_07.py</code> 中跑通反向传播与梯度校验的完整 PyTorch 代码：</p>
+
+  <pre class="code-block"><code>class _CopyToModelParallelRegion(torch.autograd.Function):
+    """Megatron 共轭算子 f：前向恒等，反向 All-Reduce(SUM) 汇总跨卡输入梯度。"""
+    @staticmethod
+    def forward(ctx, x):
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_input = grad_output.clone()
+        dist.all_reduce(grad_input, op=dist.ReduceOp.SUM)
+        return grad_input
+
+class _ReduceFromModelParallelRegion(torch.autograd.Function):
+    """Megatron 共轭算子 g：前向 All-Reduce(SUM)，反向恒等。"""
+    @staticmethod
+    def forward(ctx, x):
+        out = x.clone()
+        dist.all_reduce(out, op=dist.ReduceOp.SUM)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output
+
+class _GatherFromModelParallelRegion(torch.autograd.Function):
+    """对应 lecture_07.py 朴素列并行：前向 All-Gather 拼接，反向切回本卡分片。"""
+    @staticmethod
+    def forward(ctx, x):
+        world_size = dist.get_world_size()
+        ctx.world_size = world_size
+        ctx.rank = dist.get_rank()
+        gathered = [torch.empty_like(x) for _ in range(world_size)]
+        dist.all_gather(gathered, x.contiguous())
+        return torch.cat(gathered, dim=-1)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # 完整 grad_output 沿最后一维切回本卡的 1/world_size 分片
+        chunks = torch.chunk(grad_output, ctx.world_size, dim=-1)
+        return chunks[ctx.rank].contiguous()
+
+# 补全 lecture_07.py 单层列并行（带完整可微前向+反向）：
+def tp_column_linear_layer(x, W_local):
+    x_parallel = _CopyToModelParallelRegion.apply(x)       # f: 前向无事，反向 All-Reduce dX
+    y_local = F.gelu(x_parallel @ W_local)                 # 本地计算，dW_local 零通信
+    return _GatherFromModelParallelRegion.apply(y_local)   # h: 前向 All-Gather，反向 Split</code></pre>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 共轭性的直觉之美</span>
+    为什么 \(f\) 和 \(g\) 如此对称？把“复制（Copy）”看成线性映射 \(x \mapsto (x, x, \dots, x)\)，它的转置（伴随算子）恰好就是“求和（Sum）”\((g_0, \dots, g_{P-1}) \mapsto \sum_r g_r\)！反过来，前向“求和”的伴随算子就是反向“复制（恒等广播）”。在 PyTorch 自动微分体系里，<strong>任何线性通信算子的反向传播，就是它的数学伴随（adjoint / transpose）</strong>：Copy ↔ All-Reduce，All-Gather ↔ Reduce-Scatter，All-to-All ↔ All-to-All！记住这条对偶律，一辈子都不会写错分布式反向传播。
+  </div>
+
+  <h2 id="sec-megatron-mlp">4 · Megatron-LM 经典绝技：列并行 + 行并行省去一半通信</h2>
+
+  <p>回头审视 <code>lecture_07.py</code> 的朴素写法：它对每一层都做列切分 + <code>All-Gather</code>。在一个标准的 2 层 Transformer MLP 块（\(\mathrm{MLP}(X) = \GELU(X A)\, B\)，其中升维矩阵 \(A \in \mathbb{R}^{D \times 4D}\)，降维矩阵 \(B \in \mathbb{R}^{4D \times D}\)）里，如果两层都按朴素列并行写，前向要做 <strong>2 次通信</strong>，反向也要做 <strong>2 次通信</strong>。</p>
+
+  <p><strong>Megatron-LM</strong>（Shoeybi et al., 2019）发现了一个堪称神来之笔的配对结构——<strong>第一层列并行（Column-Parallel），第二层行并行（Row-Parallel）</strong>：</p>
+
+  <div class="formula">
+    \[A = \begin{bmatrix} A_0 & A_1 & \cdots & A_{P-1} \end{bmatrix}, \qquad B = \begin{bmatrix} B_0 \\ B_1 \\ \vdots \\ B_{P-1} \end{bmatrix}\]
+    \[\mathrm{MLP}(X) = \GELU(X A)\, B = \begin{bmatrix} \GELU(X A_0) & \cdots & \GELU(X A_{P-1}) \end{bmatrix} \begin{bmatrix} B_0 \\ \vdots \\ B_{P-1} \end{bmatrix} = \sum_{r=0}^{P-1} \underbrace{\GELU(X A_r)\, B_r}_{\text{Rank } r \text{ 完全本地算出！}}\]
+    <small>关键发现：第一层算出的列分片 \(H_r = \GELU(X A_r) \in \mathbb{R}^{B \times (4D/P)}\) <strong>根本不需要 All-Gather</strong>，直接乘以第二层的行分片 \(B_r \in \mathbb{R}^{(4D/P) \times D}\)，再在整块 MLP 出口做<strong>唯一一次 <code>All-Reduce(SUM)</code></strong> 即可！</small>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 760 250" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Megatron-LM 两层 MLP 列并行加行并行数据流图">
+      <defs>
+        <marker id="ar-mg" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="760" height="250" rx="8" fill="#faf8f3"/>
+      <text x="380" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#2a251d">Megatron-LM MLP 块：Column-Parallel (A) + Row-Parallel (B)（仅 1 次 All-Reduce！）</text>
+
+      <!-- Input X -->
+      <rect x="26" y="102" width="66" height="46" rx="5" fill="#ffffff" stroke="#2a251d" stroke-width="1.6"/>
+      <text x="59" y="122" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#2a251d">X</text>
+      <text x="59" y="139" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">B × D</text>
+
+      <!-- Operator f -->
+      <circle cx="132" cy="125" r="18" fill="#f0edf8" stroke="#605690" stroke-width="1.8"/>
+      <text x="132" y="130" text-anchor="middle" font-family="Georgia, serif" font-size="15" font-style="italic" font-weight="700" fill="#4f457a">f</text>
+      <text x="132" y="160" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#605690">前向: 恒等</text>
+      <text x="132" y="173" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#605690">反向: AllReduce</text>
+
+      <line x1="92" y1="125" x2="110" y2="125" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#ar-mg)"/>
+
+      <!-- 2 GPU Lanes (Rank 0 top, Rank 1 bottom) -->
+      <!-- Top Lane: Rank 0 -->
+      <rect x="184" y="46" width="388" height="72" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="196" y="63" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">GPU 0 (Rank 0)</text>
+      <rect x="202" y="72" width="102" height="34" rx="4" fill="#ffffff" stroke="#1f5a4c"/>
+      <text x="253" y="87" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#1f5a4c">× A₀ (列切)</text>
+      <text x="253" y="101" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">D × 4D/P</text>
+
+      <rect x="328" y="72" width="84" height="34" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="370" y="93" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#7c5f18">GeLU</text>
+
+      <rect x="436" y="72" width="118" height="34" rx="4" fill="#ffffff" stroke="#a1522c"/>
+      <text x="495" y="87" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#8b411e">× B₀ (行切)</text>
+      <text x="495" y="101" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">4D/P × D</text>
+
+      <line x1="304" y1="89" x2="324" y2="89" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#ar-mg)"/>
+      <line x1="412" y1="89" x2="432" y2="89" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#ar-mg)"/>
+
+      <!-- Bottom Lane: Rank 1 -->
+      <rect x="184" y="132" width="388" height="72" rx="7" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="196" y="149" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#7c5f18">GPU 1 (Rank 1)</text>
+      <rect x="202" y="158" width="102" height="34" rx="4" fill="#ffffff" stroke="#1f5a4c"/>
+      <text x="253" y="173" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#1f5a4c">× A₁ (列切)</text>
+      <text x="253" y="187" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">D × 4D/P</text>
+
+      <rect x="328" y="158" width="84" height="34" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="370" y="179" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#7c5f18">GeLU</text>
+
+      <rect x="436" y="158" width="118" height="34" rx="4" fill="#ffffff" stroke="#a1522c"/>
+      <text x="495" y="173" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#8b411e">× B₁ (行切)</text>
+      <text x="495" y="187" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">4D/P × D</text>
+
+      <line x1="304" y1="175" x2="324" y2="175" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#ar-mg)"/>
+      <line x1="412" y1="175" x2="432" y2="175" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#ar-mg)"/>
+
+      <!-- Split from f to Lanes -->
+      <path d="M 150 125 L 180 89" fill="none" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#ar-mg)"/>
+      <path d="M 150 125 L 180 175" fill="none" stroke="#9c7a2a" stroke-width="1.8" marker-end="url(#ar-mg)"/>
+
+      <!-- Operator g -->
+      <circle cx="622" cy="125" r="18" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.8"/>
+      <text x="622" y="130" text-anchor="middle" font-family="Georgia, serif" font-size="15" font-style="italic" font-weight="700" fill="#8b411e">g</text>
+      <text x="622" y="160" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c">前向: AllReduce</text>
+      <text x="622" y="173" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c">反向: 恒等</text>
+
+      <path d="M 554 89 L 602 117" fill="none" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#ar-mg)"/>
+      <path d="M 554 175 L 602 133" fill="none" stroke="#9c7a2a" stroke-width="1.8" marker-end="url(#ar-mg)"/>
+
+      <!-- Output Z -->
+      <line x1="640" y1="125" x2="664" y2="125" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#ar-mg)"/>
+      <rect x="668" y="102" width="68" height="46" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="702" y="122" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">Z</text>
+      <text x="702" y="139" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#4d4736">B × D</text>
+
+      <text x="380" y="232" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#4d4736">中间高维激活 4D/P 全程停留在单卡显存内，零跨卡传输！整块两层 MLP 前向/反向各仅 1 次 All-Reduce。</text>
+    </svg>
+    <div class="diagram-cap">图 8-2 · Megatron-LM 两层 MLP 的 Column-Parallel + Row-Parallel 配对架构与共轭算子 \(f, g\)。注意在 SwiGLU MLP 中，门控矩阵 \(W\) 和上投影矩阵 \(V\) 均按列切分，下投影 \(W_2\) 按行切分，同样只需 1 次 All-Reduce！</div>
+  </div>
+
+  <h2 id="sec-mha-tp">5 · 推广到 Multi-Head Attention 与 GQA 的按头切分</h2>
+
+  <p>令人欣喜的是，Transformer 的另一半主力——<strong>多头自注意力（Multi-Head Attention, MHA）</strong>——天生就是为“列并行 + 行并行”量身定做的：</p>
+
+  <ul>
+    <li><strong>\(W_Q, W_K, W_V\) 按列（即按注意力头 Head）切分</strong>：如果模型有 \(H = 64\) 个头、\(P = 8\) 张卡，那么每张卡恰好独占 \(H/P = 8\) 个完整的头！</li>
+    <li><strong>Scaled Dot-Product Attention 100% 本地完成</strong>：因为不同注意力头之间完全独立（头内做 \(Q_h K_h^\top / \sqrt{d_h}\)、Causal Mask、Softmax 与 \(P_h V_h\)），<strong>整个注意力打分与加权和过程零通信</strong>；</li>
+    <li><strong>输出投影 \(W_O\) 按行切分</strong>：每张卡把自己的 8 个头输出拼在一起，乘以自己持有的行分片 \(W_{O,r}\)，最后在出口调用一次共轭算子 \(g\)（<strong>1 次 <code>All-Reduce(SUM)</code></strong>）得到完整的 Attention 输出！</li>
+  </ul>
+
+  <div class="note">
+    <span class="tag">现代架构细节 · GQA 下的 TP 约束</span>
+    现代大模型（Llama-3、Qwen、Mistral）普遍采用 <strong>GQA（Grouped-Query Attention）</strong>，KV 头数 \(H_{\text{kv}}\) 远小于 Q 头数（例如 Llama-3 70B 有 64 个 Q 头，但只有 8 个 KV 头）。按头做 TP 时，要求 \(H_{\text{kv}}\) 能被 TP 并行度 \(P\) 整除（如 \(H_{\text{kv}} = 8\) 刚好支持 TP=8，每卡 1 个 KV 头）；若在 NVL72 上想强行开到 TP=16，就必须把每个 KV 头在 2 张卡间复制一份，同时注意反向时对复制的 KV 权重梯度额外归约。
+  </div>
+
+  <p>综合 MLP 与 Attention 两大子层，在标准 Megatron-LM 张量并行下，<strong>每一个完整的 Transformer 层</strong>只需要：</p>
+  <ul>
+    <li>前向传播：<strong>2 次 All-Reduce</strong>（Attention 出口 1 次 + MLP 出口 1 次）；</li>
+    <li>反向传播：<strong>2 次 All-Reduce</strong>（MLP 入口算子 \(f\) 1 次 + Attention 入口算子 \(f\) 1 次）；</li>
+    <li>每层合计 <strong>4 次 All-Reduce</strong>，每次通信张量大小均为 \(B \cdot S \cdot D\)（bf16 下为 \(2BSD\) 字节）。</li>
+  </ul>
+
+  <h2 id="sec-comm-math">6 · 定量证明：为什么 TP 必须锁死在 NVLink 域内？</h2>
+
+  <p>讲师在总结里反复强调（<code>lecture_07.py:69</code>，step 630）：<em>“Tensor parallelism: requires very fast interconnects (e.g., NVLink).”</em> 现在我们用精确的公式把这句经验法则算成硬邦邦的物理证明！</p>
+
+  <p>对于一个隐藏维度为 \(D\)、批量大小为 \(B\)、序列长度为 \(S\) 的标准 Transformer 层（每层非嵌入参数量约 \(12 D^2\)），在 \(P\) 路张量并行下：</p>
+
+  <div class="formula">
+    \[\text{单卡单层计算量（前向+反向）：}\quad C_{\text{local}} \approx \frac{6 \times 12 D^2 \cdot B S}{P} = \frac{72\, B S D^2}{P}\;\text{FLOPs}\]
+    \[\text{单卡单层通信量（4 次 All-Reduce，bf16）：}\quad V_{\text{local}} = 4 \times 2\,\frac{P - 1}{P} \cdot (2 B S D) = 16\,\frac{P - 1}{P}\, B S D\;\text{bytes}\]
+  </div>
+
+  <p>把两者相除，\(B\) 和 \(S\) 神奇地全部消去！得到 <strong>TP 的计算通信比（Compute-to-Communication Ratio，单位 FLOP/byte）</strong>：</p>
+
+  <div class="formula">
+    \[\text{AI}_{\text{TP}} = \frac{C_{\text{local}}}{V_{\text{local}}} = \frac{72\, B S D^2 / P}{16\,\frac{P - 1}{P}\, B S D} = \frac{4.5\, D}{P - 1}\;\text{FLOP / byte}\]
+    <small>对比：要让通信时间不超过计算时间（\(T_{\text{comm}} \le T_{\text{comp}}\)），必须满足 \(\text{AI}_{\text{TP}} \ge \frac{\text{单卡有效算力}}{\text{单卡单向链路带宽}}\)（通信脊点）！</small>
+  </div>
+
+  <p>立刻代入真实旗舰参数：以 <strong>Llama-3 70B（\(D = 8192\)）</strong> 跑在 <strong>NVIDIA B200</strong>（50% MFU 下有效算力 \(F_{\text{eff}} = 1.125 \times 10^{15}\;\text{FLOP/s}\)）上，取 \(P = 8\)：</p>
+
+  <ul>
+    <li>TP 的计算通信比：\(\text{AI}_{\text{TP}} = \frac{4.5 \times 8192}{8 - 1} \approx \mathbf{5,266\;\text{FLOP/byte}}\)；</li>
+    <li><strong>方案 A · 机内 NVLink 5.0</strong>（单向带宽 \(B_{\text{NVL}} = 900\;\text{GB/s}\)，通信脊点 \(= 1.125\times 10^{15} / (9\times 10^{11}) = \mathbf{1,250\;\text{FLOP/byte}}\)）：
+      \[\frac{T_{\text{comm}}}{T_{\text{comp}}} = \frac{1,250}{5,266} \approx \mathbf{23.7\%}\]
+      通信时间远小于计算时间，且可以通过异步重叠隐藏大部分开销，MFU 依然很高！</li>
+    <li><strong>方案 B · 跨节点 InfiniBand</strong>（单口单向带宽 \(B_{\text{IB}} = 50\;\text{GB/s}\)，通信脊点 \(= 1.125\times 10^{15} / (5\times 10^{10}) = \mathbf{22,500\;\text{FLOP/byte}}\)）：
+      \[\frac{T_{\text{comm}}}{T_{\text{comp}}} = \frac{22,500}{5,266} \approx \mathbf{427\%}\]
+      <strong>通信耗时是计算耗时的 4.3 倍！</strong>GPU 超过 81% 的时间都在死等跨机 All-Reduce 回包，MFU 直接腰斩再腰斩！</li>
+  </ul>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>场景（70B, \(D=8192\), B200）</th><th>TP 路数 \(P\)</th><th>\(\text{AI}_{\text{TP}}\)</th><th>互连链路（单向）</th><th>通信/计算耗时比</th><th>工程可行性</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>单机 DGX B200</td><td>\(P = 8\)</td><td>5,266 FLOP/B</td><td>NVLink 5.0 (900 GB/s)</td><td><strong>~24%</strong>（可重叠）</td><td>✅ 工业标准配置</td></tr>
+        <tr><td>机柜 GB200 NVL72</td><td>\(P = 16\)</td><td>2,458 FLOP/B</td><td>NVLink 5.0 (900 GB/s)</td><td><strong>~51%</strong></td><td>⚠️ 仅超大模型（\(D \ge 12288\)）划算</td></tr>
+        <tr><td>跨节点 InfiniBand</td><td>\(P = 8\)</td><td>5,266 FLOP/B</td><td>NDR IB (50 GB/s)</td><td><strong>~427%</strong>（严重卡死）</td><td>❌ 绝对禁止！</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 两个深刻推论</span>
+    盯住公式 \(\text{AI}_{\text{TP}} = \frac{4.5 D}{P - 1}\)：(1) <strong>模型越宽（\(D\) 越大），TP 越划算</strong>——因为计算量按 \(D^2\) 增长而通信量只按 \(D\) 增长，大模型的计算通信比天然更优；(2) <strong>TP 无法靠增大 Batch Size \(B\) 来摊薄通信</strong>（因为 \(B\) 在分子分母里消掉了！这与 DDP 截然不同——DDP 的通信量与 \(B\) 无关，增大 \(B\) 可以直接摊薄梯度通信）。这就是为什么工业界几乎永远把 TP 严格锁死在单机 8 卡 NVLink 域内，把跨机扩展交给 DP / FSDP 与 PP！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=630">step 630</a></div>
+
+  <h2 id="sec-recap">7 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    张量并行（Tensor Parallelism, TP）：沿 Width（隐藏层宽度）维切分<br>
+    &nbsp;&nbsp;├─ 课堂朴素版（lecture_07.py）：每层列切分 (D × D/P) → GeLU → All-Gather + Cat<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;└─ 4 卡实测验证：全部 4 个 Rank 输出完全一致的 128×1024[4.0669...]<br>
+    &nbsp;&nbsp;├─ 课后作业：TP 反向传播推导<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;├─ 权重梯度 dW_r = Xᵀ dY_r（100% 本地，零通信）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;├─ 输入梯度 dX = Σ dY_r W_rᵀ（必须经共轭算子 f 做 All-Reduce(SUM)！）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;└─ 伴随对偶律：f (Identity ↔ AllReduce) 与 g (AllReduce ↔ Identity)<br>
+    &nbsp;&nbsp;├─ Megatron-LM 工业标准<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;├─ MLP：第 1 层列并行 + GeLU（零通信）+ 第 2 层行并行 + 1 次 All-Reduce<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;└─ Attention：Q/K/V 按头列并行 + 本地 Attention + W_O 行并行 + 1 次 All-Reduce<br>
+    &nbsp;&nbsp;└─ 定量法则：AI_TP = 4.5D / (P-1)（与 Batch 无关！）→ 必须锁死在 NVLink 域内
+    <small>单机内用 TP 榨干 NVLink 后，如果要跨越节点切分超深网络怎么办？进入模块 9：流水线并行（PP）与气泡消除。</small>
+  </div>
+
+  <h2 id="sec-quiz">8 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 在列并行线性层 \(Y_r = X W_r\) 的反向传播中，为什么权重梯度 \(\frac{\partial L}{\partial W_r}\) 不需要任何跨卡通信，而输入梯度 \(\frac{\partial L}{\partial X}\) 却必须执行一次 <code>All-Reduce(SUM)</code>？</summary>
+      <div class="answer"><span class="tag">参考答案</span>权重分片 \(W_r\) 只参与了 Rank \(r\) 上局部输出 \(Y_r\) 的计算，且输入 \(X\)（在各卡复制）与上游局部梯度 \(\frac{\partial L}{\partial Y_r}\) 都已驻留在 Rank \(r\) 的本地显存中，故 \(\frac{\partial L}{\partial W_r} = X^\top \frac{\partial L}{\partial Y_r}\) 完全本地计算即可。而输入 \(X\) 被同时复制并馈送给了全部 \(P\) 张卡上的 \(Y_0, \dots, Y_{P-1}\)，由多元链式法则，\(X\) 的总梯度是所有分支偏梯度之和 \(\frac{\partial L}{\partial X} = \sum_{r=0}^{P-1} \frac{\partial L}{\partial Y_r} W_r^\top\)，因此各卡必须先算本地偏梯度 \(\frac{\partial L}{\partial Y_r} W_r^\top\)，再通过 <code>All-Reduce(SUM)</code> 跨卡相加。</div>
+    </details>
+    <details>
+      <summary>2. Megatron-LM 在两层 MLP 中采用“第一层列并行 + 第二层行并行”的组合。为什么两层之间的 <code>GeLU</code>（或 SwiGLU）不需要通信？如果把两层顺序反过来（先第一层行并行，再第二层列并行），会发生什么问题？</summary>
+      <div class="answer"><span class="tag">参考答案</span><code>GeLU</code> 是逐元素非线性函数，满足 \(\GELU([Z_0, Z_1]) = [\GELU(Z_0), \GELU(Z_1)]\)，因此第一层列并行输出的分片可以直接在本地过 <code>GeLU</code> 再无缝衔接第二层的行并行矩阵乘，省去中间通信。如果顺序反过来（第一层先做行并行），第一层输出的是部分和 \(Z = Z_0 + Z_1\)，而 <code>GeLU</code> 是非线性的，\(\GELU(Z_0 + Z_1) \neq \GELU(Z_0) + \GELU(Z_1)\)！因此必须在进入 <code>GeLU</code> 之前就强行做一次 <code>All-Reduce</code>，而且第二层列并行结束后还要再做一次 <code>All-Gather</code>，反而多出一次通信！</div>
+    </details>
+    <details>
+      <summary>3. 写出 Megatron-LM 共轭算子 \(f\) 和 \(g\) 在前向与反向传播中的行为，并说明在两层 MLP 块的什么位置插入 \(f\) 和 \(g\)。</summary>
+      <div class="answer"><span class="tag">参考答案</span>算子 \(f\)（Copy to TP region）：前向为恒等映射（无通信），反向为 <code>All-Reduce(SUM)</code>；插入在<strong>列并行第一层的输入端</strong>。算子 \(g\)（Reduce from TP region）：前向为 <code>All-Reduce(SUM)</code>，反向为恒等映射（无通信）；插入在<strong>行并行第二层的输出端</strong>。这样前向仅在 \(g\) 处通信 1 次，反向仅在 \(f\) 处通信 1 次，且数学梯度完全精确。</div>
+    </details>
+    <details>
+      <summary>4. 为什么在数据并行（DDP）中增大 Global Batch Size \(B\) 可以显著降低通信占比，但在张量并行（TP）中增大 \(B\) 却完全不能改善通信占比？</summary>
+      <div class="answer"><span class="tag">参考答案</span>在 DDP 中，每步梯度 All-Reduce 的通信量只与模型参数量 \(N\) 有关（与批量大小 \(B\) 无关），而计算量与 \(B\) 成正比，因此增大 \(B\) 能直接提高计算通信比。但在 TP 中，每次 All-Reduce 传输的是中间<strong>激活张量</strong>，其大小 \(2BSD\) 与 \(B\) 成正比，计算量 \(72BSD^2/P\) 也与 \(B\) 成正比；两者相除后 \(B\) 被完全约掉（\(\text{AI}_{\text{TP}} = \frac{4.5D}{P-1}\)），因此增大批量无法摊薄 TP 的通信占比。</div>
+    </details>
+    <details>
+      <summary>5. 假设有一个隐藏维度 \(D = 12288\) 的超大模型（约 175B 级别）跑在 8 卡 B200 节点上（单向 NVLink 5.0 带宽 900 GB/s，有效算力 1.125 PFLOP/s）。请计算 \(P = 8\) 时每层的 \(\text{AI}_{\text{TP}}\) 以及通信时间占计算时间的比例，并与 70B（\(D = 8192\)）对比。</summary>
+      <div class="answer"><span class="tag">参考答案</span>代入公式 \(\text{AI}_{\text{TP}} = \frac{4.5 D}{P - 1} = \frac{4.5 \times 12288}{7} \approx \mathbf{7,899\;\text{FLOP/byte}}\)。B200 的 NVLink 通信脊点为 \(1.125 \times 10^{15} / (9 \times 10^{11}) = 1,250\;\text{FLOP/byte}\)，因此通信/计算耗时比降至 \(1,250 / 7,899 \approx \mathbf{15.8\%}\)（比 70B 时的 23.7% 显著更低）！这印证了“模型越宽，TP 效率越高”的规律。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_07.html"><span class="dir">← 上一模块</span>模块 7 · 数据并行（DDP）与 ZeRO / FSDP 演进</a>
+    <a class="next" href="module_09.html"><span class="dir">下一模块 →</span>模块 9 · 流水线并行（PP）与气泡消除</a>
+  </div>
+
+</div></main>
+</body>
+</html>

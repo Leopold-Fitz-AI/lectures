@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · 集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All · CS336 L7 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L7</a><span>分布式并行深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 分布式通信与硬件基础</div>
+    <a href="module_01.html">1 · 从单卡到多卡：并行统一视角</a>
+    <a href="module_02.html">2 · 集合通信（上）：基础原语与 All-Gather</a>
+    <a href="module_03.html" class="active">3 · 集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All</a>
+    <a href="module_04.html">4 · 互连硬件全景与 NCCL 底层栈</a>
+    <div class="nav-group">第二部分 · PyTorch 分布式实战与性能基准</div>
+    <a href="module_05.html">5 · torch.distributed 多进程实战走查</a>
+    <a href="module_06.html">6 · NCCL 带宽基准与 BusBW 数学推导</a>
+    <div class="nav-group">第三部分 · 分布式训练核心并行策略</div>
+    <a href="module_07.html">7 · 数据并行（DDP）与 ZeRO / FSDP 演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）与反向传播推导</a>
+    <a href="module_09.html">9 · 流水线并行（PP）与气泡消除</a>
+    <a href="module_10.html">10 · 通信计算重叠、前沿并行与全局选型</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 7<br><a href="../site/index.html">← 返回 Lecture 1 讲义</a><br><a href="../site_l5/index.html">← 前往 Lecture 5 讲义</a></div>
+</aside>
+<main><div class="content">
+
+  <div class="kicker">MODULE 3 · 第一部分 · 分布式通信与硬件基础</div>
+  <h1>集合通信（下）：Reduce-Scatter、All-Reduce 与 All-to-All</h1>
+  <p class="lede">如果模块 2 是集合通信的“字母表”，那本模块就是驱动整个现代大模型训练的“核心引擎”。这里有一个全课程最重要的恒等式：<strong>\(\AllReduce = \ReduceScatter + \AllGather\)</strong>。它不仅是 NCCL 实现带宽最优 Ring All-Reduce 的底层算法，更是 <strong>ZeRO / FSDP 得以消除数倍显存冗余而不增加通信代价</strong>的数学密码。本模块对应 <code>lecture_07.py:154-207</code>（trace steps 72–111），逐一剖析 <strong>Reduce-Scatter</strong>、<strong>All-Reduce</strong> 与 MoE 专属的 <strong>All-to-All</strong>，深入推导 <strong>Ring vs. Tree 算法</strong>与 <strong>\(\alpha\)-\(\beta\) 延迟带宽代价模型</strong>，并在末尾给出全部 8 大集合通信原语的终极速查表。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-reduce-scatter">原语 6 · Reduce-Scatter（归约散射）：求和并立刻分片</a></li>
+      <li><a href="#sec-all-reduce">原语 7 · All-Reduce（全归约）与核心分解恒等式</a></li>
+      <li><a href="#sec-zero-unlock">为什么把 All-Reduce 拆开就解锁了 ZeRO / FSDP？</a></li>
+      <li><a href="#sec-all-to-all">原语 8 · All-to-All（全交换）：矩阵转置与 MoE 路由</a></li>
+      <li><a href="#sec-ring-tree">算法深潜：Ring All-Reduce vs. Tree All-Reduce 与 α-β 模型</a></li>
+      <li><a href="#sec-master-table">全员总览：8 大集合通信原语终极对比表</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-reduce-scatter">1 · 原语 6 · Reduce-Scatter（归约散射）：求和并立刻分片</h2>
+
+  <p><strong>语义</strong>（<code>lecture_07.py:154-167</code>）：每个 Rank 初始都持有一个长度为 \(M\)（被逻辑切分为 \(W\) 块）的完整张量。Reduce-Scatter 首先沿跨卡方向对每一块做逐元素归约（例如求和），但<strong>不把全部 \(W\) 块归约结果发给所有人</strong>，而是像 Scatter 一样，<strong>仅把第 \(i\) 块的归约结果交给 Rank \(i\)</strong>。</p>
+
+  <p>对照 <code>lecture_07.py:156-165</code> 的精确 4 卡数值示例（注意 <code>rank i</code> 的输入恰好是 <code>[0., 1, 2, 3] + i</code>）：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 760 250" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Reduce-Scatter 4-Rank 精确数值数据流图">
+      <defs>
+        <marker id="ar-rs" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="760" height="250" rx="8" fill="#faf8f3"/>
+      <text x="195" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#4d4736">执行前（每卡持完整 4 元素向量）</text>
+      <text x="412" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#a1522c">Reduce-Scatter (SUM)</text>
+      <text x="615" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#4d4736">执行后（各持 1/4 归约分片）</text>
+
+      <!-- Column Headers -->
+      <text x="128" y="46" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#1f5a4c">块0</text>
+      <text x="172" y="46" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#9c7a2a">块1</text>
+      <text x="216" y="46" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#605690">块2</text>
+      <text x="260" y="46" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#a1522c">块3</text>
+
+      <!-- Rank 0: [0, 1, 2, 3] -->
+      <text x="42" y="75" font-family="ui-monospace, monospace" font-size="12" font-weight="600" fill="#4d4736">Rank 0</text>
+      <rect x="106" y="56" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="128" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#1f5a4c">0.</text>
+      <rect x="150" y="56" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="172" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#9c7a2a">1.</text>
+      <rect x="194" y="56" width="44" height="28" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="216" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#605690">2.</text>
+      <rect x="238" y="56" width="44" height="28" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+      <text x="260" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#a1522c">3.</text>
+
+      <!-- Rank 1: [1, 2, 3, 4] -->
+      <text x="42" y="117" font-family="ui-monospace, monospace" font-size="12" font-weight="600" fill="#4d4736">Rank 1</text>
+      <rect x="106" y="98" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="128" y="117" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#1f5a4c">1.</text>
+      <rect x="150" y="98" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="172" y="117" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#9c7a2a">2.</text>
+      <rect x="194" y="98" width="44" height="28" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="216" y="117" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#605690">3.</text>
+      <rect x="238" y="98" width="44" height="28" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+      <text x="260" y="117" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#a1522c">4.</text>
+
+      <!-- Rank 2: [2, 3, 4, 5] -->
+      <text x="42" y="159" font-family="ui-monospace, monospace" font-size="12" font-weight="600" fill="#4d4736">Rank 2</text>
+      <rect x="106" y="140" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="128" y="159" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#1f5a4c">2.</text>
+      <rect x="150" y="140" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="172" y="159" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#9c7a2a">3.</text>
+      <rect x="194" y="140" width="44" height="28" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="216" y="159" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#605690">4.</text>
+      <rect x="238" y="140" width="44" height="28" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+      <text x="260" y="159" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#a1522c">5.</text>
+
+      <!-- Rank 3: [3, 4, 5, 6] -->
+      <text x="42" y="201" font-family="ui-monospace, monospace" font-size="12" font-weight="600" fill="#4d4736">Rank 3</text>
+      <rect x="106" y="182" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="128" y="201" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#1f5a4c">3.</text>
+      <rect x="150" y="182" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="172" y="201" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#9c7a2a">4.</text>
+      <rect x="194" y="182" width="44" height="28" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="216" y="201" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#605690">5.</text>
+      <rect x="238" y="182" width="44" height="28" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+      <text x="260" y="201" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#a1522c">6.</text>
+
+      <!-- Center Process Box -->
+      <rect x="330" y="76" width="164" height="114" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.5"/>
+      <text x="412" y="99" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">按列跨卡求和并散射</text>
+      <text x="412" y="121" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#1f5a4c">块0: 0+1+2+3 = 6 → R0</text>
+      <text x="412" y="140" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#9c7a2a">块1: 1+2+3+4 = 10 → R1</text>
+      <text x="412" y="159" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#605690">块2: 2+3+4+5 = 14 → R2</text>
+      <text x="412" y="178" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#a1522c">块3: 3+4+5+6 = 18 → R3</text>
+
+      <!-- Connector lines -->
+      <line x1="286" y1="133" x2="326" y2="133" stroke="#78705d" stroke-width="1.8" marker-end="url(#ar-rs)"/>
+      <line x1="498" y1="106" x2="546" y2="70" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#ar-rs)"/>
+      <line x1="498" y1="124" x2="546" y2="112" stroke="#9c7a2a" stroke-width="1.6" marker-end="url(#ar-rs)"/>
+      <line x1="498" y1="142" x2="546" y2="154" stroke="#605690" stroke-width="1.6" marker-end="url(#ar-rs)"/>
+      <line x1="498" y1="160" x2="546" y2="196" stroke="#a1522c" stroke-width="1.6" marker-end="url(#ar-rs)"/>
+
+      <!-- After -->
+      <rect x="554" y="56" width="112" height="28" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="610" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#1f5a4c">[ 6. ]</text>
+      <text x="680" y="75" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 0</text>
+
+      <rect x="554" y="98" width="112" height="28" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.8"/>
+      <text x="610" y="117" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#9c7a2a">[ 10. ]</text>
+      <text x="680" y="117" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 1</text>
+
+      <rect x="554" y="140" width="112" height="28" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="1.8"/>
+      <text x="610" y="159" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#605690">[ 14. ]</text>
+      <text x="680" y="159" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 2</text>
+
+      <rect x="554" y="182" width="112" height="28" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.8"/>
+      <text x="610" y="201" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#a1522c">[ 18. ]</text>
+      <text x="680" y="201" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 3</text>
+
+      <text x="380" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">输入总大小 M（每卡持 M）→ 输出总大小 M（每卡仅持 M/W）· 每卡通信量 = (W-1)/W · M</text>
+    </svg>
+    <div class="diagram-cap">图 3-1 · Reduce-Scatter 精确数值流（对应 <code>lecture_07.py:155-165</code>）：4 个 Rank 的对应位置求和后，各自只保留属于自己那一份分片。</div>
+  </div>
+
+  <ul>
+    <li><strong>通信量公式</strong>：设每张卡输入张量大小为 \(M\) 字节（分成 \(W\) 块，每块 \(M/W\)）。在环形算法中，每张卡经过 \(W-1\) 步接力累加，每步发送并接收 1 块 \(M/W\) 的部分和：</li>
+  </ul>
+
+  <div class="formula">
+    \[V_{\ReduceScatter}^{\text{per-rank send}} = V_{\ReduceScatter}^{\text{per-rank recv}} = (W - 1)\cdot \frac{M}{W} = \frac{W - 1}{W}\, M\]
+    <small>对比模块 2 的 All-Gather：Reduce-Scatter 与 All-Gather 的<strong>每卡通信量完全相同</strong>（均为 \(\frac{W-1}{W} M\)），且恰好是彼此在数据流方向上的“对偶操作”（Reduce-Scatter 是 \(M \to M/W\)，All-Gather 是 \(M/W \to M\)）！</small>
+  </div>
+
+  <ul>
+    <li><strong>ML 训练核心用例</strong>（step 81）：<strong>ZeRO-2 / ZeRO-3 / FSDP 的反向梯度同步</strong>。反向传播算完当前层的梯度后，每张卡都需要把不同数据分片上的梯度求和，但每张卡只负责更新自己那 \(1/W\) 的优化器状态与参数分片，因此用 <code>reduce_scatter</code> 直接把求和后的梯度分片交给负责它的那张卡，其余 \(W-1\) 份梯度当场丢弃释放显存！</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=72">step 72</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=73">step 73</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=74">step 74</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=75">step 75</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=76">step 76</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=77">step 77</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=78">step 78</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=79">step 79</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=80">step 80</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=81">step 81</a></div>
+
+  <h2 id="sec-all-reduce">2 · 原语 7 · All-Reduce（全归约）与核心分解恒等式</h2>
+
+  <p><strong>语义</strong>（<code>lecture_07.py:169-183</code>）：将所有设备上的张量按位置归约（如 <code>SUM</code> 或 <code>AVG</code>），并且让<strong>所有设备</strong>都拿到完整的归约结果。在 <code>lecture_07.py:171-180</code> 的 4 卡示例中：</p>
+
+  <ul>
+    <li><strong>输入</strong>：<code>rank0=[0.,1,2,3]</code>，<code>rank1=[1.,2,3,4]</code>，<code>rank2=[2.,3,4,5]</code>，<code>rank3=[3.,4,5,6]</code>；</li>
+    <li><strong>输出</strong>：全部 4 个 Rank 均得到 <code>[6., 10., 14., 18.]</code>。</li>
+  </ul>
+
+  <p>现在请把刚才的 Reduce-Scatter 输出（<code>[6.]</code>、<code>[10.]</code>、<code>[14.]</code>、<code>[18.]</code>）直接喂给模块 2 的 All-Gather——你会立刻得到一个在分布式系统里价值千金的代数恒等式：</p>
+
+  <div class="formula">
+    \[\AllReduce(X) \;\equiv\; \AllGather\bigl(\ReduceScatter(X)\bigr)\]
+    <small>每卡通信量恰好相加：\(V_{\AllReduce}^{\text{per-rank}} = \underbrace{\frac{W-1}{W} M}_{\ReduceScatter} + \underbrace{\frac{W-1}{W} M}_{\AllGather} = 2\,\frac{W - 1}{W}\, M\)。</small>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 760 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="All-Reduce 分解为 Reduce-Scatter 加 All-Gather 的两阶段图">
+      <defs>
+        <marker id="ar-dec" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="760" height="220" rx="8" fill="#faf8f3"/>
+
+      <!-- Stage titles -->
+      <text x="115" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#4d4736">初始状态（4 卡梯度）</text>
+      <text x="380" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">中间态（Reduce-Scatter 后）</text>
+      <text x="645" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">最终态（All-Gather 后）</text>
+
+      <!-- Left column: 4 rows -->
+      <rect x="36" y="44" width="158" height="28" rx="4" fill="#ffffff" stroke="#d5cebd"/>
+      <text x="115" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" fill="#2a251d">R0: [0, 1, 2, 3]</text>
+      <rect x="36" y="84" width="158" height="28" rx="4" fill="#ffffff" stroke="#d5cebd"/>
+      <text x="115" y="103" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" fill="#2a251d">R1: [1, 2, 3, 4]</text>
+      <rect x="36" y="124" width="158" height="28" rx="4" fill="#ffffff" stroke="#d5cebd"/>
+      <text x="115" y="143" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" fill="#2a251d">R2: [2, 3, 4, 5]</text>
+      <rect x="36" y="164" width="158" height="28" rx="4" fill="#ffffff" stroke="#d5cebd"/>
+      <text x="115" y="183" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" fill="#2a251d">R3: [3, 4, 5, 6]</text>
+
+      <!-- Arrow 1 -->
+      <line x1="204" y1="118" x2="318" y2="118" stroke="#a1522c" stroke-width="2.2" marker-end="url(#ar-dec)"/>
+      <text x="261" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">① Reduce-Scatter</text>
+      <text x="261" y="136" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">流量 (W-1)/W · M</text>
+
+      <!-- Middle column: shards -->
+      <rect x="328" y="44" width="104" height="28" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="380" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">R0: [ 6 ]</text>
+      <rect x="328" y="84" width="104" height="28" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="380" y="103" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">R1: [ 10 ]</text>
+      <rect x="328" y="124" width="104" height="28" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="380" y="143" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">R2: [ 14 ]</text>
+      <rect x="328" y="164" width="104" height="28" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="380" y="183" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">R3: [ 18 ]</text>
+
+      <!-- Arrow 2 -->
+      <line x1="442" y1="118" x2="554" y2="118" stroke="#1f5a4c" stroke-width="2.2" marker-end="url(#ar-dec)"/>
+      <text x="498" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">② All-Gather</text>
+      <text x="498" y="136" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">流量 (W-1)/W · M</text>
+
+      <!-- Right column: full output -->
+      <rect x="564" y="44" width="162" height="28" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="645" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">R0: [6, 10, 14, 18]</text>
+      <rect x="564" y="84" width="162" height="28" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="645" y="103" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">R1: [6, 10, 14, 18]</text>
+      <rect x="564" y="124" width="162" height="28" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="645" y="143" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">R2: [6, 10, 14, 18]</text>
+      <rect x="564" y="164" width="162" height="28" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="645" y="183" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">R3: [6, 10, 14, 18]</text>
+
+      <!-- ZeRO annotation -->
+      <text x="380" y="209" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">↑ 关键洞察：ZeRO / FSDP 正是在 ① 和 ② 之间插入分片 optimizer.step()！</text>
+    </svg>
+    <div class="diagram-cap">图 3-2 · All-Reduce 的两阶段分解（对应 <code>lecture_07.py:169-183</code>，并在模块 5 的 4 卡真实 stdout 中逐行验证）。</div>
+  </div>
+
+  <h2 id="sec-zero-unlock">3 · 为什么把 All-Reduce 拆开就解锁了 ZeRO / FSDP？</h2>
+
+  <p>在 <code>lecture_07.py:183</code>（step 92），讲师点出一句看似轻描淡写、实则石破天惊的话：<em>“Breaking all-reduce into reduce-scatter + all-gather allows for flexibility (e.g., ZeRO/FSDP).”</em> 很多同学背下了这句话，却没算明白它为什么<strong>不增加一丁点总通信量</strong>就能省下 75% 的静态显存！让我们把 DDP 与 ZeRO-2 的单步时间线并排对比：</p>
+
+  <ul>
+    <li><strong>标准 DDP（不拆开）</strong>：反向传播得到完整梯度 → 做一次完整的 <strong>All-Reduce</strong>（内部其实就是 Reduce-Scatter + All-Gather，总通信量 \(2\frac{W-1}{W} M\)）→ 每张卡各自用完整梯度做一次完全重复的 <code>optimizer.step()</code>（所以每张卡都必须存 100% 的优化器状态与梯度）；</li>
+    <li><strong>ZeRO-2（把 All-Reduce 掰成两半！）</strong>：
+      <ol>
+        <li>反向传播后，只做上半场 <strong>Reduce-Scatter</strong>（通信量 \(\frac{W-1}{W} M\)）——每张卡拿到属于自己的 \(1/W\) 归约梯度；</li>
+        <li><strong>就在中间态直接执行 <code>optimizer.step()</code></strong>！因为每张卡只需更新自己负责的那 \(1/W\) 参数，所以每张卡只需保存 \(1/W\) 的优化器状态（fp32 master 权重 + Adam \(m_t, v_t\)）与 \(1/W\) 的梯度；</li>
+        <li>更新完毕后，再做下半场 <strong>All-Gather</strong>（通信量 \(\frac{W-1}{W} M\)），把更新后的 bf16 参数分片拼回全量，供下一步前向使用！</li>
+      </ol>
+    </li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 免费的显存午餐</span>
+    请数一数 ZeRO-2 的总通信量：上半场 Reduce-Scatter（\(\frac{W-1}{W}M\)）+ 下半场 All-Gather（\(\frac{W-1}{W}M\)）= <strong>\(2\frac{W-1}{W}M\)</strong>——与标准 DDP 的一次 All-Reduce <strong>分毫不差</strong>！我们只不过是把原本连续执行的两个阶段拉开了一道缝隙，把 <code>optimizer.step()</code> 塞进了这道缝隙里，就白赚了优化器状态与梯度显存的 \(W\) 倍压缩（模块 7 会进一步推演到 ZeRO-3 / FSDP，仅多花一次前向/反向的 All-Gather，把权重本身也压缩 \(W\) 倍）。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=82">step 82</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=83">step 83</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=84">step 84</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=85">step 85</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=86">step 86</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=87">step 87</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=88">step 88</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=89">step 89</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=90">step 90</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=91">step 91</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=92">step 92</a></div>
+
+  <h2 id="sec-all-to-all">4 · 原语 8 · All-to-All（全交换）：矩阵转置与 MoE 路由</h2>
+
+  <p><strong>语义</strong>（<code>lecture_07.py:185-201</code>）：最通用（most general）的集合通信原语——每个 Rank 把自己的输入切分成 \(W\) 份，将第 \(j\) 份发送给 Rank \(j\)；同时从每个 Rank \(k\) 接收对方发给自己的那一份。形式化地说，若把 \(W\) 个 Rank 的输入按行叠成一个 \(W \times W\) 的分块矩阵 \(A\)（其中 \(A_{i,j}\) 表示 Rank \(i\) 发往 Rank \(j\) 的数据块），那么在均匀切分（balanced splits）下，<strong>All-to-All 就是这个分布式矩阵的精确转置 \(A^\top\)</strong>！</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 760 245" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="All-to-All 4-Rank 矩阵转置视图">
+      <defs>
+        <marker id="ar-a2a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="760" height="245" rx="8" fill="#faf8f3"/>
+      <text x="195" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#4d4736">执行前（按“发往目标列”着色）</text>
+      <text x="380" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#605690">All-to-All = 矩阵转置</text>
+      <text x="585" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#4d4736">执行后（每行收齐目标列）</text>
+
+      <!-- Left Matrix Column headers -->
+      <text x="128" y="45" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">→R0</text>
+      <text x="172" y="45" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#9c7a2a">→R1</text>
+      <text x="216" y="45" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#605690">→R2</text>
+      <text x="260" y="45" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#a1522c">→R3</text>
+
+      <!-- Left Matrix Rows -->
+      <!-- R0: 0 1 2 3 -->
+      <text x="42" y="75" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 0</text>
+      <rect x="106" y="56" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c"/><text x="128" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">0</text>
+      <rect x="150" y="56" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a"/><text x="172" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">1</text>
+      <rect x="194" y="56" width="44" height="28" fill="#f0edf8" stroke="#605690"/><text x="216" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">2</text>
+      <rect x="238" y="56" width="44" height="28" fill="#fbf0e5" stroke="#a1522c"/><text x="260" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">3</text>
+
+      <!-- R1: 4 5 6 7 -->
+      <text x="42" y="115" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 1</text>
+      <rect x="106" y="96" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c"/><text x="128" y="115" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">4</text>
+      <rect x="150" y="96" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a"/><text x="172" y="115" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">5</text>
+      <rect x="194" y="96" width="44" height="28" fill="#f0edf8" stroke="#605690"/><text x="216" y="115" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">6</text>
+      <rect x="238" y="96" width="44" height="28" fill="#fbf0e5" stroke="#a1522c"/><text x="260" y="115" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">7</text>
+
+      <!-- R2: 8 9 10 11 -->
+      <text x="42" y="155" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 2</text>
+      <rect x="106" y="136" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c"/><text x="128" y="155" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">8</text>
+      <rect x="150" y="136" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a"/><text x="172" y="155" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">9</text>
+      <rect x="194" y="136" width="44" height="28" fill="#f0edf8" stroke="#605690"/><text x="216" y="155" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">10</text>
+      <rect x="238" y="136" width="44" height="28" fill="#fbf0e5" stroke="#a1522c"/><text x="260" y="155" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">11</text>
+
+      <!-- R3: 12 13 14 15 -->
+      <text x="42" y="195" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 3</text>
+      <rect x="106" y="176" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c"/><text x="128" y="195" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">12</text>
+      <rect x="150" y="176" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a"/><text x="172" y="195" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">13</text>
+      <rect x="194" y="176" width="44" height="28" fill="#f0edf8" stroke="#605690"/><text x="216" y="195" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">14</text>
+      <rect x="238" y="176" width="44" height="28" fill="#fbf0e5" stroke="#a1522c"/><text x="260" y="195" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">15</text>
+
+      <!-- Center Transpose Arrow -->
+      <line x1="305" y1="130" x2="455" y2="130" stroke="#605690" stroke-width="2.4" marker-end="url(#ar-a2a)"/>
+      <text x="380" y="114" text-anchor="middle" font-family="ui-monospace, monospace" font-size="14" font-weight="700" fill="#605690">A → Aᵀ</text>
+      <text x="380" y="150" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">每卡收发 (W-1)/W · M</text>
+
+      <!-- Right Matrix (Transposed) -->
+      <!-- R0: 0 4 8 12 -->
+      <rect x="478" y="56" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c"/><text x="500" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">0</text>
+      <rect x="522" y="56" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c"/><text x="544" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">4</text>
+      <rect x="566" y="56" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c"/><text x="588" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">8</text>
+      <rect x="610" y="56" width="44" height="28" fill="#e9f2ee" stroke="#1f5a4c"/><text x="632" y="75" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">12</text>
+      <text x="670" y="75" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 0</text>
+
+      <!-- R1: 1 5 9 13 -->
+      <rect x="478" y="96" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a"/><text x="500" y="115" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">1</text>
+      <rect x="522" y="96" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a"/><text x="544" y="115" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">5</text>
+      <rect x="566" y="96" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a"/><text x="588" y="115" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">9</text>
+      <rect x="610" y="96" width="44" height="28" fill="#faf4e1" stroke="#9c7a2a"/><text x="632" y="115" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">13</text>
+      <text x="670" y="115" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 1</text>
+
+      <!-- R2: 2 6 10 14 -->
+      <rect x="478" y="136" width="44" height="28" fill="#f0edf8" stroke="#605690"/><text x="500" y="155" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">2</text>
+      <rect x="522" y="136" width="44" height="28" fill="#f0edf8" stroke="#605690"/><text x="544" y="155" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">6</text>
+      <rect x="566" y="136" width="44" height="28" fill="#f0edf8" stroke="#605690"/><text x="588" y="155" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">10</text>
+      <rect x="610" y="136" width="44" height="28" fill="#f0edf8" stroke="#605690"/><text x="632" y="155" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">14</text>
+      <text x="670" y="155" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 2</text>
+
+      <!-- R3: 3 7 11 15 -->
+      <rect x="478" y="176" width="44" height="28" fill="#fbf0e5" stroke="#a1522c"/><text x="500" y="195" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">3</text>
+      <rect x="522" y="176" width="44" height="28" fill="#fbf0e5" stroke="#a1522c"/><text x="544" y="195" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">7</text>
+      <rect x="566" y="176" width="44" height="28" fill="#fbf0e5" stroke="#a1522c"/><text x="588" y="195" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">11</text>
+      <rect x="610" y="176" width="44" height="28" fill="#fbf0e5" stroke="#a1522c"/><text x="632" y="195" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">15</text>
+      <text x="670" y="195" font-family="ui-monospace, monospace" font-size="12" fill="#4d4736">Rank 3</text>
+
+      <text x="380" y="230" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">同色块最终聚到同一张卡：MoE 中即“发往同一专家的所有 token 汇聚到托管该专家的 GPU”</text>
+    </svg>
+    <div class="diagram-cap">图 3-3 · All-to-All 精确数值流（对应 <code>lecture_07.py:186-196</code>）：在均匀切分下等价于分布式 \(4\times 4\) 矩阵转置。</div>
+  </div>
+
+  <h3>All-to-All 与 MoE（混合专家模型）的深度绑定</h3>
+
+  <p>在 DeepSeek-V3、Mixtral、Qwen-MoE 等现代稀疏架构中，每张 GPU 只存放全部专家的一个子集（Expert Parallelism，模块 10 详述），但每张 GPU 在数据并行下拿到的是各自独立的 token 批次。当 Router（门控网络）决定“Rank 0 上的某些 token 要交给位于 Rank 2 的专家算”时，前向传播必须执行一对 <strong>All-to-All</strong>：</p>
+
+  <ol>
+    <li><strong>Dispatch（分发）All-to-All</strong>：每张卡把本地 token 按目标专家所在 GPU 排序打包，通过一次 <code>dist.all_to_all_single</code> 路由到对应专家卡；</li>
+    <li><strong>本地专家 FFN 计算</strong>：各卡对自己收到的 token 并行执行本地专家矩阵乘；</li>
+    <li><strong>Combine（回传）All-to-All</strong>：再做一次逆向 <code>all_to_all_single</code>，把专家输出原路送回 token 原本所属的 GPU，按路由权重加权合并。</li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">工程痛点 · 不均衡切分（Unbalanced Splits）与负载失衡</span>
+    讲师在 step 105 特别强调：<em>“Also handles unbalanced splits (but want splits to be as balanced as possible).”</em> All-to-All 的 API（<code>all_to_all_single</code> 传入 <code>input_split_sizes</code> 和 <code>output_split_sizes</code>）在语法上完全支持不均匀切分，但性能上极为致命：如果某个“网红专家”吸引了全集群 40% 的 token，托管该专家的那张卡既会出现<strong>接收网卡拥塞（incast）</strong>，又会在本地 FFN 计算上成为拖慢所有其他卡的<strong>掉队者（straggler）</strong>，甚至直接 OOM！这就是为什么所有 MoE 论文都煞费苦心地设计负载均衡机制（如辅助 load-balancing loss、capacity factor 丢弃策略，或 DeepSeek-V3 的无辅助损失动态偏置路由）。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=93">step 93</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=94">step 94</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=95">step 95</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=96">step 96</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=97">step 97</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=98">step 98</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=99">step 99</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=100">step 100</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=101">step 101</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=102">step 102</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=103">step 103</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=104">step 104</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=105">step 105</a></div>
+
+  <h2 id="sec-ring-tree">5 · 算法深潜：Ring All-Reduce vs. Tree All-Reduce 与 \(\alpha\)-\(\beta\) 模型</h2>
+
+  <p>在模块 6 的带宽基准测试中，你会看到讲师的一句关键注释（<code>lecture_07.py:331-333</code>）：<em>“Effective bandwidth ~ 2 * size_bytes / total_duration; Independent of world_size; Independent of topology (ring or tree).”</em> 为了真正吃透这句话，也为了理解 NCCL 为什么同时维护 Ring 和 Tree 两套核心算法，我们需要引入并行计算最经典的 <strong>Hockney \(\alpha\)-\(\beta\) 延迟-带宽代价模型</strong>：</p>
+
+  <div class="formula">
+    \[T_{\text{comm}} = \alpha \cdot S_{\text{steps}} + \beta \cdot V_{\text{bytes}} = \alpha \cdot S_{\text{steps}} + \frac{V_{\text{bytes}}}{B}\]
+    <small>\(\alpha\)：单次消息启动/握手固定延迟（latency，NVLink 约 1–2 \(\mu\text{s}\)，跨机 IB 约 3–10 \(\mu\text{s}\)）；\(\beta = 1/B\)：传输 1 字节所需时间（单向链路带宽的倒数）；\(S_{\text{steps}}\)：串行通信跳数；\(V_{\text{bytes}}\)：单卡在关键路径上发送的字节数。</small>
+  </div>
+
+  <h3>5.1 Ring All-Reduce（环形全归约）：大张量的带宽王者</h3>
+
+  <p>把 \(W\) 张 GPU 连成逻辑环 \(0 \to 1 \to \dots \to W-1 \to 0\)，并将每张卡的张量（大小 \(M\)）切成 \(W\) 块（每块 \(M/W\)）：</p>
+  <ol>
+    <li><strong>阶段一 · Ring Reduce-Scatter（\(W - 1\) 步）</strong>：每步中，所有卡同时向顺时针邻居发 1 块，并从逆时针邻居收 1 块后加到自己对应位置上。\(W-1\) 步后，每张卡恰好各自攒齐了 1 块完整的全局和；</li>
+    <li><strong>阶段二 · Ring All-Gather（\(W - 1\) 步）</strong>：每步中，所有卡把完整的归约块沿环顺时针覆盖传递。\(W-1\) 步后，所有卡集齐全部 \(W\) 块完整全局和！</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 760 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="4-GPU Ring All-Reduce 与 Double Binary Tree 拓扑对比图">
+      <defs>
+        <marker id="ar-rt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="ar-tr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="760" height="220" rx="8" fill="#faf8f3"/>
+
+      <!-- Left Panel: Ring -->
+      <rect x="20" y="18" width="345" height="184" rx="8" fill="#ffffff" stroke="#e5dfd0"/>
+      <text x="192" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#1f5a4c">Ring All-Reduce（大张量最优）</text>
+
+      <!-- 4 GPU nodes in a ring -->
+      <circle cx="192" cy="74" r="18" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="192" y="79" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">R0</text>
+      <circle cx="268" cy="118" r="18" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="268" y="123" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">R1</text>
+      <circle cx="192" cy="162" r="18" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="192" y="167" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">R2</text>
+      <circle cx="116" cy="118" r="18" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="116" y="123" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">R3</text>
+
+      <!-- Clockwise arrows -->
+      <path d="M 210 80 L 248 104" stroke="#1f5a4c" stroke-width="2" marker-end="url(#ar-rt)"/>
+      <path d="M 250 130 L 212 152" stroke="#1f5a4c" stroke-width="2" marker-end="url(#ar-rt)"/>
+      <path d="M 174 154 L 136 132" stroke="#1f5a4c" stroke-width="2" marker-end="url(#ar-rt)"/>
+      <path d="M 134 106 L 172 84" stroke="#1f5a4c" stroke-width="2" marker-end="url(#ar-rt)"/>
+
+      <text x="192" y="116" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#4d4736">2(W-1) 步</text>
+      <text x="192" y="131" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#4d4736">每步 M/W</text>
+      <text x="192" y="193" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">延迟 O(W) · 带宽最优 2(W-1)/W · M/B</text>
+
+      <!-- Right Panel: Tree -->
+      <rect x="395" y="18" width="345" height="184" rx="8" fill="#ffffff" stroke="#e5dfd0"/>
+      <text x="567" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#605690">Tree / Double Binary Tree（大集群/小张量）</text>
+
+      <!-- Binary tree nodes -->
+      <circle cx="567" cy="74" r="16" fill="#f0edf8" stroke="#605690" stroke-width="1.8"/>
+      <text x="567" y="79" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#605690">R0</text>
+      <circle cx="500" cy="120" r="16" fill="#f0edf8" stroke="#605690" stroke-width="1.8"/>
+      <text x="500" y="125" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#605690">R1</text>
+      <circle cx="634" cy="120" r="16" fill="#f0edf8" stroke="#605690" stroke-width="1.8"/>
+      <text x="634" y="125" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#605690">R2</text>
+      <circle cx="465" cy="162" r="14" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="465" y="166" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#605690">R3</text>
+      <circle cx="535" cy="162" r="14" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="535" y="166" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#605690">R4</text>
+      <circle cx="600" cy="162" r="14" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="600" y="166" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#605690">R5</text>
+      <circle cx="668" cy="162" r="14" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="668" y="166" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#605690">R6</text>
+
+      <!-- Tree Edges -->
+      <line x1="515" y1="108" x2="550" y2="84" stroke="#605690" stroke-width="1.8" marker-end="url(#ar-tr)"/>
+      <line x1="619" y1="108" x2="584" y2="84" stroke="#605690" stroke-width="1.8" marker-end="url(#ar-tr)"/>
+      <line x1="474" y1="149" x2="489" y2="134" stroke="#605690" stroke-width="1.6" marker-end="url(#ar-tr)"/>
+      <line x1="526" y1="149" x2="511" y2="134" stroke="#605690" stroke-width="1.6" marker-end="url(#ar-tr)"/>
+      <line x1="609" y1="149" x2="623" y2="134" stroke="#605690" stroke-width="1.6" marker-end="url(#ar-tr)"/>
+      <line x1="659" y1="149" x2="645" y2="134" stroke="#605690" stroke-width="1.6" marker-end="url(#ar-tr)"/>
+
+      <text x="567" y="193" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">延迟 O(log W) · 双二叉树同时打满全带宽</text>
+    </svg>
+    <div class="diagram-cap">图 3-4 · Ring All-Reduce 与 Tree All-Reduce 拓扑对比：Ring 带宽最优但延迟随 \(W\) 线性增长；Double Binary Tree 兼顾 \(O(\log W)\) 对数延迟与全带宽。</div>
+  </div>
+
+  <div class="formula">
+    \[T_{\text{Ring}} = 2(W - 1)\,\alpha + 2\,\frac{W - 1}{W}\,\frac{M}{B}, \qquad T_{\text{Tree}} \approx 2\lceil\log_2 W\rceil\,\alpha + 2\,\frac{M}{B}\]
+    <small>注：单棵二叉树中，非叶节点带宽减半（要收 2 份发 1 份）；NCCL 2.4+ 采用 <strong>Double Binary Tree（双二叉树）</strong>——把数据分成两半分别在两棵互补的树（在一棵树里是叶子、在另一棵树里是内部节点）上流水线并行，从而同时实现 \(O(\log W)\) 延迟与满带宽 \(2M/B\)！</small>
+  </div>
+
+  <p>对比这两个公式，立刻能看出 NCCL 内部自动切换算法的精确物理逻辑：</p>
+  <ul>
+    <li>当 <strong>\(W\) 很大且消息 \(M\) 较小</strong>（如 1024 卡上同步一个小 LayerNorm 梯度，\(M = 8\;\text{KB}\)）：Ring 要走 \(2 \times 1023 = 2046\) 跳延迟，光延迟就吃掉几毫秒；Tree 只需 \(2 \times 10 = 20\) 跳，快两个数量级！</li>
+    <li>当 <strong>\(M\) 很大</strong>（如 400 MB 梯度桶，如模块 6 的 <code>100 * 1024**2</code> float32 基准）：带宽项 \(2\frac{W-1}{W}\frac{M}{B}\) 占绝对主导，延迟项可忽略不计，Ring 与 Double Binary Tree 均逼近理论带宽天花板，并且<strong>耗时几乎与卡数 \(W\) 无关</strong>！</li>
+  </ul>
+
+  <h2 id="sec-master-table">6 · 全员总览：8 大集合通信原语终极对比表</h2>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>原语</th>
+          <th>模式</th>
+          <th>输入 / 输出大小（每卡）</th>
+          <th>每卡发送字节数（带宽项）</th>
+          <th>延迟步数（最优）</th>
+          <th>PyTorch API</th>
+          <th>大模型训练核心用途</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Broadcast</strong></td>
+          <td>1 → All</td>
+          <td>Root: \(M\) / 全员: \(M\)</td>
+          <td>\(\approx M\)（流水线）</td>
+          <td>\(O(\log W)\)</td>
+          <td><code>dist.broadcast</code></td>
+          <td>Rank 0 广播初始权重/checkpoint</td>
+        </tr>
+        <tr>
+          <td><strong>Scatter</strong></td>
+          <td>1 → All</td>
+          <td>Root: \(M\) / 每卡: \(M/W\)</td>
+          <td>Root 发 \(\frac{W-1}{W}M\)</td>
+          <td>\(O(\log W)\)</td>
+          <td><code>dist.scatter</code></td>
+          <td>单点分片派发（教学垫脚石）</td>
+        </tr>
+        <tr>
+          <td><strong>Gather</strong></td>
+          <td>All → 1</td>
+          <td>每卡: \(M/W\) / Root: \(M\)</td>
+          <td>Root 收 \(\frac{W-1}{W}M\)</td>
+          <td>\(O(\log W)\)</td>
+          <td><code>dist.gather</code></td>
+          <td>评测结果/权重汇总到 Rank 0</td>
+        </tr>
+        <tr>
+          <td><strong>Reduce</strong></td>
+          <td>All → 1</td>
+          <td>每卡: \(M\) / Root: \(M\)</td>
+          <td>\(\approx M\)（流水线树）</td>
+          <td>\(O(\log W)\)</td>
+          <td><code>dist.reduce</code></td>
+          <td>全局 loss 归约到 Rank 0 记录</td>
+        </tr>
+        <tr>
+          <td><strong>All-Gather</strong></td>
+          <td>All → All</td>
+          <td>每卡: \(M/W\) → \(M\)</td>
+          <td>\(\frac{W-1}{W}M\)</td>
+          <td>\(W-1\)（Ring）</td>
+          <td><code>dist.all_gather_into_tensor</code></td>
+          <td>FSDP 参数重组、TP 激活拼接、SP</td>
+        </tr>
+        <tr>
+          <td><strong>Reduce-Scatter</strong></td>
+          <td>All → All</td>
+          <td>每卡: \(M\) → \(M/W\)</td>
+          <td>\(\frac{W-1}{W}M\)</td>
+          <td>\(W-1\)（Ring）</td>
+          <td><code>dist.reduce_scatter_tensor</code></td>
+          <td>ZeRO-2/3 &amp; FSDP 梯度分片归约、SP</td>
+        </tr>
+        <tr>
+          <td><strong>All-Reduce</strong></td>
+          <td>All → All</td>
+          <td>每卡: \(M\) → \(M\)</td>
+          <td>\(2\frac{W-1}{W}M\)</td>
+          <td>\(2(W-1)\) / \(2\log W\)</td>
+          <td><code>dist.all_reduce</code></td>
+          <td>DDP 梯度同步、Megatron TP 激活归约</td>
+        </tr>
+        <tr>
+          <td><strong>All-to-All</strong></td>
+          <td>All ↔ All</td>
+          <td>每卡: \(M\) → \(M\)（置换）</td>
+          <td>\(\frac{W-1}{W}M\)（均衡时）</td>
+          <td>\(W-1\)（全互联）</td>
+          <td><code>dist.all_to_all_single</code></td>
+          <td>MoE Expert Parallelism token 路由</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=106">step 106</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=107">step 107</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=108">step 108</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_07.json&step=109">step 109</a></div>
+
+  <h2 id="sec-recap">7 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    三大高级主力原语<br>
+    &nbsp;&nbsp;├─ Reduce-Scatter：跨卡归约后立刻分片（M → M/W），每卡流量 (W-1)/W · M<br>
+    &nbsp;&nbsp;├─ All-Reduce = Reduce-Scatter + All-Gather（M → M），每卡流量 2(W-1)/W · M<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;├─ 拆开后在中间插入分片 optimizer.step() → 解锁 ZeRO-2 / FSDP，零额外通信代价！<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;└─ 底层算法：α-β 模型决定 Ring（大张量带宽最优）vs. Double Binary Tree（大集群低延迟）<br>
+    &nbsp;&nbsp;└─ All-to-All：均匀切分时等价于分布式矩阵转置（A → Aᵀ），驱动 MoE Dispatch / Combine<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 工程陷阱：不均衡切分导致 incast 拥塞与 straggler 掉队，需负载均衡机制
+    <small>掌握了全部 8 个软件通信原语后，进入模块 4：看看这些数据包在物理铜线、光缆与 NVSwitch 里到底是如何奔跑的。</small>
+  </div>
+
+  <h2 id="sec-quiz">8 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 请用 <code>lecture_07.py</code> 的 4 卡示例（<code>rank i</code> 持有 <code>[i, i+1, i+2, i+3]</code>），手动写出依次执行 Reduce-Scatter（SUM）和 All-Gather 后的中间状态与最终状态，并验证它与直接执行 All-Reduce 完全等价。</summary>
+      <div class="answer"><span class="tag">参考答案</span>初始输入：R0=<code>[0,1,2,3]</code>，R1=<code>[1,2,3,4]</code>，R2=<code>[2,3,4,5]</code>，R3=<code>[3,4,5,6]</code>。执行 <strong>Reduce-Scatter(SUM)</strong> 后按列求和并散射：R0 得第 0 列和 <code>[0+1+2+3] = [6]</code>，R1 得 <code>[1+2+3+4] = [10]</code>，R2 得 <code>[2+3+4+5] = [14]</code>，R3 得 <code>[3+4+5+6] = [18]</code>。接着对这 4 个单元素张量执行 <strong>All-Gather</strong>，每个 Rank 都按序拼出 <code>[6, 10, 14, 18]</code>——与直接执行 <code>all_reduce(SUM)</code> 的结果分毫不差。</div>
+    </details>
+    <details>
+      <summary>2. 为什么说把 DDP 的 All-Reduce 拆成 Reduce-Scatter + All-Gather 后，ZeRO-2 能在“总通信量与 DDP 完全相同”的前提下省下大量显存？如果进一步做到 ZeRO-3 / FSDP（连参数本身也分片），总通信量会增加多少？</summary>
+      <div class="answer"><span class="tag">参考答案</span>DDP 一次 All-Reduce 的通信量本就是 \(2\frac{W-1}{W}M\)（即 1 次 Reduce-Scatter + 1 次 All-Gather）。ZeRO-2 把分片 <code>optimizer.step()</code> 插入到 Reduce-Scatter 与 All-Gather 之间，每卡只需保存 \(1/W\) 的优化器状态和梯度，总通信量仍是 \(\frac{W-1}{W}M + \frac{W-1}{W}M = 2\frac{W-1}{W}M\)，零额外通信。而 ZeRO-3 / FSDP 在前向算完后丢弃了完整参数，反向传播时必须再做一次 All-Gather 取回参数，因此总通信量变为 <strong>\(3\frac{W-1}{W}M\)</strong>（比 DDP 多 50%，即 1.5×）。</div>
+    </details>
+    <details>
+      <summary>3. 在 \(W = 1024\) 张卡的集群上，假设每跳延迟 \(\alpha = 5\;\mu\text{s}\)，单向带宽 \(B = 50\;\text{GB/s}\)。请用 \(\alpha\)-\(\beta\) 模型估算对一个 <strong>小张量（\(M = 64\;\text{KB}\)）</strong> 和一个 <strong>大张量（\(M = 512\;\text{MB}\)）</strong> 分别执行 Ring All-Reduce 与 Double Binary Tree All-Reduce 的耗时，并说明各自应该选哪种算法。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>小张量（64 KB）</strong>：带宽项 \(2M/B \approx 2 \times 64\text{KB} / (50\text{GB/s}) \approx 2.6\;\mu\text{s}\) 极小；延迟项方面，Ring 需要 \(2(1024-1) \times 5\;\mu\text{s} \approx 10,230\;\mu\text{s} \approx \mathbf{10.2\;\text{ms}}\)，而 Tree 只需 \(2 \times \log_2(1024) \times 5\;\mu\text{s} = 20 \times 5 = \mathbf{100\;\mu\text{s}}\)——Tree 快超过 100 倍！<strong>大张量（512 MB）</strong>：带宽项 \(2 \times 0.5\text{GB} / 50\text{GB/s} = \mathbf{20\;\text{ms}}\) 成为主导；此时 Tree（约 20.1 ms）与 Ring（约 30.2 ms，若 \(W\) 更小如 8 卡则 Ring 延迟仅 70 \(\mu\text{s}\) 且少树调度开销）均受限于带宽项。因此 NCCL 在大集群小消息上强制走 Tree，在单机/大消息上优先走 Ring（或 Double Binary Tree）。</div>
+    </details>
+    <details>
+      <summary>4. 为什么 MoE 模型的单层前向传播需要做<strong>两次</strong> All-to-All（Dispatch 与 Combine）？如果出现严重负载不均衡（例如 50% 的 token 被路由到同一个专家），会同时引发哪两类系统瓶颈？</summary>
+      <div class="answer"><span class="tag">参考答案</span>第一次 All-to-All（Dispatch）把原本按数据并行分布在各卡的 token 发送到托管目标专家的 GPU；本地专家 FFN 计算完后，输出必须回到 token 原先所在的 GPU 才能与残差分支相加并继续下一层 Attention，这就需要第二次 All-to-All（Combine）。如果 50% token 涌向同一专家：(1) <strong>通信瓶颈（Incast 拥塞）</strong>：所有卡同时向那一张目标卡发海量数据，打爆其接收链路；(2) <strong>计算/显存瓶颈（Straggler 与 OOM）</strong>：目标卡的本地 FFN 计算量与激活显存暴涨，其他空闲 GPU 全部卡在 Combine 同步点干等。</div>
+    </details>
+    <details>
+      <summary>5. 请判断正误并解释：“对于 4 张 GPU 上的 All-Reduce，如果每张卡张量大小是 400 MB，每张卡的发送字节数等于 400 MB，因为只需要把自己的梯度发出去一次。”</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>错误！</strong>每张卡发送的是 \(2 \cdot \frac{W-1}{W} M = 2 \times \frac{3}{4} \times 400 = \mathbf{600\;\text{MB}}\)（接收也是 600 MB）。因为 All-Reduce 必须完成两趟传输：第一趟（Reduce-Scatter）发 \(\frac{3}{4}M = 300\;\text{MB}\) 归约出各自分片，第二趟（All-Gather）再发 \(\frac{3}{4}M = 300\;\text{MB}\) 把归约完的分片广播给全员。这个系数 <code>2 * (world_size - 1) / world_size</code> 正是模块 6 推导 NCCL BusBW 公式的直接数学来源！</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_02.html"><span class="dir">← 上一模块</span>模块 2 · 集合通信（上）：基础原语与 All-Gather</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>模块 4 · 互连硬件全景与 NCCL 底层栈</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>总览 · CS336 Lecture 6 Kernels &amp; Triton 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html" class="active">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+
+<main>
+<div class="content">
+
+  <div class="hero">
+    <div class="kicker">Stanford CS336 · Spring 2026 · Lecture 6 · Percy Liang</div>
+    <h1>《Kernels &amp; Triton：从测速剖析到手写 GPU 内核》<br>第六讲 · 导师级深度讲义</h1>
+    <p class="sub">745 行可执行讲稿 · 442 步真实 B200 Trace · 10 个精讲模块 · 全文献深读卡片 · 50 道分层自测</p>
+  </div>
+
+  <p class="lede">如果说 Lecture 5 让你看清了 GPU 的物理世界（为什么内存带宽远比算力稀缺），那么 Lecture 6 就是亲手把这套物理直觉锻造成工程武器的一课。本讲横跨四大阶段：先校准 A100 / H100 / B200 的存储层级与五大微架构约束；再建立严谨的 GPU Benchmarking 与 PyTorch Profiler 剖析闭环，用 GeLU 实测揭露算子融合的真实威力；随后切入 Triton 块级编程范式，一路向下潜入编译器生成的真实 PTX 汇编；最后沿着“元素级 GeLU → 整行 Fused Softmax → 超长行 Row Sum 雏形分块 → 二维 Tiled Matmul + ReLU”四级阶梯，把现代大模型底层算子的核心写法彻底打通。</p>
+
+  <div class="warn">
+    <span class="tag">原始材料、B200 实测口径与勘误说明</span>
+    Lecture 6 在仓库中是一份完整的<strong>可执行讲稿</strong>：源码位于 <code>lecture_06.py</code>（共 745 行），其在 <strong>NVIDIA B200（Blackwell SM100，148 SMs，192 GB HBM3e，8 TB/s 带宽）</strong> 上真实运行录制的完整轨迹位于 <code>var/traces/lecture_06.json</code>（共 442 步），并附带 Triton 现场编译生成的真实汇编文件 <code>var/triton_gelu-ptx.txt</code>。本讲义的每一笔耗时（例如 GeLU 在 <code>dim=16384</code> 下 <code>3.833 ms</code> vs <code>0.731 ms</code> vs <code>1.083 ms</code>）、每一张 PyTorch Profiler 内核表（含 <code>cutlass3x_sm100_*</code> 真实符号）及每一个 <code>@inspect</code> 变量（如 <code>occupancy = 0.1875</code>）均严格溯源至真实 trace，通过步骤胶囊（如 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=65">step 65</a>）一键对齐。对原讲稿中极少数的笔误或简化（例如模块 2 中文字写 <code>64 threads</code> 而可执行代码写 <code>128 threads</code> 的 <code>64 vs 128</code> 勘误、模块 6 中手写 <code>tanh</code> 公式在大正数时的溢出隐患），正文均会明确标注“原文 → 核验 → 生产级修法”。
+  </div>
+
+  <h2>如何使用这份讲义</h2>
+  <div class="card-grid">
+    <div class="mini-card">
+      <div class="n">方法一</div>
+      <div class="t">同步打开 442 步 Trace</div>
+      <div class="d">启动本地 edtrace 查看器，点击文末与行内的金色步骤胶囊，就能将每一段推导与 <code>lecture_06.py</code> 对应行、<code>@inspect</code> 实时数值及 B200 Profiler 原始输出逐帧核对。</div>
+    </div>
+    <div class="mini-card">
+      <div class="n">方法二</div>
+      <div class="t">先手算，再写 Kernel</div>
+      <div class="d">写 GPU 内核最怕盲目调参。请跟着讲义亲手算清：SM 寄存器占用率、32-Bank XOR 坐标、148 SM 波次利用率、GeLU / Softmax 的 HBM 读写字节账本与 Tiled Matmul 的算术强度三级跳。</div>
+    </div>
+    <div class="mini-card">
+      <div class="n">方法三</div>
+      <div class="t">代码 → PTX → 硬件三层穿透</div>
+      <div class="d">不要把 Triton 当黑箱。从 Python 块级代码一路看到真实 <code>var/triton_gelu-ptx.txt</code> 中的线程粗化与谓词掩码，再结合 10 篇经典文献卡片与 50 道自测题完成闭环。</div>
+    </div>
+  </div>
+
+  <h2>全讲学习路线（覆盖 <code>lecture_06.py</code> 全部 745 行 · Trace Steps 1–442）</h2>
+  <div class="table-scroll">
+  <table class="roadmap">
+    <thead><tr><th>模块</th><th>核心内容与要彻底吃透的问题</th><th>核心文献 / 关键实证</th><th>Trace 步数</th></tr></thead>
+    <tbody>
+      <tr>
+        <td class="num">1</td>
+        <td><a href="module_01.html">GPU 硬件全景与编程模型</a>——A100 / H100 / B200 存储容量与带宽倒金字塔；Blackwell TMEM 与 Hopper/Blackwell Thread Block Cluster (DSMEM)；Thread / CTA / Grid 三层抽象与“为何必须有 Thread Block”</td>
+        <td>Blackwell Architecture Brief · CUDA/PTX Programming Guide · 148 SM / 8 TB/s 账本</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">1–42</a></td>
+      </tr>
+      <tr>
+        <td class="num">2</td>
+        <td><a href="module_02.html">五大微架构性能约束</a>——Warp 32 线程锁步与控制分化；Occupancy 寄存器手算与源码 <code>64 vs 128</code> 勘误（<code>occupancy=0.1875</code>）；Thread Coarsening；Shared Memory 32-Bank 冲突与 XOR Swizzling；128B Coalescing；B200 148 SM Wave Quantization（<code>160 → 148+12</code>）</td>
+        <td>Volkov <em>Better Performance at Lower Occupancy</em> · Stream-K · XOR 双射证明</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=43">43–90</a></td>
+      </tr>
+      <tr>
+        <td class="num">3</td>
+        <td><a href="module_03.html">严谨 GPU Benchmarking</a>——“Benchmark → Change → Benchmark” 工程闭环；Warmup 消除编译与缓存冷启动；CUDA 异步发射与 <code>torch.cuda.synchronize()</code> 陷阱；<code>torch.cuda.Event</code> 硬件时间戳；B200 实测 <code>dim=256..8192</code> 平台区到立方缩放区 Roofline 反推</td>
+        <td>PyTorch Benchmark 规范 · B200 实测耗时阶梯 · 常数开销 vs \(O(N^3)\) 拐点</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=91">91–161</a></td>
+      </tr>
+      <tr>
+        <td class="num">4</td>
+        <td><a href="module_04.html">Profiler 与 CUTLASS 解码</a>——PyTorch Profiler 与 Nsight Systems / Compute 分工；完整拆解 B200 实测 <code>add(2048)</code>、<code>matmul(2048)</code>、<code>matmul(128)</code> 三张 CUDA 剖析表；逐字段破译 <code>cutlass3x_sm100_simt_sgemm_*</code> 内核命名密码</td>
+        <td>PyTorch Profiler 架构 · NVIDIA CUTLASS / CuTe 模板库卡片</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=162">162–216</a></td>
+      </tr>
+      <tr>
+        <td class="num">5</td>
+        <td><a href="module_05.html">GeLU 三种实现大对决</a>——Hendrycks &amp; Gimpel GeLU 数学与 tanh 近似；<code>check_equal_1d</code> 数值防线；B200 <code>dim=16384</code>（1.07 GB/张量）实测 <code>naive=3.833ms</code> vs <code>builtin=0.731ms</code>（5.24×）vs <code>compiled=1.083ms</code>（3.54×）；三份 Profiler 内核拆解与 HBM 实测有效带宽核算</td>
+        <td>Hendrycks &amp; Gimpel (2016) GeLU · PyTorch 2 / TorchInductor (ASPLOS 2024)</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=217">217–257</a></td>
+      </tr>
+      <tr>
+        <td class="num">6</td>
+        <td><a href="module_06.html">Triton 范式与 GeLU 内核</a>——从 CUDA 线程级跃迁至 Triton 块级（Tile/Program）抽象；<code>triton_gelu</code> 启动器（<code>is_contiguous</code>、<code>triton.cdiv</code>、<code>tl.constexpr</code>）；<code>triton_gelu_kernel</code> 逐行解剖（<code>program_id</code>、<code>arange</code>、<code>mask</code>、<code>load/store</code>）与手写 <code>tanh</code> 数值稳定性辨析</td>
+        <td>Tillet et al. <em>Triton</em> (MAPL 2019) · 首个手写融合 Kernel 逐行精讲</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=258">258–285</a></td>
+      </tr>
+      <tr>
+        <td class="num">7</td>
+        <td><a href="module_07.html">潜入 PTX 汇编与线程粗化</a>——Triton → TTIR → TTGIR → LLVM IR → PTX → SASS 编译全栈；逐段解码真实编译产物 <code>var/triton_gelu-ptx.txt</code>：<code>%ctaid.x</code>、<code>%tid.x</code>、谓词寄存器 <code>%p*</code>、<code>ex2.approx.ftz.f32</code>，以及单线程同时处理 8 元素的线程粗化铁证</td>
+        <td>NVIDIA PTX ISA 规范 · 真实 <code>triton_gelu-ptx.txt</code> 汇编逐行解剖</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=286">286–293</a></td>
+      </tr>
+      <tr>
+        <td class="num">8</td>
+        <td><a href="module_08.html">归约一：Fused Softmax</a>——从元素级跨越到跨线程通信归约；<code>naive_softmax</code> HBM 读写精确账本（<code>8MN+3M</code> vs 融合 <code>2MN</code> = 4× 理论加速）；数值稳定实测 <code>exp(-100) ≈ 3.7835e-44</code> 次正规数；<code>next_power_of_2</code>、<code>other=-inf</code> 哨兵与非连续 <code>x_row_stride</code></td>
+        <td>Triton Fused Softmax 官方教程 · 4× 带宽缩减实证</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=294">294–337</a></td>
+      </tr>
+      <tr>
+        <td class="num">9</td>
+        <td><a href="module_09.html">归约二：Row Sum 雏形分块</a>——单块装不下整行怎么办（<code>N=4096, BLOCK_SIZE=1024</code>）？“雏形分块 Baby Tiling”一维条带累加器模式；FP32 寄存器累加器与 <code>other=0.0</code> 哨兵（对比 Softmax 的 <code>-inf</code>）；<code>tl.sum</code> 底层 Warp Shuffle + SMEM 两级树形归约，直连 Assignment 2</td>
+        <td>Harris <em>Optimizing Parallel Reduction in CUDA</em> · Warp Shuffle 规约规范</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=338">338–361</a></td>
+      </tr>
+      <tr>
+        <td class="num">10</td>
+        <td><a href="module_10.html">Tiled Matmul+ReLU 与总复盘</a>——矩阵乘算术强度三级跳（\(O(1) \to O(N) \to O(\text{tile\_size})\)）；2D Stride 指针算术与广播矩阵；<code>tl.dot</code> 调用 Tensor Core 与零往返 Epilogue 融合；生产级 L2 Swizzling（<code>GROUP_SIZE_M</code>）与 <code>@triton.autotune</code>；全讲 6 条总纲与 Assignment 2 实战清单</td>
+        <td>Triton 官方 Matrix Multiplication 教程 · 全讲 442 步闭环总复盘</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=362">362–442</a></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>学完本讲的六项硬检验标准</h2>
+  <p>写内核是一门“算得清、测得准、写得对、调得快”的手艺。合上讲义后，检验自己能否独立完成以下六项硬指标：</p>
+  <ol>
+    <li><strong>默画硬件阶梯与软硬映射</strong>：写出 A100 / H100 / B200 的 SM 数与四级存储带宽数量级，说明 TMEM 与 Thread Block Cluster 的硬件动机，并解释为什么非元素级算子必须引入 Thread Block (CTA) 抽象。</li>
+    <li><strong>秒算五大微架构账本</strong>：给定 Block 线程数、每线程寄存器数与 SM 规格，能独立算出活跃 Block 数、Warp Occupancy 与寄存器悬崖；能用数学证明 XOR Swizzling 消除 32-Bank 冲突；能算出 B200 上任意 Block 数触发 Wave Quantization 后的有效 SM 利用率。</li>
+    <li><strong>建立零失真的测速与剖析闭环</strong>：能指出未加 <code>torch.cuda.synchronize()</code> 或跳过 Warmup 时的典型测量假象，能看懂 PyTorch Profiler 中的 Self CUDA Time 与 CUTLASS 内核命名字段，并用 HBM 字节账本反推实测有效带宽（对照 8 TB/s 理论峰值）。</li>
+    <li><strong>手写并穿透元素级 Triton 内核</strong>：能从零写出带越界掩码的 Triton 融合算子，并读懂对应 PTX 中的 <code>%ctaid.x</code>、<code>%tid.x</code>、谓词掩码与线程粗化（单线程处理多元素）指令，判断何时手写数学表达式会触发浮点溢出。</li>
+    <li><strong>攻克单块与超长行两类归约</strong>：能对比 Fused Softmax 与朴素 PyTorch 的 \(4\times\) HBM 读写差，准确说明为何 Softmax 越界填 <code>-inf</code> 而 Row Sum / Matmul 越界填 <code>0.0</code>，并会用“雏形分块（Baby Tiling）”处理超出 <code>BLOCK_SIZE</code> 的超长行归约（直接迁移到 RMSNorm / LayerNorm）。</li>
+    <li><strong>完整推导二维 Tiled Matmul + Epilogue 融合</strong>：能徒手写出 2D Stride 广播指针矩阵、<code>K</code> 维主循环步进、<code>tl.dot</code> 累加与片上 Epilogue 激活融合，并解释 L2 Cache Swizzling（<code>GROUP_SIZE_M</code>）如何进一步提高跨 Block 的权重复用率。</li>
+  </ol>
+
+  <div class="note">
+    <span class="tag">导师寄语</span>
+    本讲是 CS336 从“理解硬件原理”跨入“亲手编写高性能系统代码”的关键一跃，也是 Assignment 2（Triton Fused RMSNorm、FlashAttention-2 前后向与 Benchmark/Profile）的直接热身场。请带着怀疑精神去读每一行代码和每一条 PTX 指令——永远用物理账本和真实 Profiler 数据说话。准备好了，就从 <a href="module_01.html"><strong>模块 1 · GPU 硬件全景与编程模型</strong></a> 出发。
+  </div>
+
+</div>
+</main>
+</body>
+</html>

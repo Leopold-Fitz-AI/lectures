@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · GeLU 三种实现大对决 · CS336 L6 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html" class="active">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+<main><div class="content">
+  <div class="kicker">MODULE 5 · 第二部分 · 测速、剖析与融合实证</div>
+  <h1>GeLU 三种实现大对决：算子融合、HBM 带宽核算与 <code>torch.compile</code> 幕后</h1>
+  <p class="lede">本模块对应讲座中的 <code>naive_vs_builtin_vs_compiled_gelu()</code> 全节及辅助函数（源码 <code>lecture_06.py:263-304, 695-715</code>，trace 步骤 217–257）。前两模块已经锻造好了 Benchmarking 与 Profiling 两把利器；现在我们把它们直接对准 Transformer 里最经典的激活函数 <strong>GeLU</strong>，在 NVIDIA B200 上拿一块重达 <strong>1.07 GB</strong>（<code>16384 × 16384</code> FP32）的巨型张量正面交锋：朴素手写 PyTorch（<code>naive_gelu</code>）vs 官方内建融合算子（<code>builtin_gelu</code>）vs 编译器自动生成 Triton（<code>compiled_gelu</code>）。这是一堂教科书级的“数据搬运即一切”实证课——每一微秒的差距，都能精确还原到字节与 8 TB/s 带宽墙。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#card-gelu">论文深读：Gaussian Error Linear Units（Hendrycks &amp; Gimpel 2016）</a></li>
+      <li><a href="#sec-impl-check">三种实现源码与数值等价防线 <code>check_equal_1d</code></a></li>
+      <li><a href="#sec-bench-results">B200 <code>dim=16384</code> 基准测速：为什么必须选 1.07 GB 张量？</a></li>
+      <li><a href="#sec-profiler-anatomy">三份 B200 Profiler 原表解剖：9 个 Kernel 的 HBM 往返灾难</a></li>
+      <li><a href="#sec-bandwidth-math">精确字节账单：23.62 GB vs 2.15 GB 与 8 TB/s 物理极限核验</a></li>
+      <li><a href="#sec-why-compiled-slower">深度拆解：为何 <code>compiled_gelu</code> 略慢于 <code>builtin_gelu</code>？</a></li>
+      <li><a href="#card-pytorch2">论文深读：PyTorch 2 &amp; TorchInductor（Ansel et al., ASPLOS 2024）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="card-gelu">1 · 论文深读：Gaussian Error Linear Units（GeLU）</h2>
+
+  <div class="paper-card" id="paper-gelu">
+    <h3>Gaussian Error Linear Units (GELUs)</h3>
+    <div class="paper-meta"><span class="org">UC Berkeley &amp; TTIC</span> · Dan Hendrycks, Kevin Gimpel · 2016 · <a href="https://arxiv.org/abs/1606.08415">arXiv:1606.08415</a></div>
+    <div class="tldr">一句话定位：把“输入按值大小以高斯累积分布概率随机置零”的期望写成一个光滑、非单调的确定性激活函数——它取代 ReLU 成为 BERT、GPT-2、GPT-3 与 ViT 的默认标配，也是现代 SwiGLU / GeGLU 门控前馈网络的直接思想源头。</div>
+
+    <h4>背景与直觉动机</h4>
+    <p>ReLU（\(\max(0, x)\)）在 \(x=0\) 处不可微且对所有负值做硬截断（神经元死亡问题），而 Dropout 则是与输入值无关地随机乘以 0 或 1。Hendrycks 与 Gimpel 提出把“非线性激活”与“随机正则化”统一为同一个概率思想：<strong>不再独立于输入随机丢弃，而是按输入自身在标准正态分布中的分位数 \(\Phi(x) = P(X \le x),\, X \sim \mathcal{N}(0, 1)\) 作为保留概率，再取确定性数学期望！</strong>数值越正，越接近以概率 1 保留；数值越负，越平滑地衰减向 0；在零点附近呈平滑弯曲，保留了微弱的负区梯度。</p>
+
+    <h4>精确公式与经典 <code>tanh</code> 近似</h4>
+    <p>根据标准正态分布的累积分布函数（CDF），GeLU 的精确定义由高斯误差函数 \(\operatorname{erf}\) 给出：</p>
+    <div class="formula">\[\operatorname{GELU}_{\text{exact}}(x) = x\,\Phi(x) = \frac{1}{2}\,x\!\left(1 + \operatorname{erf}\!\left(\frac{x}{\sqrt{2}}\right)\right)\]</div>
+    <p>在 2016 年的 GPU 与早期框架上，计算高精度的 \(\operatorname{erf}\) 代价偏高（或者缺少原生硬件指令），论文因此给出了一个被后世无数代码库（包括 GPT-2、PyTorch <code>approximate="tanh"</code> 与本讲 <code>naive_gelu</code>）奉为经典的<strong>双曲正切多项式近似</strong>：</p>
+    <div class="formula">\[\operatorname{GELU}_{\tanh}(x) = 0.5\,x\!\left(1 + \tanh\!\left(\sqrt{\frac{2}{\pi}}\left(x + 0.044715\,x^3\right)\right)\right), \qquad \sqrt{\frac{2}{\pi}} \approx 0.7978845608\]
+    <small>以本课测试点 \(x = 1.0\) 验算：精确值 \(\operatorname{GELU}_{\text{exact}}(1.0) \approx 0.84134475\)，而 <code>tanh</code> 近似值给出 <strong><code>0.84119201</code></strong>（trace step 225 实录 <code>0.8411920070648193</code>），全域最大绝对误差小于 \(1.53 \times 10^{-4}\)，对神经网络训练精度几乎零影响。</small></div>
+
+    <h4>历史影响与当代演进</h4>
+    <p>从 BERT（2018）、GPT-2（2019）、GPT-3（2020）到 Vision Transformer（ViT），GeLU 统治了整个早期大模型时代。尽管 LLaMA 系列之后的前馈网络多转向 <strong>SwiGLU</strong>（用 SiLU \(x\cdot\sigma(x)\) 配合双线性门控），但从 GPU 系统视角看，GeLU、SiLU、SwiGLU、RMSNorm 具有<strong>完全相同的物理本质</strong>：它们全是<strong>算术强度极低（\(\operatorname{AI} \approx 0.5\text{–}2\text{ FLOP/byte} \ll 281\)）的逐元素或归约类 memory-bound 算子</strong>。吃透 GeLU 的融合账，就等于吃透了全部非矩阵乘算子的优化心法。</p>
+  </div>
+
+  <h2 id="sec-impl-check">2 · 三种实现源码与数值等价防线 <code>check_equal_1d</code></h2>
+
+  <p>在 <code>lecture_06.py:263-279</code> 与 <code>695-715</code> 中，讲师构造了数学上完全等价、系统实现却截然不同的三个版本，并在测速之前立下了一道绝不可逾越的工程铁律——<strong>先验数值等价，再谈性能加速</strong>：</p>
+
+  <pre class="code-block"><code># 版本 1：朴素 PyTorch Eager 手写（无融合，逐算子发射）
+def naive_gelu(x: torch.Tensor):
+    return 0.5 * x * (1 + torch.tanh(0.79788456 * (x + 0.044715 * x * x * x)))
+
+# 版本 2：PyTorch 官方 C++/CUDA 内建融合实现
+def builtin_gelu(x: torch.Tensor):
+    return torch.nn.functional.gelu(x, approximate="tanh")
+
+# 版本 3：对朴素 Python 代码一键套用 PyTorch 2 编译器（自动融合生成 Triton 内核）
+compiled_gelu = torch.compile(naive_gelu)
+
+# 数值等价防线：在 GPU 上随机生成 2048 个标准正态样本，严格核验绝对误差 &lt; 1e-6
+def check_equal_1d(f1, f2):
+    x = torch.randn(2048, device=cuda_if_available())
+    y1 = f1(x)
+    y2 = f2(x)
+    assert torch.allclose(y1, y2, atol=1e-6)</code></pre>
+
+  <p>在 <code>lecture_06.json</code>（steps 221–239）中，讲师先用标量张量 <code>x = torch.tensor([1.])</code> 直观检查了三者的单点输出，全部精确吻合为 <strong><code>0.8411920070648193</code></strong>（<code>y1</code> 见 step 225，<code>y2</code> 见 step 229，<code>y3</code> 见 step 238），紧接着用 <code>check_equal_1d(naive_gelu, builtin_gelu)</code> 与 <code>check_equal_1d(naive_gelu, compiled_gelu)</code> 在 2048 个随机正态分布样本上完成断言验真。</p>
+
+  <h3>2.1 为什么用 <code>torch.allclose(y1, y2, atol=1e-6)</code> 而不是严格相等 <code>==</code>？</h3>
+  <p>这是一个在写自定义融合 kernel（模块 6–10 与 Assignment 2）时必须刻进骨子里的数值常识：<strong>浮点运算不满足结合律与分配律，且硬件会执行 FMA（Fused Multiply-Add）指令融合！</strong></p>
+  <ul>
+    <li>在 <code>naive_gelu</code> 中，先算 <code>0.044715 * x * x * x</code> 并把中间结果舍入到 FP32 写回显存，再在下一个 kernel 里加 <code>x</code>；</li>
+    <li>在 <code>builtin_gelu</code> 或 <code>compiled_gelu</code> 中，编译器会把相邻的乘法与加法合并为单条硬件 <code>fma.rn.f32</code>（只做一次尾部舍入而非两次），而且 PyTorch 内建 <code>GeluCUDAKernelImpl</code> 使用更高精度的 \(\sqrt{2/\pi}\) 常量（<code>0.7978845608028654</code> vs 手写的 8 位小数 <code>0.79788456</code>）以及近似程度略有差别的 <code>tanhf</code> 指令。</li>
+  </ul>
+  <p>这些正常的浮点舍入路径差异会让两个完全正确的实现产生 \(10^{-7}\) 量级的尾数偏差（ULP 级差异）。如果用 <code>torch.equal(y1, y2)</code> 会无端误报失败；而 <code>torch.allclose(y1, y2, atol=1e-6)</code> 既放行了正常的 FMA/常量舍入，又能瞬间揪出任何公式写错、系数漏乘或边界掩码越界等致命 bug！</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=218">step 218</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=221">step 221</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=225">step 225</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=229">step 229</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=235">step 235</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=237">step 237</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=238">step 238</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=239">step 239</a></div>
+
+  <h2 id="sec-bench-results">3 · B200 <code>dim=16384</code> 基准测速：为什么必须选 1.07 GB 张量？</h2>
+
+  <p>完成等价性检验后，讲师调用了模块 3 亲手编写的 <code>benchmark()</code>，但把测试矩阵的尺寸从模块 4 的 <code>dim=2048</code> 一口气拔高了 8 倍，设为 <strong><code>dim=16384</code></strong>（<code>lecture_06.py:281-283</code>，trace steps 240–242）：</p>
+
+  <div class="formula">\[N = 16384 \times 16384 = 268{,}435{,}456\;\text{个 FP32 元素}\]
+  \[\text{单张量体积} = 268{,}435{,}456 \times 4\;\text{bytes} = 1{,}073{,}741{,}824\;\text{bytes} = \mathbf{1.000\;\text{GiB}} \approx \mathbf{1.0737\;\text{GB}}\]</div>
+
+  <p>联系模块 4 刚刚发现的 L2 缓存奇迹，你瞬间就能明白讲师选择 <code>dim=16384</code> 的良苦用心：</p>
+  <ol>
+    <li><strong>彻底击穿 B200 的 L2 缓存（96–126 MB）</strong>：单单一个输入张量 <code>x</code> 就高达 <strong>1.07 GB</strong>，接近 B200 整个 L2 缓存容量的 <strong>10 倍</strong>！输入与输出加起来超过 2.15 GB，根本不可能驻留在 L2 中——哪怕经过 Warmup，每一次读取和写回都必须老老实实穿越芯片引脚直达 HBM3e；</li>
+    <li><strong>跨过发射底噪平台</strong>：在 <code>dim=2048</code> 下，融合 GeLU 纯 GPU 耗时只有几微秒，会被模块 3 看到的 ~0.43 ms 空队列发射底噪彻底吞没；放大到 <code>16384×16384</code> 后，哪怕单次遍历 HBM 也需要超过 300 μs，非融合版本更需要超过 3.3 ms，性能差异清晰锐利、毫不含糊。</li>
+  </ol>
+
+  <p>现在揭晓 <code>lecture_06.json</code>（steps 240–242）的真实 B200 基准测速成绩单：</p>
+
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>实现版本</th>
+        <th>Trace 步骤</th>
+        <th>端到端 Benchmark 均值</th>
+        <th>相对 <code>naive</code> 加速比</th>
+        <th>直观评价</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>naive_gelu</code>（朴素 Eager）</td>
+        <td><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=240">step 240</a></td>
+        <td><strong>3.833 ms</strong>（<code>3.833269</code>）</td>
+        <td>1.00×（基线）</td>
+        <td>多内核反复刷 HBM，极其缓慢</td>
+      </tr>
+      <tr>
+        <td><code>builtin_gelu</code>（ATen 内建融合）</td>
+        <td><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=241">step 241</a></td>
+        <td><strong>0.731 ms</strong>（<code>0.730912</code>）</td>
+        <td><strong>5.24×</strong></td>
+        <td>全场冠军，单内核手调 CUDA 极致发挥</td>
+      </tr>
+      <tr>
+        <td><code>compiled_gelu</code>（<code>torch.compile</code>）</td>
+        <td><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=242">step 242</a></td>
+        <td><strong>1.083 ms</strong>（<code>1.082613</code>）</td>
+        <td><strong>3.54×</strong></td>
+        <td>零代码改动自动融合，但比 <code>builtin</code> 慢 48%？</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>两个令人按捺不住好奇心的问题立刻浮现出来：<strong>第一，同样是算一个数学上分毫不差的公式，<code>builtin_gelu</code> 凭什么一口气快了 5.24 倍？第二，既然 <code>compiled_gelu</code> 也被编译器融合了，为什么在 Benchmark 里是 1.083 ms，竟然比 <code>builtin_gelu</code> 的 0.731 ms 慢了 0.352 ms（将近一半）？</strong>要找到真相，老规矩——上 Profiler！</p>
+
+  <h3>3.1 速度之外的隐形账单：非融合实现的峰值显存暴涨与训练期激活爆炸</h3>
+  <p>在钻进 Profiler 之前，先补算一笔常被忽略的<strong>显存容量账（Memory Footprint Accounting）</strong>。算子融合省下的绝不只是 HBM 带宽时间，还成倍压低了峰值显存占用：</p>
+  <ul>
+    <li><strong>推理 / 无梯度模式（<code>torch.no_grad()</code>）</strong>：对于融合的 <code>builtin_gelu</code> 与 <code>compiled_gelu</code>，整条计算链在显存中只需同时驻留输入 <code>x</code>（1.07 GB）与最终输出 <code>y</code>（1.07 GB），峰值显存恰好为 <strong>2.15 GB</strong>。反观 <code>naive_gelu</code>，由于外层 <code>0.5 * x</code> 必须在整个内层括号求值期间一直存活以等待最后一步相乘，再加上当前正在读取的源张量与写入的目标张量，哪怕显存分配器即时回收已失效的临时变量，峰值显存仍会攀升到 <strong>4.29 GB（4 张量 = 融合版的整整 2 倍）</strong>；</li>
+    <li><strong>训练期前向传播（开启 Autograd）</strong>：后果更加惨烈！反向传播求导需要保存前向计算图上每一步非线性与乘法节点的输入激活。非融合的 <code>naive_gelu</code> 会把 <code>x</code>、<code>0.5*x</code>、<code>x^2</code>、<code>x^3</code>、<code>t5</code>、<code>t6</code>、<code>tanh(t6)</code> 等多份重达 1.07 GB 的中间张量全部扣留在显存中直到反向传播结束，单单一个激活层就能吞掉 <strong>6–8 GB 显存</strong>；而融合的 <code>builtin_gelu</code> 在反向传播时只需保存原始输入 <code>x</code> 这 <strong>1 份张量</strong>（1.07 GB），反向 kernel 在片上即时重算所需导数——这与我们在 Lecture 1 学过的 FlashAttention 重计算思想一脉相承！</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=240">step 240</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=241">step 241</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=242">step 242</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=243">step 243</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=244">step 244</a></div>
+
+  <h2 id="sec-profiler-anatomy">4 · 三份 B200 Profiler 原表解剖：9 个 Kernel 的 HBM 往返灾难</h2>
+
+  <p>以下三张表全部逐字还原自 <code>lecture_06.json</code>（steps 247, 250, 253）。请像法医检验物证一样，逐行核对每一张表的内核名、<code>Self CUDA</code> 耗时和 <code># of Calls</code>。</p>
+
+  <h3>4.1 <code>naive_gelu</code> Profiler 原文（step 247）：9 次内核发射，3.384 ms！</h3>
+  <pre class="code-block"><code>----------------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                                                                                                Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls  
+----------------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+void at::native::vectorized_elementwise_kernel&lt;4, at::native::BinaryFunctor&lt;float, float, float, ...         0.00%       0.000us         0.00%       0.000us       0.000us       1.378ms        40.71%       1.378ms     459.243us             3  
+void at::native::vectorized_elementwise_kernel&lt;4, at::native::AUnaryFunctor&lt;float, float, float, ...         0.00%       0.000us         0.00%       0.000us       0.000us     926.785us        27.39%     926.785us     308.928us             3  
+void at::native::vectorized_elementwise_kernel&lt;4, at::native::CUDAFunctor_add&lt;float&gt;, std::array&lt;...         0.00%       0.000us         0.00%       0.000us       0.000us     460.800us        13.62%     460.800us     460.800us             1  
+void at::native::vectorized_elementwise_kernel&lt;4, at::native::tanh_kernel_cuda(at::TensorIterator...         0.00%       0.000us         0.00%       0.000us       0.000us     309.632us         9.15%     309.632us     309.632us             1  
+void at::native::vectorized_elementwise_kernel&lt;4, at::native::CUDAFunctorOnSelf_add&lt;float&gt;, std::...         0.00%       0.000us         0.00%       0.000us       0.000us     309.280us         9.14%     309.280us     309.280us             1  
+                                                                             Activity Buffer Request        24.65%       1.372ms        24.65%       1.372ms       1.372ms       0.000us         0.00%       0.000us       0.000us             1  
+                                                                                    cudaLaunchKernel        23.63%       1.315ms        23.63%       1.315ms     146.136us       0.000us         0.00%       0.000us       0.000us             9  
+                                                                               cudaDeviceSynchronize        51.72%       2.879ms        51.72%       2.879ms       1.439ms       0.000us         0.00%       0.000us       0.000us             2  
+----------------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 5.566ms
+Self CUDA time total: 3.384ms</code></pre>
+
+  <p><strong>精确对号入座！</strong>把 Python 表达式 <code>0.5 * x * (1 + torch.tanh(0.79788456 * (x + 0.044715 * x * x * x)))</code> 按 Python 运算符优先级和从左到右求值顺序逐一拆开，竟然与表中的 <code>3 + 3 + 1 + 1 + 1 = 9</code> 个内核<strong>严丝合缝、一个不多一个不少</strong>：</p>
+
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>执行序号</th>
+        <th>Python 子表达式</th>
+        <th>命中的 ATen CUDA Kernel 类型</th>
+        <th>HBM 读写张量数</th>
+        <th>单次实测耗时</th>
+        <th>单次有效 HBM 带宽</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>#1</td><td><code>t1 = 0.5 * x</code>（标量 × 张量）</td><td><code>AUnaryFunctor</code> (#1/3)</td><td>1 读 + 1 写 = <strong>2</strong>（2.15 GB）</td><td rowspan="3">均 <strong>308.9 μs</strong></td><td rowspan="3"><strong>6.95 TB/s</strong>（86.9%）</td></tr>
+      <tr><td>#2</td><td><code>t2 = 0.044715 * x</code>（标量 × 张量）</td><td><code>AUnaryFunctor</code> (#2/3)</td><td>1 读 + 1 写 = <strong>2</strong>（2.15 GB）</td></tr>
+      <tr><td>#6</td><td><code>t6 = 0.79788456 * t5</code>（标量 × 张量）</td><td><code>AUnaryFunctor</code> (#3/3)</td><td>1 读 + 1 写 = <strong>2</strong>（2.15 GB）</td></tr>
+      <tr><td>#3</td><td><code>t3 = t2 * x</code>（张量 × 张量）</td><td><code>BinaryFunctor</code> (#1/3)</td><td>2 读 + 1 写 = <strong>3</strong>（3.22 GB）</td><td rowspan="3">均 <strong>459.2 μs</strong></td><td rowspan="3"><strong>7.01 TB/s</strong>（87.7%）</td></tr>
+      <tr><td>#4</td><td><code>t4 = t3 * x</code>（张量 × 张量）</td><td><code>BinaryFunctor</code> (#2/3)</td><td>2 读 + 1 写 = <strong>3</strong>（3.22 GB）</td></tr>
+      <tr><td>#9</td><td><code>out = t1 * t8</code>（张量 × 张量）</td><td><code>BinaryFunctor</code> (#3/3)</td><td>2 读 + 1 写 = <strong>3</strong>（3.22 GB）</td></tr>
+      <tr><td>#5</td><td><code>t5 = x + t4</code>（张量 + 张量）</td><td><code>CUDAFunctor_add</code> (1/1)</td><td>2 读 + 1 写 = <strong>3</strong>（3.22 GB）</td><td><strong>460.8 μs</strong></td><td><strong>6.99 TB/s</strong>（87.4%）</td></tr>
+      <tr><td>#7</td><td><code>t7 = torch.tanh(t6)</code>（超越函数）</td><td><code>tanh_kernel_cuda</code> (1/1)</td><td>1 读 + 1 写 = <strong>2</strong>（2.15 GB）</td><td><strong>309.6 μs</strong></td><td><strong>6.94 TB/s</strong>（86.8%）</td></tr>
+      <tr><td>#8</td><td><code>t8 = 1 + t7</code>（标量 + 张量）</td><td><code>CUDAFunctorOnSelf_add</code> (1/1)</td><td>1 读 + 1 写 = <strong>2</strong>（2.15 GB）</td><td><strong>309.3 μs</strong></td><td><strong>6.94 TB/s</strong>（86.8%）</td></tr>
+    </tbody>
+  </table>
+
+  <div class="insight"><span class="tag">全讲最震撼的物理铁证</span>请把目光死死锁定在表中第 7 行与第 8 行：计算复杂的超越函数 <strong><code>torch.tanh(t6)</code> 耗时 <code>309.632 us</code></strong>，而仅仅给每个元素加一个常数 1 的 <strong><code>1 + t7</code> 耗时 <code>309.280 us</code></strong>——两者几乎精确相等（相差不到 0.35 微秒，千分之一）！再看 2 张量操作与 3 张量操作的耗时比值：\(459.2 / 308.9 = \mathbf{1.487 \approx 3/2}\)！<strong>计算成本已经彻底归零，耗时 100% 由从 HBM 搬运了多少个 1.07 GB 张量唯一决定！</strong>哪怕把 <code>tanh</code> 替换成十次多项式，只要数据还是一读一写，耗时依然是 309 微秒！</div>
+
+  <h3>4.2 <code>builtin_gelu</code> Profiler 原文（step 250）：仅 1 个 Kernel，304.640 μs！</h3>
+  <pre class="code-block"><code>----------------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                                                                                                Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls  
+----------------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+void at::native::vectorized_elementwise_kernel&lt;4, at::native::GeluCUDAKernelImpl(at::TensorIterat...         0.00%       0.000us         0.00%       0.000us       0.000us     304.640us       100.00%     304.640us     304.640us             1  
+                                                                             Activity Buffer Request        84.27%       1.618ms        84.27%       1.618ms       1.618ms       0.000us         0.00%       0.000us       0.000us             1  
+                                                                                    cudaLaunchKernel        15.15%     291.008us        15.15%     291.008us     291.008us       0.000us         0.00%       0.000us       0.000us             1  
+                                                                               cudaDeviceSynchronize         0.57%      10.983us         0.57%      10.983us       5.492us       0.000us         0.00%       0.000us       0.000us             2  
+----------------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 1.920ms
+Self CUDA time total: 304.640us</code></pre>
+
+  <p>惊人的数字出现了：<code>builtin_gelu</code> 把整条包含乘法、立方、加法、双曲正切、缩放的完整公式塞进了<strong>单个 <code>GeluCUDAKernelImpl</code> 内核</strong>中，纯 GPU 耗时只有 <strong><code>304.640 us</code></strong>——竟然比 <code>naive_gelu</code> 里单做一次 <code>1 + t7</code>（<code>309.280 us</code>）还要快上 4.6 微秒！换句话说，<strong>只要数据已经被搬进 SM 寄存器里，顺手做完剩下的 8 步算术运算完全是“白嫖（Free）”的！</strong></p>
+
+  <h3>4.3 <code>compiled_gelu</code> Profiler 原文（step 253）：自动生成 1 个 Triton Kernel，342.178 μs！</h3>
+  <pre class="code-block"><code>-----------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                               Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls  
+-----------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+    triton_poi_fused_add_mul_tanh_0         0.00%       0.000us         0.00%       0.000us       0.000us     342.178us       100.00%     342.178us     342.178us             1  
+            Activity Buffer Request        87.65%       1.652ms        87.65%       1.652ms       1.652ms       0.000us         0.00%       0.000us       0.000us             1  
+                     cuLaunchKernel        11.77%     221.966us        11.77%     221.966us     221.966us       0.000us         0.00%       0.000us       0.000us             1  
+              cudaDeviceSynchronize         0.58%      10.907us         0.58%      10.907us       5.454us       0.000us         0.00%       0.000us       0.000us             2  
+-----------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 1.885ms
+Self CUDA time total: 342.178us</code></pre>
+
+  <p>看看表里那个干净利落的名字：<strong><code>triton_poi_fused_add_mul_tanh_0</code></strong>！我们一行 Triton 代码都没写，只是给笨拙的 <code>naive_gelu</code> 套了一层 <code>torch.compile(...)</code>，PyTorch 2 的后端编译器 TorchInductor 就自动看穿了所有 9 个逐元素操作之间的数据依赖，把它们全部融合进了一个自动生成的 <strong>Triton 内核</strong>（命名规则：<code>triton</code> + <code>poi</code> 逐点计算 + <code>fused_add_mul_tanh</code> 融合的算子列表 + 序号 <code>0</code>），并通过 CUDA 驱动接口 <code>cuLaunchKernel</code> 仅发射 <strong>1 次</strong>，纯 GPU 耗时从 <code>3.384 ms</code> 骤降至 <strong><code>342.178 us</code></strong>（纯 GPU 加速 <strong>9.89×</strong>）！</p>
+
+  <h3>4.4 藏在 CPU 列里的法医级线索：为何 <code>cudaDeviceSynchronize</code> 在三张表里差了 260 倍？</h3>
+  <p>如果你读表的习惯足够老辣，一定注意到了三张 Profiler 原表最底下一行 <code>cudaDeviceSynchronize</code> 的惊人反差：</p>
+  <ul>
+    <li>在 <strong><code>naive_gelu</code></strong>（step 247）中，<code>cudaDeviceSynchronize</code> 消耗了高达 <strong><code>2.879 ms</code></strong> 的 CPU 时间（占总 CPU 时间的 51.72%）；</li>
+    <li>而在 <strong><code>builtin_gelu</code></strong>（step 250）与 <strong><code>compiled_gelu</code></strong>（step 253）中，同一行 <code>cudaDeviceSynchronize</code> 却只花了区区 <strong><code>10.983 us</code></strong> 与 <strong><code>10.907 us</code></strong>——足足相差 <strong>262 倍</strong>！</li>
+  </ul>
+  <p>这恰恰是一堂活生生的 <strong>CPU/GPU 异步重叠（Async Overlap）诊断课</strong>！把每张表里 CPU 发射与 GPU 执行的时间轴拼在一起，谜底瞬间揭晓：</p>
+  <ol>
+    <li>对于 <code>builtin_gelu</code>，GPU 内核本身只要 <code>0.305 ms</code>；但 CPU 侧光是触发 CUPTI 的 <code>Activity Buffer Request</code>（<code>1.618 ms</code>）加一次 <code>cudaLaunchKernel</code>（<code>0.291 ms</code>）就耗时近 <code>1.91 ms</code>。等到 CPU 走到第 248 行的 <code>torch.cuda.synchronize()</code> 时，GPU 早就轻轻松松干完那 <code>0.305 ms</code> 的活儿在旁边喝茶了！因此 <code>cudaDeviceSynchronize</code> 无需阻塞等待，检查完完成标志位 <code>10.9 us</code> 就立刻返回；</li>
+    <li>反观 <code>naive_gelu</code>，CPU 连续发射 9 个 <code>cudaLaunchKernel</code>（总计 <code>1.315 ms</code>），在发射前半段时 GPU 队列迅速积压起长达 <code>3.384 ms</code> 的庞大工作量。当 CPU 飞快跑完第 9 次发射并撞上 <code>torch.cuda.synchronize()</code> 时，GPU 还有接近 <strong><code>2.88 ms</code> 的残余 HBM 搬运任务尚未完成</strong>，于是 CPU 只能死死卡在 <code>cudaDeviceSynchronize</code> 里面苦等 <code>2.879 ms</code>！</li>
+  </ol>
+  <p>请记住这个在工业界调优中价值连城的读表口诀：<strong>如果 Profiler 里 <code>cudaDeviceSynchronize</code> 耗时很长，说明你的系统是健康地被 GPU 塞满（GPU-bound），CPU 在等 GPU；反过来，如果 <code>cudaDeviceSynchronize</code> 只有几微秒而 GPU 利用率偏低，则说明 GPU 一直在饿肚子等 CPU 喂指令（CPU-bound / Launch-bound）！</strong></p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 335" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="HBM 往返灾难 vs 算子融合数据流对比">
+      <defs>
+        <marker id="arr5-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+        <marker id="arr5-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="820" height="335" rx="8" fill="#faf8f3"/>
+
+      <!-- Top panel: Naive GeLU (9 kernels, 22 tensor HBM trips) -->
+      <rect x="16" y="14" width="788" height="162" rx="8" fill="#fbf0e5" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="32" y="36" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#a1522c">无融合 naive_gelu：9 个 Kernel 串行，中间张量反复写回并重读 HBM（22 次张量搬运 = 23.62 GB）</text>
+
+      <!-- SM row -->
+      <text x="32" y="72" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">SM 寄存器</text>
+      <!-- 9 mini kernel boxes across x=106..780 -->
+      <g font-family="ui-monospace, Menlo, monospace" font-size="9.5" text-anchor="middle">
+        <rect x="106" y="52" width="64" height="30" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="138" y="65" fill="#2a251d">K1: 0.5*x</text>
+        <text x="138" y="77" fill="#a1522c">2T 309us</text>
+
+        <rect x="180" y="52" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="213" y="65" fill="#2a251d">K2: c*x</text>
+        <text x="213" y="77" fill="#a1522c">2T 309us</text>
+
+        <rect x="256" y="52" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="289" y="65" fill="#2a251d">K3: *x</text>
+        <text x="289" y="77" fill="#a1522c">3T 459us</text>
+
+        <rect x="332" y="52" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="365" y="65" fill="#2a251d">K4: *x</text>
+        <text x="365" y="77" fill="#a1522c">3T 459us</text>
+
+        <rect x="408" y="52" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="441" y="65" fill="#2a251d">K5: x+t4</text>
+        <text x="441" y="77" fill="#a1522c">3T 461us</text>
+
+        <rect x="484" y="52" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="517" y="65" fill="#2a251d">K6: k*t5</text>
+        <text x="517" y="77" fill="#a1522c">2T 309us</text>
+
+        <rect x="560" y="52" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="593" y="65" fill="#2a251d">K7: tanh</text>
+        <text x="593" y="77" fill="#a1522c">2T 310us</text>
+
+        <rect x="636" y="52" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="669" y="65" fill="#2a251d">K8: 1+t7</text>
+        <text x="669" y="77" fill="#a1522c">2T 309us</text>
+
+        <rect x="712" y="52" width="76" height="30" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="750" y="65" fill="#2a251d">K9: t1*t8</text>
+        <text x="750" y="77" fill="#a1522c">3T 459us</text>
+      </g>
+
+      <!-- HBM bar -->
+      <rect x="106" y="132" width="682" height="30" rx="5" fill="#a1522c"/>
+      <text x="447" y="151" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">HBM3e 显存（每张量 1.07 GB，全部 8 个中间结果 t1..t8 被迫往返写回与重读！总搬运 23.62 GB）</text>
+      <text x="32" y="151" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">HBM3e</text>
+
+      <!-- Up/Down arrows between each of the 9 kernels and HBM -->
+      <g stroke="#a1522c" stroke-width="1.3">
+        <line x1="128" y1="130" x2="128" y2="85" marker-end="url(#arr5-warn)"/>
+        <line x1="148" y1="84" x2="148" y2="129" marker-end="url(#arr5-warn)"/>
+        <line x1="203" y1="130" x2="203" y2="85" marker-end="url(#arr5-warn)"/>
+        <line x1="223" y1="84" x2="223" y2="129" marker-end="url(#arr5-warn)"/>
+        <line x1="279" y1="130" x2="279" y2="85" marker-end="url(#arr5-warn)"/>
+        <line x1="299" y1="84" x2="299" y2="129" marker-end="url(#arr5-warn)"/>
+        <line x1="355" y1="130" x2="355" y2="85" marker-end="url(#arr5-warn)"/>
+        <line x1="375" y1="84" x2="375" y2="129" marker-end="url(#arr5-warn)"/>
+        <line x1="431" y1="130" x2="431" y2="85" marker-end="url(#arr5-warn)"/>
+        <line x1="451" y1="84" x2="451" y2="129" marker-end="url(#arr5-warn)"/>
+        <line x1="507" y1="130" x2="507" y2="85" marker-end="url(#arr5-warn)"/>
+        <line x1="527" y1="84" x2="527" y2="129" marker-end="url(#arr5-warn)"/>
+        <line x1="583" y1="130" x2="583" y2="85" marker-end="url(#arr5-warn)"/>
+        <line x1="603" y1="84" x2="603" y2="129" marker-end="url(#arr5-warn)"/>
+        <line x1="659" y1="130" x2="659" y2="85" marker-end="url(#arr5-warn)"/>
+        <line x1="679" y1="84" x2="679" y2="129" marker-end="url(#arr5-warn)"/>
+        <line x1="740" y1="130" x2="740" y2="85" marker-end="url(#arr5-warn)"/>
+        <line x1="760" y1="84" x2="760" y2="129" marker-end="url(#arr5-warn)"/>
+      </g>
+      <text x="447" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#a1522c">9 轮 HBM 往返（总计 13 次读 + 9 次写 = 22 次全张量穿越，纯 GPU 耗时 3.384 ms）</text>
+
+      <!-- Bottom panel: Fused GeLU (1 kernel, 2 tensor HBM trips) -->
+      <rect x="16" y="188" width="788" height="134" rx="8" fill="#e9f2ee" stroke="#c8ddd4" stroke-width="1"/>
+      <text x="32" y="210" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#1f5a4c">算子融合 builtin_gelu / compiled_gelu：1 个 Kernel，中间值常驻寄存器（仅 2 次张量搬运 = 2.15 GB，减少 11x！）</text>
+
+      <text x="32" y="252" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">SM 寄存器</text>
+      <rect x="106" y="226" width="682" height="36" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="447" y="242" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">Single Fused Kernel: 读入 x -&gt; 全部 9 步算术在 447 TB/s 寄存器内一口气算完 -&gt; 写出 y</text>
+      <text x="447" y="256" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">零中间显存分配，零中间 HBM 读写（builtin: 304.6 us / 7.05 TB/s；compiled Triton: 342.2 us / 6.28 TB/s）</text>
+
+      <text x="32" y="303" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">HBM3e</text>
+      <rect x="106" y="286" width="682" height="26" rx="5" fill="#1f5a4c"/>
+      <text x="447" y="303" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">HBM3e 显存：仅 1 次读取 x (1.07 GB) + 1 次写入 y (1.07 GB) = 2.15 GB（理论极小下界！）</text>
+
+      <!-- Single read arrow & single write arrow -->
+      <line x1="186" y1="284" x2="186" y2="265" stroke="#1f5a4c" stroke-width="2.2" marker-end="url(#arr5-acc)"/>
+      <text x="242" y="278" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">仅 1 次读 (1.07 GB)</text>
+
+      <line x1="708" y1="264" x2="708" y2="283" stroke="#1f5a4c" stroke-width="2.2" marker-end="url(#arr5-acc)"/>
+      <text x="652" y="278" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">仅 1 次写 (1.07 GB)</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 5-1 · HBM 往返灾难 vs 算子融合的数据流全景对比（<code>dim=16384</code> FP32）。</strong>非融合的 <code>naive_gelu</code> 把 9 个独立算子排成流水，迫使 8 个庞大的临时张量（每个 1.07 GB）在 SM 与 HBM 之间来回折腾，总搬运量高达 23.62 GB；融合后所有中间结果全程留在 447 TB/s 的片上寄存器中，HBM 访问量精确压到物理下界（1 读 1 写 = 2.15 GB，骤降 11 倍）。</div>
+  </div>
+
+  <h2 id="sec-bandwidth-math">5 · 精确字节账单：23.62 GB vs 2.15 GB 与 8 TB/s 物理极限核验</h2>
+
+  <p>把三份 Profiler 数据、Benchmark 数据与 B200 的 <strong><code>8 TB/s</code> HBM3e 理论峰值带宽</strong>汇总到同一张量化核验表里，算子融合的物理规律将清澈见底：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>实现方式</th>
+        <th>Kernel 数</th>
+        <th>HBM 总字节（张量数）</th>
+        <th>Profiler 纯 CUDA 耗时</th>
+        <th>纯 CUDA 有效带宽（占 8 TB/s）</th>
+        <th>Benchmark 端到端耗时</th>
+        <th>Benchmark 表观带宽</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>naive_gelu</code></strong></td>
+        <td>9 次</td>
+        <td><strong>23.62 GB</strong>（22 张量）</td>
+        <td><strong>3.384 ms</strong>（1.00×）</td>
+        <td><strong>6.98 TB/s</strong>（87.3%）</td>
+        <td><strong>3.833 ms</strong>（1.00×）</td>
+        <td>6.16 TB/s（77.0%）</td>
+      </tr>
+      <tr>
+        <td><strong><code>builtin_gelu</code></strong></td>
+        <td><strong>1 次</strong></td>
+        <td><strong>2.15 GB</strong>（2 张量）</td>
+        <td><strong>304.64 μs</strong>（<strong>11.11×</strong>）</td>
+        <td><strong>7.05 TB/s</strong>（<strong>88.1%</strong>）</td>
+        <td><strong>0.731 ms</strong>（<strong>5.24×</strong>）</td>
+        <td>2.94 TB/s（36.7%）</td>
+      </tr>
+      <tr>
+        <td><strong><code>compiled_gelu</code></strong></td>
+        <td><strong>1 次</strong></td>
+        <td><strong>2.15 GB</strong>（2 张量）</td>
+        <td><strong>342.18 μs</strong>（<strong>9.89×</strong>）</td>
+        <td><strong>6.28 TB/s</strong>（78.4%）</td>
+        <td><strong>1.083 ms</strong>（<strong>3.54×</strong>）</td>
+        <td>1.98 TB/s（24.8%）</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>请细细品味这张表里藏着的三条黄金定量结论：</p>
+  <ol>
+    <li><strong>纯 GPU 加速比（11.11×）与字节削减比（11.00×）精准吻合！</strong>非融合版本总共搬运了 \(3\times 3 + 3\times 2 + 1\times 3 + 1\times 2 + 1\times 2 = \mathbf{22}\) 张量，融合版本只搬运 <strong>2</strong> 张量，字节比精确为 \(22 / 2 = \mathbf{11.0\times}\)；实测纯 GPU 耗时比则是 \(3384 / 304.64 = \mathbf{11.11\times}\)！多出的 1% 正是 <code>builtin_gelu</code> 单次长连续流式访存带来的略高带宽利用率（88.1% vs 87.3%）。</li>
+    <li><strong>高达 88.1% 的实测 HBM 带宽利用率意味着什么？</strong>在硬件工程上，ECC 校验、内存刷新周期、页表地址转换与内存控制器协议开销决定了任何商用 GPU 的实测拷贝带宽上限通常都在理论纸面峰值的 85%–90% 左右（B200 纸面 8 TB/s 的真实物理墙就在 ~7.0–7.2 TB/s）。也就是说，<strong><code>builtin_gelu</code> 的 <code>304.64 us</code>（7.05 TB/s）已经死死贴在了 NVIDIA B200 的物理光速极限上</strong>——哪怕再投入一百位顶尖 CUDA 工程师重写它，纯 GPU 时间也不可能突破 270 μs！</li>
+    <li><strong>为什么 Benchmark 加速比只有 5.24× 而不是 11.11×？</strong>因为模块 3 揭示的那个恒定约 <strong>0.43 ms</strong> 空队列发射底噪！看这笔加减法：
+      <div class="formula">\[T_{\text{bench}}(\text{naive}) \approx 3.384 + 0.449 = 3.833\;\text{ms}, \qquad T_{\text{bench}}(\text{builtin}) \approx 0.305 + 0.426 = 0.731\;\text{ms}\]</div>
+      当 GPU 执行时间被算子融合一口气砍掉 11 倍、从 3.384 ms 缩到 0.305 ms 之后，原本只占 11% 的 0.43 ms 固定发射底噪，瞬间暴涨成了端到端耗时里占 <strong>58%</strong> 的最大头（经典的 <strong>Amdahl 定律</strong>现场教学）！而在真实多层的异步训练流水线中，CPU 提前把后续层的 kernel 塞满队列，这 0.43 ms 空队列空隙消失，算子融合将兑现接近完整的 <strong>~10–11×</strong> 纯 GPU 加速。</li>
+  </ol>
+
+  <h3>5.1 用 Roofline 算术强度彻底证死：为何融合后 GeLU 依然 100% 是 Memory-Bound？</h3>
+  <p>前面我们凭直觉和 <code>tanh</code> vs <code>+1</code> 的实测对比推断 GeLU 受限于 HBM 带宽；现在让我们补上严密的 <strong>Roofline 算术强度核算</strong>，给这个结论钉上最后的物理铁钉。估算 <code>tanh</code> 近似版 GeLU 对单个 FP32 元素的全部算术运算量：约 5 次浮点乘、2 次浮点加，加上快速 <code>tanh</code> 近似（底层常用指数 <code>ex2.approx</code> 或分段有理多项式，等效约 6–8 次基本浮点运算），合计每个元素约 <strong>13–15 FLOPs</strong>：</p>
+
+  <div class="formula">\[\operatorname{AI}_{\text{naive}} = \frac{15\;\text{FLOPs}}{22 \times 4\;\text{bytes}} = \frac{15}{88} \approx \mathbf{0.17\;\text{FLOP/byte}}\]
+  \[\operatorname{AI}_{\text{fused}} = \frac{15\;\text{FLOPs}}{2 \times 4\;\text{bytes}} = \frac{15}{8} \approx \mathbf{1.88\;\text{FLOP/byte}}\]
+  <small>对照 NVIDIA B200 的硬件脊点：即便仅以 FP32 SIMT 算力计（\(\operatorname{AI}_{\text{ridge}} \approx 8\text{–}9\text{ FLOP/byte}\)），融合后的 \(\operatorname{AI}_{\text{fused}} = 1.88\) 依然低了 <strong>4.5 倍</strong>；若对照 BF16 Tensor Core 脊点（\(281\text{ FLOP/byte}\)），更是低了整整 <strong>150 倍</strong>！</small></div>
+
+  <p>这组数字带来了两条极其清醒的工程指引：</p>
+  <ul>
+    <li><strong>融合能把算术强度拉高 11 倍（0.17 → 1.88），从而换取整整 11 倍纯 GPU 提速</strong>——因为整段爬升全部位于 Roofline 模型的左侧“带宽斜坡”上，搬运量每少一半，时间就严格少一半；</li>
+    <li><strong>但在 1 读 1 写（2.15 GB）的融合极限之后，单靠优化 GeLU 内部数学公式已经彻底触顶！</strong>想让 GeLU 连这最后 <code>304.6 us</code> 也进一步压缩，唯一的办法只剩两条：① <strong>降精度</strong>——把输入输出从 FP32（4 字节）降为 BF16（2 字节），搬运量直接再腰斩至 1.07 GB，纯 GPU 耗时跌破 160 μs；② <strong>跨算子融合（Epilogue Fusion）</strong>——不再单独发射一个 GeLU 内核，而是直接把 GeLU 焊进前一层线性层 <code>W1 @ x</code> 的矩阵乘 Epilogue 里（就像模块 4 在 CUTLASS 内核名末尾看到的 <code>bias_f32_relu</code>），趁累加器还留在片上寄存器里一口气算完 GeLU 再写出，让 GeLU 的 HBM 往返量直接归零！</li>
+  </ul>
+
+  <h2 id="sec-why-compiled-slower">6 · 深度拆解：为何 <code>compiled_gelu</code> 略慢于 <code>builtin_gelu</code>？</h2>
+
+  <p>现在我们可以用铁一般的数据，把悬在心头的第二个问题彻底拆穿：为什么 <code>compiled_gelu</code> 在 Benchmark 里是 <code>1.083 ms</code>（比 <code>builtin_gelu</code> 的 <code>0.731 ms</code> 慢了 <strong>0.352 ms</strong>），但在 Profiler 纯 CUDA 里只慢了 <strong>37.54 μs</strong>（<code>342.18 us</code> vs <code>304.64 us</code>）？因为这 0.352 ms 差距由<strong>截然不同的两层开销</strong>叠加而成：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="三种 GeLU 实测耗时双口径拆解与有效 HBM 带宽对比">
+      <rect x="0" y="0" width="820" height="315" rx="8" fill="#faf8f3"/>
+
+      <!-- Left: Stacked Latency Breakdown (GPU time vs CPU dispatch/guard overhead) -->
+      <rect x="16" y="16" width="420" height="283" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="226" y="40" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#2a251d">Benchmark 端到端耗时拆解（ms）</text>
+
+      <!-- Legend -->
+      <rect x="70" y="52" width="12" height="12" rx="2" fill="#1f5a4c"/>
+      <text x="88" y="62" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">纯 GPU 耗时 (Profiler)</text>
+      <rect x="230" y="52" width="12" height="12" rx="2" fill="#9c7a2a"/>
+      <text x="248" y="62" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">CPU 发射 / Dynamo Guard 开销</text>
+
+      <!-- Horizontal bars: x=122 to x=398 (width=276 represents 4.0 ms => 69 px per ms) -->
+      <line x1="122" y1="84" x2="122" y2="252" stroke="#2a251d" stroke-width="1.2"/>
+      <line x1="122" y1="252" x2="404" y2="252" stroke="#2a251d" stroke-width="1.2"/>
+
+      <!-- Vertical gridlines: 1ms->191, 2ms->260, 3ms->329, 4ms->398 -->
+      <line x1="191" y1="84" x2="191" y2="252" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="260" y1="84" x2="260" y2="252" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="329" y1="84" x2="329" y2="252" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="398" y1="84" x2="398" y2="252" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3 3"/>
+      <g font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d" text-anchor="middle">
+        <text x="122" y="268">0</text>
+        <text x="191" y="268">1.0</text>
+        <text x="260" y="268">2.0</text>
+        <text x="329" y="268">3.0</text>
+        <text x="398" y="268">4.0 ms</text>
+      </g>
+
+      <!-- Bar 1: naive_gelu -> 3.384 GPU (233.5px) + 0.449 CPU (31.0px) = 3.833ms (264.5px) -->
+      <text x="114" y="114" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#a1522c">naive</text>
+      <rect x="122" y="96" width="233.5" height="28" rx="3" fill="#a1522c"/>
+      <rect x="355.5" y="96" width="31.0" height="28" rx="3" fill="#9c7a2a"/>
+      <text x="238" y="114" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#ffffff">3.384 ms (GPU)</text>
+      <text x="392" y="114" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#2a251d">3.83</text>
+
+      <!-- Bar 2: builtin_gelu -> 0.305 GPU (21.0px) + 0.426 CPU (29.4px) = 0.731ms (50.4px) -->
+      <text x="114" y="168" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">builtin</text>
+      <rect x="122" y="150" width="21.0" height="28" rx="2" fill="#1f5a4c"/>
+      <rect x="143.0" y="150" width="29.4" height="28" rx="2" fill="#9c7a2a"/>
+      <text x="180" y="162" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">0.731 ms (5.24x)</text>
+      <text x="180" y="176" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">GPU 0.305 + CPU底噪 0.426</text>
+
+      <!-- Bar 3: compiled_gelu -> 0.342 GPU (23.6px) + 0.741 CPU (51.1px) = 1.083ms (74.7px) -->
+      <text x="114" y="222" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#605690">compiled</text>
+      <rect x="122" y="204" width="23.6" height="28" rx="2" fill="#605690"/>
+      <rect x="145.6" y="204" width="51.1" height="28" rx="2" fill="#9c7a2a"/>
+      <text x="204" y="216" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#605690">1.083 ms (3.54x)</text>
+      <text x="204" y="230" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">GPU 0.342 + Guard/发射 0.741</text>
+
+      <text x="226" y="288" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">关键发现：compiled 与 builtin 的 0.35 ms 差距里，89% 来自 CPU 端 Guard！</text>
+
+      <!-- Right: Effective Pure-CUDA HBM Bandwidth vs 8 TB/s Roof -->
+      <rect x="450" y="16" width="354" height="283" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="627" y="40" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#2a251d">纯 GPU 实测有效 HBM 带宽 (TB/s)</text>
+
+      <!-- Axes: y from 0 at 252 to 8.5 at 65 (22px per TB/s -> 8 TB/s = 176px => y=76) -->
+      <line x1="498" y1="252" x2="786" y2="252" stroke="#2a251d" stroke-width="1.2"/>
+      <line x1="498" y1="64" x2="498" y2="252" stroke="#2a251d" stroke-width="1.2"/>
+
+      <!-- Gridlines: 2->208, 4->164, 6->120, 8->76 -->
+      <line x1="498" y1="208" x2="786" y2="208" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3 3"/>
+      <text x="490" y="212" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">2</text>
+      <line x1="498" y1="164" x2="786" y2="164" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3 3"/>
+      <text x="490" y="168" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">4</text>
+      <line x1="498" y1="120" x2="786" y2="120" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3 3"/>
+      <text x="490" y="124" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">6</text>
+      <text x="490" y="256" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0</text>
+
+      <!-- 8 TB/s ceiling -->
+      <line x1="498" y1="76" x2="786" y2="76" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="5 3"/>
+      <text x="490" y="80" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#a1522c">8</text>
+      <text x="642" y="69" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">B200 HBM3e 理论硬件上限 = 8.0 TB/s</text>
+
+      <!-- Bars: naive 6.98 (153.6px -> y=98.4), builtin 7.05 (155.1px -> y=96.9), compiled 6.28 (138.2px -> y=113.8) -->
+      <rect x="526" y="98.4" width="56" height="153.6" rx="4" fill="#a1522c"/>
+      <text x="554" y="92" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#a1522c">6.98</text>
+      <text x="554" y="176" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#ffffff">87.3%</text>
+      <text x="554" y="268" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">naive</text>
+
+      <rect x="614" y="96.9" width="56" height="155.1" rx="4" fill="#1f5a4c"/>
+      <text x="642" y="90" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">7.05</text>
+      <text x="642" y="176" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#ffffff">88.1%</text>
+      <text x="642" y="268" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">builtin</text>
+
+      <rect x="702" y="113.8" width="56" height="138.2" rx="4" fill="#605690"/>
+      <text x="730" y="107" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#605690">6.28</text>
+      <text x="730" y="184" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#ffffff">78.4%</text>
+      <text x="730" y="268" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">compiled</text>
+
+      <text x="642" y="288" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">三者都打满带宽墙；naive 慢不是带宽低，而是多搬了 11 倍数据！</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 5-2 · 三种 GeLU 实测耗时双口径拆解（左）与纯 GPU 有效 HBM 带宽对照（右）。</strong>右图揭示了一个极具颠覆性的事实：<code>naive_gelu</code> 自身跑出了高达 <strong>6.98 TB/s（87.3%）</strong>的极佳带宽利用率，它根本不是“写得不高效”，而是把 87% 的顶级 HBM 带宽全都挥霍在了毫无意义的 8 次中间张量往返上！左图则彻底揭开了 <code>compiled_gelu</code> 慢于 <code>builtin_gelu</code> 的秘密：0.352 ms 差额中只有 0.038 ms 在 GPU 侧，其余 0.314 ms 全在 CPU 侧的 Dynamo Guard 检查与包装器开销上。</div>
+  </div>
+
+  <h3>6.1 第一层差距：GPU 内核本身的 37.5 μs（342.2 μs vs 304.6 μs，约 12.3%）</h3>
+  <ul>
+    <li><strong>手调专家级 C++/CUDA 优势</strong>：<code>builtin_gelu</code> 调用的 <code>GeluCUDAKernelImpl</code> 是 PyTorch 团队多年反复打磨的专用 C++ 模板内核，强制使用 <code>vectorized_elementwise_kernel&lt;4&gt;</code>（128 位 <code>float4</code> 宽访存指令）、精确匹配的寄存器用量与最佳 Warp 占用率，并直接调用 CUDA 底层最精简的 <code>tanhf</code> 快速近似指令序列；</li>
+    <li><strong>通用编译器自动代码生成的细微折中</strong>：TorchInductor 生成的 <code>triton_poi_fused_add_mul_tanh_0</code> 必须服务于任意通用 Python 逐点表达式。在默认编译模式（未开启耗时较长的 <code>max-autotune</code> 搜索）下，Inductor 会根据启发式规则选定一组通用的 <code>XBLOCK</code>、<code>num_warps</code> 与 1D 扁平索引掩码，并将 Python 算子图映射为通用的 Triton IR 与 <code>libdevice.tanh</code> 调用。虽然已经拿到了 <strong>6.28 TB/s（78.4% 峰值）</strong>的极佳成绩，但在指令排布与 128-bit 向量化合并细节上，仍比手写专家内核略逊 12% 左右（对应 37.5 μs）。</li>
+  </ul>
+
+  <h3>6.2 第二层差距（真正的大头）：CPU 侧 TorchDynamo Guard 与包装器开销（+314 μs）</h3>
+  <p>用 Benchmark 总耗时减去 Profiler 纯 GPU 耗时，得到两者在主机 CPU 侧的等待/分发开销：</p>
+  <ul>
+    <li><code>builtin_gelu</code>：\(0.7309 - 0.3046 = \mathbf{0.426\text{ ms}}\)（纯 Python lambda + ATen C++ 分发 + 空队列同步底噪）；</li>
+    <li><code>compiled_gelu</code>：\(1.0826 - 0.3422 = \mathbf{0.741\text{ ms}}\)——足足多出了 <strong><code>0.315 ms</code></strong>！</li>
+  </ul>
+  <p>这多出的 315 微秒花在哪儿了？<strong>答案是 <code>torch.compile</code> 的动态安全性保障——TorchDynamo Guard 检查！</strong>Python 是动态类型语言，每次再次调用 <code>compiled_gelu(x)</code> 时，TorchDynamo 的 C++ 帧评估器必须在真正发射编译好的 Triton 内核前，逐项核验一系列 <strong>Guards（守卫条件）</strong>：输入 <code>x</code> 的形状还是 <code>(16384, 16384)</code> 吗？<code>dtype</code> 还是 <code>float32</code> 吗？设备还是 <code>cuda:0</code> 吗？内存步幅（stride）连续吗？全局 Autograd 状态变了吗？校验通过后再经由 Inductor Python/C++ 包装层调用 Triton 的驱动发射器 <code>cuLaunchKernel</code>。</p>
+
+  <p>在我们的单算子同步微基准里，这 315 μs 的单次调用 Guard 开销被 <code>torch.cuda.synchronize()</code> 裸露无遗；但一旦放进真实大模型训练里——<strong>把整个 Transformer Block 甚至整个 <code>model</code> 一起交给 <code>torch.compile</code></strong>——你只需在模型最外层付出<strong>一次</strong> Guard 校验，里面成百上千个算子在 C++ 编译图内部无缝融合串行发射，或者进一步开启 <code>torch.compile(model, mode="reduce-overhead")</code> 启用 <strong>CUDA Graphs</strong>，那 315 μs 的开销就会被彻底摊薄到几乎为零！</p>
+
+  <h3>6.3 掀开引擎盖：TorchInductor 究竟为 <code>naive_gelu</code> 生成了怎样的 Triton 代码？</h3>
+  <p>如果你在终端中设置环境变量 <code>TORCH_LOGS="output_code"</code> 再运行本节脚本，TorchInductor 会把 <code>triton_poi_fused_add_mul_tanh_0</code> 的完整生成源码直接打印在屏幕上。它的核心骨架干净得令人赞叹——而且你马上就会发现，它与我们在下一模块（模块 6）将要亲手编写的 <code>triton_gelu_kernel</code> 几乎如出一辙：</p>
+
+  <pre class="code-block"><code>@triton.jit
+def triton_poi_fused_add_mul_tanh_0(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr):
+    xoffset = tl.program_id(0) * XBLOCK
+    xindex = xoffset + tl.arange(0, XBLOCK)[:]
+    xmask = xindex &lt; xnumel
+    tmp0 = tl.load(in_ptr0 + xindex, xmask)       # 1. 仅从 HBM 读取一次 x 到片上寄存器
+    tmp1 = 0.5 * tmp0                             # 2. 以下 8 步算术全部在 447 TB/s 寄存器内完成
+    tmp2 = 0.044715 * tmp0 * tmp0 * tmp0
+    tmp3 = tmp0 + tmp2
+    tmp4 = 0.79788456 * tmp3
+    tmp5 = tl.extra.cuda.libdevice.tanh(tmp4)
+    tmp6 = 1.0 + tmp5
+    tmp7 = tmp1 * tmp6
+    tl.store(out_ptr0 + xindex, tmp7, xmask)      # 3. 仅向 HBM 写回一次最终结果 y</code></pre>
+
+  <p>对照这段生成代码，甚至能一眼看出那 37.5 μs GPU 细微差距的来龙去脉：自动生成的内核使用通用的标量/块级 <code>tl.load</code> 与 <code>libdevice.tanh</code> 路径，同时保留了面向任意张量总长 <code>xnumel</code> 的边界掩码 <code>xmask</code>；而 PyTorch 手调的 <code>GeluCUDAKernelImpl</code> 在确认张量地址对齐且元素数整除 4 时，会走特化的无掩码 128-bit <code>float4</code> 向量化快路径。不过在真实工程里，<strong>只要不把 <code>torch.compile</code> 孤立地套在单个微小函数上再同步测速</strong>，而是套在整层网络上并按需开启 <code>mode="max-autotune"</code>（让 Inductor 针对你的具体张量形状自动网格搜索最优 <code>XBLOCK</code> 与 <code>num_warps</code>），自动生成的 Triton 内核往往能追平甚至反超手写基线！</p>
+
+  <h3>6.4 实战避坑：用好 <code>torch.compile</code> 必须防范的两大“隐形杀手”</h3>
+  <p>既然 <code>torch.compile</code> 能像变魔术一样把 9 个内核自动融合成 1 个 Triton 内核，为什么很多同学在实际项目中套上 <code>torch.compile(model)</code> 后，有时反而没变快甚至越跑越慢？工程上最常见的两个“隐形杀手”值得立刻记进笔记本：</p>
+  <ol>
+    <li><strong>图断裂（Graph Breaks）</strong>：当你的 Python 前向代码里混入了非张量副作用操作——比如根据张量值做条件跳转 <code>if x.sum() &gt; 0:</code>、调用 <code>print(x)</code> 或第三方 NumPy/Python 标量逻辑——TorchDynamo 无法把整段代码捕获为单一 FX 计算图，被迫在断点处把计算图切成多截碎片。每一次图断裂都会阻断跨断点的算子融合，并迫使框架重复付出额外的 Guard 校验与主机同步开销。排查秘籍：开发期加上 <code>torch.compile(fn, fullgraph=True)</code> 或运行 <code>TORCH_LOGS="graph_breaks"</code>，第一时间揪出全部断点！</li>
+    <li><strong>动态形状重编译风暴（Recompilation Storm）</strong>：因为默认编译会针对具体的输入张量形状（如本节的 <code>16384×16384</code>）生成特化 Guard，如果在变长序列推理或未对齐的动态 Batch 训练中，每一步的 <code>seq_len</code> 都在 <code>127, 128, 129, 130...</code> 剧烈变化，TorchDynamo 会不断触发守卫失败并反复启动昂贵的重新编译，把整台机器拖垮。标准解法是在调用时传入 <code>dynamic=True</code>（或用 <code>torch._dynamo.mark_dynamic</code> 显式标记序列维），或者按 2 的幂次/固定桶长（Bucketing）对输入做轻量 Padding，让同一份编译好的 Triton 内核服务于全部批次。</li>
+  </ol>
+
+  <div class="warn"><span class="tag">从单算子走向完整 FFN 的视野跃迁</span>本模块为了对照清晰，把 <code>torch.compile</code> 套在了孤立的 <code>naive_gelu</code> 上，这才让单次 315 μs 的 Guard 成本显得扎眼。但在真实 Transformer 前馈网络（例如 <code>RMSNorm → Linear W1 → GeLU/SwiGLU → Dropout → Linear W2 → Residual Add</code>）里，当你对整块 Transformer Layer 调用 <code>torch.compile</code> 时，它不仅能融合 GeLU 内部 9 步，还能把相邻的 <strong>Dropout 掩码、逐元素门控相乘、残差加法与层归一化</strong>一锅端融进极少数几个 Triton 内核里——此时原本只针对单个标准 GeLU 的 <code>builtin_gelu</code> 反而无法跨算子融合，<strong><code>torch.compile</code> 将反过来大幅击败纯 Eager 内建算子组合！</strong>此外在反向传播阶段，AOTAutograd 还能顺带把链式求导展开的十余个梯度小算子也同样自动融合进极少的 Triton 反向内核里，不仅让双向总耗时一并跳水，更把激活显存峰值压低到与手写反向内核接近的水平——这也是为什么现代大模型训练框架几乎都会把 <code>torch.compile</code> 作为默认起步优化，再把宝贵的人力集中投入到 FlashAttention、Fused RMSNorm、Fused Cross-Entropy 等编译器尚无法自动重构算法的少数核心热点上。</div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=247">step 247</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=250">step 250</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=253">step 253</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=255">step 255</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=256">step 256</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=257">step 257</a></div>
+
+  <h2 id="card-pytorch2">7 · 论文深读：PyTorch 2 与 TorchInductor 编译器栈</h2>
+
+  <div class="paper-card" id="paper-pytorch2">
+    <h3>PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation</h3>
+    <div class="paper-meta"><span class="org">Meta AI &amp; Open Source Contributors</span> · Jason Ansel, Edward Yang, Horace He, Natalia Gimelshein, Animesh Jain, Michael Voznesensky, Bin Bao, Peter Bell, David Berard, Evgeni Burovski, Geeta Chauhan, Anjali Chourdia, Will Constable, Alban Desmaison, Zachary DeVito, Elias Ellison, Will Feng, Jiong Gong, Michael Gschwind, Brian Hirsh, Sherlock Huang, Kshiteej Kalambarkar, Laurent Kirsch, Michael Lazos, Mario Lezcano, Yanbo Liang, Jason Liang, Yinghai Lu, C. K. Luk, Bert Maher, Yunjie Pan, Christian Puhrsch, Matthias Reso, Mark Saroufim, Marcos Yukio Siraichi, Helen Suk, Shunting Zhang, Michael Suo, Phil Tillet, Xu Zhao, Eikan Wang, Keren Zhou, Richard Zou, Xiaodong Wang, Soumith Chintala · <em>ASPLOS 2024</em> · <a href="https://doi.org/10.1145/3620665.3640366">DOI:10.1145/3620665.3640366</a></div>
+    <div class="tldr">一句话定位：在不破坏 PyTorch 动态 Python 编程体验的前提下，通过“字节码级图捕获（TorchDynamo）+ 前反向联合追踪（AOTAutograd）+ Triton 自动代码生成（TorchInductor）”三段式编译器，让一行 <code>torch.compile()</code> 就能在 163 个主流模型上拿到平均 1.5–2× 真实加速。</div>
+
+    <h4>一行 <code>torch.compile(naive_gelu)</code> 背后走过的四道关卡</h4>
+    <ol>
+      <li><strong>TorchDynamo（Python 字节码捕获）</strong>：利用 CPython 的 PEP 523 帧评估钩子，在 Python 字节码执行前即时拦截 <code>naive_gelu</code> 函数体，将 9 条张量运算符号化追踪为一张干净的 <strong>FX 计算图（FX Graph）</strong>，同时自动生成一组描述张量形状/类型假设的 <strong>Guards</strong>。遇到无法编译的动态 Python 控制流时，优雅地执行 <em>Graph Break</em> 退回 Eager 模式而不报错；</li>
+      <li><strong>AOTAutograd（提前联合分化与算子降维）</strong>：在真正运行前就同时捕获前向图与反向梯度图，把上千种高层 PyTorch 算子统一分解（Decompose）为约 250 个基础 <strong>ATen / PrimTorch 原语</strong>，并对前向和反向联合应用 Min-Cut 分区以减少激活保存量；</li>
+      <li><strong>TorchInductor（循环级 IR 融合与调度）</strong>：将所有相邻的逐点（Pointwise）算子与可合并的归约（Reduction）算子表达为统一的 <em>Define-by-Run Loop-Level IR</em>，识别出本例中 9 个算子共享同一个迭代空间 <code>0 .. N-1</code> 且全是逐元素映射，直接执行<strong>垂直融合（Vertical Fusion）</strong>消除全部 8 个中间缓冲区；</li>
+      <li><strong>Triton 代码生成（Codegen）</strong>：把融合后的循环 IR 输出为一段标准的 Python Triton 源码（也就是我们在 Profiler 里看到的 <strong><code>triton_poi_fused_add_mul_tanh_0</code></strong>），交给 Triton 编译器编译为 PTX 汇编与 B200 本地 SASS 机器码并缓存复用！</li>
+    </ol>
+
+    <h4>关键数字与能力边界：既然有 <code>torch.compile</code>，为什么后半讲还要亲手写 Triton？</h4>
+    <p>ASPLOS 2024 论文在涵盖 TorchBench、HuggingFace Transformers 与 TIMM 的 163 个真实开源模型上验证：<code>torch.compile</code> 以 <strong>93%+ 的图捕获通过率</strong>取得了平均 <strong>1.5×–2.27×</strong> 的端到端训练加速，且彻底免除了手写 C++/CUDA 的工程成本。</p>
+    <p>但这也立刻引出了下半讲（模块 6–10）的核心动机——<strong>自动编译器并非万能</strong>！TorchInductor 极其擅长本模块这种<strong>逐元素融合（Elementwise Fusion）</strong>和简单行归约；但一旦面对需要<strong>算法级重构</strong>的问题，例如：① 把标准两趟 Softmax 改写为单趟 <strong>Online Softmax + 二维分块</strong>（FlashAttention）；② 在复杂维度上精心设计 Shared Memory 布局、Warp 级 Shuffle 与 L2 Cache Swizzling（Tiled Matmul + 自定义 Epilogue）；③ 融合通信与计算的分布式内核——现有自动编译器还无法替你“发明”新算法。因此，当代系统工程师的黄金策略是：<strong>常规逐点算子全部交给 <code>torch.compile</code>（80% 收益零成本拿到），最核心的 2–3 个性能死穴亲手用 Triton 雕刻（攻克最后也是最关键的 20%）！</strong></p>
+  </div>
+
+  <div class="note"><span class="tag">承上启下 · 迈入第三部分</span>至此，第二部分“测速、剖析与融合实证”画上圆满句号。你在 <code>compiled_gelu</code> 的 Profiler 表格里已经第一次亲眼见到了 <code>triton_poi_fused_add_mul_tanh_0</code> 的真容。在紧接着的<strong>模块 6</strong>，我们将不再把 Triton 当作 <code>torch.compile</code> 的黑盒后端，而是亲自动手写出属于自己的第一个 Triton GeLU 内核，并一路杀进 PTX 汇编、Fused Softmax、Baby Tiling Row Sum 与 Tiled Matmul+ReLU 的硬核世界！</div>
+
+  <h2 id="sec-quiz">8 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>在 <code>naive_gelu</code> 的 B200 Profiler 表格中，为什么计算超越函数 <code>tanh_kernel_cuda</code> 耗时 <code>309.632 us</code>，而简单的加常数 <code>1 + t7</code>（<code>CUDAFunctorOnSelf_add</code>）耗时 <code>309.280 us</code>，两者几乎一模一样？</summary>
+      <div class="answer"><span class="tag">参考答案</span>因为对于 <code>dim=16384</code> 的 FP32 张量（单张量 1.0737 GB \(\gg 126\text{ MB}\) L2 缓存），这两个内核都属于极度 <strong>HBM 内存带宽受限（memory-bound）</strong>的逐元素操作。两者对 HBM 的访存模式完全一致：各自读取 1 个输入张量并写回 1 个输出张量（总计 2.147 GB）。在 B200 约 6.95 TB/s 的实测 HBM 有效带宽下，数据搬运本身就需要 \(2.147\text{ GB} / 6.95\text{ TB/s} \approx 309\;\mu\text{s}\)，而 SM 强大的算术单元完全可以在等待 HBM 数据的间隙里把 <code>tanh</code> 的额外计算延迟全部隐藏掉，因此耗时几乎完全相同。</div>
+    </details>
+    <details>
+      <summary>精确核算 <code>naive_gelu</code> 表达式 <code>0.5 * x * (1 + torch.tanh(0.79788456 * (x + 0.044715 * x * x * x)))</code> 一共触发了几次 HBM 全张量读写？与 <code>builtin_gelu</code> 的字节比值是多少？如何与 Profiler 的纯 CUDA 加速比印证？</summary>
+      <div class="answer"><span class="tag">参考答案</span>按 Python 求值顺序共发射 <strong>9 个内核</strong>：其中 3 个二元张量乘（<code>BinaryFunctor</code>）和 1 个二元张量加（<code>CUDAFunctor_add</code>）各需“2 读 1 写 = 3 张量”，共计 \(4 \times 3 = 12\) 张量；3 个标量乘（<code>AUnaryFunctor</code>）、1 个 <code>tanh</code> 和 1 个标量加（<code>CUDAFunctorOnSelf_add</code>）各需“1 读 1 写 = 2 张量”，共计 \(5 \times 2 = 10\) 张量；合计 <strong>22 次张量读写</strong>（\(22 \times 1.0737 = 23.62\text{ GB}\)）。融合后的 <code>builtin_gelu</code> 仅需 1 读 1 写 = <strong>2 次张量读写</strong>（2.15 GB），字节比精确为 <strong>11.0×</strong>。而 Profiler 实测纯 GPU 耗时比为 \(3384\;\mu\text{s} / 304.64\;\mu\text{s} = \mathbf{11.11\times}\)，与 11.0× 字节比几乎完美吻合！</div>
+    </details>
+    <details>
+      <summary>在 B200 实测中，<code>builtin_gelu</code> 的纯 GPU 加速比高达 11.11×，但端到端 Benchmark 加速比却只有 5.24×（3.833 ms → 0.731 ms）；而 <code>compiled_gelu</code> 的端到端 Benchmark 是 1.083 ms，比 <code>builtin_gelu</code> 慢 48%，但纯 GPU 时间却只慢 12%。请统一解释这两种落差。</summary>
+      <div class="answer"><span class="tag">参考答案</span>核心都在 <strong>CPU 侧固定发射/守卫底噪（Amdahl 定律）</strong>：① <code>benchmark()</code> 每轮同步排空 GPU 队列，引入了约 0.43 ms 的空队列 CPU 发射底噪；当融合把 GPU 时间从 3.384 ms 压缩到 0.305 ms 后，这 0.43 ms 底噪反客为主占了 <code>builtin_gelu</code> 端到端时间的 58%，把表观加速比从 11.11× 压低到 5.24×；② <code>compiled_gelu</code> 每次从 Python 入口调用还额外需要执行 TorchDynamo C++ Guard 检查与包装器发射，增加了约 0.315 ms 的 CPU 开销（\(0.741 - 0.426\text{ ms}\)），远大于两者在 GPU 内核本身仅 37.5 μs（342.2 vs 304.6 μs，12.3%）的微小带宽差距。</div>
+    </details>
+    <details>
+      <summary>为什么在验证 <code>naive_gelu</code> 与 <code>builtin_gelu</code> / <code>compiled_gelu</code> 等价性时，<code>check_equal_1d</code> 使用 <code>assert torch.allclose(y1, y2, atol=1e-6)</code> 而不是 <code>assert torch.equal(y1, y2)</code>？</summary>
+      <div class="answer"><span class="tag">参考答案</span>IEEE-754 浮点数运算不满足结合律。融合内核（ATen CUDA 或 Triton）会将相邻乘法与加法合并成硬件单次舍入的 FMA 指令（<code>fma.rn.f32</code>），并且不同实现中的 \(\sqrt{2/\pi}\) 常数精度与 <code>tanh</code> 底层近似多项式略有差异。这些合法的编译器优化与数学库实现细节会导致 \(10^{-7}\) 量级的尾数偏差，用逐比特比对的 <code>torch.equal</code> 会误报失败；而 <code>torch.allclose(..., atol=1e-6)</code> 既容忍正常浮点舍入误差，又能可靠捕获公式错误或内存越界 bug。</div>
+    </details>
+    <details>
+      <summary>如果在真实大模型训练中，你手头有三个待优化模块：① 一个包含 6 步逐元素运算的自定义 SwiGLU 激活；② 标准线性层 <code>nn.Linear</code>；③ 需要自定义分块稀疏掩码的 Attention。分别应该优先选择 <code>builtin</code>、<code>torch.compile</code> 还是手写 Triton？请给出工程决策依据。</summary>
+      <div class="answer"><span class="tag">参考答案</span>① <strong>自定义 SwiGLU 激活</strong>：首选 <strong><code>torch.compile</code></strong>（与本模块 GeLU 同属纯逐点运算，TorchInductor 能零成本自动融合为单个 Triton 内核，放进整块 Transformer 编译后 Guard 开销被摊平，可达手写性能的 85%–95%）；② <strong>标准 <code>nn.Linear</code></strong>：首选 <strong><code>builtin</code>（底层 cuBLASLt / CUTLASS 3.x）</strong>，NVIDIA 针对每种架构和维度预调了数百个含 TMA/TMEM 的极限 GEMM 内核，几乎不可能手写超越；③ <strong>自定义分块稀疏掩码 Attention</strong>：必须 <strong>手写 Triton（或 FlexAttention / CUDA）</strong>，因为标准实现会物化 \(O(N^2)\) 中间矩阵导致 HBM 爆炸，需要算法级的二维 Tiling + Online Softmax 重构（正是模块 8–10 即将教授的核心技艺）。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_04.html"><span class="dir">← 上一模块</span>4 · Profiler 与 CUTLASS 解码</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>6 · Triton 范式与 GeLU 内核</a>
+  </div>
+</div></main>
+</body></html>

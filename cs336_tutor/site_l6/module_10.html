@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 10 · Tiled Matmul+ReLU 与全讲总复盘 · CS336 L6 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html" class="active">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+<main><div class="content">
+
+<div class="kicker">MODULE 10 · 第四部分 · 终极融合与全讲复盘</div>
+<h1>二维分块 Tiled Matmul + ReLU 融合与全讲总复盘</h1>
+<p class="lede">如果说 GeLU 是逐元素融合的热身、Softmax 是块内归约的演练、Row Sum 是沿着一维滑窗的“雏形分块”，那么本模块迎来的便是深度学习系统皇冠上的明珠——<strong>二维分块矩阵乘法与激活融合（Tiled Matmul + ReLU Epilogue Fusion）</strong>。我们紧扣 <code>lecture_06.py</code> 第 539–677 行与第 28–36 行（trace steps 362–442），完整推演矩阵乘法的算术强度如何实现 <strong>\(O(1) \to O(N) \to O(T)\)</strong> 的三级跳；用精确的 trace 实测值夯实二维张量内存线性化与 Stride 指针算术；逐行解剖 <code>matmul_relu_kernel</code> 如何借助二维广播指针、双边界掩码、Tensor Core <code>tl.dot</code> 与零流量 Epilogue 融合跑通全流程；再向上迈出关键一步，深挖生产级 Triton GEMM 的两大杀手锏——<strong>L2 Cache Swizzling（<code>GROUP_SIZE_M</code> 蛇形分组调度）</strong>与 <strong><code>@triton.autotune</code></strong>；最后回归 <code>main()</code> 末尾 6 条官方总纲，为你的 <strong>CS336 Assignment 2</strong> 奉上一份随手可查的实战检查表。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-ai-leap">算术强度三级跳：\(O(1) \to O(N) \to O(T)\) 与 Epilogue 融合</a></li>
+    <li><a href="#sec-stride">张量内存线性化与 2D Stride 指针广播算术</a></li>
+    <li><a href="#sec-kernel">逐行解剖 <code>triton_matmul_relu</code> 与 <code>matmul_relu_kernel</code></a></li>
+    <li><a href="#sec-swizzle">生产级进阶：L2 Cache Swizzling（<code>GROUP_SIZE_M</code>）与 <code>@triton.autotune</code></a></li>
+    <li><a href="#card-triton-mm">官方文档深读卡片：Triton Matrix Multiplication 与 CUTLASS 分层 GEMM</a></li>
+    <li><a href="#sec-summary">Lecture 6 全讲总复盘：6 条官方总纲与 Assignment 2 实战检查表</a></li>
+    <li><a href="#sec-quiz">自测题</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-ai-leap">1 · 算术强度三级跳：\(O(1) \to O(N) \to O(T)\) 与 Epilogue 融合</h2>
+
+<p>讲座第 540 行开宗明义：<em>“Matrix multiplication is the bread and butter of deep learning.”</em>（矩阵乘法是深度学习的面包与黄油）。前三个内核（GeLU、Softmax、Row Sum）无论怎么融合，算术强度本质上仍停留在 \(O(1)\) 量级，受制于 HBM 带宽；唯有矩阵乘法 \(C = A B\)（其中 \(A \in \mathbb{R}^{M \times K}\)、\(B \in \mathbb{R}^{K \times N}\)、\(C \in \mathbb{R}^{M \times N}\)），它的总计算量是三次方的 \(2MNK\) 次浮点运算，而总数据量只是二次方的 \(MK + KN + MN\)，天生蕴含着<strong>把算力榨干到 100% Tensor Core 峰值</strong>的惊人数据复用潜能！</p>
+
+<p>但这份潜能不会自动兑现。讲座在 <code>steps 373–376</code> 画出了经典的 \(3 \times 3\) 块矩阵示意图，带我们一步步走过三种实现方案的算术强度三级跳：</p>
+
+<pre class="code-block"><code>|        k                  n
+|   [ A1 A2 A3 ]       [ B1 B2 B3 ]   [ C1 C2 C3 ]
+| m [ A4 A5 A6 ]  *  k [ B4 B5 B6 ] = [ C4 C5 C6 ]
+|   [ A7 A8 A9 ]       [ B7 B8 B9 ]   [ C7 C8 C9 ]</code></pre>
+
+<h3>1.1 三种方案的 HBM 字节账本精确推演</h3>
+
+<p>设每个矩阵元素占 \(s\) 字节（FP32 为 \(s=4\)，FP16/BF16 为 \(s=2\)），对比三种写法的算术强度 \(\operatorname{AI} = \text{FLOPs} / \text{Bytes}\)：</p>
+
+<ol>
+  <li><strong>第一级 · 朴素法（Naive Approach，<code>steps 377–384</code>）</strong>：固定每个输出坐标 \((m, n)\)，内循环遍历 \(k = 0 \dots K-1\)，每步直接从 HBM 读取 \(A[m,k]\) 和 \(B[k,n]\) 做一次乘加，算完写回 \(C[m,n]\)。
+    <ul>
+      <li><strong>致命浪费</strong>：为了算出 \(MN\) 个输出元素，每个元素都要从 HBM 读 \(2K\) 个数，总访存高达 <strong>\(2MNK\) 次读 + \(MN\) 次写</strong>（讲座记为 \(MKN\) 对读与 \(MN\) 写）。</li>
+      <li><strong>算术强度</strong>：\(\operatorname{AI}_{\text{naive}} = \dfrac{2MNK}{(2MNK + MN) \cdot s} \approx \dfrac{1}{s} = \Theta(1)\)！对 FP16 仅 \(0.5\text{ FLOP/B}\)，离 H100 的屋脊线拐点（\(\approx 295\text{ FLOP/B}\)）差了足足 <strong>600 倍</strong>！正如讲座第 562 行一针见血指出的：<em>“Computing C4 and C5 both need A4, A5, A6. Can we read A4, A5, A6 from HBM once to compute both? Answer: yes, using shared memory!”</em></li>
+    </ul>
+  </li>
+  <li><strong>第二级 · 理想全驻留法（Idealized Approach，<code>steps 388–392</code>）</strong>：假设片上 SRAM 无限大，把整个 \(A\)（\(MK\)）和整个 \(B\)（\(KN\)）一次性全读进片上 SRAM，算出整个 \(C\)（\(MN\)）再一次性写回 HBM。
+    <ul>
+      <li><strong>算术强度</strong>：对于方阵 \(M = N = K\)，总流量为 \((MK + KN + MN) s = 3N^2 s\)，算术强度高达 \(\operatorname{AI}_{\text{ideal}} = \dfrac{2N^3}{3N^2 s} = \dfrac{2N}{3s} = \Theta(N)\)！</li>
+      <li><strong>物理破产</strong>：片上 SRAM 极其金贵！哪怕只是本讲演示用的 <code>1024 × 1024</code> FP32 矩阵，单张 \(A\) 就占 <strong>4 MB</strong>，而一颗顶配 H100 的单个 SM 总共只有 <strong>228 KB</strong> Shared Memory——连整张 \(A\) 的二十分之一都装不下！</li>
+    </ul>
+  </li>
+  <li><strong>第三级 · 二维分块法（2D Tiling，<code>steps 393–402</code>，对应 <code>images/gemm_tiled.png</code>）</strong>：既然装不下整张矩阵，就把输出矩阵 \(C\) 切成若干个 \(B_M \times B_N\) 的矩形瓦片（Output Tile），每个瓦片分配给一个 Thread Block！该块沿着公共内积维 \(K\) 以步长 \(B_K\) 滑动，每轮从 HBM 拉入一小块 \(A\) 的行瓦片（\(B_M \times B_K\)）和一小块 \(B\) 的列瓦片（\(B_K \times B_N\)）进片上 SRAM，在片上把这两个小块彻底复用、算完局部矩阵乘并累加进 FP32 寄存器 <code>acc [B_M, B_N]</code>；扫完全部 \(K / B_K\) 轮后，将成品瓦片一次性写回 HBM！</li>
+</ol>
+
+<div class="formula">\[\operatorname{AI}_{\text{tiled}} = \frac{2 B_M B_N K}{\big((B_M B_K + B_K B_N)\cdot \frac{K}{B_K} + B_M B_N\big)\cdot s} = \frac{2 B_M B_N K}{\big((B_M + B_N) K + B_M B_N\big)\cdot s} \;\xrightarrow{K \gg B_M, B_N}\; \frac{2 B_M B_N}{(B_M + B_N)\, s}\]<small>当取方形瓦片 \(B_M = B_N = T\) 时，算术强度化简为极度优雅的 \(\operatorname{AI}_{\text{tiled}} \approx \dfrac{T}{s} = \mathbf{\Theta(T)}\)！注意一个极其微妙的数学事实：公式里的 <strong>\(B_K\) 竟然被分子分母约掉了</strong>！也就是说，决定 HBM 级复用倍率的核心是输出瓦片边长 \(B_M, B_N\)（每个 \(A\) 元素在片上被复用 \(B_N\) 次，每个 \(B\) 元素被复用 \(B_M\) 次），而 \(B_K\) 的选择则用于平衡 SRAM 占用（\(s(B_M + B_N) B_K\)）、Tensor Core 最小指令维度（如 16/32）与内循环流水级数。</small></div>
+
+<p>代入真实硬件数字感受一下威力：对本讲内核的 <code>BLOCK_M = 64, BLOCK_N = 64</code>（FP16，\(s = 2\text{ B}\)），单块级算术强度已达 \(64 / 2 = 32\text{ FLOP/B}\)；生产级内核采用 <code>128 × 128</code> 甚至 <code>128 × 256</code> 瓦片时，单 SM 算术强度达到 \(64 \sim 85\text{ FLOP/B}\)，再叠加后文第 4 节的 <strong>L2 Cache 跨块共享复用</strong>（将有效带宽再乘以 \(3\times \sim 5\times\)），整个 GEMM 彻底跨过屋脊线拐点，满载冲上 Tensor Core 算力高原！</p>
+
+<h3>1.2 终极红利：Epilogue 算子融合（<code>steps 403–406</code>）</h3>
+
+<p>矩阵乘法之后，神经网络几乎总紧跟着偏置加、残差加或非线性激活函数（如 <code>ReLU(A @ B)</code> 或 <code>GeLU(A @ B)</code>）。如果在 PyTorch 里分开写成 <code>naive_matmul_relu</code>（<code>torch.nn.functional.relu(x @ y)</code>）：</p>
+<ul>
+  <li>cuBLAS 算完 <code>x @ y</code>，把整个 \(M \times N\) 的大矩阵写回 HBM；</li>
+  <li>随后启动第二个独立的 ReLU 内核，又把刚刚写下去的 \(M \times N\) 矩阵全部从 HBM 读回来，逐元素比个零，再写回 HBM！</li>
+</ul>
+<p>而在我们的 Tiled Matmul 内核中，当 \(K\) 维循环结束的那一刹那，最终的矩阵乘瓦片 <code>acc</code> <strong>正热腾腾地躺在高速寄存器堆里</strong>！在它落盘 HBM 之前的最后一毫秒，顺手加上一行 <code>acc = tl.maximum(acc, 0.0)</code>（这在 GEMM 工程术语中称为 <strong>Epilogue 融合</strong>），多花不到 1% 的 ALU 周期，却直接<strong>省掉了整整一轮 \(2MN\) 字节的 HBM 读写与一次核函数发射开销</strong>！</p>
+
+<!-- 原创高清 SVG 1：二维 Tiled Matmul + ReLU Epilogue 融合全流程原理图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="二维分块 Tiled Matmul 与 ReLU Epilogue 融合数据流图">
+    <rect x="0" y="0" width="820" height="390" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">二维分块矩阵乘（2D Tiling）与片上 ReLU Epilogue 融合数据流</text>
+
+    <!-- 上半部分：矩阵 A × 矩阵 B = 矩阵 C 分块几何 -->
+    <!-- Matrix A (M x K) -->
+    <text x="122" y="50" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">矩阵 A（M × K，HBM）</text>
+    <rect x="34" y="60" width="176" height="132" rx="4" fill="#ffffff" stroke="#2a251d" stroke-width="1.3"/>
+    <!-- A 行条带（pid_m 固定行带） -->
+    <rect x="35" y="93" width="174" height="33" fill="#f0edf8"/>
+    <!-- A 当前 Tile (B_M x B_K) -->
+    <rect x="122" y="93" width="44" height="33" fill="#605690" stroke="#2a251d" stroke-width="1.2"/>
+    <!-- 网格线 A -->
+    <g stroke="#d5cec0" stroke-width="0.9">
+      <line x1="78" y1="60" x2="78" y2="192"/><line x1="122" y1="60" x2="122" y2="192"/><line x1="166" y1="60" x2="166" y2="192"/>
+      <line x1="34" y1="93" x2="210" y2="93"/><line x1="34" y1="126" x2="210" y2="126"/><line x1="34" y1="159" x2="210" y2="159"/>
+    </g>
+    <text x="144" y="113" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#ffffff">a_tile</text>
+    <!-- 滑动箭头 A -->
+    <line x1="50" y1="110" x2="114" y2="110" stroke="#605690" stroke-width="1.5" stroke-dasharray="3,2"/>
+    <polygon points="112,106 119,110 112,114" fill="#605690"/>
+    <text x="122" y="208" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#605690">a_ptrs += BLOCK_K * stride_ak</text>
+
+    <!-- 乘号 -->
+    <text x="234" y="132" text-anchor="middle" font-family="Georgia,serif" font-size="22" font-weight="700" fill="#78705d">×</text>
+
+    <!-- Matrix B (K x N) -->
+    <text x="346" y="50" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">矩阵 B（K × N，HBM）</text>
+    <rect x="258" y="60" width="176" height="132" rx="4" fill="#ffffff" stroke="#2a251d" stroke-width="1.3"/>
+    <!-- B 列条带（pid_n 固定列带） -->
+    <rect x="302" y="61" width="44" height="130" fill="#faf4e1"/>
+    <!-- B 当前 Tile (B_K x B_N) -->
+    <rect x="302" y="126" width="44" height="33" fill="#9c7a2a" stroke="#2a251d" stroke-width="1.2"/>
+    <!-- 网格线 B -->
+    <g stroke="#d5cec0" stroke-width="0.9">
+      <line x1="302" y1="60" x2="302" y2="192"/><line x1="346" y1="60" x2="346" y2="192"/><line x1="390" y1="60" x2="390" y2="192"/>
+      <line x1="258" y1="93" x2="434" y2="93"/><line x1="258" y1="126" x2="434" y2="126"/><line x1="258" y1="159" x2="434" y2="159"/>
+    </g>
+    <text x="324" y="146" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#ffffff">b_tile</text>
+    <!-- 向下滑动箭头 B -->
+    <line x1="324" y1="70" x2="324" y2="119" stroke="#9c7a2a" stroke-width="1.5" stroke-dasharray="3,2"/>
+    <polygon points="320,117 324,124 328,117" fill="#9c7a2a"/>
+    <text x="346" y="208" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#9c7a2a">b_ptrs += BLOCK_K * stride_bk</text>
+
+    <!-- 等号 -->
+    <text x="458" y="132" text-anchor="middle" font-family="Georgia,serif" font-size="22" font-weight="700" fill="#78705d">=</text>
+
+    <!-- Matrix C (M x N) -->
+    <text x="572" y="50" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">输出矩阵 C（M × N，HBM）</text>
+    <rect x="484" y="60" width="176" height="132" rx="4" fill="#ffffff" stroke="#2a251d" stroke-width="1.3"/>
+    <!-- C 输出瓦片 (pid_m, pid_n) -->
+    <rect x="528" y="93" width="44" height="33" fill="#a1522c" stroke="#2a251d" stroke-width="1.4"/>
+    <g stroke="#d5cec0" stroke-width="0.9">
+      <line x1="528" y1="60" x2="528" y2="192"/><line x1="572" y1="60" x2="572" y2="192"/><line x1="616" y1="60" x2="616" y2="192"/>
+      <line x1="484" y1="93" x2="660" y2="93"/><line x1="484" y1="126" x2="660" y2="126"/><line x1="484" y1="159" x2="660" y2="159"/>
+    </g>
+    <text x="550" y="113" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#ffffff">C[m,n]</text>
+    <text x="572" y="208" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#a1522c">Block (pid_m, pid_n) 独占输出瓦片</text>
+
+    <!-- 右侧尺寸注释盒 -->
+    <rect x="680" y="60" width="122" height="132" rx="7" fill="#f3efe5" stroke="#e5dfd0"/>
+    <text x="741" y="82" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#2a251d">课程默认瓦片</text>
+    <text x="741" y="104" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" fill="#605690">BLOCK_M = 64</text>
+    <text x="741" y="124" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" fill="#9c7a2a">BLOCK_N = 64</text>
+    <text x="741" y="144" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" fill="#1f5a4c">BLOCK_K = 32</text>
+    <text x="741" y="168" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">1024×1024 →</text>
+    <text x="741" y="182" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#2a251d">16×16 = 256 Blocks</text>
+
+    <!-- 下半部分：片上 SM 执行流水线（SRAM -> Tensor Core -> FP32 Reg -> ReLU -> HBM） -->
+    <rect x="24" y="232" width="772" height="140" rx="9" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4" stroke-dasharray="5,3"/>
+    <rect x="24" y="232" width="772" height="26" rx="9" fill="#e9f2ee"/>
+    <text x="410" y="249" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">SM 片上执行流水线（每个 Thread Block 独立执行 · K 维循环零中间 HBM 写回）</text>
+
+    <!-- 步骤 1: tl.load -->
+    <rect x="42" y="274" width="142" height="78" rx="6" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="113" y="294" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#9c7a2a">1. tl.load (SRAM)</text>
+    <text x="113" y="313" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.6" fill="#4c4636">a: [64, 32]</text>
+    <text x="113" y="329" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.6" fill="#4c4636">b: [32, 64]</text>
+    <text x="113" y="345" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#a1522c">双边界 mask, other=0</text>
+
+    <line x1="184" y1="313" x2="212" y2="313" stroke="#1f5a4c" stroke-width="1.8"/>
+    <polygon points="209,309 217,313 209,317" fill="#1f5a4c"/>
+
+    <!-- 步骤 2: Tensor Core tl.dot -->
+    <rect x="219" y="274" width="154" height="78" rx="6" fill="#f0edf8" stroke="#605690"/>
+    <text x="296" y="294" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#605690">2. tl.dot(a, b)</text>
+    <text x="296" y="313" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">编译为 Tensor Core</text>
+    <text x="296" y="329" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" fill="#605690">mma.sync / wgmma</text>
+    <text x="296" y="345" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" fill="#1f5a4c">acc += a @ b (FP32)</text>
+
+    <!-- K 循环回环箭头 -->
+    <path d="M 296 352 L 296 364 L 113 364 L 113 354" fill="none" stroke="#605690" stroke-width="1.3"/>
+    <polygon points="109,357 113,350 117,357" fill="#605690"/>
+    <text x="204" y="361" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#605690">for k in range(0, K, BLOCK_K)</text>
+
+    <line x1="373" y1="313" x2="401" y2="313" stroke="#1f5a4c" stroke-width="1.8"/>
+    <polygon points="398,309 406,313 398,317" fill="#1f5a4c"/>
+
+    <!-- 步骤 3: Epilogue Fusion -->
+    <rect x="408" y="274" width="166" height="78" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+    <text x="491" y="294" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#a1522c">3. Epilogue 融合</text>
+    <text x="491" y="314" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#2a251d">tl.maximum(acc, 0.0)</text>
+    <text x="491" y="332" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#a1522c">寄存器就地 ReLU/GeLU</text>
+    <text x="491" y="346" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">零额外 HBM 往返！</text>
+
+    <line x1="574" y1="313" x2="602" y2="313" stroke="#1f5a4c" stroke-width="1.8"/>
+    <polygon points="599,309 607,313 599,317" fill="#1f5a4c"/>
+
+    <!-- 步骤 4: tl.store -->
+    <rect x="609" y="274" width="168" height="78" rx="6" fill="#1f5a4c"/>
+    <text x="693" y="297" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.8" font-weight="700" fill="#ffffff">4. tl.store → HBM</text>
+    <text x="693" y="318" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#e9f2ee">写入 C[m, n] 瓦片</text>
+    <text x="693" y="337" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#e9f2ee">全程仅落盘 1 次！</text>
+  </svg>
+  <div class="diagram-cap">图 1：对照讲座原图 <code>images/gemm_tiled.png</code>（step 394）扩展的 2D Tiled Matmul + ReLU 完整架构图。输出矩阵 \(C\) 被切分为 \(B_M \times B_N\) 瓦片并由独立 Thread Block 承包；内循环沿 \(K\) 维滑窗搬运 \(A, B\) 子块至片上 SRAM，由 Tensor Core 执行 <code>tl.dot</code> 并累加进 FP32 寄存器；循环结束瞬间原地执行 <code>tl.maximum(acc, 0.0)</code> Epilogue 融合，最后一次性写回 HBM。</div>
+</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=373">step 373</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=384">step 384</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=391">step 391</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=394">step 394</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=402">step 402</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=406">step 406</a></div>
+
+<h2 id="sec-stride">2 · 张量内存线性化与 2D Stride 指针广播算术</h2>
+
+<p>在写二维矩阵乘内核之前，有一个基本功必须先打牢：GPU 的 HBM 并不是一张二维方格纸，而是一条从地址 <code>0</code> 延伸到几十 GB 的<strong>一维字节长带</strong>。在编写二维分块指针之前，讲座在 <code>lines 592–597</code>（trace steps 408–413）用一段 5 行代码做了极其精准的步长（Stride）复习：</p>
+
+<pre class="code-block"><code>x = torch.tensor([[0., 1, 2, 3], [4, 5, 6, 7]])   # @inspect x      → shape=[2, 4], float32 (step 409)
+stride_row, stride_col = x.stride()                # @inspect        → stride_row=4, stride_col=1 (step 410)
+row = 1
+col = 2
+index = row * stride_row + col * stride_col        # @inspect index  → 1*4 + 2*1 = 6 (step 413)</code></pre>
+
+<p>核对一下一维线性内存布局：<code>[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]</code>。第 <code>row = 1</code> 行、第 <code>col = 2</code> 列的元素恰好是 <code>6.0</code>，而它在一维数组里的线性偏移量严格等于：</p>
+
+<div class="formula">\[\text{offset}(r, c) = r \cdot \text{stride\_row} + c \cdot \text{stride\_col} = 1 \times 4 + 2 \times 1 = 6\]<small>注意在 Triton 指针算术里，<code>a_ptr + offset</code> 会<strong>自动乘以元素字节大小</strong>（例如 FP32 自动按 4 字节步进），你只需要计算“元素个数”偏移，绝不要手动再乘 <code>sizeof(float)</code>！</small></div>
+
+<h3>2.1 为什么要大费周章传 6 个 Stride 参数？——零拷贝转置的秘密</h3>
+
+<p>初学者看到 <code>matmul_relu_kernel</code> 参数表里一口气传了 <code>stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn</code> 六个步长，常常疑惑：“行优先矩阵的 <code>stride_ak</code> 不就是 1、<code>stride_am</code> 不就是 <code>K</code> 吗？”</p>
+
+<p>答案极其优雅：<strong>为了以零内存拷贝的代价原生支持转置矩阵（Column-Major）与切片视图！</strong>在 Transformer 的 Linear 层（\(Y = X W^\top\)）和 Attention 的 \(Q K^\top\) 中，右乘矩阵经常以<strong>转置形态</strong>传入。在 PyTorch 里调用 <code>w.t()</code> 根本不会在 HBM 里搬动哪怕一个字节，它只是把张量的元数据从 <code>shape=(N, K), stride=(K, 1)</code> 瞬间翻转成 <code>shape=(K, N), stride=(1, K)</code>！只要我们的 Triton 内核始终使用通用的 <code>row * stride_row + col * stride_col</code> 寻址，同一份内核代码无须改一个字母，就能无缝通吃行优先、列优先与任意切片矩阵！（注：课程启动器 <code>triton_matmul_relu</code> 第 610 行出于教学保守加了 <code>assert a.is_contiguous() and b.is_contiguous()</code>，实际工程中只要删掉该断言，内核本体早已天生支持非连续步长！）</p>
+
+<h3>2.2 广播指针矩阵手算推演（<code>[:, None]</code> + <code>[None, :]</code>）</h3>
+
+<p>在 Triton 中，我们要一次性把整个 <code>[BLOCK_M, BLOCK_K]</code> 瓦片的全部指针构造出来。第 657 行写出了 Triton 最具标志性的二维广播表达式：</p>
+
+<pre class="code-block"><code>a_ptrs = a_ptr + indices_m[:, None] * stride_am + indices_k[None, :] * stride_ak</code></pre>
+
+<p>把这条语句当成 NumPy / PyTorch 外和（Outer Sum）来手算一个小例子：假设 <code>stride_am = 4, stride_ak = 1</code>，<code>indices_m = [0, 1]</code>（形状 <code>[2]</code>），<code>indices_k = [0, 1, 2]</code>（形状 <code>[3]</code>）。插入 <code>None</code> 扩维后，列向量 <code>[2, 1]</code> 与行向量 <code>[1, 3]</code> 广播相加，瞬间展开成一个 <code>[2, 3]</code> 的精确偏移矩阵：</p>
+
+<div class="formula">\[\begin{bmatrix} 0 \\ 1 \end{bmatrix} \cdot 4 + \begin{bmatrix} 0 &amp; 1 &amp; 2 \end{bmatrix} \cdot 1 = \begin{bmatrix} 0 &amp; 0 &amp; 0 \\ 4 &amp; 4 &amp; 4 \end{bmatrix} + \begin{bmatrix} 0 &amp; 1 &amp; 2 \\ 0 &amp; 1 &amp; 2 \end{bmatrix} = \begin{bmatrix} 0 &amp; 1 &amp; 2 \\ 4 &amp; 5 &amp; 6 \end{bmatrix}\]<small>在随后的 <code>K</code> 维主循环中，只需要把整个矩阵平移一个标量增量 <code>a_ptrs += BLOCK_K * stride_ak</code>，矩阵里的每一个指针就会同步向右跨越 <code>BLOCK_K</code> 列，根本无需在每轮循环里重新做乘法和广播！</small></div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=408">step 408</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=409">step 409</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=410">step 410</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=413">step 413</a></div>
+
+<h2 id="sec-kernel">3 · 逐行解剖 <code>triton_matmul_relu</code> 与 <code>matmul_relu_kernel</code></h2>
+
+<p>现在请对照 <code>lecture_06.py</code> 第 608–676 行（trace steps 414–433），完整精读这一份堪称教科书级简洁的二维分块融合内核：</p>
+
+<pre class="code-block"><code>def triton_matmul_relu(a: torch.Tensor, b: torch.Tensor):
+    assert a.is_cuda and b.is_cuda
+    assert a.is_contiguous() and b.is_contiguous()
+    assert a.shape[1] == b.shape[0]
+
+    M, K = a.shape
+    K, N = b.shape
+    c = torch.empty((M, N), device=a.device)
+
+    BLOCK_M, BLOCK_N, BLOCK_K = 64, 64, 32
+    grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
+
+    matmul_relu_kernel[grid](
+        a, b, c,
+        M, N, K,
+        a.stride(0), a.stride(1),
+        b.stride(0), b.stride(1),
+        c.stride(0), c.stride(1),
+        BLOCK_M, BLOCK_N, BLOCK_K,
+    )
+    return c
+
+
+@triton.jit
+def matmul_relu_kernel(
+    a_ptr, b_ptr, c_ptr,    # Compute c = a @ b
+    M, N, K,                # a is M x K, b is K x N, c is M x N
+    stride_am, stride_ak,   # How to navigate a
+    stride_bk, stride_bn,   # How to navigate b
+    stride_cm, stride_cn,   # How to navigate c
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    # We are working on the (m, n)-th tile
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+
+    # Indices
+    indices_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)  # Row indices of a [BLOCK_M]
+    indices_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)  # Column indices of b [BLOCK_N]
+    indices_k = tl.arange(0, BLOCK_K)                    # Column indices of a = row indices of b [BLOCK_K]
+
+    # Initial matrix of pointers of a and b
+    a_ptrs = a_ptr + indices_m[:, None] * stride_am + indices_k[None, :] * stride_ak  # [BLOCK_M, BLOCK_K]
+    b_ptrs = b_ptr + indices_k[:, None] * stride_bk + indices_n[None, :] * stride_bn  # [BLOCK_K, BLOCK_N]
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+
+    # Move along row tiles of a, column tiles of b
+    for k in range(0, K, BLOCK_K):
+        a = tl.load(a_ptrs, mask=(indices_m[:, None] &lt; M) &amp; (indices_k[None, :] + k &lt; K), other=0.0)
+        b = tl.load(b_ptrs, mask=(indices_k[:, None] + k &lt; K) &amp; (indices_n[None, :] &lt; N), other=0.0)
+        acc += tl.dot(a, b)
+        a_ptrs += BLOCK_K * stride_ak  # Advance to the next row tile of a
+        b_ptrs += BLOCK_K * stride_bk  # Advance to the next column tile of b
+
+    # Apply activation function (e.g., ReLU)
+    acc = tl.maximum(acc, 0.0)
+
+    # Write output tile
+    c_ptrs = c_ptr + indices_m[:, None] * stride_cm + indices_n[None, :] * stride_cn
+    tl.store(c_ptrs, acc, mask=(indices_m[:, None] &lt; M) &amp; (indices_n[None, :] &lt; N))</code></pre>
+
+<p>把上面 40 行内核拆解成 <strong>7 个微架构与工程关键点</strong>，每一处都对应一个容易在实战中翻车的细节：</p>
+
+<ol>
+  <li><strong>二维启动网格与块数核算（<code>lines 621–622</code>）</strong>：<code>grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))</code> 派发了一个二维网格。对讲座的 <code>1024 × 1024</code> 矩阵与 <code>BLOCK_M = 64, BLOCK_N = 64</code>，共启动 \(16 \times 16 = \mathbf{256}\) 个并行 Thread Block——足以喂满 A100（108 SM）或 H100（132 SM），且每个 Block 内的 <code>pid_m = tl.program_id(0)</code> 和 <code>pid_n = tl.program_id(1)</code> 唯一锁定自己承包的输出瓦片坐标。</li>
+  <li><strong>细读源码注释的小勘误（<code>line 654</code>）</strong>：原脚本第 654 行的行尾注释写着 <code># Row indices of a = column indices of b</code>，这是一处口误笔误！矩阵乘法的公共归约维 \(K\) 实际上是 <strong><code>a</code> 的列索引（Column indices of <code>a</code>）= <code>b</code> 的行索引（Row indices of <code>b</code>）</strong>——你看下一行 <code>a_ptrs</code> 里把 <code>indices_k[None, :]</code> 乘给了 <code>stride_ak</code>（列步长），<code>b_ptrs</code> 里把 <code>indices_k[:, None]</code> 乘给了 <code>stride_bk</code>（行步长），代码本体是 100% 正确的！</li>
+  <li><strong>内循环双边界掩码与 <code>other=0.0</code>（<code>lines 664–665</code>）</strong>：当 \(M, N, K\) 不是瓦片尺寸的整数倍时，越界元素必须被安全拦截：
+    <ul>
+      <li>加载 <code>a</code> 时，掩码同时检查行越界 <code>indices_m[:, None] &lt; M</code> 与当前滑动列越界 <code>indices_k[None, :] + k &lt; K</code>（注意千万别忘了 <strong><code>+ k</code></strong>，因为 <code>indices_k</code> 永远停在 <code>0..BLOCK_K-1</code>！）；</li>
+      <li>加载 <code>b</code> 时，掩码同时检查当前滑动行越界 <code>indices_k[:, None] + k &lt; K</code> 与列越界 <code>indices_n[None, :] &lt; N</code>；</li>
+      <li>为什么两处都填 <code>other=0.0</code>？因为内积是乘加归约，对超出 \(K\) 边界的虚拟补零项，有 \(0 \times 0 = 0\)，严格保持合法格子的点积值毫发无损！</li>
+    </ul>
+  </li>
+  <li><strong><code>acc += tl.dot(a, b)</code> 与 Tensor Core 下潜（<code>line 666</code>）</strong>：这是整个内核最值钱的一行代码！Triton 编译器会自动将 <code>tl.dot</code> 编译成 NVIDIA <strong>Tensor Core</strong> 专用矩阵指令（Ampere 上是 <code>mma.sync.aligned.m16n8k16</code>，Hopper 上则是异步群级指令 <code>wgmma.mma_async</code>），并自动把 <code>a, b</code> 暂存到片上 Shared Memory 中以供各个 Warp 复用，同时将累加器 <code>acc</code> 死死锁在 FP32 寄存器堆中避免舍入误差！</li>
+  <li><strong>隐藏的 TF32 精度陷阱（Assignment 2 必避大坑！）</strong>：在 Ampere（A100）及 Hopper（H100）GPU 上，即使你传入 <code>tl.dot(a, b)</code> 的是 <strong>FP32</strong> 张量，Triton 默认也会采用 <code>input_precision="tf32"</code>——硬件会在送入 Tensor Core 前把 FP32 的 23 位尾数截断成 10 位（<strong>TF32</strong>）来换取 8 倍吞吐！因此与 PyTorch 严格 IEEE FP32 结果比对时，<code>torch.allclose</code> 的误差可能高达 <code>1e-2</code> 量级。如果你需要严格逐比特级 FP32 对齐（用于单元测试查错），可显式指定 <code>tl.dot(a, b, input_precision="ieee")</code>；而正式训练用 BF16/FP16 时，Tensor Core 则是原生精确输入 + FP32 累加。</li>
+  <li><strong>指针步进与 Epilogue 融合（<code>lines 667–671</code>）</strong>：<code>a_ptrs += BLOCK_K * stride_ak</code> 与 <code>b_ptrs += BLOCK_K * stride_bk</code> 让每轮循环的地址推进退化为一条轻量的整型向量加法；循环结束后，<code>acc = tl.maximum(acc, 0.0)</code> 在寄存器里就地完成 ReLU（如果换成模块 06 的 GeLU 或 SiLU，也只需在这里插入几条片上向量算术指令，同样零额外 HBM 流量！）。</li>
+  <li><strong>最终写回与输出精度对齐（<code>lines 674–675</code>）</strong>：构造输出瓦片指针 <code>c_ptrs</code> 并用双边界掩码 <code>(indices_m[:, None] &lt; M) &amp; (indices_n[None, :] &lt; N)</code> 安全写回 HBM。注意工程小细节：第 618 行 <code>c = torch.empty((M, N), device=a.device)</code> 默认分配了 <code>float32</code>；如果将来改成支持 BF16/FP16 输出（<code>dtype=a.dtype</code>），写回前最好显式写一句 <code>tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=...)</code>，意图清晰、杜绝隐式转换隐患。</li>
+</ol>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=414">step 414</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=422">step 422</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=424">step 424</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=431">step 431</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=433">step 433</a></div>
+
+<h3>3.1 完整手算走查：\(4 \times 4\) 矩阵按 \(2 \times 2 \times 2\) 瓦片执行 <code>matmul_relu_kernel</code></h3>
+
+<p>为了把上面 40 行代码彻底刻进直觉里，我们选一个极简但五脏俱全的 \(M=4, K=4, N=4\) 算例，瓦片尺寸设为 \(B_M=2, B_N=2, B_K=2\)（网格为 \(2 \times 2 = 4\) 个 Thread Block）。专门盯紧 <strong>Block <code>(pid_m=1, pid_n=0)</code></strong>——它负责计算输出矩阵 \(C\) 左下角的 \(2 \times 2\) 瓦片 <code>C[2:4, 0:2]</code>：</p>
+
+<div class="formula">\[A = \begin{bmatrix} 1 &amp; 0 &amp; 2 &amp; -1 \\ 0 &amp; 1 &amp; -1 &amp; 2 \\ \mathbf{2} &amp; \mathbf{-1} &amp; \mathbf{1} &amp; \mathbf{3} \\ \mathbf{-2} &amp; \mathbf{1} &amp; \mathbf{0} &amp; \mathbf{-1} \end{bmatrix}, \qquad B = \begin{bmatrix} \mathbf{1} &amp; \mathbf{-2} &amp; 0 &amp; 1 \\ \mathbf{3} &amp; \mathbf{1} &amp; 2 &amp; 0 \\ \mathbf{-1} &amp; \mathbf{2} &amp; 1 &amp; -1 \\ \mathbf{0} &amp; \mathbf{-1} &amp; 3 &amp; 2 \end{bmatrix}\]<small>加粗部分就是 Block <code>(1, 0)</code> 沿 \(K\) 维滑窗访问的 \(A\) 第 2–3 行条带与 \(B\) 第 0–1 列条带；其余元素它看都不看一眼！</small></div>
+
+<ol>
+  <li><strong>初始化</strong>：<code>indices_m = [2, 3]</code>，<code>indices_n = [0, 1]</code>，<code>indices_k = [0, 1]</code>；片上 FP32 寄存器累加器 <code>acc = [[0, 0], [0, 0]]</code>。</li>
+  <li><strong>内循环第 1 轮（<code>k = 0</code>）</strong>：从 HBM 读入 <code>a_tile = A[2:4, 0:2]</code>（4 个数）与 <code>b_tile = B[0:2, 0:2]</code>（4 个数），共读 8 个数进 SRAM，片上执行 <code>tl.dot(a_tile, b_tile)</code>（每个数在片上被复用 2 次！）：
+    <div class="formula">\[\text{acc}^{(1)} = \begin{bmatrix} 2 &amp; -1 \\ -2 &amp; 1 \end{bmatrix}\begin{bmatrix} 1 &amp; -2 \\ 3 &amp; 1 \end{bmatrix} = \begin{bmatrix} -1 &amp; -5 \\ 1 &amp; 5 \end{bmatrix}\]</div>
+    随后指针增量推进：<code>a_ptrs += 2 * 1</code>（右移 2 列）、<code>b_ptrs += 2 * 4</code>（下移 2 行）。
+  </li>
+  <li><strong>内循环第 2 轮（<code>k = 2</code>）</strong>：复用同一块 SRAM 读入 <code>a_tile = A[2:4, 2:4]</code> 与 <code>b_tile = B[2:4, 0:2]</code>，做片上乘加：
+    <div class="formula">\[\text{acc}^{(2)} = \begin{bmatrix} -1 &amp; -5 \\ 1 &amp; 5 \end{bmatrix} + \begin{bmatrix} 1 &amp; 3 \\ 0 &amp; -1 \end{bmatrix}\begin{bmatrix} -1 &amp; 2 \\ 0 &amp; -1 \end{bmatrix} = \begin{bmatrix} -1 &amp; -5 \\ 1 &amp; 5 \end{bmatrix} + \begin{bmatrix} -1 &amp; -1 \\ 0 &amp; 1 \end{bmatrix} = \begin{bmatrix} -2 &amp; -6 \\ 1 &amp; 6 \end{bmatrix}\]</div>
+  </li>
+  <li><strong>片上 Epilogue 融合与单次写回</strong>：循环结束，<code>acc</code> 依然躺在寄存器里！就地执行 <code>acc = tl.maximum(acc, 0.0)</code>，把第一行的两个负数 <code>-2, -6</code> 瞬时截断归零，得到最终成品 \(\begin{bmatrix} 0 &amp; 0 \\ 1 &amp; 6 \end{bmatrix}\)，最后 <code>tl.store</code> 一次性落盘到 HBM 的 <code>C[2:4, 0:2]</code>！整个过程 HBM 仅读 16 个数（相比朴素法逐元素读 \(4 \times 8 = 32\) 个数直接腰斩！），且 ReLU 融合耗费的额外 HBM 流量严格为 <strong>0 字节</strong>！</li>
+</ol>
+
+<h3>3.2 衔回 Lecture 5 的硬件约束：Tensor Core 对齐与 Wave Quantization 核查</h3>
+
+<p>把我们在 Lecture 5 模块 10 学过的 <strong>Wave Quantization（波次量化）</strong>和 Tensor Core 硬件对齐规则，直接套用到今天 <code>triton_matmul_relu</code> 的实测配置（\(M = N = K = 1024\)，<code>BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32</code>）上做一次真实体检：</p>
+<ul>
+  <li><strong>Tensor Core 最小尺寸对齐</strong>：Ampere 架构的 FP16/BF16 Tensor Core 底层指令 <code>mma.sync</code> 要求单指令维度为 <code>m16n8k16</code>，Hopper 的 <code>wgmma</code> 更是要求 <code>m64nNk16</code>。因此 Triton 明确规定 <code>tl.dot(a, b)</code> 的输入瓦片各维度至少为 <strong>16</strong>（且最好是 16 或 32 的倍数）。本内核选的 <code>(64, 64, 32)</code> 严丝合缝地踩在了 16 的倍数上！</li>
+  <li><strong>Wave Quantization 尾波体检</strong>：对 \(1024 \times 1024\) 矩阵，Grid 尺寸为 \(16 \times 16 = \mathbf{256}\) 个 Thread Block。放到一颗 132 SM 的 H100 上，若每个 SM 并发 1 个 Block，则正好划分成 <strong>2 个完整波次</strong>（第 1 波 132 块，第 2 波 124 块），全芯片波次利用率高达 \(256 / (2 \times 132) = \mathbf{97.0\%}\)！反过来，如果某位工程师把 <code>BLOCK_M, BLOCK_N</code> 盲目调大成 <code>128 × 128</code>，那么 \(1024 \times 1024\) 只切得出 \(8 \times 8 = \mathbf{64}\) 个 Block——在 132 SM 的 H100 上竟然有 <strong>68 个 SM 全程歇业</strong>！这就是为什么绝对不能死背一套固定瓦片参数，而必须结合矩阵规模与 SM 数量用 <code>@triton.autotune</code> 联合寻优。</li>
+</ul>
+
+<h2 id="sec-swizzle">4 · 生产级进阶：L2 Cache Swizzling（<code>GROUP_SIZE_M</code>）与 <code>@triton.autotune</code></h2>
+
+<p>如果你把上一节的 <code>matmul_relu_kernel</code> 放到一块 A100/H100 上对 \(4096 \times 4096\) 矩阵测速，会发现它已经比朴素写法快上百倍，但跟高度手调的 <strong>cuBLAS</strong> 相比，通常还有 <strong>20%–35% 的性能差距</strong>。差距藏在哪里？答案不在单块内部，而在<strong>所有 Thread Block 在全芯片上的发射次序（L2 Cache 命中率）</strong>以及<strong>硬件参数配置空间</strong>！</p>
+
+<h3>4.1 朴素行主序派发的 L2 缓存抖动（Cache Thrashing）</h3>
+
+<p>回想一下：GPU 上 108–132 个 SM 共享一块 <strong>40–50 MB 的片上 L2 Cache</strong>（带宽远高于 HBM）。现在观察一个按自然二维行主序发射的矩阵乘（假设输出矩阵 \(C\) 被切成了 \(9 \times 9\) 个大瓦片，共 81 个 Block）：</p>
+<ul>
+  <li>GPU 的块调度器一口气把第 0 行的全部 9 个 Block——<code>(0,0), (0,1), ..., (0,8)</code>——并发塞进芯片里的各个 SM；</li>
+  <li>这 9 个 Block 完美复用了 \(A\) 的<strong>第 0 行条带（1 条）</strong>，但它们需要同时从 HBM 拉取 \(B\) 的<strong>全部 9 列条带（9 条）</strong>！总计从 HBM 拉入 <strong>\(1 + 9 = 10\) 个条带</strong>（放大到真实大矩阵，\(B\) 的整张矩阵高达几百 MB，直接把 40 MB L2 Cache 冲刷得干干净净！）；</li>
+  <li>等这批块算完，轮到 \(C\) 的第 1 行 <code>(1,0), (1,1), ...</code> 上场时，前面辛苦读进来的 \(B\) 第 0 列早就被后面的列挤出 L2 Cache 了，被迫<strong>再从 HBM 重读一遍整张 \(B\)</strong>！</li>
+</ul>
+
+<h3>4.2 L2 Cache Swizzling：用 <code>GROUP_SIZE_M</code> 构造紧致超级块</h3>
+
+<p>Triton 官方 GEMM 教程给出了一个仅需 <strong>6 行整数算术</strong>却能狂涨 15%–25% 吞吐的绝世妙招——<strong>L2 Cache Swizzling（分组蛇形超级块重排）</strong>！核心直觉是几何中的等周定理：<strong>在面积（并发处理的输出瓦片数）相同时，正方形的周长（需要读入的 \(A\) 行条带 + \(B\) 列条带总数）远小于细长矩形！</strong></p>
+
+<p>引入超参数 <code>GROUP_SIZE_M</code>（典型取 <code>8</code>；下图为清晰直观以 <code>GROUP_SIZE_M = 3</code> 示意），把一维化的 <code>pid = tl.program_id(0)</code> 重新映射到 <code>(pid_m, pid_n)</code>：把每 <code>GROUP_SIZE_M</code> 行打成一个“水平大组”，在大组内部改为<strong>按列优先纵向推进</strong>！</p>
+
+<pre class="code-block"><code># 生产级 Triton Matmul 的 L2 Cache Swizzling 重映射（仅 6 行代码！）
+pid = tl.program_id(axis=0)
+num_pid_m = tl.cdiv(M, BLOCK_M)
+num_pid_n = tl.cdiv(N, BLOCK_N)
+num_pid_in_group = GROUP_SIZE_M * num_pid_n          # 每个超级横组包含的总块数
+group_id = pid // num_pid_in_group                   # 当前处于第几个超级横组
+first_pid_m = group_id * GROUP_SIZE_M                # 本组起始行块号
+group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)  # 防止最后一组越界
+pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)  # 组内优先纵向走 M！
+pid_n = (pid % num_pid_in_group) // group_size_m                 # 走满 group_size_m 行再右移一列 N！</code></pre>
+
+<p>算一笔震撼人心的带宽账本（如右下图所示）：同样在芯片上并发执行 <strong>9 个输出瓦片</strong>——</p>
+<ul>
+  <li><strong>行主序（\(1 \times 9\) 细长条）</strong>：需要加载 \(1\) 条 \(A\) 行带 + \(9\) 条 \(B\) 列带 = <strong>10 条输入数据</strong>，L2 复用率极低；</li>
+  <li><strong>Swizzling 分组（\(3 \times 3\) 紧致方阵，<code>GROUP_SIZE_M = 3</code>）</strong>：只需要加载 \(3\) 条 \(A\) 行带 + \(3\) 条 \(B\) 列带 = <strong>6 条输入数据</strong>！<strong>HBM 流量立降 40%！</strong>当 <code>GROUP_SIZE_M = 8</code>、并发 64 个输出块（\(8 \times 8\) 方阵）时，更是把输入条带从 \(1 + 64 = 65\) 条狂砍到 \(8 + 8 = 16\) 条，<strong>L2 Cache 命中率飙升至 75% 以上！</strong></li>
+</ul>
+
+<!-- 原创高清 SVG 2：行主序发射 vs L2 Cache Swizzling (GROUP_SIZE_M=3) 对比图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="朴素行主序调度与 L2 Cache Swizzling 分组调度对比图">
+    <rect x="0" y="0" width="820" height="330" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">L2 Cache 复用对决：朴素行主序（1×9 细长带） vs Swizzling 超级块（GROUP_SIZE_M = 3）</text>
+
+    <!-- 左侧面板：朴素行主序 -->
+    <rect x="20" y="40" width="380" height="274" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.3"/>
+    <rect x="20" y="40" width="380" height="26" rx="8" fill="#fbf0e5"/>
+    <text x="210" y="57" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">朴素行主序发射：前 9 个 Block 排成 1×9 细长带</text>
+
+    <!-- 左侧 A 块 (1 条高亮) -->
+    <text x="58" y="88" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#605690">A 读 1 行带</text>
+    <rect x="38" y="138" width="40" height="20" rx="2" fill="#605690"/>
+    <rect x="38" y="162" width="40" height="20" rx="2" fill="#f3efe5" stroke="#d5cec0"/>
+    <rect x="38" y="186" width="40" height="20" rx="2" fill="#f3efe5" stroke="#d5cec0"/>
+    <rect x="38" y="210" width="40" height="20" rx="2" fill="#f3efe5" stroke="#d5cec0"/>
+    <text x="58" y="152" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#ffffff">A₀</text>
+
+    <!-- 左侧 B 块 (9 列全部高亮) -->
+    <text x="236" y="88" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#9c7a2a">B 被迫读满全部 9 列带！</text>
+    <g font-family="ui-monospace,Menlo,monospace" font-size="8.5" text-anchor="middle">
+      <rect x="102" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="115" y="114" fill="#fff">B₀</text>
+      <rect x="132" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="145" y="114" fill="#fff">B₁</text>
+      <rect x="162" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="175" y="114" fill="#fff">B₂</text>
+      <rect x="192" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="205" y="114" fill="#fff">B₃</text>
+      <rect x="222" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="235" y="114" fill="#fff">B₄</text>
+      <rect x="252" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="265" y="114" fill="#fff">B₅</text>
+      <rect x="282" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="295" y="114" fill="#fff">B₆</text>
+      <rect x="312" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="325" y="114" fill="#fff">B₇</text>
+      <rect x="342" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="355" y="114" fill="#fff">B₈</text>
+    </g>
+
+    <!-- 左侧 C 网格 (4行×9列示意，第0行 0..8 高亮) -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9.5" text-anchor="middle" font-weight="700">
+      <rect x="102" y="138" width="26" height="20" rx="2" fill="#a1522c"/><text x="115" y="152" fill="#fff">0</text>
+      <rect x="132" y="138" width="26" height="20" rx="2" fill="#a1522c"/><text x="145" y="152" fill="#fff">1</text>
+      <rect x="162" y="138" width="26" height="20" rx="2" fill="#a1522c"/><text x="175" y="152" fill="#fff">2</text>
+      <rect x="192" y="138" width="26" height="20" rx="2" fill="#a1522c"/><text x="205" y="152" fill="#fff">3</text>
+      <rect x="222" y="138" width="26" height="20" rx="2" fill="#a1522c"/><text x="235" y="152" fill="#fff">4</text>
+      <rect x="252" y="138" width="26" height="20" rx="2" fill="#a1522c"/><text x="265" y="152" fill="#fff">5</text>
+      <rect x="282" y="138" width="26" height="20" rx="2" fill="#a1522c"/><text x="295" y="152" fill="#fff">6</text>
+      <rect x="312" y="138" width="26" height="20" rx="2" fill="#a1522c"/><text x="325" y="152" fill="#fff">7</text>
+      <rect x="342" y="138" width="26" height="20" rx="2" fill="#a1522c"/><text x="355" y="152" fill="#fff">8</text>
+    </g>
+    <!-- 其余未执行格 -->
+    <g fill="#faf8f3" stroke="#e5dfd0">
+      <rect x="102" y="162" width="266" height="20" rx="2"/>
+      <rect x="102" y="186" width="266" height="20" rx="2"/>
+      <rect x="102" y="210" width="266" height="20" rx="2"/>
+    </g>
+    <text x="235" y="176" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">下一行 9..17 启动时，B₀~B₈ 已被冲出 L2！</text>
+
+    <!-- 左侧结论框 -->
+    <rect x="38" y="246" width="344" height="54" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/>
+    <text x="210" y="268" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#a1522c">算 9 个输出块 → 需从 HBM 读 1 + 9 = 10 条数据</text>
+    <text x="210" y="288" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">B 矩阵零跨行复用，极易引发 L2 Cache Thrashing</text>
+
+    <!-- 右侧面板：L2 Cache Swizzling (GROUP_SIZE_M = 3) -->
+    <rect x="420" y="40" width="380" height="274" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <rect x="420" y="40" width="380" height="26" rx="8" fill="#e9f2ee"/>
+    <text x="610" y="57" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">L2 Swizzling（GROUP_SIZE_M = 3）：前 9 块聚成 3×3 方阵</text>
+
+    <!-- 右侧 A 块 (3 行高亮) -->
+    <text x="458" y="88" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#605690">A 读 3 行带</text>
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9.5" text-anchor="middle">
+      <rect x="438" y="138" width="40" height="20" rx="2" fill="#605690"/><text x="458" y="152" fill="#ffffff">A₀</text>
+      <rect x="438" y="162" width="40" height="20" rx="2" fill="#605690"/><text x="458" y="176" fill="#ffffff">A₁</text>
+      <rect x="438" y="186" width="40" height="20" rx="2" fill="#605690"/><text x="458" y="200" fill="#ffffff">A₂</text>
+      <rect x="438" y="210" width="40" height="20" rx="2" fill="#f3efe5" stroke="#d5cec0"/>
+    </g>
+
+    <!-- 右侧 B 块 (仅 3 列高亮) -->
+    <text x="636" y="88" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#9c7a2a">B 仅需读 3 列带！</text>
+    <g font-family="ui-monospace,Menlo,monospace" font-size="8.5" text-anchor="middle">
+      <rect x="502" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="515" y="114" fill="#fff">B₀</text>
+      <rect x="532" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="545" y="114" fill="#fff">B₁</text>
+      <rect x="562" y="96" width="26" height="30" rx="2" fill="#9c7a2a"/><text x="575" y="114" fill="#fff">B₂</text>
+      <rect x="592" y="96" width="176" height="30" rx="2" fill="#f3efe5" stroke="#d5cec0"/>
+      <text x="680" y="114" fill="#a49a83">B₃ ~ B₈ 暂不拉取</text>
+    </g>
+
+    <!-- 右侧 C 3x3 高亮方阵 (按列优先编号 0,1,2 | 3,4,5 | 6,7,8) -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9.5" text-anchor="middle" font-weight="700">
+      <!-- col 0 -->
+      <rect x="502" y="138" width="26" height="20" rx="2" fill="#1f5a4c"/><text x="515" y="152" fill="#fff">0</text>
+      <rect x="502" y="162" width="26" height="20" rx="2" fill="#1f5a4c"/><text x="515" y="176" fill="#fff">1</text>
+      <rect x="502" y="186" width="26" height="20" rx="2" fill="#1f5a4c"/><text x="515" y="200" fill="#fff">2</text>
+      <!-- col 1 -->
+      <rect x="532" y="138" width="26" height="20" rx="2" fill="#1f5a4c"/><text x="545" y="152" fill="#fff">3</text>
+      <rect x="532" y="162" width="26" height="20" rx="2" fill="#1f5a4c"/><text x="545" y="176" fill="#fff">4</text>
+      <rect x="532" y="186" width="26" height="20" rx="2" fill="#1f5a4c"/><text x="545" y="200" fill="#fff">5</text>
+      <!-- col 2 -->
+      <rect x="562" y="138" width="26" height="20" rx="2" fill="#1f5a4c"/><text x="575" y="152" fill="#fff">6</text>
+      <rect x="562" y="162" width="26" height="20" rx="2" fill="#1f5a4c"/><text x="575" y="176" fill="#fff">7</text>
+      <rect x="562" y="186" width="26" height="20" rx="2" fill="#1f5a4c"/><text x="575" y="200" fill="#fff">8</text>
+    </g>
+    <!-- 下一小块 9,10,11 示意 -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9" text-anchor="middle">
+      <rect x="592" y="138" width="26" height="20" rx="2" fill="#e9f2ee" stroke="#1f5a4c" stroke-dasharray="2,2"/><text x="605" y="152" fill="#1f5a4c">9</text>
+      <rect x="592" y="162" width="26" height="20" rx="2" fill="#e9f2ee" stroke="#1f5a4c" stroke-dasharray="2,2"/><text x="605" y="176" fill="#1f5a4c">10</text>
+      <rect x="592" y="186" width="26" height="20" rx="2" fill="#e9f2ee" stroke="#1f5a4c" stroke-dasharray="2,2"/><text x="605" y="200" fill="#1f5a4c">11</text>
+    </g>
+    <rect x="622" y="138" width="146" height="68" rx="2" fill="#faf8f3" stroke="#e5dfd0"/>
+    <text x="695" y="168" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#1f5a4c">紧接着 9,10,11</text>
+    <text x="695" y="184" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#1f5a4c">直接复用 L2 里的 A₀~A₂！</text>
+    <rect x="502" y="210" width="266" height="20" rx="2" fill="#faf8f3" stroke="#e5dfd0"/>
+
+    <!-- 右侧结论框 -->
+    <rect x="438" y="246" width="344" height="54" rx="6" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="610" y="268" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">算 9 个输出块 → 仅从 HBM 读 3 + 3 = 6 条数据（省 40%！）</text>
+    <text x="610" y="288" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#1f5a4c">A 与 B 在 L2 Cache 双向高复用，逼近 cuBLAS 性能</text>
+  </svg>
+  <div class="diagram-cap">图 2：L2 Cache Swizzling 原理对比。将发射顺序从行主序重排为按 <code>GROUP_SIZE_M = 3</code> 纵向分组推进后，同样并发执行 9 个输出瓦片，从 HBM 拉入的输入条带总数由 10 条（1 条 A + 9 条 B）降至 6 条（3 条 A + 3 条 B），HBM 流量立降 40%，L2 命中率大幅跃升。</div>
+</div>
+
+<h3>4.3 告别手拍参数：<code>@triton.autotune</code> 自动寻优与软件流水线</h3>
+
+<p>我们在课程版代码里把 <code>BLOCK_M=64, BLOCK_N=64, BLOCK_K=32</code> 写死了。但在真实生产中，一块 A100（164 KB SRAM）和一块 H100（228 KB SRAM）的最优瓦片尺寸截然不同，甚至同一个 GPU 上面对薄矩阵（如推理 Decode 阶段 \(M=16, N=4096, K=4096\)）和大方阵（训练 Prefill \(M=4096, N=4096, K=4096\)）时的最佳分块也天差地别！Triton 提供的 <code>@triton.autotune</code> 装饰器让你只需声明候选配置表，首次遇到新矩阵形状 <code>key=['M', 'N', 'K']</code> 时由运行时自动实测并缓存最快版本：</p>
+
+<pre class="code-block"><code>@triton.autotune(
+    configs=[
+        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 256, 'BLOCK_K': 64, 'GROUP_SIZE_M': 8}, num_stages=3, num_warps=8),
+        triton.Config({'BLOCK_M': 64,  'BLOCK_N': 256, 'BLOCK_K': 32, 'GROUP_SIZE_M': 8}, num_stages=4, num_warps=4),
+        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 128, 'BLOCK_K': 32, 'GROUP_SIZE_M': 8}, num_stages=4, num_warps=4),
+        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64,  'BLOCK_K': 32, 'GROUP_SIZE_M': 8}, num_stages=4, num_warps=4),
+        triton.Config({'BLOCK_M': 64,  'BLOCK_N': 64,  'BLOCK_K': 32, 'GROUP_SIZE_M': 8}, num_stages=5, num_warps=2),
+    ],
+    key=['M', 'N', 'K'],
+)
+@triton.jit
+def matmul_relu_autotuned_kernel(...): ...</code></pre>
+
+<p>除了瓦片尺寸和 <code>GROUP_SIZE_M</code>，配置字典外的两个底层硬件旋钮尤其关键：</p>
+<ul>
+  <li><strong><code>num_stages</code>（软件异步流水线级数）</strong>：控制 Triton 编译器在 Shared Memory 中开辟几份环形缓冲区来做 <strong>异步预取（<code>cp.async</code> / TMA）</strong>！当 <code>num_stages = 4</code> 时，Tensor Core 正在猛算第 \(k\) 块 <code>tl.dot</code> 的同时，DMA 引擎已经在后台异步从 HBM 预取第 \(k+1, k+2, k+3\) 块数据进片上 SRAM，彻底掩盖高达数百周期的 HBM 延迟！当然 <code>num_stages</code> 越大，SRAM 占用成倍上升，不能撑爆单 SM 上限。</li>
+  <li><strong><code>num_warps</code>（单 Block 分配的 Warp 数）</strong>：决定每块启动多少硬件线程（如 <code>num_warps = 8</code> 即 256 线程）。太小会喂不饱 SM 的 4 个 Warp Scheduler 且单线程寄存器压力大；太大则会挤占 SM 资源拉低并发 Block 数。让 <code>@triton.autotune</code> 在真机上实测选优，是告别“盲猜超参”的唯一正道！</li>
+</ul>
+
+<h2 id="card-triton-mm">5 · 官方文档深读卡片：Triton Matrix Multiplication 与 CUTLASS 分层 GEMM</h2>
+
+<div class="paper-card" id="paper-triton-matmul">
+  <h3>Triton Official Tutorial: Matrix Multiplication（&amp; CUTLASS Hierarchical GEMM 对照）</h3>
+  <div class="paper-meta"><span class="org">OpenAI / Triton Project &amp; NVIDIA CUTLASS</span> · Philippe Tillet, H. T. Kung, David Cox（Triton, MAPL 2019）· Triton <code>03-matrix-multiplication.py</code> 官方基准教程 · <a href="https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html">Triton 官方教程原文</a></div>
+  <div class="tldr">一句话定位：现代开源 GPU 编程的分水岭——仅用不到 100 行纯 Python 语法的 Triton 内核（结合 2D Tiling + <code>GROUP_SIZE_M</code> L2 Swizzling + <code>num_stages</code> 异步多缓冲 + <code>@triton.autotune</code>），就在 FP16/BF16 GEMM 基准上跑出了媲美甚至局部追平 NVIDIA 闭源汇编库 cuBLAS 的吞吐量，同时让任意 Epilogue 融合变得像加一行代码一样轻松。</div>
+
+  <h4>背景与动机</h4>
+  <p>在 Triton 出现之前，想要写出逼近硬件 Tensor Core 峰值的矩阵乘法，工程师几乎只有两条极其崎岖的路：要么直接调用黑盒闭源的 <strong>cuBLAS</strong>（快，但完全无法在末尾塞进自定义激活函数、量化缩放或特殊 Mask 融合），要么一头扎进数千行 C++ 模板元编程组成的 <strong>NVIDIA CUTLASS</strong>（正如我们在模块 04 Profiler 里见过的超长 C++ 模板名）。Triton 团队的核心洞见是：只要把编程抽象锚定在<strong>“块级张量程序（Block-Level Tensor Program）”</strong>这一甜点层，就能把跨线程内存合并、Shared Memory Swizzle（消 Bank Conflict）、Warp 级 <code>mma.sync</code> 映射以及软件流水线 <code>cp.async</code> 全部交给编译器自动完成，只把最顶层的 <strong>分块尺寸与 L2 块调度序</strong> 留给算法工程师掌控！</p>
+
+  <h4>核心架构对照：CUTLASS 三级分块 vs Triton 自动化映射</h4>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>存储与计算层级</th><th>CUTLASS（手动 C++ 模板显式管理）</th><th>Triton（自动编译降维 + 极简显式接口）</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Grid / L2 层级</strong></td><td>Threadblock Swizzle（需手写 Swizzle Functor）</td><td><strong>显式 6 行代码</strong>（<code>GROUP_SIZE_M</code> 重映射 <code>pid</code>）</td></tr>
+      <tr><td><strong>Thread Block / SRAM 层级</strong></td><td>手动管理 <code>ThreadblockShape</code>、SMEM 双/多缓冲环形队列与 Swizzled Layout 防 Bank Conflict</td><td>仅声明 <code>BLOCK_M/N/K</code> 与 <code>num_stages</code>，<strong>SRAM 分配、<code>cp.async</code> 与防 Bank Conflict 全自动</strong></td></tr>
+      <tr><td><strong>Warp / Tensor Core 层级</strong></td><td>手动规划 <code>WarpShape</code> 与 <code>InstructionShape</code>（如 <code>16×8×16</code>）及 <code>ldmatrix</code> 装载</td><td>一行 <strong><code>tl.dot(a, b)</code></strong> 全自动拆分为最优 <code>mma.sync</code> / <code>wgmma</code> 指令序列！</td></tr>
+      <tr><td><strong>Epilogue 融合</strong></td><td>编写复杂 Epilogue Visitor Tree C++ 模板类</td><td>循环后直接加一行 Python 表达式（如 <code>tl.maximum(acc, 0.0)</code>）！</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h4>关键数字与工程边界</h4>
+  <p>在 Triton 官方 FP16 基准测试（A100 / H100）上，带 <code>GROUP_SIZE_M=8</code> 和 <code>@triton.autotune</code> 的 Triton GEMM 在中等及大尺寸方阵（\(M=N=K \ge 1024\)）上可以达到 <strong>cuBLAS 性能的 90%–100%</strong>（部分带有 Epilogue 融合的场景甚至反超 <code>cuBLAS + 独立激活</code> 1.15×–1.4×！）。同时也要保持清醒的工程边界感：对于极端规则的纯 GEMM，cuBLAS 在 Hopper/Blackwell 新架构上（如 Split-K、Stream-K、Persistent Kernel、Warp Specialization）往往仍领先最后 5%–10%；Triton 的真正杀手锏是<strong>“只要你需要非标准融合（如 Fused Softmax、RMSNorm、FlashAttention-2、自定义量化/稀疏/MoE 算子），Triton 能用 1/20 的代码量拿到 95% 的硬件极限性能！”</strong></p>
+</div>
+
+<div class="paper-card" id="paper-hopper-gemm">
+  <h3>前沿延伸卡片：从 Ampere 块级指针到 Hopper TMA、WGMMA 与 Persistent GEMM</h3>
+  <div class="paper-meta"><span class="org">NVIDIA / Triton Frontier</span> · NVIDIA Hopper Architecture In-Depth（2022）· Triton Block Pointer（<code>tl.make_block_ptr</code> / TMA Tensor Descriptor）与 Persistent Kernel 范式</div>
+  <div class="tldr">一句话定位：看清课程中“显式广播指针 <code>a_ptrs</code>”的下一代演进路线——在 H100/B200 上，专用硬件引擎 TMA（Tensor Memory Accelerator）与持久化内核（Persistent Kernel）将地址计算、边界掩码与异步搬运彻底从 CUDA Core 卸载到了硬件硅片上。</div>
+
+  <h4>三大前沿硬件升级（与今天课程代码的精确对照）</h4>
+  <ul>
+    <li><strong>显式广播指针 → 硬件 TMA 块描述符（<code>tl.make_block_ptr</code> / <code>TensorDescriptor</code>）</strong>：在课程代码里，每条线程都要反复计算 <code>indices_m[:, None] * stride_am + ...</code> 与双边界 <code>mask</code>，消耗了可观的整型 ALU 与谓词寄存器。Hopper 引入的硬件 <strong>TMA</strong> 引擎让单条线程只需发出一道硬件描述符指令，即可把整块二维/多维瓦片异步搬进 SRAM，且<strong>越界部分由硬件自动补零（Zero-Fill）</strong>，彻底解放线程算力！</li>
+    <li><strong>同步 <code>mma.sync</code> → 异步群级 <code>wgmma.mma_async</code> + Warp Specialization</strong>：Hopper 的 Tensor Core 支持 4 个 Warp（128 线程组成一个 Warp Group）协同发射超大异步矩阵乘；生产级内核进一步把 SM 内的 Warp 分成<strong>生产者 Warp（专职 TMA 异步搬运数据）</strong>与<strong>消费者 Warp（专职 WGMMA 狂算矩阵乘）</strong>，实现极致的搬运-计算全重叠。</li>
+    <li><strong>每瓦片启 1 块 → Persistent Kernel（持久化常驻内核）</strong>：传统做法按输出瓦片数启动成百上千个 Block，块切换时要重新初始化上下文、且末尾易现 Wave Quantization 尾波；Persistent GEMM 干脆只启动<strong>严格等于芯片 SM 数（如 132 个）的常驻 Block</strong>，每个 Block 内部跑一个大 <code>while</code> 循环顺序认领多个输出瓦片，顺便把上一个瓦片的 Epilogue 写回和下一个瓦片的 Prologue 数据预取完美重叠！</li>
+  </ul>
+</div>
+
+<h2 id="sec-summary">6 · Lecture 6 全讲总复盘：6 条官方总纲与 Assignment 2 实战检查表</h2>
+
+<p>在跑完 <code>triton_matmul_relu</code> 后，<code>lecture_06.py</code> 回到 <code>main()</code> 第 28–36 行（trace steps 434–442），用 <strong>6 条言简意赅的黄金总纲</strong> 为整堂长达 442 步的可执行深度大课画上了圆满句号。让我们把这 6 条原话与前十个模块一一锚定，铸成你的 GPU 系统工程脑图：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>总纲序号</th><th>课程原话（<code>lecture_06.py:29–34</code>）</th><th>深度解构与本讲对应模块</th></tr></thead>
+  <tbody>
+    <tr><td><strong>总纲 1</strong><br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=436">step 436</a></td><td><em>Know the programming model (PyTorch, Triton, PTX) to give you correctness</em></td><td><strong>编程模型保正确性</strong>：清晰理解 PyTorch 算子图、Triton 块级 SIMT 程序（<code>program_id</code>、<code>arange</code>、<code>mask</code>、<code>other</code>）与底层 PTX 汇编的映射关系（模块 01、06、07）。先把单元测试与边界形状全部跑对，再谈性能！</td></tr>
+    <tr><td><strong>总纲 2</strong><br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=437">step 437</a></td><td><em>Understand the hardware (SMs, warps, occupancy, bank conflicts, etc.) to optimize performance</em></td><td><strong>硬件微架构保性能</strong>：知道为什么必须 32 线程合并访存、为什么避免 Warp 控制分化、为什么单块不能撑爆 SRAM/寄存器拖垮 Occupancy、以及如何借 L2 Swizzling 与 Tensor Core 打满芯片峰值（模块 01、02、09、10）。</td></tr>
+    <tr><td><strong>总纲 3</strong><br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=438">step 438</a></td><td><em>Benchmark to understand scaling</em></td><td><strong>严谨测速看缩放</strong>：永远记得 CUDA 异步执行铁律——先 Warmup（编译与缓存预热），再用 <code>torch.cuda.synchronize()</code>（或 <code>CUDA Event</code>）卡紧起止点，并跨维度曲线观察随问题规模的缩放行为（模块 03）。</td></tr>
+    <tr><td><strong>总纲 4</strong><br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=439">step 439</a></td><td><em>Profile to see what's being executed for how long</em></td><td><strong>工具剖析找真凶</strong>：拒绝盲猜瓶颈！用 PyTorch Profiler / <code>nsys</code> / <code>ncu</code> 看清到底启动了哪些底层核函数（如 <code>cutlass_*</code>、<code>vectorized_elementwise_kernel</code>）、花了多少微秒、是否存在 CPU 发射空泡（模块 04、05）。</td></tr>
+    <tr><td><strong>总纲 5</strong><br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=440">step 440</a></td><td><em>Triton: think in terms of thread blocks (read to shared memory, do stuff (fusion), write back HBM)</em></td><td><strong>Triton 块级心法</strong>：脑海里永远只装三拍节奏——<strong>从 HBM 读块到片上 SRAM/寄存器 → 在片上把能融的算子一口气全干完 → 一次性写回 HBM</strong>！一切算子融合与分块本质都是围绕这三拍压缩 HBM 往返（模块 06–10）。</td></tr>
+    <tr><td><strong>总纲 6</strong><br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=441">step 441</a></td><td><em>Examples: GeLU (elementwise), softmax (row-wise), row sum (baby tiling), matmul (tiling)</em></td><td><strong>四大母题阶梯</strong>：从最简单的逐元素融合（GeLU）、单块行归约（Softmax）、一维超长行雏形分块（Row Sum），一路攀登到二维分块 + Tensor Core + Epilogue 融合（Matmul+ReLU）——现代大模型里 95% 的自定义内核都是这四个母题的组合与变体！</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3>6.1 CS336 Assignment 2 实战检查表（写完每个内核前逐条打钩）</h3>
+
+<p>当你合上这份讲义、正式打开 <strong>CS336 Assignment 2（Systems）</strong> 动手编写基准测试、剖析脚本以及 Triton Fused RMSNorm / FlashAttention-2 前向与反向内核时，请对照以下 10 条硬核自查清单，几乎能帮你挡掉 95% 的常见踩坑：</p>
+
+<ol>
+  <li><strong>测速三件套</strong>：Benchmark 循环前是否做了足够次数的 <strong>Warmup</strong>（避开 Triton JIT 首次编译开销与冷缓存）？计时前后是否调用了 <strong><code>torch.cuda.synchronize()</code></strong>？</li>
+  <li><strong>Grid 与 SM 饱和度</strong>：当 <code>batch_size</code> 或行数较小时，你的 Grid 块总数是否足以喂满整张卡的 SM（例如 A100 需 \(\ge 108\) 块、H100 需 \(\ge 132\) 块）？是否像 FA-2 那样沿序列维度做了并行切分？</li>
+  <li><strong>编译期常量与 2 的幂</strong>：所有 <code>BLOCK_*</code> 尺寸是否都标注了 <code>tl.constexpr</code> 且严格为 <strong>2 的幂</strong>（满足 <code>tl.arange</code> 硬件要求）？</li>
+  <li><strong>非整除边界与哨兵单位元</strong>：是否用<strong>非 2 的幂、不能整除 <code>BLOCK_SIZE</code> 的奇怪尺寸</strong>（如 \(M=137, N=4090, K=100\)）跑过正确性测试？求和/点积的 <code>other</code> 是否填了 <code>0.0</code>，而求最大值/Softmax 的 <code>other</code> 是否填了 <code>float("-inf")</code>？</li>
+  <li><strong>FP32 累加防吞噬</strong>：BF16/FP16 输入下的所有归约累加器（<code>acc</code>、平方和 <code>sq_acc</code>、Online Softmax 的 <code>m_i, l_i, o_i</code>）是否都坚持使用 <strong><code>dtype=tl.float32</code></strong>，只在 <code>tl.store</code> 写回前转回目标精度？</li>
+  <li><strong>显式 Stride 与非连续安全</strong>：内核是否显式接收所有维度的 <code>stride_*</code> 参数（绝不硬编码 <code>row * N</code>），或者在启动器显式校验/转换 <code>.contiguous()</code>？</li>
+  <li><strong><code>tl.dot</code> 维度与 TF32 容差</strong>：传给 <code>tl.dot(a, b)</code> 的两块尺寸是否都满足硬件最小要求（各维 \(\ge 16\)）？做 FP32 单元测试比对时，是否理解 TF32 默认截断的影响（设置合适 <code>atol/rtol</code> 或测试时启用 <code>input_precision="ieee"</code>）？</li>
+  <li><strong>归约移出循环外</strong>：一维超长行归约（如 RMSNorm / Row Sum）是否把 <code>tl.sum</code> 放在了 <code>for</code> 循环<strong>外面</strong>，而不是傻傻地每轮瓦片都同步归约一次？</li>
+  <li><strong>片上状态不落盘</strong>：FlashAttention / Matmul+ReLU 的所有中间结果（\(S_{ij}, \tilde{P}_{ij}, \tilde{O}_i\) 或未激活的矩阵乘积）是否全程只活在 SRAM 与寄存器里，绝不写回 HBM？</li>
+  <li><strong>自动调优与真机验证</strong>：不要把 <code>BLOCK_M/N/K</code>、<code>num_warps</code>、<code>num_stages</code> 写死在单一数字上——配好 <code>@triton.autotune</code>，并用 PyTorch Profiler / <code>nsys</code> 亲眼确认你的自定义内核确实把多个碎算子合成了单一高速核函数！</li>
+</ol>
+
+<div class="insight"><span class="tag">下讲预告（step 442）</span>讲座最后一行轻轻抛出了一句承上启下的彩蛋：<strong>“Next time: more than one GPU!”</strong> 到今天为止，我们已经把<strong>单颗 GPU</strong> 内部的算力单元（Tensor Core / CUDA Core）与存储层级（Register ↔ SRAM ↔ L2 ↔ HBM）摸得一清二楚。从下一讲开始，视野将骤然拉大一个尺度——当一个万亿参数大模型连单卡 80 GB HBM 都装不下、单卡训练需要跑几百年时，我们将把今天学到的“存储带宽鸿沟与通信隐藏”原封不动地搬上多卡互联（NVLink 与 InfiniBand），进入<strong>分布式训练与并行计算（DP、ZeRO/FSDP、TP、PP、Collective Communication）</strong>的壮阔新篇章！</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=435">step 435</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=436">step 436</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=438">step 438</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=440">step 440</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=441">step 441</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=442">step 442</a></div>
+
+<h2 id="sec-quiz">7 · 自测题</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [定量推导] 在 2D Tiled Matmul 中，假设矩阵元素为 FP16（\(s = 2\text{ B}\)），\(K \gg B_M, B_N\)。比较两组瓦片配置：（A）\(B_M = 64, B_N = 64, B_K = 64\)；（B）\(B_M = 128, B_N = 128, B_K = 32\)。请问哪一组单块级算术强度更高？各自大约需要占用多少字节的 Shared Memory 来存放当前的 <code>a_tile</code> 和 <code>b_tile</code>（按单缓冲计）？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>算术强度对比</strong>：由 \(\operatorname{AI}_{\text{tiled}} \approx \dfrac{2 B_M B_N}{(B_M + B_N) s}\)：
+          <ul>
+            <li>配置 A（\(64 \times 64 \times 64\)）：\(\operatorname{AI}_A \approx \dfrac{64}{2} = \mathbf{32\text{ FLOP/B}}\)；</li>
+            <li>配置 B（\(128 \times 128 \times 32\)）：\(\operatorname{AI}_B \approx \dfrac{128}{2} = \mathbf{64\text{ FLOP/B}}\)（<strong>高出整整 2 倍！</strong>）。可见 \(B_K\) 虽从 64 减半到 32，却并不降低单块算术强度。</li>
+          </ul>
+        </li>
+        <li><strong>单缓冲 Shared Memory 占用对比</strong>（\(s(B_M + B_N) B_K\)）：
+          <ul>
+            <li>配置 A：\(2 \times (64 + 64) \times 64 = \mathbf{16{,}384\text{ B} = 16\text{ KB}}\)；</li>
+            <li>配置 B：\(2 \times (128 + 128) \times 32 = \mathbf{16{,}384\text{ B} = 16\text{ KB}}\)！</li>
+          </ul>
+        </li>
+        <li><strong>惊人结论</strong>：配置 B 在花费<strong>完全相同的 16 KB Shared Memory</strong> 的前提下，把算术强度足足翻了一倍！（代价是每个块需要维护 4 倍大的 FP32 累加器寄存器矩阵 <code>acc [128, 128]</code>，因此通常需要配合更大的 <code>num_warps</code> 来分摊每线程寄存器压力。）</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [指针与步长手算] 设有一个 <code>shape = (3, 4)</code> 的行优先连续矩阵 <code>W</code>，其元素按行依次为 <code>0..11</code>。现在我们在 PyTorch 中取其转置视图 <code>B = W.t()</code>（零拷贝，<code>shape = (4, 3)</code>）。请问 <code>B</code> 的 <code>(stride_bk, stride_bn)</code> 分别是多少？如果 <code>matmul_relu_kernel</code> 要访问 <code>B[k=2, n=1]</code>，公式 <code>k * stride_bk + n * stride_bn</code> 算出的线性偏移量是多少？对应底层内存里的哪个数值？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li>原矩阵 <code>W</code>（<code>3 × 4</code> 行优先）的步长为 <code>(4, 1)</code>；转置视图 <code>B = W.t()</code>（<code>4 × 3</code>）直接交换两个步长，故 <strong><code>stride_bk = 1, stride_bn = 4</code></strong>。</li>
+        <li>代入线性偏移公式访问 <code>B[2, 1]</code>：\(\text{offset} = 2 \times 1 + 1 \times 4 = \mathbf{6}\)。</li>
+        <li>底层内存中索引 <code>6</code> 存放的值为 <code>6</code>——验证原矩阵 <code>W</code> 的第 1 行第 2 列 <code>W[1, 2] = 1*4 + 2 = 6</code>，恰好就是 <code>B[2, 1] = W.t()[2, 1]</code>！这正是通用 stride 参数实现零拷贝转置的威力所在。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [源码排错与数值诊断] 在编写 <code>matmul_relu_kernel</code> 时，有两位同学分别踩了坑：（甲）他在第 664 行的掩码里不小心漏写了 <code>+ k</code>，写成了 <code>mask=(indices_m[:, None] &lt; M) &amp; (indices_k[None, :] &lt; K)</code>；（乙）他代码完全正确，用 <code>torch.float32</code> 随机矩阵在 A100 上测试，发现与 <code>torch.nn.functional.relu(a @ b)</code> 的最大绝对误差高达 <code>0.03</code>，怀疑内核写错了。请分别诊断两位同学的问题！</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>诊断同学（甲）——隐蔽的越界内存脏读 Bug</strong>：因为 <code>indices_k = tl.arange(0, BLOCK_K)</code> 恒为 <code>0..31</code>，只要总列数 <code>K &gt;= 32</code>，条件 <code>indices_k &lt; K</code> 在整个循环的每一轮都恒为 <code>True</code>！当 <code>K</code> 不能被 <code>BLOCK_K = 32</code> 整除（例如 <code>K = 50</code>）时，在第二轮循环（<code>k = 32</code>），本应被拦住的列索引 <code>50..63</code> 会全部绕过掩码，从 HBM 读入越界垃圾内存（甚至触发非法显存访问崩溃）并混入内积，彻底污染结果！</li>
+        <li><strong>诊断同学（乙）——TF32 硬件默认精度差异</strong>：在 Ampere（A100）上，Triton 的 <code>tl.dot</code> 对 FP32 输入默认启用 <strong>TF32</strong>（把 23 位尾数截断为 10 位以走 Tensor Core），而 PyTorch 若关闭了 <code>allow_tf32</code>（默认矩阵乘可能走精确 FP32），对 \(K=1024\) 的大点积累加就会产生 \(10^{-2}\) 量级的正常舍入偏差！验证方法：把内核里的 <code>tl.dot(a, b)</code> 临时改为 <code>tl.dot(a, b, input_precision="ieee")</code>，若误差立刻骤降至 <code>1e-5</code> 以内，即可 100% 证明内核逻辑完全正确。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [L2 Cache Swizzling 定量核算] 假设大矩阵乘法的输出网格共有 \(16 \times 16 = 256\) 个瓦片，某时刻 GPU 上刚好并发驻留了 64 个输出瓦片。请对比（1）自然行主序发射，与（2）<code>GROUP_SIZE_M = 8</code> 的 L2 Swizzling 调度：两者分别需要从 HBM 加载多少条 \(A\) 的行带和 \(B\) 的列带？Swizzling 节省了百分之多少的输入流量？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>（1）自然行主序发射（前 64 个块填满整整 4 行 × 16 列）</strong>：覆盖 \(A\) 的 <strong>4 条行带</strong>和 \(B\) 的 <strong>全部 16 条列带</strong>，总计需要加载 \(4 + 16 = \mathbf{20}\) 条输入数据带。</li>
+        <li><strong>（2）<code>GROUP_SIZE_M = 8</code> Swizzling（前 64 个块聚合成一个紧致的 8 行 × 8 列方阵）</strong>：覆盖 \(A\) 的 <strong>8 条行带</strong>和 \(B\) 的 <strong>8 条列带</strong>，总计只需加载 \(8 + 8 = \mathbf{16}\) 条输入数据带。</li>
+        <li><strong>流量节省</strong>：相比行主序节省了 \(\dfrac{20 - 16}{20} = \mathbf{20\%}\) 的 HBM 输入流量！（注：当矩阵更宽，例如 \(N\) 维有 64 个块时，行主序前 64 块是 \(1 \times 64\) 需拉 \(1 + 64 = 65\) 条，而 \(8 \times 8\) 仅需 16 条，<strong>狂省 75.4%</strong> 的输入流量——矩阵越宽，L2 Swizzling 的威力越恐怖！）</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [综合架构设计] 假设你现在要为 Transformer 的 FFN 层手写一个融合的 <strong>Linear + Bias + GeLU</strong> Triton 内核（\(Y = \operatorname{GELU}(X W^\top + b)\)），输入形状 \(X: (B, K)\)、权重 \(W: (N, K)\)、偏置 \(b: (N,)\)，精度为 <code>bfloat16</code>。请结合本讲全部 10 个模块的知识，列出你从零设计并调优该内核的 5 个核心设计决策。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>零拷贝转置与通用 Stride 接口</strong>：直接传入 <code>W.t()</code> 的步长 <code>stride_bk = W.stride(1), stride_bn = W.stride(0)</code>，免去把庞大的权重矩阵在 HBM 里物理转置拷贝一遍。</li>
+        <li><strong>2D 分块 + L2 Swizzling 调度</strong>：采用 1D Grid <code>(cdiv(B, BLOCK_M) * cdiv(N, BLOCK_N),)</code> 配 <code>GROUP_SIZE_M = 8</code> 重映射 <code>(pid_m, pid_n)</code>，最大化权重与激活在 L2 Cache 中的双向复用。</li>
+        <li><strong>BF16 Tensor Core 计算 + FP32 寄存器累加</strong>：内循环沿 \(K\) 维以 <code>BLOCK_K</code> 步进，带双边界掩码和 <code>other=0.0</code> 加载 BF16 瓦片，用 <code>acc += tl.dot(a, b)</code> 触发 BF16 Tensor Core 并全程在 FP32 寄存器 <code>acc</code> 中累加。</li>
+        <li><strong>零 HBM 往返的双重 Epilogue 融合</strong>：内循环结束后、<code>tl.store</code> 写回前，加载 1D 偏置向量 <code>bias = tl.load(b_ptr + indices_n, mask=indices_n &lt; N, other=0.0)</code> 并广播加到 <code>acc</code> 上（<code>acc += bias[None, :]</code>），随即在 FP32 下就地执行模块 06 的 GeLU 公式（优先采用带 <code>tanh</code> 近似或精确 <code>erf</code>），最后 <code>acc.to(tl.bfloat16)</code> 一次性写回 HBM！</li>
+        <li><strong><code>@triton.autotune</code> + 严谨验证剖析</strong>：扫描多组 <code>(BLOCK_M, BLOCK_N, BLOCK_K, num_stages, num_warps)</code> 配置并按 <code>key=['B', 'N', 'K']</code> 缓存；用非整除奇数维度核对 <code>torch.allclose</code>，再用 Warmup + <code>torch.cuda.synchronize()</code> 与 PyTorch Profiler 验证端到端相对 <code>F.gelu(F.linear(x, w, b))</code> 的真实墙钟加速！</li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_09.html"><span class="dir">← 上一模块</span>9 · 归约二：Row Sum 雏形分块</a>
+  <a class="next" href="index.html"><span class="dir">完结回望 →</span>返回总览与路线</a>
+</div>
+
+</div></main>
+</body>
+</html>

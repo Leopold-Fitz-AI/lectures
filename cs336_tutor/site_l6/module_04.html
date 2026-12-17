@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · Profiler 与 CUTLASS 解码 · CS336 L6 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html" class="active">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+<main><div class="content">
+  <div class="kicker">MODULE 4 · 第二部分 · 测速、剖析与融合实证</div>
+  <h1>Profiler 与 CUTLASS 内核命名密码解码</h1>
+  <p class="lede">本模块对应讲座源码 <code>lecture_06.py:207–261</code>（trace steps 163–216）。如果说 Benchmarking 是一把精准的停表，告诉你整场比赛跑了多少毫秒，那么 <strong>Profiling 就是一台 X 光透视仪</strong>——它不仅能拆解出时间到底花在了哪几个内核上，还能剥开 PyTorch 高层抽象的外壳，让你亲眼看见一行轻描淡写的 <code>a + b</code> 或 <code>a @ b</code> 背后，CUDA 驱动究竟向 B200 发射了哪一个底层核函数、采用了多大的向量化宽度与分块尺寸。本模块将完整还原并逐行解剖 B200 实测的 <code>add(2048)</code>、<code>matmul(2048)</code> 与 <code>matmul(128)</code> 三张原始 Profiler 表格，并把那串看似天书的 <code>cutlass3x_sm100_simt_sgemm_...</code> 内核名逐字段彻底破译。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-tools">剖析工具链三级分工：PyTorch Profiler、<code>nsys</code> 与 <code>ncu</code></a></li>
+      <li><a href="#sec-code">解剖 <code>profile()</code> 源码与 CUPTI 表格读法（别被监控伪影骗了！）</a></li>
+      <li><a href="#sec-tables">B200 实测三张原始 Profiler 表逐行深度解剖</a></li>
+      <li><a href="#sec-cutlass">破译天书：CUTLASS 3.x 内核命名的 11 个底层密码字段</a></li>
+      <li><a href="#sec-dispatch">动态启发式调度：为何 <code>dim=2048</code> 与 <code>dim=128</code> 自动切换切块？</a></li>
+      <li><a href="#sec-cards">架构与工程卡片：CUTLASS 3.x / CuTe 与 Nsight 剖析体系</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-tools">1 · 剖析工具链三级分工：PyTorch Profiler、<code>nsys</code> 与 <code>ncu</code></h2>
+
+  <p>在 <code>profiling()</code> 开篇，讲师用两句话点明了 Profiling 超越计时的独特价值（steps 166–167）：其一，Benchmarking 只看端到端耗时，而 Profiling 定位“时间究竟花在了哪里”；其二，<strong>哪怕暂时不管快慢，Profiling 也是理解“底层引擎盖下到底发生了什么（what's going under the hood）”的最佳显微镜</strong>。</p>
+
+  <p>在日常 PyTorch 开发与 CS336 Assignment 2 中，你会在三个层级的性能剖析工具之间切换。许多工程师一上来就盲目打开最重型的工具，结果要么信息太粗找不到根因，要么采样太慢把程序拖垮。记住下面这张三级分工表，就能按症下药：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>层级与工具</th><th>观测尺度与核心视角</th><th>典型开销</th><th>最擅长回答的问题</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>L1 · <code>torch.profiler</code></strong><br><small>（底层为 Meta Kineto + CUPTI）</small></td>
+          <td>Python 算子调用栈 + CUDA 内核名称与总耗时汇总表 / Chrome Trace 时间线</td>
+          <td>低（毫秒级缓冲开销，不重放内核）</td>
+          <td>“我的 PyTorch 函数到底发射了几个内核？有没有意外的 CPU–GPU 同步或小算子碎片？融合生效了吗？”</td>
+        </tr>
+        <tr>
+          <td><strong>L2 · NVIDIA Nsight Systems</strong><br><small>（命令行 <code>nsys profile</code>）</small></td>
+          <td>全系统多进程时间线：CPU 线程、OS 调度、CUDA Stream 并发、NVTX 区间、NCCL 多卡通信、PCIe / NVLink 搬运</td>
+          <td>极低（生产训练可直接抓几步）</td>
+          <td>“多条流之间有没有重叠？GPU 时间线上是否存在大段空闲气泡（CPU 喂不饱 GPU）？前向/反向/通信各占多少比例？”（<strong>Assignment 2 必用！</strong>）</td>
+        </tr>
+        <tr>
+          <td><strong>L3 · NVIDIA Nsight Compute</strong><br><small>（命令行 <code>ncu</code>）</small></td>
+          <td><strong>单个内核的微架构解剖</strong>：硬件性能计数器、精确 Roofline 落点、L1/L2/HBM 命中率、Bank Conflict 次数、Warp Stall 原因拆解、逐行 SASS 热点</td>
+          <td>极高（需多次重放内核采集多组计数器，慢 10×–100×）</td>
+          <td>“我已经锁定了这个 330 μs 的内核，但它为何只达到 60% 理论峰值？究竟卡在寄存器溢写、长记分牌访存停顿，还是共享内存 Bank 冲突？”</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>这三层工具构成了一条由粗到细的诊断漏斗：<strong>先用 <code>torch.profiler</code> 或 <code>nsys</code> 在全局时间线上抓出最耗时的 Top-3 内核或气泡区间，再用 <code>ncu</code> 钻进单个目标内核的微架构硬件计数器里做精准手术</strong>。课堂上为了在可执行讲稿中即时打印可读文本表，讲师选择了最轻便的 <code>torch.profiler</code>；而在 Assignment 2 中，你将用 <code>nsys</code> 配合 NVTX 标记（<code>torch.cuda.nvtx.range_push</code>）去审视完整 Transformer 训练步的全局时间线。</p>
+
+  <p>从底层实现机制看，<code>torch.profiler</code> 的引擎名为 <strong>Kineto</strong>（Meta 开源），它通过挂载 NVIDIA 驱动提供的 <strong>CUPTI（CUDA Profiling Tools Interface）</strong> 回调接口来拦截每一次内核发射与流同步：主机端每触发一次 <code>cudaLaunchKernel</code> 或 <code>cuLaunchKernelEx</code>，CUPTI 就会打上一枚关联编号（correlation ID）；与此同时，GPU 硬件命令处理器会在对应内核真正起跑与结束时，把纳秒级设备时间戳异步写入一块环形活动缓冲区（activity buffer）。待上下文退出并同步后，Kineto 再按 correlation ID 把 CPU 侧的“发射记录”与 GPU 侧的“执行记录”对齐拼装起来。正因如此，即使你在代码里只传入了 <code>activities=[ProfilerActivity.CUDA]</code>（未开启全量 Python 函数栈追踪），汇总表里依然能同时看到驱动启动 API（<code>cudaLaunchKernel</code>、<code>cuLaunchKernelEx</code>）与设备端内核的精确对照！在工程实践中，你还可以调用 <code>prof.export_chrome_trace("trace.json")</code>，把同一份数据导入 Perfetto UI（<code>ui.perfetto.dev</code>）中，以交互式时间轴放大到纳秒尺度查看每一个内核的起止与空隙。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=165">step 165</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=166">step 166</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=167">step 167</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=168">step 168</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=169">step 169</a></div>
+
+  <h2 id="sec-code">2 · 解剖 <code>profile()</code> 源码与 CUPTI 表格读法（别被监控伪影骗了！）</h2>
+
+  <p>先看课程中 <code>profile()</code> 函数的完整实现（<code>lecture_06.py:238–260</code>）：</p>
+
+  <pre class="code-block"><code>def profile(run: Callable, num_warmups: int = 1):
+    # 1. Warmup：同样必须先热身并同步，否则表里会充满库初始化与编译噪音
+    for _ in range(num_warmups):
+        run()
+    torch.cuda.synchronize()
+
+    # 2. 开启 PyTorch Profiler，仅追踪 CUDA 活动（自动挂载 CUPTI 采集设备内核与相关驱动 API）
+    with torch.profiler.profile(
+        activities=[ProfilerActivity.CUDA],
+        experimental_config=torch._C._profiler._ExperimentalConfig(verbose=True)
+    ) as prof:
+        run()
+        torch.cuda.synchronize()  # 确保设备端内核在上下文退出前全部收尾落盘
+
+    # 3. 按总 CUDA 耗时降序汇总，放宽名称列宽至 100 字符以便看清完整内核名
+    table = prof.key_averages().table(
+        sort_by="cuda_time_total",
+        max_name_column_width=100,
+        row_limit=10
+    )
+    return table</code></pre>
+
+  <p>阅读这份代码与它打印出的表格，有三个新手极易踩坑的关键知识点必须事先点透：</p>
+
+  <ol>
+    <li><strong>为什么要加 <code>max_name_column_width=100</code>？</strong> 默认情况下 <code>table()</code> 会把 <code>Name</code> 列截断在很窄的宽度，把 C++ 模板实例化名和 CUTLASS 参数切得面目全非。拉宽到 100 字符（甚至导出 JSON 或写进 <code>var/profiles.txt</code>）才能看到诸如 <code>vectorized_elementwise_kernel&lt;4, ...&gt;</code> 与 <code>64x64x16_1x1x1_3_nnn</code> 这样的黄金情报。</li>
+    <li><strong>为什么源码还传入 <code>_ExperimentalConfig(verbose=True)</code> 并追加写入 <code>var/profiles.txt</code>？</strong> 开启 Kineto 的 <code>verbose=True</code> 会保留更完整的内核元数据与调用栈上下文，方便在复杂模型中把底层匿名内核精确追溯回具体哪一行 Python 源码；而把每次剖析的带时间戳表格以追加模式写入 <code>var/profiles.txt</code>，则是一项极其朴素却高效的系统工程习惯——当你在一个下午连续尝试五版分块与融合改动时，一份按时间顺序留档的剖析日志能让你随时横向比对“改动前后的内核清单与微秒数”，彻底杜绝记忆偏差。</li>
+    <li><strong><code>Self CUDA</code> vs <code>CUDA total</code> 与 <code>Self CPU</code> vs <code>CPU total</code> 的区别</strong>：在有父子嵌套关系的函数调用树中，<code>total</code> 包含该函数自身加上它内部所有子调用的时间，而 <code>Self</code> 只算它自己这一层独占的时间。对于底层设备内核（已经是调用树叶子节点），<code>Self CUDA</code> 与 <code>CUDA total</code> 完全相等；而对于主机侧驱动 API（例如下面 <code>matmul</code> 表中的 <code>cuLaunchKernelEx</code>），你会看到它的 <code>Self CPU</code> 仅 24.8 μs，但 <code>CPU total</code> 却高达 1.896 ms——为什么？因为它内部嵌套触发了下面那条 <code>Activity Buffer Request</code>（1.871 ms）！</li>
+    <li><strong>识别 <code>Activity Buffer Request</code> 监控伪影（Instrumentation Artifact）</strong>：在下面三张 B200 原始表里，你会惊讶地发现排在 CPU 时间第一名、狂占 <strong>97% 以上 Self CPU 时间（1.79–1.96 ms）</strong> 的条目全都叫 <code>Activity Buffer Request</code>！千万别以为是你的 PyTorch 代码慢在了这里！这是 NVIDIA <strong>CUPTI（CUDA Profiling Tools Interface）</strong> 在 Profiler 启动后向操作系统申请事件记录缓冲区（activity buffer）所花的一次性监控开销。当待测操作本身只有几微秒时，观测工具自身的缓冲分配耗时在 CPU 统计里显得铺天盖地——但请注意它的 <code>Self CUDA</code> 列严格为 <strong><code>0.000us</code></strong>，它完全不消耗 GPU 算力，也不会污染设备端内核的硬件时间戳！</li>
+  </ol>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=176">step 176</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=181">step 181</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=185">step 185</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=188">step 188</a></div>
+
+  <h2 id="sec-tables">3 · B200 实测三张原始 Profiler 表逐行深度解剖</h2>
+
+  <p>下面我们一字不差地还原 <code>lecture_06.json</code> 在 NVIDIA B200 上实测输出的三张完整 Profiler 原始表（steps 199, 202, 205），并对每一张表做一次福尔摩斯式的硬件法医鉴定。</p>
+
+  <h3>3.1 样本一：<code>add(dim=2048)</code> —— 突破 HBM 带宽上限的 L2 缓存奇观</h3>
+  <p>对应 <code>run_operation2(dim=2048, operation=lambda a, b: a + b)</code>，原始输出如下（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=199">step 199</a>）：</p>
+
+  <pre class="code-block"><code>----------------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+                                                                                                Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls
+----------------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+void at::native::vectorized_elementwise_kernel&lt;4, at::native::CUDAFunctor_add&lt;float&gt;, std::array&lt;...         0.00%       0.000us         0.00%       0.000us       0.000us       4.833us       100.00%       4.833us       4.833us             1
+                                                                             Activity Buffer Request        97.09%       1.961ms        97.09%       1.961ms       1.961ms       0.000us         0.00%       0.000us       0.000us             1
+                                                                                    cudaLaunchKernel         2.19%      44.216us         2.19%      44.216us      44.216us       0.000us         0.00%       0.000us       0.000us             1
+                                                                               cudaDeviceSynchronize         0.72%      14.478us         0.72%      14.478us       7.239us       0.000us         0.00%       0.000us       0.000us             2
+----------------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+Self CPU time total: 2.019ms
+Self CUDA time total: 4.833us</code></pre>
+
+  <p>停下来算一笔账，你会立刻被这组数字震撼到！逐元素矩阵加法 <code>a + b</code>（\(2048 \times 2048\) 的 FP32 矩阵）总共包含 \(2048^2 = 4{,}194{,}304\) 个元素，每个张量占用 \(4{,}194{,}304 \times 4 = 16.78\;\text{MB}\)。该内核需要读入 <code>a</code>、读入 <code>b</code>、写出结果 <code>c</code>，总计搬运 3 个张量：</p>
+
+  <div class="formula">\[\text{总访存字节数} = 3 \times 2048^2 \times 4\;\text{B} = 50{,}331{,}648\;\text{B} \approx 50.33\;\text{MB}\]
+  \[\text{实测有效带宽} = \frac{50.33\;\text{MB}}{4.833\;\mu\text{s}} = \mathbf{10.41\;\text{TB/s}} \;>\; 8.0\;\text{TB/s（B200 HBM3e 理论极限！）}\]<small>居然跑出了 10.41 TB/s，比 B200 的 HBM3e 物理天花板还高出 30%！这违背物理学了吗？并没有——答案在片上 L2 Cache！</small></div>
+
+  <p>回想模块 1 给出的 B200 硬件参数表：B200 拥有高达 <strong>96–126 MB 的片上 L2 缓存</strong>，带宽约 <strong>17 TB/s</strong>！由于 <code>profile()</code> 刚刚跑完 <code>num_warmups=1</code>，而 <code>a</code>、<code>b</code> 与复用池中分配出的输出缓冲合计只有 <strong>50.33 MB</strong>，整整三个矩阵全数舒舒服服地躺在了片上 L2 缓存里！因此这 <code>4.833 μs</code> 测到的其实是 <strong>L2 缓存热命中状态下的带宽</strong>（10.41 TB/s，已达 ~17 TB/s L2 估计带宽的六成以上）。顺带一提，这也正是下一模块测试 GeLU 时，讲师特意把维度一下子拉大到 <code>dim=16384</code>（单张量 1.07 GB，远远撑爆 L2 Cache）的根本原因！</p>
+
+  <p>再看内核名里的第一个模板参数：<code>vectorized_elementwise_kernel&lt;4, at::native::CUDAFunctor_add&lt;float&gt;, ...&gt;</code>。这个尖括号里的 <strong><code>4</code></strong> 意味着 <strong>向量化宽度 <code>vec_size = 4</code></strong>：PyTorch 的 ATen 底层检测到连续内存地址满足 16 字节对齐，于是让每个 GPU 线程一次性用 128-bit 宽向量指令（<code>float4</code>，对应底层 SASS 的 <code>LDG.E.128</code> 与 <code>STG.E.128</code>）读取 4 个连续的 FP32 元素、做 4 次加法、再一次性写回 4 个元素。这样单个 32 线程的 Warp 只需一条指令就能干净利落地吞吐 512 字节，将指令发射开销减少 4 倍，并完美实现内存合并（memory coalescing）。此外，表末 <code>cudaDeviceSynchronize</code> 显示 <code># of Calls = 2</code>：一次来自我们代码显式写的 <code>torch.cuda.synchronize()</code>，另一次来自 Profiler 上下文 <code>__exit__</code> 退出时自动刷出剩余记录。</p>
+
+  <p>被截断在末尾的 <code>std::array&lt;char*, 3&gt;</code> 同样大有来头：PyTorch 所有逐元素算子（加、减、乘、除、激活函数）在 C++ 底层都共享同一套基础设施——<strong><code>at::TensorIterator</code></strong>。在启动内核前，<code>TensorIterator</code> 会自动完成广播维度对齐、类型提升、内存连续性检查与维度折叠（把高维连续张量拍平为一维数组），然后把输入指针 <code>a</code>、输入指针 <code>b</code> 与输出指针 <code>c</code> 打包成一个定长三元素指针数组传给通用的 <code>vectorized_elementwise_kernel</code>。如果输入张量经过 <code>.transpose()</code> 变得不再内存连续，或者首地址无法被 16 字节整除，你会立刻在 Profiler 表里看到内核名字退化成 <code>unrolled_elementwise_kernel</code> 或 <code>vectorized_elementwise_kernel&lt;1, ...&gt;</code>——这本身就是极有价值的内存布局报警信号！</p>
+
+  <h3>3.2 样本二：<code>matmul(dim=2048)</code> —— CUTLASS 3.x 现身与 52 TFLOP/s 实证</h3>
+  <p>对应 <code>run_operation2(dim=2048, operation=lambda a, b: a @ b)</code>，原始输出如下（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=202">step 202</a>）：</p>
+
+  <pre class="code-block"><code>--------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+                                                                                        Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls
+--------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+    cutlass3x_sm100_simt_sgemm_f32_f32_f32_f32_f32_64x64x16_1x1x1_3_nnn_align1_bias_f32_relu         0.00%       0.000us         0.00%       0.000us       0.000us     330.366us       100.00%     330.366us     330.366us             1
+                                                                            cuLaunchKernelEx         1.30%      24.828us        99.23%       1.896ms       1.896ms       0.000us         0.00%       0.000us       0.000us             1
+                                                                     Activity Buffer Request        97.93%       1.871ms        97.93%       1.871ms       1.871ms       0.000us         0.00%       0.000us       0.000us             1
+                                                                       cudaDeviceSynchronize         0.77%      14.746us         0.77%      14.746us       7.373us       0.000us         0.00%       0.000us       0.000us             2
+--------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+Self CPU time total: 1.910ms
+Self CUDA time total: 330.366us</code></pre>
+
+  <p>这张表立刻与上一模块形成了完美的交叉验证：</p>
+  <ul>
+    <li><strong>纯 GPU 耗时仅为 <code>330.366 μs</code>（0.330 ms）</strong>，而模块 3 用单轮排空流 <code>benchmark()</code> 测出的 <code>dim=2048</code> 总耗时是 <code>0.756 ms</code>——两者之差 <strong>0.426 ms</strong> 正是我们在模块 3 中理论预言的“空流主机分发气泡”！</li>
+    <li><strong>有效纯内核算力</strong>：\(2 \times 2048^3 = 17.18\;\text{GFLOPs}\)，除以 \(330.366\;\mu\text{s}\) 得 <strong><code>52.00 TFLOP/s</code></strong>——已经直逼模块 3 里 <code>dim=4096</code> 的 52.3 TFLOP/s，再次印证剥离分发气泡后 <code>dim=2048</code> 其实已经进入高算力利用率区！</li>
+    <li><strong>启动 API 的微妙变化</strong>：<code>add(2048)</code> 用的是传统 Runtime API <code>cudaLaunchKernel</code>，而 <code>matmul(2048)</code> 变成了 Driver 扩展启动 API <strong><code>cuLaunchKernelEx</code></strong>！这是因为自 Hopper（SM90）与 Blackwell（SM100）起，CUTLASS 3.x 内核需要通过扩展启动属性结构体（<code>CUlaunchConfig</code>）向驱动传递 Thread Block Cluster 维度、程序化依赖同步（PDL）等新一代硬件属性，而这些高级属性只有 <code>cuLaunchKernelEx</code> 才支持。</li>
+  </ul>
+
+  <h3>3.3 样本三：<code>matmul(dim=128)</code> —— 同一行代码，换了内核！</h3>
+  <p>对应 <code>run_operation2(dim=128, operation=lambda a, b: a @ b)</code>，原始输出如下（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=205">step 205</a>）：</p>
+
+  <pre class="code-block"><code>--------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+                                                                                        Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls
+--------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+    cutlass3x_sm100_simt_sgemm_f32_f32_f32_f32_f32_32x32x16_1x1x1_3_nnn_align1_bias_f32_relu         0.00%       0.000us         0.00%       0.000us       0.000us       4.544us       100.00%       4.544us       4.544us             1
+                                                                            cuLaunchKernelEx         1.48%      27.125us        99.19%       1.822ms       1.822ms       0.000us         0.00%       0.000us       0.000us             1
+                                                                     Activity Buffer Request        97.72%       1.795ms        97.72%       1.795ms       1.795ms       0.000us         0.00%       0.000us       0.000us             1
+                                                                       cudaDeviceSynchronize         0.81%      14.796us         0.81%      14.796us       7.398us       0.000us         0.00%       0.000us       0.000us             2
+--------------------------------------------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+Self CPU time total: 1.837ms
+Self CUDA time total: 4.544us</code></pre>
+
+  <p>把样本二和样本三并排放在一起，只看内核名字中间那串数字：Python 源码里执行的同样是 <code>a @ b</code>，但仅仅因为矩阵尺寸从 <code>2048</code> 缩小到了 <code>128</code>，PyTorch/cuBLASLt 就在幕后悄悄把内核从 <strong><code>64x64x16</code></strong> 切换成了 <strong><code>32x32x16</code></strong>！纯 GPU 执行时间也从 <code>330.366 μs</code> 骤降至 <strong><code>4.544 μs</code></strong>（有效算力 \(2 \times 128^3 / 4.544\;\mu\text{s} = 0.92\;\text{TFLOP/s}\)，仅为大矩阵的 1.8%——硬件并行度极度不满）。</p>
+
+  <h3>3.4 三张 B200 Profiler 实测表横向对照总览</h3>
+  <p>把上面三组实验放在同一张对照表里，高下立判：哪怕同样是 2048 维方阵，逐元素加法与矩阵乘在发射路径、耗时量级与瓶颈归属上都截然不同；而同样是矩阵乘，尺寸缩小 16 倍就触发了完全不同的底层切块与 SM 占有率格局。</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>实测算子</th>
+          <th>发射 API</th>
+          <th>实际调用的底层内核族</th>
+          <th>向量/分块配置</th>
+          <th>Self CUDA</th>
+          <th>实测有效吞吐</th>
+          <th>物理瓶颈归属</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>add(2048)</code></td>
+          <td><code>cudaLaunchKernel</code></td>
+          <td>ATen <code>vectorized_elementwise</code></td>
+          <td><code>vec_size = 4</code> (128-bit)</td>
+          <td><strong>4.833 μs</strong></td>
+          <td>10.41 TB/s</td>
+          <td>L2 Cache 热带宽受限（50.3 MB &lt; 96 MB）</td>
+        </tr>
+        <tr>
+          <td><code>matmul(2048)</code></td>
+          <td><code>cuLaunchKernelEx</code></td>
+          <td>CUTLASS 3.x <code>simt_sgemm</code></td>
+          <td><code>64×64×16</code>（1024 CTA）</td>
+          <td><strong>330.366 μs</strong></td>
+          <td>52.00 TFLOP/s</td>
+          <td>FP32 SIMT 算力受限（6.92 波次满载）</td>
+        </tr>
+        <tr>
+          <td><code>matmul(128)</code></td>
+          <td><code>cuLaunchKernelEx</code></td>
+          <td>CUTLASS 3.x <code>simt_sgemm</code></td>
+          <td><code>32×32×16</code>（16 CTA）</td>
+          <td><strong>4.544 μs</strong></td>
+          <td>0.92 TFLOP/s</td>
+          <td>并行度与启动延迟受限（仅 10.8% SM 活跃）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=199">step 199</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=202">step 202</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=205">step 205</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=207">step 207</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=208">step 208</a></div>
+
+  <h2 id="sec-cutlass">4 · 破译天书：CUTLASS 3.x 内核命名的 11 个底层密码字段</h2>
+
+  <p>讲师在 steps 209–214 专门挑出了 <code>cutlass3x_sm100_simt_sgemm_f32_f32_f32_f32_f32_64x64x16_1x1x1_3_nnn_align1_bias_f32_relu</code> 并点破了其中四个核心词元（<code>cutlass</code>、<code>sm100</code>、<code>f32</code>、<code>64x64x16</code>）。作为 CS336 的深度讲义，我们把这串完整符号里的<strong>全部 11 个字段</strong>一个不漏地彻底解码——掌握这套命名法后，今后你无论在任何 NVIDIA GPU 上读 <code>torch.profiler</code> 或 <code>nsys</code> 报告，一眼就能看穿底层到底跑的是不是 Tensor Core、有没有做对齐、开了几级流水线、甚至有没有融合尾声（epilogue）！</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CUTLASS 3.x 内核名称逐字段彩色解码架构图">
+      <!-- 顶部标题 -->
+      <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#2a251d">CUTLASS 3.x / cuBLASLt 内核符号 11 字段全息解码图</text>
+
+      <!-- 完整内核名彩色胶囊条（分两行防止拥挤，保留下划线连接语义） -->
+      <!-- Row 1: cutlass3x _ sm100 _ simt _ sgemm _ f32_f32_f32_f32_f32 -->
+      <rect x="22" y="42" width="88" height="32" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="66" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">cutlass3x</text>
+
+      <text x="118" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">_</text>
+
+      <rect x="126" y="42" width="66" height="32" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="159" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">sm100</text>
+
+      <text x="200" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">_</text>
+
+      <rect x="208" y="42" width="54" height="32" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="235" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#a1522c">simt</text>
+
+      <text x="270" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">_</text>
+
+      <rect x="278" y="42" width="66" height="32" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="311" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#605690">sgemm</text>
+
+      <text x="352" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">_</text>
+
+      <rect x="360" y="42" width="184" height="32" rx="6" fill="#f3efe5" stroke="#78705d" stroke-width="1.4"/>
+      <text x="452" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#2a251d">f32_f32_f32_f32_f32</text>
+
+      <text x="552" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">_</text>
+
+      <!-- 核心高亮：Tile Shape -->
+      <rect x="560" y="40" width="102" height="36" rx="6" fill="#1f5a4c"/>
+      <text x="611" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#ffffff">64x64x16</text>
+
+      <text x="670" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">_</text>
+
+      <rect x="678" y="42" width="60" height="32" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="708" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#1f5a4c">1x1x1</text>
+
+      <text x="746" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">_</text>
+
+      <rect x="754" y="42" width="38" height="32" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="773" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#9c7a2a">3</text>
+
+      <!-- 第一行对应解释卡（上层 4 张 + 右侧 4 张连接线） -->
+      <g font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5">
+        <!-- 1. cutlass3x -->
+        <line x1="66" y1="74" x2="66" y2="96" stroke="#1f5a4c" stroke-width="1.2"/>
+        <rect x="16" y="96" width="110" height="52" rx="5" fill="#fff" stroke="#e5dfd0"/>
+        <text x="71" y="113" text-anchor="middle" font-weight="700" fill="#1f5a4c">① 库与代际</text>
+        <text x="71" y="129" text-anchor="middle" fill="#4d4736">CUTLASS 3.x</text>
+        <text x="71" y="143" text-anchor="middle" fill="#78705d">CuTe 布局架构</text>
+
+        <!-- 2. sm100 -->
+        <line x1="159" y1="74" x2="176" y2="96" stroke="#9c7a2a" stroke-width="1.2"/>
+        <rect x="134" y="96" width="96" height="52" rx="5" fill="#fff" stroke="#e5dfd0"/>
+        <text x="182" y="113" text-anchor="middle" font-weight="700" fill="#9c7a2a">② 目标架构</text>
+        <text x="182" y="129" text-anchor="middle" fill="#4d4736">Blackwell</text>
+        <text x="182" y="143" text-anchor="middle" fill="#78705d">B200 (SM100)</text>
+
+        <!-- 3. simt -->
+        <line x1="235" y1="74" x2="282" y2="96" stroke="#a1522c" stroke-width="1.2"/>
+        <rect x="238" y="96" width="106" height="52" rx="5" fill="#fff" stroke="#e5dfd0"/>
+        <text x="291" y="113" text-anchor="middle" font-weight="700" fill="#a1522c">③ 执行引擎</text>
+        <text x="291" y="129" text-anchor="middle" fill="#4d4736">FP32 CUDA Core</text>
+        <text x="291" y="143" text-anchor="middle" fill="#a1522c">非 Tensor Core!</text>
+
+        <!-- 4+5. sgemm + f32*5 -->
+        <line x1="311" y1="74" x2="408" y2="96" stroke="#605690" stroke-width="1.2"/>
+        <line x1="452" y1="74" x2="438" y2="96" stroke="#78705d" stroke-width="1.2"/>
+        <rect x="352" y="96" width="160" height="52" rx="5" fill="#fff" stroke="#e5dfd0"/>
+        <text x="432" y="113" text-anchor="middle" font-weight="700" fill="#605690">④⑤ 运算与五元组类型</text>
+        <text x="432" y="129" text-anchor="middle" fill="#4d4736">SGEMM: D = αAB + βC</text>
+        <text x="432" y="143" text-anchor="middle" fill="#78705d">A, B, Acc, C, D 全 FP32</text>
+
+        <!-- 6. 64x64x16 -->
+        <line x1="611" y1="76" x2="600" y2="96" stroke="#1f5a4c" stroke-width="1.6"/>
+        <rect x="520" y="96" width="154" height="52" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+        <text x="597" y="113" text-anchor="middle" font-weight="700" fill="#1f5a4c">⑥ CTA 分块 (M×N×K)</text>
+        <text x="597" y="129" text-anchor="middle" fill="#2a251d">dim=2048 → 64×64×16</text>
+        <text x="597" y="143" text-anchor="middle" fill="#a1522c">dim=128 → 32×32×16</text>
+
+        <!-- 7+8. 1x1x1 & 3 -->
+        <line x1="708" y1="74" x2="725" y2="96" stroke="#1f5a4c" stroke-width="1.2"/>
+        <line x1="773" y1="74" x2="765" y2="96" stroke="#9c7a2a" stroke-width="1.2"/>
+        <rect x="682" y="96" width="122" height="52" rx="5" fill="#fff" stroke="#e5dfd0"/>
+        <text x="743" y="113" text-anchor="middle" font-weight="700" fill="#9c7a2a">⑦⑧ 集群与流水</text>
+        <text x="743" y="129" text-anchor="middle" fill="#4d4736">Cluster = 1×1×1</text>
+        <text x="743" y="143" text-anchor="middle" fill="#78705d">3 级软件流水缓冲</text>
+      </g>
+
+      <!-- 第二行剩余字段：_ nnn _ align1 _ bias_f32_relu -->
+      <line x1="36" y1="172" x2="784" y2="172" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="4,3"/>
+
+      <text x="148" y="209" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">... _</text>
+
+      <rect x="174" y="188" width="66" height="32" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="207" y="209" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#605690">nnn</text>
+
+      <text x="249" y="209" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">_</text>
+
+      <rect x="258" y="188" width="84" height="32" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="300" y="209" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#9c7a2a">align1</text>
+
+      <text x="351" y="209" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" fill="#a49a83">_</text>
+
+      <rect x="360" y="188" width="150" height="32" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="435" y="209" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#a1522c">bias_f32_relu</text>
+
+      <!-- 第二行解释卡片 -->
+      <g font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5">
+        <line x1="207" y1="220" x2="165" y2="242" stroke="#605690" stroke-width="1.2"/>
+        <rect x="65" y="242" width="200" height="54" rx="5" fill="#fff" stroke="#e5dfd0"/>
+        <text x="165" y="260" text-anchor="middle" font-weight="700" fill="#605690">⑨ 矩阵内存布局 (A, B, C/D)</text>
+        <text x="165" y="276" text-anchor="middle" fill="#4d4736">n = Non-transposed（标准布局）</text>
+        <text x="165" y="290" text-anchor="middle" fill="#78705d">对应 BLAS N/T 转置约定</text>
+
+        <line x1="300" y1="220" x2="380" y2="242" stroke="#9c7a2a" stroke-width="1.2"/>
+        <rect x="280" y="242" width="200" height="54" rx="5" fill="#fff" stroke="#e5dfd0"/>
+        <text x="380" y="260" text-anchor="middle" font-weight="700" fill="#9c7a2a">⑩ 内存对齐约束</text>
+        <text x="380" y="276" text-anchor="middle" fill="#4d4736">align1 = 最小 1 元素 (4 B) 对齐</text>
+        <text x="380" y="290" text-anchor="middle" fill="#78705d">通用兜底；对齐更好时可用 align4</text>
+
+        <line x1="435" y1="220" x2="625" y2="242" stroke="#a1522c" stroke-width="1.2"/>
+        <rect x="495" y="242" width="265" height="54" rx="5" fill="#fff" stroke="#e5dfd0"/>
+        <text x="627" y="260" text-anchor="middle" font-weight="700" fill="#a1522c">⑪ 通用尾声融合家族 (Epilogue)</text>
+        <text x="627" y="276" text-anchor="middle" fill="#4d4736">支持可选 FP32 Bias + ReLU 融合输出</text>
+        <text x="627" y="290" text-anchor="middle" fill="#78705d">纯 matmul 时通过运行期参数关闭 bias/relu</text>
+      </g>
+    </svg>
+    <div class="diagram-cap"><strong>图 4-1：<code>cutlass3x_sm100_simt_sgemm_f32_f32_f32_f32_f32_64x64x16_1x1x1_3_nnn_align1_bias_f32_relu</code> 的 11 字段解码全景。</strong> 其中 <code>simt</code> 解释了为何模块 3 峰值卡在 ~75 TFLOP/s 而非 2250 TFLOP/s；<code>64x64x16</code> vs <code>32x32x16</code> 揭示了 cuBLASLt 的维度感知切块调度。</div>
+  </div>
+
+  <p>下面我们用一张结构化速查表，把这 11 个字段背后的微架构含义逐一讲透，尤其要留意第 ③、⑥、⑧、⑪ 四项隐藏的深层知识：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>字段</th><th>实测值</th><th>微架构与工程含义深度解析</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>① 库与架构代际</td><td><code>cutlass3x</code></td><td>NVIDIA 开源线性代数模板库 <strong>CUTLASS 3.x</strong>（已深度集成进现代 cuBLASLt 二进制库中），底层全面建立在 <strong>CuTe</strong> 张量布局代数之上，将主循环（Collective Mainloop）与尾声（Collective Epilogue）解耦。</td></tr>
+        <tr><td>② 目标计算能力</td><td><code>sm100</code></td><td>对应 NVIDIA <strong>Blackwell 架构（B200）</strong> 的虚拟/真实架构代号 <code>sm_100</code>（对照：A100 为 <code>sm80</code>，H100 为 <code>sm90</code>）。cuBLASLt 会在初始化时查询当前设备型号并只派发匹配架构的二进制变体。</td></tr>
+        <tr><td>③ 计算指令路径</td><td><code>simt</code></td><td><strong>极关键线索！</strong> 表示走传统标量 <strong>SIMT CUDA Core（FFMA 指令）</strong> 而非 Tensor Core（如果是 Tensor Core，这里会出现 <code>tensorop</code>、<code>wgmma</code> 或 Blackwell 的 <code>tcgen05</code> / <code>mma</code>）。这直接铁证了默认 FP32 矩阵乘未启用 TF32！</td></tr>
+        <tr><td>④ BLAS 算子族</td><td><code>sgemm</code></td><td>Single-precision General Matrix Multiply，计算通用形式 \(D = \alpha (A B) + \beta C\)（对应 <code>hgemm</code> 为 FP16，<code>bf16gemm</code> 为 BF16）。</td></tr>
+        <tr><td>⑤ 五元组数据类型</td><td><code>f32_f32_f32_f32_f32</code></td><td>依次指定 \(A\)、\(B\)、片上累加器（Accumulator）、残差输入 \(C\) 与输出 \(D\) 的精度——此处五个位置全是 <code>float32</code>。在 BF16 训练中你通常会看到 <code>bf16_bf16_f32_bf16_bf16</code>（输入输出 BF16，累加器保底 FP32 以防下溢和舍入爆炸）。</td></tr>
+        <tr><td>⑥ CTA 分块形状</td><td><code>64x64x16</code><br><code>32x32x16</code></td><td>单个线程块（CTA）负责计算的输出子矩阵尺寸 \(T_M \times T_N\)，以及沿归约维 \(K\) 每次搬入共享内存的步长 \(T_K\)。每次迭代一个 CTA 从 HBM 搬入 \(T_M \times T_K\) 的 \(A\) 块与 \(T_K \times T_N\) 的 \(B\) 块，完成 \(2 T_M T_N T_K\) 次乘加——这部分正是模块 10 手写 <code>matmul_relu_kernel</code> 的原型！</td></tr>
+        <tr><td>⑦ 线程块集群</td><td><code>1x1x1</code></td><td>Hopper（SM90）与 Blackwell（SM100）引入的 <strong>Thread Block Cluster</strong>（模块 1 提过的分布式共享内存组播机制）。<code>1x1x1</code> 表示每个 Cluster 只含 1 个 CTA，不启用跨 SM 组播（FP32 SIMT 内核算术强度低且非 TMA/WGMMA 路径，无需集群组播）。</td></tr>
+        <tr><td>⑧ 软件流水级数</td><td><code>3</code></td><td>共享内存多级流水线深度 <code>num_stages = 3</code>（<strong>三缓冲 Triple Buffering</strong>）：当计算单元正在算第 \(k\) 个 K-tile 时，异步访存指令已经同时在后台预取第 \(k+1\) 与第 \(k+2\) 个 K-tile，从而把数百周期的 HBM 延迟彻底藏在乘加计算背后。</td></tr>
+        <tr><td>⑨ 内存布局</td><td><code>nnn</code></td><td>分别描述矩阵 \(A\)、\(B\)、\(C/D\) 的主序/转置标志（在 BLAS 列主序视角下，PyTorch 的行主序 \(C = AB\) 等价于列主序 \(C^\top = B^\top A^\top\)，由 cuBLASLt 映射为对应的 <code>n/t</code> 组合）。</td></tr>
+        <tr><td>⑩ 对齐粒度</td><td><code>align1</code></td><td>指明内核要求的最小元素对齐粒度（1 个 <code>float</code> = 4 字节）。<code>align1</code> 兼容性最广，哪怕切片张量首地址不是 16 字节对齐也能安全运行；在 BF16 Tensor Core 路径上则通常需要 <code>align8</code>（16 字节对齐）才能开启 128-bit 宽载入。</td></tr>
+        <tr><td>⑪ 尾声融合模板</td><td><code>bias_f32_relu</code></td><td><strong>初学者最常困惑的彩蛋！</strong> 明明我们只写了 <code>a @ b</code>，名字里为什么带 <code>bias_f32_relu</code>？因为为了控制二进制库体积，cuBLASLt 不会为“纯 GEMM”“GEMM+Bias”“GEMM+ReLU”“GEMM+Bias+ReLU”编译四份完全重复的庞大内核，而是编译一份带通用可配置尾声（Epilogue）的超级模板：在运行期通过参数标志将 bias 指针设为 null、关闭 ReLU 裁剪，几乎零开销退化为纯矩阵乘！</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight"><span class="tag">导师点睛 · 看一眼内核名就能做性能体检</span>今后只要你在 Profiler 里跑训练模型，第一件事就是扫一眼矩阵乘内核的名字：（1）如果明明开了混合精度却看到 <code>simt_sgemm</code>，说明某个上游张量意外退化成了 FP32，算力直接掉 30 倍；（2）如果维度不是 8 或 16 的倍数导致 <code>align8</code> 降级成 <code>align1</code>，就会白白损失宽向量加载效率。读懂内核名，相当于给 GPU 装了一块实时仪表盘。</div>
+
+  <h3>实战读表指南：从内核名称秒杀四大隐蔽性能事故</h3>
+  <p>在真实的大模型训练调优中，许多资深系统工程师根本不用先画复杂图表，扫一眼 Profiler 的 <code>Name</code> 列就能抓出 80% 的典型工程缺陷。下面四种“内核名报警信号”务必牢记于心：</p>
+  <ol>
+    <li><strong>混合精度意外回退事故</strong>：如果你开启了 <code>torch.autocast(dtype=torch.bfloat16)</code>，但表里某个线性层依然出现 <code>simt_sgemm_f32_...</code>，说明上游某处操作（如自定义 RMSNorm 或位置编码）不小心输出了 FP32 且没转回 BF16，导致整层矩阵乘跌回 75 TFLOP/s 的慢车道；</li>
+    <li><strong>维度未对齐导致向量化降级</strong>：在大模型词表（vocabulary size）或 FFN 隐藏层维度设计中（例如某些模型把词表定为 50,257 而不是补齐到 50,304 = 64 × 786），奇数维度会迫使 CUTLASS 从 <code>align8</code>（128-bit 宽载入）退化为 <code>align1</code>（标量 16-bit 载入），让 Tensor Core 的带宽效率瞬间大打折扣；</li>
+    <li><strong>非连续张量触发慢速逐元素内核</strong>：对注意力得分矩阵做完 <code>transpose(1, 2)</code> 后直接做复杂逐元素运算而未整理步幅，表里的 <code>vectorized_elementwise_kernel&lt;4, ...&gt;</code> 会退化为 <code>unrolled_elementwise_kernel</code>（无法使用 <code>float4</code> 合并载入），访存吞吐可能腰斩；</li>
+    <li><strong>出现大量高占比的 <code>elementwise</code> 碎片与 <code>Memcpy</code> 拷贝</strong>：如果在完整训练步里，几十个零散的 <code>CUDAFunctor_add</code>、<code>BinaryFunctor</code> 合计耗掉超过 15%–20% 的 CUDA 时间，说明存在严重的未融合逐元素瓶颈——这正是下一模块（GeLU 大对决）与第三部分（手写 Triton 内核）要彻底消灭的头号敌人！</li>
+  </ol>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=209">step 209</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=210">step 210</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=211">step 211</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=212">step 212</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=213">step 213</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=214">step 214</a></div>
+
+  <h2 id="sec-dispatch">5 · 动态启发式调度：为何 <code>dim=2048</code> 与 <code>dim=128</code> 自动切换切块？</h2>
+
+  <p>现在我们来回答样本二和样本三之间最迷人的工程问题：<strong>为什么 cuBLASLt 在 <code>dim=2048</code> 时毫不犹豫地选了 <code>64x64x16</code>，而在 <code>dim=128</code> 时却主动把切块缩小成 <code>32x32x16</code>？</strong> 这背后是一场教科书级的<strong>“单块数据复用（算术强度）”与“全局并行度（SM 占有率）”之间的量化博弈</strong>。</p>
+
+  <p>先看单块的数据复用效率：对一个 \(T_M \times T_N\) 的输出分块，每一步沿 \(K\) 维搬入 \(T_K\) 切片时，从 HBM/L2 读入的元素数是 \((T_M + T_N) T_K\)，完成的乘加运算数是 \(2 T_M T_N T_K\)，因此<strong>单分块的片上计算访存比（Tile Arithmetic Intensity）</strong>正比于分块边长：</p>
+
+  <div class="formula">\[\operatorname{AI}_{\text{tile}} = \frac{2\, T_M T_N T_K}{4\,(T_M + T_N) T_K} = \frac{T_M T_N}{2(T_M + T_N)}\;\text{FLOP/byte}\]<small>当 \(T_M = T_N = 64\) 时，\(\operatorname{AI}_{\text{tile}} = 16\;\text{FLOP/byte}\)；当缩小到 \(T_M = T_N = 32\) 时，\(\operatorname{AI}_{\text{tile}}\) 减半为 \(8\;\text{FLOP/byte}\)——也就是说，单块越大，共享内存对全局数据的复用率越高！</small></div>
+
+  <p>既然 <code>64x64</code> 的数据复用率比 <code>32x32</code> 高一倍，为什么不对所有矩阵一律无脑使用 <code>64x64</code>（甚至 <code>128x128</code>）呢？把 <strong>B200 的 148 个 SM</strong> 代入算一算总线程块数（CTA Grid Size）就豁然开朗了：</p>
+
+  <ul>
+    <li><strong>在 <code>dim=2048</code> 下使用 <code>64x64</code></strong>：网格尺寸为 \((2048 / 64) \times (2048 / 64) = 32 \times 32 = \mathbf{1024}\) 个线程块！把 1024 个 CTA 派发到 B200 的 148 个 SM 上，大约需要 \(1024 / 148 \approx \mathbf{6.92}\) 个完整波次（waves）。前 6 个波次所有 148 个 SM 满负荷轰鸣，最后一个波次也有 136 个 SM 忙碌（波次利用率高达 98.8%），因此既享受了 <code>64x64</code> 更高的片上复用，又完全吃满了全卡 SM！</li>
+    <li><strong>在 <code>dim=128</code> 下如果硬用 <code>64x64</code></strong>：网格尺寸骤降为 \((128 / 64) \times (128 / 64) = 2 \times 2 = \mathbf{4}\) 个线程块！全卡 148 个 SM 里只有 <strong>4 个 SM（2.7%）</strong> 在干活，其余 144 个 SM 全程闲置！</li>
+    <li><strong>在 <code>dim=128</code> 下动态切到 <code>32x32</code></strong>：网格尺寸瞬间翻了 4 倍，达到 \((128 / 32) \times (128 / 32) = 4 \times 4 = \mathbf{16}\) 个线程块！虽然 16 个 CTA 依然只唤醒了 148 个 SM 中的 <strong>10.8%</strong>（这正是 <code>matmul(128)</code> 有效算力只有 0.92 TFLOP/s 的物理宿命），但相比 4 个 CTA 已经把硬件并行度足足拉升了 4 倍！而且 <code>dim=128</code> 三个矩阵总体积仅有 \(3 \times 128^2 \times 4 = 192\;\text{KB}\)，早已完整锁在 L2 甚至 L1 缓存中，根本不怕 <code>32x32</code> 带来的复用率减半——这笔“用富裕的 L2 带宽换取 4× 稀缺的 SM 并行度”的买卖稳赚不赔！</li>
+  </ul>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="B200 148 SM 波次调度与 matmul(2048) vs matmul(128) 切块权衡对比图">
+      <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#2a251d">B200 (148 SMs) 动态分块权衡：数据复用 vs 并行度与波次填充</text>
+
+      <!-- 左侧面板：matmul(2048) 64x64x16 -->
+      <rect x="16" y="42" width="386" height="242" rx="8" fill="#e9f2ee" stroke="#c5ddd3" stroke-width="1.2"/>
+      <text x="32" y="66" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">场景 A：matmul(2048) → 选用 64×64×16</text>
+      <text x="32" y="84" font-family="ui-monospace, monospace" font-size="11" fill="#4d4736">Grid = 32×32 = 1024 CTAs · 330.37 μs · 52.0 TFLOP/s</text>
+
+      <!-- 7 个波次条形图（每个宽 330 代表 148 SMs） -->
+      <g font-family="ui-monospace, monospace" font-size="10" fill="#4d4736">
+        <text x="32" y="114">Wave 1</text>
+        <rect x="82" y="102" width="300" height="16" rx="3" fill="#1f5a4c"/>
+        <text x="232" y="114" text-anchor="middle" fill="#fff">148 / 148 SMs (100%)</text>
+
+        <text x="32" y="137">Wave 2</text>
+        <rect x="82" y="125" width="300" height="16" rx="3" fill="#1f5a4c"/>
+        <text x="232" y="137" text-anchor="middle" fill="#fff">148 / 148 SMs (100%)</text>
+
+        <text x="32" y="160">Wave 3–6</text>
+        <rect x="82" y="148" width="300" height="22" rx="3" fill="#1f5a4c" fill-opacity="0.8"/>
+        <text x="232" y="163" text-anchor="middle" fill="#fff">4 轮满波次（共 592 CTAs，100% 满载）</text>
+
+        <text x="32" y="191">Wave 7</text>
+        <rect x="82" y="179" width="300" height="16" rx="3" fill="#fff" stroke="#b8cfc5"/>
+        <rect x="82" y="179" width="276" height="16" rx="3" fill="#9c7a2a"/>
+        <text x="220" y="191" text-anchor="middle" fill="#fff">136 / 148 SMs (91.9%)</text>
+      </g>
+
+      <rect x="32" y="212" width="350" height="58" rx="6" fill="#fff" stroke="#c5ddd3"/>
+      <text x="44" y="232" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#1f5a4c">✓ 双赢：高片上复用 + 98.8% 平均波次利用率</text>
+      <text x="44" y="250" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4d4736">64×64 分块算术强度达 16 FLOP/B，且 6.92 个波次</text>
+      <text x="44" y="264" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4d4736">几乎无尾波浪（tail effect）浪费，轻松吃满 FP32 算力。</text>
+
+      <!-- 右侧面板：matmul(128) 64x64 vs 32x32 对比 -->
+      <rect x="418" y="42" width="386" height="242" rx="8" fill="#fbf0e5" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="434" y="66" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">场景 B：matmul(128) → 必须缩块至 32×32×16</text>
+      <text x="434" y="84" font-family="ui-monospace, monospace" font-size="11" fill="#4d4736">Grid = 4×4 = 16 CTAs · 4.544 μs · 0.92 TFLOP/s</text>
+
+      <!-- 若硬用 64x64 -->
+      <text x="434" y="112" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">× 假设硬用 64×64（仅 2×2 = 4 CTAs）</text>
+      <rect x="434" y="120" width="352" height="22" rx="4" fill="#fff" stroke="#d4ccb8"/>
+      <rect x="434" y="120" width="10" height="22" rx="3" fill="#a1522c"/>
+      <text x="454" y="135" font-family="ui-monospace, monospace" font-size="10.5" fill="#a1522c">4 / 148 SMs 活跃 (2.7%) — 144 个 SM 彻底空转！</text>
+
+      <!-- 实际切换 32x32 -->
+      <text x="434" y="168" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#1f5a4c">✓ cuBLASLt 切换 32×32（4×4 = 16 CTAs，并行度 ×4）</text>
+      <rect x="434" y="176" width="352" height="22" rx="4" fill="#fff" stroke="#c5ddd3"/>
+      <rect x="434" y="176" width="38" height="22" rx="3" fill="#1f5a4c"/>
+      <text x="480" y="191" font-family="ui-monospace, monospace" font-size="10.5" fill="#1f5a4c">16 / 148 SMs 活跃 (10.8%) — 其余 132 SM 闲置</text>
+
+      <rect x="434" y="212" width="352" height="58" rx="6" fill="#fff" stroke="#e5dfd0"/>
+      <text x="446" y="232" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#9c7a2a">启发式决策本质：以 L2 带宽换取 SM 并行度</text>
+      <text x="446" y="250" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4d4736">128×128 三矩阵仅 192 KB，全驻片上缓存；缩块把</text>
+      <text x="446" y="264" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4d4736">活跃 SM 扩大 4×（进一步还可配合 Split-K 切分 K 维）。</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 4-2：B200 148 SM 上的波次调度与动态分块权衡。</strong> 左图展示 <code>matmul(2048)</code> 选用 <code>64×64</code> 如何填满近 7 个波次；右图直观对比 <code>matmul(128)</code> 若不缩块将有 97.3% 的 SM 休眠，而缩块至 <code>32×32</code> 立刻将并发 SM 提升 4 倍。</div>
+  </div>
+
+  <p>讲师在课堂上留下的这句话——<em>“Different CUDA kernels are invoked depending on the tensor dimensions”</em>——其实道出了现代高性能算子库的核心工程现实：<strong>不存在一个放之四海而皆准的“万能矩阵乘内核”</strong>。cuBLASLt 内置了成百上千个不同分块形状、流水级数、Cluster 配置与 Split-K 策略的 CUTLASS 预编译内核，并在运行期根据输入张量的 \((M, N, K)\)、步幅（stride）、数据类型与当前 GPU 型号实时查表（heuristics）挑出最快的那一个。当你在第三部分和第四部分写 Triton 内核时，同样会用 <code>@triton.autotune</code> 亲手复现这套“按输入规模自动择优”的机制！</p>
+
+  <p>把视角再拉回模块 2 讨论过的<strong>波次量化（Wave Quantization）</strong>：假设你正在为 B200（148 个 SM）设计一个特定尺寸矩阵乘的分块，令 \(N_{\text{CTA}} = \lceil M / T_M \rceil \times \lceil N / T_N \rceil\)，则理想情况下全卡执行的波次数与平均 SM 利用率满足：</p>
+  <div class="formula">\[W = \left\lceil \frac{N_{\text{CTA}}}{N_{\text{SM}}} \right\rceil, \qquad \eta_{\text{wave}} = \frac{N_{\text{CTA}}}{W \cdot N_{\text{SM}}}\]<small>代入 B200（\(N_{\text{SM}} = 148\)）验证：<code>matmul(2048)</code> 选 <code>64×64</code> 得 \(N_{\text{CTA}} = 1024\)、\(W = 7\)，\(\eta_{\text{wave}} = 1024 / (7 \times 148) = 98.8\%\)；若设想一个刚好产生 160 个 CTA 的中等矩阵，\(W = 2\)，第二波只有 12 个 SM 干活，\(\eta_{\text{wave}} = 160 / 296 = 54.1\%\)，将近一半硬件算力就在“尾波浪”里白白蒸发！</small></div>
+
+  <p>为了根治这种因输出分块数量与 SM 个数不整除导致的“尾波浪”损失，新一代 CUTLASS 3.x 还引入了更为精妙的 <strong>Stream-K</strong> 持久内核调度策略：不再强行规定每个线程块独占一个完整输出分块，而是将整个矩阵乘的所有 \(M \times N \times K\) 乘加工作量按固定步长均摊给正好 \(N_{\text{SM}} = 148\) 个常驻线程块，使所有 SM 在几乎同一微秒齐头并进地收尾。理解了“静态分块 → 动态缩块 → Split-K / Stream-K”的演进主线，你就真正看穿了现代线性代数库调度器的灵魂。</p>
+
+  <p>回到本节结尾讲师在 step 216 再次强调的总纲——<em>“Benchmark and profile your code!”</em>——至此你已经彻底掌握了第二部分的两把解剖刀：Benchmark 给出端到端墙钟尺度与缩放规律，Profiler 则剥开框架黑箱，把 L2 热缓存带宽（<code>add(2048)</code> 10.41 TB/s）、FP32 SIMT 与 Tensor Core 路径分野（<code>simt_sgemm</code>）、以及维数自适应分块调度（<code>64×64×16</code> vs <code>32×32×16</code>）全都摊在眼前。接下来在模块 5 中，我们就把这两把解剖刀同时挥向真实神经网络组件——GeLU 激活函数，亲眼见证算子融合如何在 B200 上砍掉 91% 的 HBM 往返数据量。</p>
+
+  <h2 id="sec-cards">6 · 架构与工程卡片：CUTLASS 3.x / CuTe 与 Nsight 剖析体系</h2>
+
+  <div class="paper-card" id="paper-cutlass">
+    <h3>NVIDIA CUTLASS 3.x &amp; CuTe: Composable Linear Algebra Templates for Hopper &amp; Blackwell</h3>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · Vijay Thakkar, Pradeep Ramani, Cris Cecka, Aniket Shivam, Haicheng Wu, Andrew Kerr 等 · 2023–2025 · <a href="https://github.com/NVIDIA/cutlass">github.com/NVIDIA/cutlass</a></div>
+    <div class="tldr">一句话定位：现代 GPU 矩阵乘的底层开源基石——用代数化的 CuTe Layout 统一描述全局显存、共享内存 Swizzle 与寄存器分片，把 Hopper/Blackwell 上极其复杂的异步流水与尾声融合模块化为可组合的 C++ 模板。</div>
+
+    <h4>背景与核心抽象</h4>
+    <p>从 Volta 到 Ampere，CUTLASS 2.x 以“Threadblock → Warp → Thread”三层显式层级组织 GEMM。但到了 Hopper（SM90）引入异步 TMA 引擎与 Warp-Group MMA（WGMMA），再到 Blackwell（SM100）引入片上 Tensor Memory（TMEM）与第 5 代 Tensor Core（<code>tcgen05.mma</code>），传统按单线程写指针偏移的代码变得难以维护。CUTLASS 3.x 因此引入了核心数学抽象 <strong>CuTe（CUDA Templates for Tensor Layouts）</strong>：将任意多维张量在内存中的排布统一抽象为一个“形状（Shape）+ 步幅（Stride）”的函数映射 \(L: \text{Coord} \to \text{Index}\)，并支持代数级的组合（composition）、分块（tiled_divide）与 Swizzle 映射。</p>
+
+    <h4>三大模块化层次（正对应本模块解码的内核名）</h4>
+    <ul>
+      <li><strong>Tile Scheduler &amp; Cluster</strong>：管理 CTA 网格如何映射到 148 个 SM（支持 Persistent Kernel 与 <code>1x1x1</code> / <code>2x1x1</code> Cluster 组播）；</li>
+      <li><strong>Collective Mainloop</strong>：负责沿 \(K\) 维循环做 <code>num_stages</code> 级软件流水线搬运与乘加累加（对应字段 <code>simt</code> / <code>64x64x16</code> / <code>3</code>）；</li>
+      <li><strong>Collective Epilogue</strong>：在累加器结果写回 HBM 之前，顺手把 Bias 加法、ReLU/GeLU 激活、量化缩放一次性融进同一趟写回（对应字段 <code>bias_f32_relu</code>），彻底消除额外的 HBM 往返——这正是我们在模块 10 手写 <code>matmul_relu_kernel</code> 的工业级形态。</li>
+    </ul>
+  </div>
+
+  <div class="paper-card" id="paper-nsight">
+    <h3>工程剖析规范卡片：PyTorch Profiler (Kineto) 与 NVIDIA Nsight 实战指南</h3>
+    <div class="paper-meta"><span class="org">PyTorch / NVIDIA Developer Tools</span> · 官方剖析工具栈 · <a href="https://pytorch.org/tutorials/recipes/recipes/profiler_recipe.html">PyTorch Profiler Recipe</a></div>
+    <div class="tldr">一句话定位：从宏观时间线抓气泡（<code>nsys</code>），到中观算子核函数对照（<code>torch.profiler</code>），再到微观硬件计数器定瓶颈（<code>ncu</code>），构成完整的三步定位闭环。</div>
+
+    <h4>Assignment 2 必会的 <code>nsys</code> 实战命令模板</h4>
+    <pre class="code-block"><code># 采集前向/反向时间线并输出 .nsys-rep 供 Nsight Systems GUI 打开审视
+nsys profile -o trace_step \
+  --trace=cuda,nvtx,osrt \
+  --cuda-memory-usage=true \
+  python benchmark_script.py</code></pre>
+    <p>使用 <code>nsys</code> 审视大模型训练步时，重点看三条轨道：（1）<strong>NVTX 区间轨</strong>：对照自己插入的 <code>forward</code> / <code>backward</code> / <code>optimizer_step</code> 标记，核查哪一阶段耗时最久；（2）<strong>CUDA HW 内核轨</strong>：放大观察相邻两个内核之间有没有长达几十微秒的空白缝隙——如果有，说明程序受限于 Python 发射开销（CPU-bound），应当考虑 <code>torch.compile</code> 或 CUDA Graphs；（3）<strong>内存拷贝轨</strong>：排查是否存在意外的同步 <code>cudaMemcpyDtoH</code>（例如训练循环里不小心写了 <code>loss.item()</code> 或把张量转成 NumPy，强行阻断异步流水）。</p>
+    <h4>当 <code>nsys</code> 锁定单个慢内核后：<code>ncu</code> 必看的四大微架构面板</h4>
+    <p>如果 <code>nsys</code> 告诉你某个自定义内核独自霸占了 40% 的训练步耗时，接下来就可以祭出 <code>ncu --set full --kernel-name ...</code> 对它做单内核 CT 扫描。打开报告后不必被上百个计数器淹没，按顺序只盯住四张核心面板即可直达根因：</p>
+    <ul>
+      <li><strong>GPU Speed of Light Throughput（SOL）</strong>：一眼给出该内核的 Compute（SM）吞吐百分比与 Memory（HBM/L2）吞吐百分比。如果两者都低于 60%，往往意味着并发度不足（低 Occupancy 或波次量化）或严重延迟停顿；</li>
+      <li><strong>Memory Workload Analysis</strong>：以流量图直观标出 HBM → L2 → L1/Shared Memory → 寄存器每一级的真实搬运字节数、缓存命中率以及共享内存 Bank Conflict 导致的重放倍数；</li>
+      <li><strong>Warp State Statistics（Warp 停顿原因分布）</strong>：精确拆解活跃 Warp 每个周期到底在等什么——<code>Stall Long Scoreboard</code> 指向 HBM/L2 长访存未隐藏，<code>Stall Short Scoreboard</code> 指向共享内存或特殊函数单元（SFU）竞争，<code>Stall Barrier</code> 则提示块内 <code>__syncthreads()</code> 负载不均；</li>
+      <li><strong>Launch Statistics &amp; Occupancy</strong>：直接对照线程块大小、单线程寄存器用量与共享内存占用，告诉你理论 Occupancy 上限卡在了模块 2 推导的哪一道硬件墙上。</li>
+    </ul>
+    <div class="note"><span class="tag">与 PyTorch Profiler 的衔接</span>在写单个自定义算子时，先用本模块的 <code>profile()</code> 函数（3 秒出表）确认融合后的内核数量与大致 CUDA 耗时；把算子塞进完整 Transformer 模型后，再切到 <code>nsys</code> 看端到端流水线与 NVTX 占比。</div>
+  </div>
+
+  <h2 id="sec-quiz">7 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>【表格诊断】在 B200 实测的 <code>add(dim=2048)</code> Profiler 表中，<code>Activity Buffer Request</code> 占了 97.09% 的 Self CPU 时间（1.961 ms），而加法内核本身只花了 4.833 μs。这说明 <code>a + b</code> 的性能瓶颈在内存缓冲申请吗？为什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>不是！</strong><code>Activity Buffer Request</code> 是 NVIDIA CUPTI 剖析工具在记录设备活动事件时自身申请记录缓冲区的监控伪影（instrumentation overhead），属于观测者开销而非被测用户代码开销。判断依据是它的 <code>Self CUDA</code> 严格为 0.000 μs，且在关闭 Profiler 的真实运行中根本不存在。评估 GPU 算子真实执行时间应聚焦于设备内核行的 <code>Self CUDA</code>（4.833 μs）。</div>
+    </details>
+    <details>
+      <summary>【带宽破案】B200 的 HBM3e 理论峰值带宽是 8 TB/s，但 <code>add(dim=2048)</code> 在 4.833 μs 内完成了 50.33 MB 的张量读写，折合有效带宽高达 10.41 TB/s。请解释为何实测带宽会“突破”HBM3e 物理极限。</summary>
+      <div class="answer"><span class="tag">参考答案</span>因为 <code>profile()</code> 在正式采样前执行了 <code>num_warmups=1</code>，而 <code>dim=2048</code> 的三个 FP32 张量（<code>a</code>、<code>b</code> 与输出）合计仅占 <strong>50.33 MB</strong>，完全小于 B200 片上高达 <strong>96–126 MB 的 L2 Cache</strong>！热身运行将数据留在了 L2 缓存中，正式采样直接命中 L2 缓存（B200 L2 带宽约 17 TB/s），因此实测的 10.41 TB/s 反映的是 L2 缓存带宽而非 HBM3e 带宽。若要测真实 HBM3e 带宽，必须像模块 5 那样把张量扩大到远超 L2 容量（如 <code>dim=16384</code>，单张量 1.07 GB）或在采样前清空 L2。</div>
+    </details>
+    <details>
+      <summary>【密码解码】假设你在某次 H100 训练剖析中看到内核名 <code>cutlass3x_sm90_tensorop_s16816gemm_bf16_bf16_f32_bf16_bf16_128x128x64_2x1x1_4_tnn_align8_...</code>，请仿照本模块解码方法，逐一说明 <code>sm90</code>、<code>tensorop</code>、<code>bf16_bf16_f32_bf16_bf16</code>、<code>128x128x64</code>、<code>2x1x1</code>、<code>4</code>、<code>align8</code> 各自代表什么含义。</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<code>sm90</code>：NVIDIA Hopper 架构（H100）；（2）<code>tensorop</code>：调用硬件 <strong>Tensor Core</strong> 矩阵乘加单元（非 SIMT）；（3）<code>bf16_bf16_f32_bf16_bf16</code>：输入 \(A, B\) 与残差/输出 \(C, D\) 为 BF16，片上累加器为 FP32 以保障数值精度；（4）<code>128x128x64</code>：CTA 分块形状 \(T_M=128, T_N=128, T_K=64\)；（5）<code>2x1x1</code>：启用 2 个 CTA 组成的 Thread Block Cluster（支持跨 SM 共享内存 TMA 组播）；（6）<code>4</code>：4 级共享内存软件流水缓冲；（7）<code>align8</code>：要求 8 元素对齐（8 × 2 B = 16 B = 128-bit 宽向量加载）。</div>
+    </details>
+    <details>
+      <summary>【调度权衡】在 B200（148 SMs）上对 <code>matmul(128)</code>，为什么 cuBLASLt 放弃了复用率更高的 <code>64x64x16</code>，转而调用 <code>32x32x16</code>？如果此时矩阵维度进一步变成极端瘦长形 \((M=128, N=128, K=16384)\)，只把 \(T_M, T_N\) 缩小到 32 还够不够？工业界通常会用什么技术进一步提升 SM 利用率？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<code>dim=128</code> 若用 <code>64×64</code> 只产生 \((128/64)^2 = 4\) 个线程块（仅激活 2.7% 的 SM）；缩成 <code>32×32</code> 可产生 16 个线程块（激活 10.8% 的 SM），将并行度翻了 4 倍，而小矩阵全驻缓存使得复用率下降几乎无痛。（2）若遇到 \(M=128, N=128, K=16384\) 的极长 \(K\) 维矩阵乘，仅在 \(M, N\) 维切分依然最多只有 16 个 CTA，且每个 CTA 要跑上千轮 \(K\) 循环，全卡近 90% 的 SM 仍会长时间空转。工业界的标准解法是 <strong>Split-K（或 Stream-K）</strong>：沿归约维 \(K\) 也切分成多份（如 8 或 16 份）交给不同线程块并行算部分和，最后再做一次轻量归约累加，从而一举填满 148 个 SM！</div>
+    </details>
+    <details>
+      <summary>【工具选型】在排查下面三个具体性能疑难时，分别应首选 <code>torch.profiler</code>、<code>nsys</code> 还是 <code>ncu</code>？（A）怀疑训练循环里某处隐藏的 <code>.item()</code> 导致 GPU 长时间断粮出现空闲气泡；（B）怀疑自己刚手写的 Triton Fused Softmax 内核存在严重的共享内存 Bank Conflict 与低 Occupancy；（C）快速核查 <code>torch.compile</code> 是否把 9 个小算子融合成了 1 个内核。</summary>
+      <div class="answer"><span class="tag">参考答案</span>（A）首选 <strong><code>nsys</code>（Nsight Systems）</strong>，因为全系统时间线能清晰展现 CPU 同步阻塞与 GPU 硬件轨上的空白气泡；（B）首选 <strong><code>ncu</code>（Nsight Compute）</strong>，因为只有它能读取 SM 级硬件性能计数器，直接报出 shared memory bank conflicts 次数、活跃 warp 比例与具体 warp stall 分布；（C）首选 <strong><code>torch.profiler</code></strong>，它只需三行代码即可在 Python 中立刻打印算子发射的内核清单与调用次数（正是下一模块对比 GeLU 三种实现的方法）。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_03.html"><span class="dir">← 上一模块</span>3 · 严谨 GPU Benchmarking</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>5 · GeLU 三种实现大对决</a>
+  </div>
+</div></main>
+</body>
+</html>

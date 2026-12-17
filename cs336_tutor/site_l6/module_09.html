@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 09 · 归约二：Row Sum 与雏形分块 · CS336 L6 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html" class="active">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+<main><div class="content">
+
+<div class="kicker">MODULE 09 · 第三部分 · Triton 内核与 PTX 底层</div>
+<h1>归约二：超长行 Row Sum 与“雏形分块”</h1>
+<p class="lede">在模块 08 的 Fused Softmax 中，我们靠一行 <code>assert num_cols &lt;= BLOCK_SIZE</code> 优雅地把整行数据一次搬进片上 SRAM，实现了 4 倍的 HBM 流量削减。但只要面对现代大语言模型的真实维度——128K 词表 Cross-Entropy、32K 序列注意力分数，或是超宽特征层的 RMSNorm——单块片上存储很快就会被撑破。本模块紧扣 <code>lecture_06.py</code> 第 488–537 行与 trace steps 338–361，系统拆解超长行归约的<strong>“雏形分块（Baby Tiling）”</strong>范式：如何用固定大小的一维条带累加器流式扫过任意长度的行、为何累加器必须常驻 FP32 寄存器并配以正确的幺半群哨兵值、末步 <code>tl.sum(acc, axis=0)</code> 在硬件里究竟如何通过 <strong>Warp Shuffle + Shared Memory</strong> 两级树形归约落地，以及如何直接把这 20 行代码升级为 <strong>CS336 Assignment 2 的超长行 RMSNorm 与 Online Softmax</strong>。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-wall">破局动机：当一行再也塞不进一个 Thread Block 时</a></li>
+    <li><a href="#sec-anatomy">逐行解剖 <code>row_sum_kernel</code>：条带累加器、FP32 精度、哨兵与微观账本</a></li>
+    <li><a href="#sec-tree-reduce">硬件深潜：<code>tl.sum(acc, axis=0)</code> 的两级树形归约</a></li>
+    <li><a href="#card-harris">经典文献卡片：并行归约七代演进与 Volta Warp Shuffle 规范</a></li>
+    <li><a href="#sec-generalize">从 Row Sum 走向 Assignment 2：超长行 RMSNorm、Online Softmax 与分块 Cross-Entropy</a></li>
+    <li><a href="#sec-quiz">自测题</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-wall">1 · 破局动机：当一行再也塞不进一个 Thread Block 时</h2>
+
+<p>回顾模块 08 中 <code>triton_softmax_kernel</code> 的第一行防御性断言：<code>assert num_cols &lt;= BLOCK_SIZE</code>，以及启动器里的核心假设 <code>block_size = triton.next_power_of_2(N)</code>。这种“一行全塞进一个块（one-shot row load）”的写法极其简洁，因为它把整行向量一次性读进片上寄存器与共享内存，随后在片上反复执行 <code>tl.max</code>、<code>tl.exp</code> 和 <code>tl.sum</code>，彻底消灭了多趟 HBM 往返。</p>
+
+<p>然而，只要把列数 \(N\) 推大，这个美好假设就会立刻撞上 GPU 硅片的物理天花板。讲座在第 490–491 行直截了当地抛出灵魂拷问：<em>“What if the row doesn't fit in a block? Example: 4096 columns, but block size is 1024...”</em>。我们不妨算一笔极其硬核的片上资源账本，看看硬塞到底会发生什么灾难：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>典型大模型行归约场景</th><th>列数 \(N\)</th><th>强制 <code>next_power_of_2(N)</code></th><th>单行 FP32 占片上空间</th><th>硬塞进单 Block 的微架构后果</th></tr></thead>
+  <tbody>
+    <tr><td>中小型隐藏层 RMSNorm（GPT-2 / Llama-7B）</td><td>\(768 \sim 4{,}096\)</td><td>\(1{,}024 \sim 4{,}096\)</td><td>\(4\text{ KB} \sim 16\text{ KB}\)</td><td>单块可装下，但若 <code>BLOCK_SIZE</code> 过大仍会挤占寄存器拉低 Occupancy。</td></tr>
+    <tr><td>超大模型 FFN / 宽层归一化</td><td>\(16{,}384 \sim 28{,}672\)</td><td>\(16{,}384 \sim 32{,}768\)</td><td>\(64\text{ KB} \sim 128\text{ KB}\)</td><td>单个块已吃掉半个 SM 的寄存器文件（A100/H100 每 SM 共 256 KB 寄存器），活跃块数骤降到 1。</td></tr>
+    <tr><td>现代词表 Softmax / Cross-Entropy（Llama 3 / Qwen）</td><td>\(128{,}256 \sim 152{,}064\)</td><td>\(131{,}072 \sim 262{,}144\)</td><td>\(512\text{ KB} \sim 1{,}024\text{ KB}\)</td><td><strong>彻底撑爆单 SM 全部 256 KB 寄存器与 228 KB SRAM！</strong>编译器被迫触发严重 <strong>Register Spilling</strong>（把数组溢写回 Local Memory，物理上就是慢速 HBM！）甚至直接拒绝编译。</td></tr>
+    <tr><td>长上下文注意力行 Softmax（未分块）</td><td>\(32{,}768 \sim 131{,}072\)</td><td>\(32{,}768 \sim 131{,}072\)</td><td>\(128\text{ KB} \sim 512\text{ KB}\)</td><td>无法单块装入，且若按元素数强开线程，单个 Block 最多只能容纳 1024 个 CUDA 硬件线程。</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>除了硬件容量上限之外，还要注意两个常被初学者混淆的底层约束：第一，NVIDIA GPU 单个 Thread Block 最多只允许启动 <strong>1024 个物理线程</strong>（32 个 Warp），Triton 中哪怕把 <code>BLOCK_SIZE</code> 设成 4096 或 8192，也不是靠开 8192 个线程，而是靠模块 07 学过的<strong>线程粗化（Thread Coarsening）</strong>让每个物理线程背负多个元素——当单线程背负的元素过多时，每线程可用寄存器逼近硬件上限 <strong>255 个 32-bit 寄存器</strong>，超出的部分全部溢出到 HBM，性能断崖式崩塌；第二，当每块吃光了 SM 的寄存器与 SRAM，SM 上同时驻留的活跃 Block 数（Occupancy）跌成 1，遇到 HBM 访存延迟时 Warp Scheduler 无其他 Warp 可切换，延迟隐藏机制彻底失效。</p>
+
+<h3>1.1 讲座三步破局策略与“雏形分块（Baby Tiling）”</h3>
+
+<p>面对“一行装不进一个块”的困境，讲座在第 493–496 行给出了极度克制却威力无穷的三步策略（以 \(N = 4096, \text{BLOCK\_SIZE} = 1024\) 为例）：</p>
+
+<ol>
+  <li><strong>沿列维切分瓦片（Break up row into tiles）</strong>：把长度为 \(N\) 的超长行按固定步长 <code>BLOCK_SIZE</code> 切成 \(T = \lceil N / \text{BLOCK\_SIZE} \rceil\) 个连续的一维瓦片（\(4096 / 1024 = 4\) 个 Tile）。无论 \(N\) 涨到 4096 还是 100 万，单次读入片上的工作集永远被死死锁在 <code>BLOCK_SIZE</code> 以内！</li>
+  <li><strong>私有累加器跨瓦片流式累加（Each thread iterates over tiles and accumulates）</strong>：在循环开始前，在高速片上寄存器中开辟一个大小为 <code>BLOCK_SIZE</code> 的累加器向量 <code>acc</code>。随后用一个 <code>for</code> 循环依次滑过每一个 Tile，把每个 Tile 中对应槽位的新数据读进来直接加到 <code>acc</code> 上——<strong>整个循环期间零跨线程通信、零同步屏障、零中间结果写回 HBM！</strong></li>
+  <li><strong>末步一次性跨线程归约（Final reduction over accumulators）</strong>：直到整行的所有瓦片都被榨干，才在循环外部对长度为 <code>BLOCK_SIZE</code> 的向量 <code>acc</code> 执行<strong>唯一一次</strong>跨线程树形归约（底层由 Warp Shuffle 或 Shared Memory 协同完成），得到该行的最终标量结果并写回 HBM。</li>
+</ol>
+
+<div class="insight"><span class="tag">为什么叫“雏形分块（Baby Tiling）”？</span>在 <code>main()</code> 末尾的官方总纲（step 441）里，Percy Liang 亲切地把 <code>row_sum</code> 称为 <strong>baby tiling</strong>，把下一模块的 <code>matmul</code> 称为正式的 <strong>tiling</strong>。两者在系统结构上是完全同源的：<strong>固定输出单元（Row Sum 固定 1 个输出行标量；Matmul 固定 1 个 \(B_M \times B_N\) 输出瓦片），沿着归约维（Row Sum 沿列维 \(N\)；Matmul 沿内积维 \(K\)）分块滑窗扫描，把部分和累加器死死钉在寄存器里，全部扫完才写回 HBM 一次！</strong>唯一区别在于：Row Sum 是一维分块，每个输入元素只用一次（算术强度仍为 \(O(1)\)，核心收益是<strong>突破片上容量限制 + 保持满带宽合并访存 + 把同步通信压缩到循环外一次</strong>）；而二维 Matmul Tiling 则叠加了块内数据复用来把算术强度拉升到 \(O(T)\)。读透今天这 20 行一维雏形分块，下一模块的二维矩阵乘分块你几乎可以秒懂！</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=338">step 338</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=341">step 341</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=343">step 343</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=345">step 345</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=347">step 347</a></div>
+
+<h2 id="sec-anatomy">2 · 逐行解剖 <code>row_sum_kernel</code>：条带累加器、FP32 精度与哨兵代数</h2>
+
+<p>讲座先构造了一个极简的 2 行 4 列验证张量来对照 PyTorch 内置实现与 Triton 手写内核的正确性（trace steps 348–361）：</p>
+
+<ul>
+  <li>输入张量（<code>step 349</code>，<code>lecture_06.py:499</code>）：<code>x = torch.tensor([[1., 2, 3, 4], [5, 6, 7, 8]], device=cuda_if_available())</code>，类型为 <code>torch.float32</code>，形状 <code>[2, 4]</code>；</li>
+  <li>基线结果（<code>step 353</code>，<code>lecture_06.py:500</code>）：<code>y1 = builtin_row_sum(x)</code> 调用 <code>x.sum(dim=1)</code>，<code>@inspect y1</code> 输出 <code>[10.0, 26.0]</code>（形状 <code>[2]</code>，\(1+2+3+4=10\)、\(5+6+7+8=26\)）；</li>
+  <li>Triton 结果（<code>steps 355–361</code>，<code>lecture_06.py:504</code>）：<code>y2 = triton_row_sum(x)</code>，<code>@inspect y2</code> 同样输出精确的 <code>[10.0, 26.0]</code>。</li>
+</ul>
+
+<p>下面是完整的启动器与内核源码（<code>lecture_06.py</code> 第 511–536 行），请像阅读精密机械图纸一样逐行审视：</p>
+
+<pre class="code-block"><code>def triton_row_sum(x: torch.Tensor, BLOCK_SIZE: int = 1024) -&gt; torch.Tensor:
+    M, N = x.shape
+    y = torch.empty(M, device=x.device, dtype=x.dtype)
+    row_sum_kernel[(M,)](x, y, N, BLOCK_SIZE=BLOCK_SIZE)
+    return y
+
+
+@triton.jit
+def row_sum_kernel(x_ptr, out_ptr, N, BLOCK_SIZE: tl.constexpr):
+    row = tl.program_id(0)  # Which row are we processing?
+
+    # Accumulator for each thread
+    # One row: T1 T2 T3 T4 | T1 T2 T3 T4 | T1 T2 T3 T4 (N = 12, BLOCK_SIZE = 4)
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+
+    # Loop over tiles
+    for start in range(0, N, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols &lt; N
+        x = tl.load(x_ptr + row * N + cols, mask=mask, other=0.0)
+        acc += x
+
+    # Final reduction from BLOCK_SIZE (all threads) to a scalar
+    result = tl.sum(acc, axis=0)
+
+    tl.store(out_ptr + row, result)</code></pre>
+
+<h3>2.1 启动器设计与 Grid 解耦</h3>
+
+<p>对比模块 08 的 <code>triton_softmax</code>，<code>triton_row_sum</code> 的启动网格依然是简洁的一维 <code>(M,)</code>——<strong>每一行独占一个 Triton Program（对应一个硬件 Thread Block）</strong>。关键变化在于：<code>BLOCK_SIZE</code> <strong>彻底与列数 \(N\) 解耦</strong>！以前必须取 <code>triton.next_power_of_2(N)</code>，现在无论 \(N = 4\) 还是 \(N = 131{,}072\)，都可以从容选取一个硬件最舒服的 2 的幂（如 <code>1024</code>、<code>2048</code> 或 <code>4096</code>），通过 <code>BLOCK_SIZE: tl.constexpr</code> 作为编译期常量喂给编译器，让 Triton 在编译时就确定寄存器布局、向量化指令宽度（如 128-bit <code>ld.global.v4.f32</code>）以及归约树深度。</p>
+
+<div class="warn"><span class="tag">源码实战排雷：隐藏的连续性假设</span>注意第 530 行写的是 <code>x_ptr + row * N + cols</code>，这隐含假设了张量 <code>x</code> 是<strong>行主序紧凑连续（contiguous）</strong>的，即行步长 <code>x.stride(0) == N</code> 且列步长 <code>x.stride(1) == 1</code>。在模块 08 的 Softmax 中，代码显式传入了 <code>x_row_stride = x.stride(0)</code>；如果我们在生产环境或 Assignment 2 里把一个切过片（如 <code>x[:, ::2]</code> 或 <code>x[:, :512]</code>）或转置过的非连续张量直接传进上面这个教学版 <code>row_sum_kernel</code>，<code>row * N</code> 就会跳到错误的内存地址！工程实践中务必像下一模块 <code>matmul_relu_kernel</code> 那样<strong>显式传入步长参数</strong>（或在启动器开头加 <code>assert x.is_contiguous()</code>）。</div>
+
+<h3>2.2 解码经典注释：<code>T1 T2 T3 T4 | T1 T2 T3 T4 | T1 T2 T3 T4</code> 条带累加模式</h3>
+
+<p>第 523 行有一句全课最具画面感的注释：<code># One row: T1 T2 T3 T4 | T1 T2 T3 T4 | T1 T2 T3 T4 (N = 12, BLOCK_SIZE = 4)</code>。为什么不是让 <code>T1</code> 连续处理第 0, 1, 2 号元素、<code>T2</code> 连续处理第 3, 4, 5 号元素（即 <code>T1 T1 T1 | T2 T2 T2 | T3 T3 T3 | T4 T4 T4</code>），而是采用这种<strong>块内连续、跨块交错（Block-Stride / Cyclic Tile Striping）</strong>的映射呢？</p>
+
+<p>答案直指模块 02 与 Lecture 5 学过的<strong>内存合并（Memory Coalescing）</strong>铁律！在每一次内循环迭代中，同一 Warp 里的 32 个相邻线程同时执行 <code>tl.load(x_ptr + row * N + start + tl.arange(0, BLOCK_SIZE))</code>：</p>
+<ul>
+  <li>在 <strong><code>T1 T2 T3 T4 | T1 T2 T3 T4</code> 条带模式</strong>下，第 0 轮循环时 `T0, T1, T2, T3` 访问的是物理地址紧挨着的 `x[0], x[1], x[2], x[3]`——32 个相邻线程恰好拼成一整条连续的 <strong>128 字节 Cache Line</strong>，HBM 一次 DRAM 突发传输（Burst Transaction）全拿回来，全局访存效率高达 <strong>100%</strong>！第 1 轮循环时它们齐步右移 `BLOCK_SIZE`，又合并抓取下一个连续 128 字节段。</li>
+  <li>反观 <strong><code>T1 T1 T1 | T2 T2 T2</code> 块切分模式</strong>：第 0 轮循环时 `T0` 读 `x[0]`、`T1` 读 `x[3]`、`T2` 读 `x[6]`……32 个线程的访存地址被拉开固定步幅（Strided Access），散落在多条不同的 128B Cache Line 里，每次只用其中 4 个字节却被迫把整条 128B 缓存行拉回 SM，有效 HBM 带宽瞬间腰斩甚至暴跌 8 倍以上！</li>
+</ul>
+
+<p>我们结合讲座在 <code>step 354</code> 展示的 <code>images/triton-row-sum.png</code> 算例（输入矩阵列数 \(N = 10\)，<code>BLOCK_SIZE = 4</code>，处理第 1 行 <code>[3, 1, 4, 1, 5, 9, 2, 6, 5, 3]</code>），用下面的高清矢量图完整追踪 3 个 Tile 的数据流、私有寄存器演化、尾部掩码与末步树形归约：</p>
+
+<!-- 原创高清 SVG 1：超长行 Row Sum 雏形分块条带累加与树形归约全流程 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="超长行 Row Sum 雏形分块与条带寄存器累加流程图">
+    <rect x="0" y="0" width="820" height="420" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">雏形分块（Baby Tiling）：Row 1 跨 3 个 Tile 条带累加与末步归约（N = 10, BLOCK_SIZE = 4）</text>
+
+    <!-- 左侧：输入矩阵行映射 -->
+    <rect x="18" y="46" width="146" height="352" rx="8" fill="#f3efe5" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="91" y="68" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">HBM 输入矩阵 X</text>
+    <text x="91" y="84" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">shape = (M, 10)</text>
+
+    <rect x="30" y="100" width="122" height="34" rx="5" fill="#ffffff" stroke="#d5cec0"/>
+    <text x="91" y="121" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" fill="#78705d">row 0 → pid 0</text>
+
+    <rect x="30" y="144" width="122" height="40" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.6"/>
+    <text x="91" y="161" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#605690">row 1 → pid 1</text>
+    <text x="91" y="176" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#605690">本块全程承包</text>
+
+    <rect x="30" y="194" width="122" height="34" rx="5" fill="#ffffff" stroke="#d5cec0"/>
+    <text x="91" y="215" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" fill="#78705d">row 2 → pid 2</text>
+
+    <rect x="30" y="238" width="122" height="34" rx="5" fill="#ffffff" stroke="#d5cec0"/>
+    <text x="91" y="259" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" fill="#78705d">row 3 → pid 3</text>
+
+    <rect x="30" y="290" width="122" height="94" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-dasharray="3,2"/>
+    <text x="91" y="310" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">HBM 合并访存</text>
+    <text x="91" y="328" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#5c4d22">每轮 t0~t3 齐步</text>
+    <text x="91" y="344" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#5c4d22">读取连续 4 列，</text>
+    <text x="91" y="360" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#5c4d22">单趟读完 0 回写</text>
+
+    <!-- 连接箭头 row 1 -> Block 1 -->
+    <line x1="152" y1="164" x2="192" y2="164" stroke="#605690" stroke-width="2"/>
+    <polygon points="189,159 197,164 189,169" fill="#605690"/>
+
+    <!-- 右侧大框：Block 1 (pid = 1) -->
+    <rect x="198" y="46" width="604" height="352" rx="10" fill="#ffffff" stroke="#605690" stroke-width="1.4" stroke-dasharray="5,3"/>
+    <text x="500" y="68" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#605690">Thread Block 1（tl.program_id(0) == 1）：acc 初始 = [0.0, 0.0, 0.0, 0.0] (FP32 寄存器)</text>
+
+    <!-- Tile 0 -->
+    <text x="218" y="94" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#2a251d">Tile 0 (start=0, cols 0–3)</text>
+    <g font-family="ui-monospace,Menlo,monospace" font-size="10.5" text-anchor="middle">
+      <rect x="218" y="102" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="260" y="122" fill="#2a251d">t0: x[0]=3</text>
+      <rect x="310" y="102" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="352" y="122" fill="#2a251d">t1: x[1]=1</text>
+      <rect x="402" y="102" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="444" y="122" fill="#2a251d">t2: x[2]=4</text>
+      <rect x="494" y="102" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="536" y="122" fill="#2a251d">t3: x[3]=1</text>
+    </g>
+    <text x="594" y="122" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#1f5a4c">→ acc += x</text>
+    <rect x="666" y="102" width="122" height="32" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="727" y="122" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">[3, 1, 4, 1]</text>
+
+    <!-- 箭头 Tile 0 -> Tile 1 -->
+    <text x="398" y="151" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#78705d">↓ loop: start += BLOCK_SIZE (4)</text>
+
+    <!-- Tile 1 -->
+    <text x="218" y="168" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#2a251d">Tile 1 (start=4, cols 4–7)</text>
+    <g font-family="ui-monospace,Menlo,monospace" font-size="10.5" text-anchor="middle">
+      <rect x="218" y="176" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="260" y="196" fill="#2a251d">t0: x[4]=5</text>
+      <rect x="310" y="176" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="352" y="196" fill="#2a251d">t1: x[5]=9</text>
+      <rect x="402" y="176" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="444" y="196" fill="#2a251d">t2: x[6]=2</text>
+      <rect x="494" y="176" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="536" y="196" fill="#2a251d">t3: x[7]=6</text>
+    </g>
+    <text x="594" y="196" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#1f5a4c">→ acc += x</text>
+    <rect x="666" y="176" width="122" height="32" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="727" y="196" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">[8, 10, 6, 7]</text>
+
+    <!-- 箭头 Tile 1 -> Tile 2 -->
+    <text x="398" y="225" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#78705d">↓ loop: start += BLOCK_SIZE (8)</text>
+
+    <!-- Tile 2 (with masking) -->
+    <text x="218" y="242" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#a1522c">Tile 2 (start=8, cols 8–11；cols 10–11 越界掩码 → other=0.0)</text>
+    <g font-family="ui-monospace,Menlo,monospace" font-size="10.5" text-anchor="middle">
+      <rect x="218" y="250" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="260" y="270" fill="#2a251d">t0: x[8]=5</text>
+      <rect x="310" y="250" width="84" height="32" rx="5" fill="#f0edf8" stroke="#605690"/>
+      <text x="352" y="270" fill="#2a251d">t1: x[9]=3</text>
+      <rect x="402" y="250" width="84" height="32" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/>
+      <text x="444" y="270" fill="#a1522c">t2: mask→0</text>
+      <rect x="494" y="250" width="84" height="32" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/>
+      <text x="536" y="270" fill="#a1522c">t3: mask→0</text>
+    </g>
+    <text x="594" y="270" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#1f5a4c">→ acc += x</text>
+    <rect x="666" y="250" width="122" height="32" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="727" y="270" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">[13, 13, 6, 7]</text>
+
+    <!-- 末步树形归约 -->
+    <line x1="218" y1="296" x2="788" y2="296" stroke="#e5dfd0" stroke-dasharray="4,3"/>
+    <text x="218" y="314" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">循环结束后唯一一次块内树形归约：result = tl.sum(acc, axis=0)</text>
+
+    <!-- 归约连线 -->
+    <rect x="242" y="324" width="58" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="271" y="340" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">13</text>
+    <rect x="314" y="324" width="58" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="343" y="340" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">13</text>
+    <rect x="396" y="324" width="58" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="425" y="340" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">6</text>
+    <rect x="468" y="324" width="58" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="497" y="340" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">7</text>
+
+    <!-- 二叉树折线 -->
+    <path d="M 271 348 L 271 358 L 343 358 L 343 348" fill="none" stroke="#9c7a2a" stroke-width="1.5"/>
+    <path d="M 425 348 L 425 358 L 497 358 L 497 348" fill="none" stroke="#9c7a2a" stroke-width="1.5"/>
+    <text x="307" y="372" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#9c7a2a">26</text>
+    <text x="461" y="372" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#9c7a2a">13</text>
+    <path d="M 307 375 L 307 383 L 461 383 L 461 375" fill="none" stroke="#1f5a4c" stroke-width="1.6"/>
+    <line x1="461" y1="383" x2="555" y2="383" stroke="#1f5a4c" stroke-width="1.6"/>
+    <polygon points="552,379 560,383 552,387" fill="#1f5a4c"/>
+
+    <!-- 最终输出 -->
+    <rect x="564" y="330" width="224" height="56" rx="7" fill="#1f5a4c"/>
+    <text x="676" y="354" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12.5" font-weight="700" fill="#ffffff">out[1] = 39.0</text>
+    <text x="676" y="374" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#e9f2ee">单次写回 HBM（3+1+4+1+5+9+2+6+5+3）</text>
+  </svg>
+  <div class="diagram-cap">图 1：对照讲座原图 <code>images/triton-row-sum.png</code>（step 354）重绘的雏形分块数据流。每个线程持有一份常驻高速寄存器的 FP32 私有累加器 <code>acc</code>，循环滑过 3 个 Tile 期间全程无跨线程通信；Tile 2 中越界的 <code>t2, t3</code> 被掩码保护并注入加法单位元 <code>0.0</code>；直到循环彻底结束，才执行唯一一次 <code>tl.sum</code> 树形归约并写回标量 <code>out[1] = 39</code>。</div>
+</div>
+
+<h3>2.3 寄存器驻留与 FP32 累加精度保护</h3>
+
+<p>请特别留意第 524 行的类型声明：<code>acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)</code>。即便上游传入的 <code>x</code> 是大模型训练标配的 <code>bfloat16</code> 或 <code>float16</code>，累加器 <code>acc</code> 也<strong>必须无条件坚持使用 FP32</strong>！这背后有双重硬核考量：</p>
+
+<ul>
+  <li><strong>数值精度护城河（防“大数吃小数” Swamping）</strong>：回忆 Lecture 5 模块 5 的浮点数位宽解剖——<code>bfloat16</code> 虽然拥有与 FP32 相同的 8 位指数，但尾数（mantissa）只有区区 <strong>7 位</strong>（精度间隔 \(\approx 2^{-7} \approx 0.0078\)）。一旦某个线程的局部累加和涨到 \(256.0\)（即 \(2^8\)），相邻两个可表示 BF16 数之间的步距（ULP）就会膨胀到 \(2^{8-7} = \mathbf{2.0}\)！此时只要新加进来的元素绝对值小于 \(1.0\)，在 BF16 舍入下会<strong>被彻底抹零吞噬</strong>！如果一行有 \(N = 4096\) 甚至 \(128{,}256\) 列，全用 BF16 累加会造成高达百分之几十的灾难性误差，反向梯度直接发散。而用 FP32（23 位尾数，ULP 精细 \(65{,}536\) 倍）在寄存器里累加，只在最后写回 HBM 时按需转回输出精度，几乎零额外开销却换来铁打的数值稳定。</li>
+  <li><strong>片上寄存器开销极轻</strong>：设 <code>BLOCK_SIZE = 1024</code>，Triton 默认开启 <code>num_warps = 4</code>（即 128 个硬件线程），那么这个长度为 1024 的 FP32 向量摊到每个物理线程上，仅仅占用 \(1024 / 128 = \mathbf{8}\) <strong>个 32-bit 寄存器（32 字节）</strong>！相比每线程 255 个寄存器的硬件上限，它只占了 3% 左右的空间，可以稳稳驻留在距 ALU 仅 1 个时钟周期延迟的寄存器堆（Register File）里，根本不必落地 Shared Memory，更不会溢出到 HBM。</li>
+</ul>
+
+<h3>2.4 哨兵值（<code>other=0.0</code>）的抽象代数视角：对比 Softmax 的 <code>-inf</code></h3>
+
+<p>把第 530 行和模块 08 的第 474 行并排放在显微镜下观察，你会发现一处极易酿成隐蔽 Bug 的关键差异：</p>
+
+<pre class="code-block"><code># 模块 08 · Fused Softmax（lecture_06.py:474）
+x_row = tl.load(x_ptrs, mask=col_offsets &lt; num_cols, other=float("-inf"))
+
+# 模块 09 · Row Sum（lecture_06.py:530）
+x = tl.load(x_ptr + row * N + cols, mask=mask, other=0.0)</code></pre>
+
+<p>为什么 Softmax 的越界哨兵必须是 <code>-inf</code>，而 Row Sum 的越界哨兵必须是 <code>0.0</code>？用抽象代数的语言一句话即可洞穿本质：任何归约运算都可以视作一个<strong>幺半群（Monoid）\((S, \oplus, e)\)</strong>，当尾块中某些槽位越界（<code>mask == False</code>）时，<code>tl.load</code> 填入的 <code>other</code> 参数<strong>必须严格等于当前归约运算的单位元（Identity Element）\(e\)</strong>，使得对任意合法元素 \(a\) 恒满足 \(a \oplus e = a\)！</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>归约运算类型</th><th>二元算子 \(\oplus\)</th><th>正确哨兵 <code>other</code>（单位元 \(e\)）</th><th>填错哨兵时的静默灾难（Bug 诊断）</th></tr></thead>
+  <tbody>
+    <tr><td><strong>求和（Row Sum / RMSNorm 平方和）</strong></td><td>\(a + b\)</td><td><code>0.0</code></td><td>若错填 <code>-inf</code>，整行结果瞬间全变 <code>-inf</code>；若漏填 <code>other</code>，Triton 默认填 0 但依赖未显式声明的行为极不安全（且某些历史版本/场景为未定义值）。</td></tr>
+    <tr><td><strong>求最大值（Softmax / ArgMax）</strong></td><td>\(\max(a, b)\)</td><td><code>float("-inf")</code></td><td>若错填 <code>0.0</code>，只要该行所有合法 logits 恰好全是负数（例如 <code>[-3.2, -1.5, -4.0]</code>），<code>tl.max</code> 会错误返回越界槽位的 <code>0.0</code>，并且随后的 <code>tl.exp(0.0)</code> 会多加出一个 <code>1.0</code> 彻底污染 Softmax 分母！</td></tr>
+    <tr><td><strong>求最小值（Row Min）</strong></td><td>\(\min(a, b)\)</td><td><code>float("inf")</code></td><td>若错填 <code>0.0</code>，全正数行的最小值会被错误压成 <code>0.0</code>。</td></tr>
+    <tr><td><strong>求连乘积（Row Prod）</strong></td><td>\(a \times b\)</td><td><code>1.0</code></td><td>若错填 <code>0.0</code>，任何含越界尾块的行乘积全部归零！</td></tr>
+    <tr><td><strong>LogSumExp（Cross-Entropy）</strong></td><td>\(\ln(e^a + e^b)\)</td><td><code>float("-inf")</code></td><td>因为 \(e^{-\infty} = 0\)，在指数空间等价于加法单位元 <code>0.0</code>；填 <code>0.0</code> 则会凭空多算 \(e^0 = 1\) 污染归一化常数。</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3>2.5 微观对比账本：小矩阵单元测试（<code>N = 4</code>）与大行实战（<code>N = 4096</code>）</h3>
+
+<p>回头细看 trace 第 355–361 步里 <code>triton_row_sum(x)</code> 在玩具张量 <code>x</code>（形状 <code>[2, 4]</code>）上的真实执行行为，你能读出一个很有意思的工程细节：启动器默认把 <code>BLOCK_SIZE</code> 设成了 <code>1024</code>，因此面对仅仅 4 列的 <code>x</code> 时，<code>range(0, 4, 1024)</code> 只会迭代 1 轮，1024 个逻辑槽位里只有前 4 个 <code>cols = [0, 1, 2, 3]</code> 满足 <code>mask == True</code>，其余 <strong>1020 个越界槽位全被掩码屏蔽并注入 <code>0.0</code></strong>！做 2×4 的正确性冒烟测试时这完全没问题，但如果在真实训练里对一个 <code>N = 128</code> 的短行硬开 <code>BLOCK_SIZE = 1024</code>，就有 87.5% 的计算槽位在空转陪跑。因此，生产级启动器通常会写一句自适应上限截断：</p>
+
+<pre class="code-block"><code># 生产级自适应 BLOCK_SIZE 选择：短行贴紧 2 的幂不浪费，长行封顶在 4096/8192 防溢写！
+MAX_FUSED_SIZE = 4096
+BLOCK_SIZE = min(triton.next_power_of_2(N), MAX_FUSED_SIZE)</code></pre>
+
+<p>再算一笔贴近真实训练的 HBM 带宽与寄存器细账：设输入矩阵为 <code>M = 8192, N = 4096</code>、精度 FP32（总大小 \(8192 \times 4096 \times 4\text{ B} = 128\text{ MB}\)），取 <code>BLOCK_SIZE = 1024, num_warps = 4</code>（128 物理线程/块）：</p>
+<ul>
+  <li><strong>总 HBM 读写流量</strong>：每行只读 1 遍输入（\(4096 \times 4 = 16\text{ KB}\)）、只写 1 个输出标量（\(4\text{ B}\)），读与写的比例高达 <strong>4096 : 1</strong>！全矩阵总流量仅 \(128.03\text{ MB}\)。在 H100（实测可用 HBM 带宽 \(\approx 3.0\text{ TB/s}\)）上，理论极限延迟仅 \(\approx \mathbf{42.7\,\mu\text{s}}\)！</li>
+  <li><strong>算术强度</strong>：每个 4 字节元素仅做 1 次浮点加法，\(\operatorname{AI} = 1 / 4 = \mathbf{0.25\text{ FLOP/B}}\)，是教科书级的极端 Memory-bound 算子。因此任何降低访存效率的失误（非合并访存、Register Spilling、多余同步写回）都会直接反映在墙钟时间上；而雏形分块恰恰把 HBM 读写压到了物理下界——<strong>输入不多读一字节，中间不多写一字节</strong>！</li>
+</ul>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=349">step 349</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=353">step 353</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=354">step 354</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=359">step 359</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=361">step 361</a></div>
+
+<h2 id="sec-tree-reduce">3 · 硬件深潜：<code>tl.sum(acc, axis=0)</code> 的两级树形归约</h2>
+
+<p>在 Python 源码层面，第 534 行只轻描淡写地写了一句 <code>result = tl.sum(acc, axis=0)</code>。但在 PTX 汇编与硅片微架构里，把分散在 128 个（甚至 256 个）物理线程私有寄存器中的 1024 个浮点数合并成唯一一个标量，是 GPU 并行编程最经典的算法之一。讲座在 <code>step 347</code> 特别点明了它的两大硬件支柱：<strong>shared memory or warp shuffles</strong>。</p>
+
+<p>首先要问一个直觉问题：<strong>为什么我们宁可先让每个线程自己默默累完所有瓦片，再在循环外做一次 <code>tl.sum</code>，而不在每个瓦片内部立刻调用 <code>tl.sum(x, axis=0)</code>？</strong>算一下通信复杂度就豁然开朗了：如果一行有 \(T = \lceil N / B \rceil\) 个瓦片，在循环内归约意味着你要执行 \(T\) 次跨线程归约、触发 \(T\) 次全块屏障同步（<code>bar.sync</code>）与 \(T\) 轮共享内存读写；而把归约挪到循环外，跨线程同步被骤降为<strong>恒定的 1 次</strong>！这就是并行计算理论中的 <strong>Work-Efficient Local Accumulation（局部线性累加 + 末步对数归约）</strong> 黄金法则。</p>
+
+<p>接下来，我们掀开 Triton 编译器生成的 PTX 盖子，看清 <code>tl.sum(acc, axis=0)</code> 在真实 GPU 上执行的<strong>三级接力赛</strong>（以 <code>BLOCK_SIZE = 1024, num_warps = 4</code> 共 128 线程为例）：</p>
+
+<ol>
+  <li><strong>第 0 级 · 线程私有寄存器的本地折叠（Thread-Local Serial Fold）</strong>：因为每条物理线程持有 \(1024 / 128 = 8\) 个寄存器（<code>r0..r7</code>），不需要任何线程间通信，每个线程先在自己内部执行 7 条 <code>add.f32</code> 指令，把 8 个数折成 1 个标量 <code>val</code>。耗时仅数个时钟周期，零同步！</li>
+  <li><strong>第 1 级 · Warp 内蝶形混洗归约（Intra-Warp Butterfly Shuffle，<code>shfl.sync.bfly.b32</code>）</strong>：现在每个 Warp 里的 32 个线程各手握 1 个局部和。从 NVIDIA Kepler（SM 3.0）起，硬件在 Warp 内部提供了一套专用的<strong>寄存器直连交叉开关（Crossbar）</strong>——<code>shfl.sync.bfly.b32</code> 指令。它允许 <code>lane_id</code> 号线程直接把寄存器传给 <code>lane_id ^ offset</code> 号线程（按位异或 XOR 配对），<strong>完全绕过 Shared Memory、零 Bank Conflict、零 <code>bar.sync</code> 同步停顿</strong>！只需 5 条指令（步长依次为 \(\text{offset} = 16, 8, 4, 2, 1\)，因为 \(\log_2 32 = 5\)），32 个线程就会全部拿到该 Warp 的完整总和：
+    <pre class="code-block"><code>// PTX / CUDA 等价逻辑：5 步完成 32 线程 Warp 全归约（All-Reduce）
+val += __shfl_xor_sync(0xffffffff, val, 16); // lane i 与 lane i^16 互换并相加
+val += __shfl_xor_sync(0xffffffff, val,  8); // lane i 与 lane i^8  互换并相加
+val += __shfl_xor_sync(0xffffffff, val,  4);
+val += __shfl_xor_sync(0xffffffff, val,  2);
+val += __shfl_xor_sync(0xffffffff, val,  1); // 此时 32 个 lane 均持有本 Warp 总和！</code></pre>
+  </li>
+  <li><strong>第 2 级 · 跨 Warp 共享内存汇聚（Inter-Warp Shared Memory Reduction）</strong>：Warp Shuffle 无法跨越 Warp 边界（不同 Warp 拥有彼此隔离的寄存器视图）。此时 4 个 Warp 各自已经归约出了 1 个代表值（分别存于各 Warp 的 <code>lane 0</code>）。于是：
+    <ul>
+      <li>每个 Warp 的 <code>lane 0</code> 将本 Warp 总和写入片上共享内存极小的 4 元素槽位：<code>smem[warp_id] = val</code>（总计仅占 <strong>16 字节</strong> SRAM！）；</li>
+      <li>执行唯一一次全块屏障同步 <code>bar.sync 0</code>（CUDA 中的 <code>__syncthreads()</code>），确保全部 4 个 Warp 都已写完；</li>
+      <li>仅由 <code>warp 0</code> 的前 4 个线程从 <code>smem[0..3]</code> 读出这 4 个数，再做 2 步 Warp Shuffle（<code>offset = 2, 1</code>），得到整块 1024 元素的最终标量 <code>result</code>（若后续还要广播给全块，如 Softmax 减 <code>max</code>，再由 <code>smem[0]</code> 广播一次即可）；</li>
+      <li>最后仅由单个代表线程执行 <code>tl.store(out_ptr + row, result)</code> 将 4 字节标量写回 HBM。</li>
+    </ul>
+  </li>
+</ol>
+
+<p>算一下总深度：对于 \(B = 1024\) 个元素、\(W = 4\) 个 Warp，整个跨线程通信的指令开销只有 <strong>\(5\text{ (Warp 内)} + 1\text{ (SMEM 写)} + 1\text{ (bar.sync)} + 1\text{ (SMEM 读)} + 2\text{ (Warp 0 终结)} = 10\) 条底层操作</strong>，且全程只消耗了 <strong>16 字节共享内存</strong>！而你写 Triton 时，完全不需要手写一行 <code>__shfl_xor_sync</code> 或手动管理 <code>__shared__ float smem[32]</code>，Triton 的 <code>ConvertLayout</code> / <code>TritonGPUToLLVM</code> 编译器后端会自动把 <code>tl.sum(acc, axis=0)</code> 降维（lowering）成上述最紧致的硬件指令序列。</p>
+
+<!-- 原创高清 SVG 2：两级树形归约硬件架构图（Warp Shuffle 蝶形互连 + Shared Memory 跨 Warp 汇聚） -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="tl.sum 底层两级树形归约硬件实现：Warp Shuffle 蝶形互连与 Shared Memory 跨 Warp 汇聚">
+    <rect x="0" y="0" width="820" height="390" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">tl.sum(acc, axis=0) 底层两级硬件归约：Warp Shuffle 蝶形网络 + Shared Memory 汇聚</text>
+
+    <!-- 上半区：Stage 1 Warp Shuffle 蝶形网络（以 8 lane 直观展示，注记 32 lane 为 5 轮） -->
+    <rect x="20" y="38" width="780" height="196" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+    <rect x="20" y="38" width="780" height="26" rx="8" fill="#e9f2ee"/>
+    <text x="410" y="55" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">第一级：Warp 内部蝶形归约 shfl.sync.bfly.b32（寄存器直连 · 零 Shared Memory · 零屏障 · 下以 8 lane 示意，实际 32 lane 为 5 轮）</text>
+
+    <!-- 左侧轮次标签 -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">
+      <text x="34" y="88" font-weight="700" fill="#2a251d">初始寄存器</text>
+      <text x="34" y="130">offset = 4</text>
+      <text x="34" y="168">offset = 2</text>
+      <text x="34" y="206">offset = 1</text>
+    </g>
+
+    <!-- 8 个 lane 的水平位置: 150, 232, 314, 396, 478, 560, 642, 724 (步距 82) -->
+    <!-- Row 0: 初始节点 -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="10" text-anchor="middle">
+      <rect x="122" y="72" width="56" height="22" rx="4" fill="#f0edf8" stroke="#605690"/><text x="150" y="87" fill="#2a251d">L0: v0</text>
+      <rect x="204" y="72" width="56" height="22" rx="4" fill="#f0edf8" stroke="#605690"/><text x="232" y="87" fill="#2a251d">L1: v1</text>
+      <rect x="286" y="72" width="56" height="22" rx="4" fill="#f0edf8" stroke="#605690"/><text x="314" y="87" fill="#2a251d">L2: v2</text>
+      <rect x="368" y="72" width="56" height="22" rx="4" fill="#f0edf8" stroke="#605690"/><text x="396" y="87" fill="#2a251d">L3: v3</text>
+      <rect x="450" y="72" width="56" height="22" rx="4" fill="#f0edf8" stroke="#605690"/><text x="478" y="87" fill="#2a251d">L4: v4</text>
+      <rect x="532" y="72" width="56" height="22" rx="4" fill="#f0edf8" stroke="#605690"/><text x="560" y="87" fill="#2a251d">L5: v5</text>
+      <rect x="614" y="72" width="56" height="22" rx="4" fill="#f0edf8" stroke="#605690"/><text x="642" y="87" fill="#2a251d">L6: v6</text>
+      <rect x="696" y="72" width="56" height="22" rx="4" fill="#f0edf8" stroke="#605690"/><text x="724" y="87" fill="#2a251d">L7: v7</text>
+    </g>
+
+    <!-- 蝶形连线 Round 1: offset=4 (0<->4, 1<->5, 2<->6, 3<->7) -->
+    <g stroke="#9c7a2a" stroke-width="1.1" opacity="0.72" fill="none">
+      <line x1="150" y1="94" x2="478" y2="118"/><line x1="478" y1="94" x2="150" y2="118"/>
+      <line x1="232" y1="94" x2="560" y2="118"/><line x1="560" y1="94" x2="232" y2="118"/>
+      <line x1="314" y1="94" x2="642" y2="118"/><line x1="642" y1="94" x2="314" y2="118"/>
+      <line x1="396" y1="94" x2="724" y2="118"/><line x1="724" y1="94" x2="396" y2="118"/>
+    </g>
+    <!-- 竖直保持线 -->
+    <g stroke="#d5cec0" stroke-width="1">
+      <line x1="150" y1="94" x2="150" y2="118"/><line x1="232" y1="94" x2="232" y2="118"/>
+      <line x1="314" y1="94" x2="314" y2="118"/><line x1="396" y1="94" x2="396" y2="118"/>
+      <line x1="478" y1="94" x2="478" y2="118"/><line x1="560" y1="94" x2="560" y2="118"/>
+      <line x1="642" y1="94" x2="642" y2="118"/><line x1="724" y1="94" x2="724" y2="118"/>
+    </g>
+
+    <!-- Round 1 节点 -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9.5" text-anchor="middle">
+      <rect x="122" y="118" width="56" height="18" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="150" y="130" fill="#5c4d22">v0+v4</text>
+      <rect x="204" y="118" width="56" height="18" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="232" y="130" fill="#5c4d22">v1+v5</text>
+      <rect x="286" y="118" width="56" height="18" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="314" y="130" fill="#5c4d22">v2+v6</text>
+      <rect x="368" y="118" width="56" height="18" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="396" y="130" fill="#5c4d22">v3+v7</text>
+      <rect x="450" y="118" width="56" height="18" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="478" y="130" fill="#5c4d22">v0+v4</text>
+      <rect x="532" y="118" width="56" height="18" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="560" y="130" fill="#5c4d22">v1+v5</text>
+      <rect x="614" y="118" width="56" height="18" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="642" y="130" fill="#5c4d22">v2+v6</text>
+      <rect x="696" y="118" width="56" height="18" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="724" y="130" fill="#5c4d22">v3+v7</text>
+    </g>
+
+    <!-- 蝶形连线 Round 2: offset=2 (0<->2, 1<->3, 4<->6, 5<->7) -->
+    <g stroke="#605690" stroke-width="1.2" opacity="0.78" fill="none">
+      <line x1="150" y1="136" x2="314" y2="156"/><line x1="314" y1="136" x2="150" y2="156"/>
+      <line x1="232" y1="136" x2="396" y2="156"/><line x1="396" y1="136" x2="232" y2="156"/>
+      <line x1="478" y1="136" x2="642" y2="156"/><line x1="642" y1="136" x2="478" y2="156"/>
+      <line x1="560" y1="136" x2="724" y2="156"/><line x1="724" y1="136" x2="560" y2="156"/>
+    </g>
+
+    <!-- Round 2 节点 -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9.2" text-anchor="middle">
+      <rect x="122" y="156" width="56" height="18" rx="3" fill="#f0edf8" stroke="#605690"/><text x="150" y="168" fill="#605690">偶项和</text>
+      <rect x="204" y="156" width="56" height="18" rx="3" fill="#f0edf8" stroke="#605690"/><text x="232" y="168" fill="#605690">奇项和</text>
+      <rect x="286" y="156" width="56" height="18" rx="3" fill="#f0edf8" stroke="#605690"/><text x="314" y="168" fill="#605690">偶项和</text>
+      <rect x="368" y="156" width="56" height="18" rx="3" fill="#f0edf8" stroke="#605690"/><text x="396" y="168" fill="#605690">奇项和</text>
+      <rect x="450" y="156" width="56" height="18" rx="3" fill="#f0edf8" stroke="#605690"/><text x="478" y="168" fill="#605690">偶项和</text>
+      <rect x="532" y="156" width="56" height="18" rx="3" fill="#f0edf8" stroke="#605690"/><text x="560" y="168" fill="#605690">奇项和</text>
+      <rect x="614" y="156" width="56" height="18" rx="3" fill="#f0edf8" stroke="#605690"/><text x="642" y="168" fill="#605690">偶项和</text>
+      <rect x="696" y="156" width="56" height="18" rx="3" fill="#f0edf8" stroke="#605690"/><text x="724" y="168" fill="#605690">奇项和</text>
+    </g>
+
+    <!-- 蝶形连线 Round 3: offset=1 (0<->1, 2<->3, 4<->5, 6<->7) -->
+    <g stroke="#1f5a4c" stroke-width="1.3" fill="none">
+      <line x1="150" y1="174" x2="232" y2="194"/><line x1="232" y1="174" x2="150" y2="194"/>
+      <line x1="314" y1="174" x2="396" y2="194"/><line x1="396" y1="174" x2="314" y2="194"/>
+      <line x1="478" y1="174" x2="560" y2="194"/><line x1="560" y1="174" x2="478" y2="194"/>
+      <line x1="642" y1="174" x2="724" y2="194"/><line x1="724" y1="174" x2="642" y2="194"/>
+    </g>
+
+    <!-- Round 3 最终每个 lane 均拿到 Σ(warp) -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9.5" text-anchor="middle" font-weight="700">
+      <rect x="122" y="194" width="56" height="22" rx="4" fill="#1f5a4c"/><text x="150" y="209" fill="#ffffff">Warp 和</text>
+      <rect x="204" y="194" width="56" height="22" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/><text x="232" y="209" fill="#1f5a4c">Warp 和</text>
+      <rect x="286" y="194" width="56" height="22" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/><text x="314" y="209" fill="#1f5a4c">Warp 和</text>
+      <rect x="368" y="194" width="56" height="22" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/><text x="396" y="209" fill="#1f5a4c">Warp 和</text>
+      <rect x="450" y="194" width="56" height="22" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/><text x="478" y="209" fill="#1f5a4c">Warp 和</text>
+      <rect x="532" y="194" width="56" height="22" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/><text x="560" y="209" fill="#1f5a4c">Warp 和</text>
+      <rect x="614" y="194" width="56" height="22" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/><text x="642" y="209" fill="#1f5a4c">Warp 和</text>
+      <rect x="696" y="194" width="56" height="22" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/><text x="724" y="209" fill="#1f5a4c">Warp 和</text>
+    </g>
+    <text x="150" y="228" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#1f5a4c">lane 0 代表写入 SMEM</text>
+
+    <!-- 下半区：Stage 2 跨 Warp Shared Memory 汇聚 -->
+    <rect x="20" y="248" width="780" height="128" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.3"/>
+    <rect x="20" y="248" width="780" height="26" rx="8" fill="#faf4e1"/>
+    <text x="410" y="265" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">第二级：跨 Warp 共享内存汇聚（以 num_warps = 4 共 128 线程为例 · 仅占 16 字节 SRAM + 1 次 bar.sync 0）</text>
+
+    <!-- 4 个 Warp 输出 -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="10" text-anchor="middle">
+      <rect x="38" y="286" width="84" height="30" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="80" y="305" fill="#1f5a4c" font-weight="700">Warp 0 L0</text>
+      <rect x="38" y="324" width="84" height="30" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="80" y="343" fill="#1f5a4c" font-weight="700">Warp 1 L0</text>
+      <rect x="132" y="286" width="84" height="30" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="174" y="305" fill="#1f5a4c" font-weight="700">Warp 2 L0</text>
+      <rect x="132" y="324" width="84" height="30" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="174" y="343" fill="#1f5a4c" font-weight="700">Warp 3 L0</text>
+    </g>
+
+    <!-- 箭头 -> SMEM -->
+    <line x1="216" y1="320" x2="258" y2="320" stroke="#9c7a2a" stroke-width="1.8"/>
+    <polygon points="255,316 263,320 255,324" fill="#9c7a2a"/>
+
+    <!-- SMEM[0..3] -->
+    <rect x="266" y="286" width="160" height="72" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+    <text x="346" y="304" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#9c7a2a">Shared Memory (16 B)</text>
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9.8" text-anchor="middle">
+      <rect x="276" y="314" width="32" height="24" rx="3" fill="#ffffff" stroke="#9c7a2a"/><text x="292" y="330" fill="#2a251d">s[0]</text>
+      <rect x="312" y="314" width="32" height="24" rx="3" fill="#ffffff" stroke="#9c7a2a"/><text x="328" y="330" fill="#2a251d">s[1]</text>
+      <rect x="348" y="314" width="32" height="24" rx="3" fill="#ffffff" stroke="#9c7a2a"/><text x="364" y="330" fill="#2a251d">s[2]</text>
+      <rect x="384" y="314" width="32" height="24" rx="3" fill="#ffffff" stroke="#9c7a2a"/><text x="400" y="330" fill="#2a251d">s[3]</text>
+    </g>
+    <text x="346" y="352" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#a1522c">__syncthreads() / bar.sync 0</text>
+
+    <!-- 箭头 -> Warp 0 Final Shuffle -->
+    <line x1="426" y1="320" x2="466" y2="320" stroke="#605690" stroke-width="1.8"/>
+    <polygon points="463,316 471,320 463,324" fill="#605690"/>
+
+    <rect x="474" y="286" width="144" height="72" rx="6" fill="#f0edf8" stroke="#605690"/>
+    <text x="546" y="308" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#605690">Warp 0 末步归约</text>
+    <text x="546" y="326" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#4c4636">shfl.bfly(2, 1)</text>
+    <text x="546" y="344" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#4c4636">s[0]+s[1]+s[2]+s[3]</text>
+
+    <!-- 箭头 -> HBM -->
+    <line x1="618" y1="320" x2="652" y2="320" stroke="#1f5a4c" stroke-width="1.8"/>
+    <polygon points="649,316 657,320 649,324" fill="#1f5a4c"/>
+
+    <rect x="660" y="290" width="124" height="62" rx="6" fill="#1f5a4c"/>
+    <text x="722" y="315" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#ffffff">tl.store</text>
+    <text x="722" y="335" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#e9f2ee">out[row] → HBM</text>
+  </svg>
+  <div class="diagram-cap">图 2：<code>tl.sum(acc, axis=0)</code> 的底层两级硬件归约。第一级利用 <code>shfl.sync.bfly.b32</code> 在单个 Warp 的寄存器交叉开关上完成全归约（32 个 lane 仅需 5 条指令，零共享内存开销）；第二级由各 Warp 的 lane 0 将结果写入 16 字节共享内存，经唯一一次 <code>bar.sync 0</code> 后由 Warp 0 完成终结并写回 HBM。</div>
+</div>
+
+<h2 id="card-harris">4 · 经典文献卡片：GPU 并行归约的七代演进史</h2>
+
+<p>你在 Triton 里写下的短短 20 行 <code>row_sum_kernel</code>，实际上站在了 CUDA 诞生以来近二十年并行归约优化史的巨人肩膀上。为了让你彻底打通高层 Triton 语法与底层 CUDA/PTX 工程直觉，请精读这份 GPU 编程史上的“圣经级”文献卡片：</p>
+
+<div class="paper-card" id="paper-harris2007">
+  <h3>Optimizing Parallel Reduction in CUDA &amp; Modern Warp Shuffle Primitives</h3>
+  <div class="paper-meta"><span class="org">NVIDIA Developer Technology</span> · Mark Harris（2007，经典七步演进）· NVIDIA PTX ISA / CUDA Warp-Level Primitives（<code>__shfl_xor_sync</code>, Volta+ 独立线程调度）· <a href="https://developer.download.nvidia.com/assets/cuda/files/reduction.pdf">NVIDIA 官方经典讲义 PDF</a></div>
+  <div class="tldr">一句话定位：GPU 性能工程的开山教科书——用 7 次步步惊心的重构，把一个简单的数组求和内核带宽利用率从 2.1 GB/s 拉升到 73.3 GB/s（加速 30×），并直接奠定了今天 Triton <code>tl.sum</code> 底层“本地多元素累加 + Warp Shuffle 蝶形归约 + 极小 Shared Memory 汇总”的工业标准。</div>
+
+  <h4>背景与动机</h4>
+  <p>并行归约（Sum / Max / Min）几乎没有算术强度（每读 4 字节只做 1 次加法，\(\operatorname{AI} = 0.25\text{ FLOP/B}\)），是纯粹的 <strong>Memory-bound</strong> 算子，其理论上限就是 GPU 峰值 HBM 带宽。但在早期 CUDA 编程中，新手随手写出的树形归约往往连理论带宽的 3% 都跑不到——问题全藏在 <strong>Warp 分化、Shared Memory Bank Conflict、空转线程与多余同步</strong> 这四个微架构暗坑里。</p>
+
+  <h4>核心七代演进与现代第八代（Warp Shuffle）</h4>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>代际</th><th>核心优化动作</th><th>消灭的硬件瓶颈</th><th>对应到我们今天的 Triton 代码</th></tr></thead>
+    <tbody>
+      <tr><td><strong>v1 → v2</strong></td><td>交错寻址改为连续线程 ID（消除 <code>tid % (2*s) == 0</code>）</td><td>消灭 <strong>Warp Control Divergence</strong>（分支分化）与昂贵的整数取模指令</td><td>Triton 向量化原语天然规避显式分支</td></tr>
+      <tr><td><strong>v2 → v3</strong></td><td>交错寻址改为<strong>顺序跨步寻址（Sequential Addressing）</strong></td><td>消灭 <strong>Shared Memory 32-way Bank Conflict</strong></td><td>条带加载确保合并访存与无冲突布局</td></tr>
+      <tr><td><strong>v3 → v4</strong></td><td><strong>First Add During Load</strong>（加载时即累加多个元素）</td><td>第一轮一半线程只读数不干活的浪费，直接提速 ~2×</td><td>正是我们 <code>for start in range(0, N, BLOCK_SIZE)</code> 的<strong>雏形分块私有累加器</strong>！</td></tr>
+      <tr><td><strong>v4 → v5/v6</strong></td><td>最后 32 线程内循环展开（Unroll Last Warp）+ 模板完全展开</td><td>削减循环控制指令与末 5 轮冗余 <code>__syncthreads()</code></td><td><code>BLOCK_SIZE: tl.constexpr</code> 使编译器完全静态展开归约树</td></tr>
+      <tr><td><strong>v7（多元素）</strong></td><td><strong>Algorithm Cascading</strong>（每线程先串行累 \(O(\log N)\) 个元素再并行归约）</td><td>达到并行算法理论最优功效率（Work-Efficient），隐藏访存延迟</td><td><strong><code>row_sum_kernel</code> 完整范式</strong>：局部线性累完再做一次 <code>tl.sum</code></td></tr>
+      <tr><td><strong>v8（现代标准）</strong></td><td>用 <strong><code>shfl.sync.bfly.b32</code></strong> 取代 Warp 内 Shared Memory 归约（Volta+ 强制带 <code>.sync</code> 掩码）</td><td>彻底免去 Warp 内共享内存读写与 <code>volatile</code> 竞争隐患（支持 Volta 独立线程调度）</td><td>Triton 后端对 <code>tl.sum</code> / <code>tl.max</code> 的默认 PTX 代码生成！</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h4>关键数字与启发</h4>
+  <p>在 Mark Harris 原始的 G80 GPU 测试中，仅凭这 7 步重构，同等计算量的归约延迟就从 <strong>8.05 ms 骤降至 0.27 ms（30.04× 加速）</strong>，实测带宽逼近芯片 DRAM 物理极限！而今天我们在 Triton 里只写了 10 行高层代码，编译器便帮我们自动吃进了这全部八代微架构红利——前提是你必须懂得<strong>为什么把 <code>acc += x</code> 写在循环里、把 <code>tl.sum(acc, axis=0)</code> 写在循环外</strong>！</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=346">step 346</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=347">step 347</a></div>
+</div>
+
+<div class="paper-card" id="paper-warp-primitives">
+  <h3>Using CUDA Warp-Level Primitives（Volta 独立线程调度与 <code>shfl.sync</code> 规范）</h3>
+  <div class="paper-meta"><span class="org">NVIDIA Developer Blog</span> · Yuan Lin, Vinod Grover（NVIDIA Compiler &amp; Architecture Team, 2018）· <a href="https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/">NVIDIA 官方架构解析原文</a></div>
+  <div class="tldr">一句话定位：解开“为什么现代 PTX 蝶形混洗指令必须带上 <code>.sync</code> 和 32 位活跃线程掩码 <code>0xffffffff</code>”的底层架构密钥——Volta 及后续架构（A100/H100/B200）引入了独立线程调度（Independent Thread Scheduling），彻底终结了旧式“隐式锁步同步”假设。</div>
+
+  <h4>从隐式锁步到显式 <code>.sync</code> 掩码</h4>
+  <p>在 Pascal 及更早的 GPU 架构中，同一个 Warp 里的 32 条线程共享同一个程序计数器（PC），老派 CUDA 程序员常常在 Mark Harris v5 的最后 32 线程里大胆省略 <code>__syncthreads()</code>，靠 <code>volatile</code> 修饰共享内存赌它们天然步调一致。从 <strong>Volta（V100）</strong>开始，NVIDIA 为每一条线程配备了独立的 PC 与调用栈，让分化分支能够更细粒度地交错执行——这一硬件革新让老式的隐式锁步归约瞬间出现竞态死锁隐患！为此，NVIDIA 全面废弃旧版 <code>__shfl_xor</code>，强制推行带活跃掩码的新原语 <strong><code>__shfl_xor_sync(mask, val, laneMask)</code></strong>（对应 PTX <code>shfl.sync.bfly.b32</code>）：在交换寄存器之前，硬件先确保 <code>mask</code> 指定的所有参与线程在同一点完成汇聚，再无锁完成寄存器直连交换。</p>
+
+  <h4>为什么这对写 Triton 内核的你至关重要？</h4>
+  <p>在 Triton 中，你永远不必提心吊胆地手算 32 位线程掩码，也永远不会因为漏加 <code>.sync</code> 而在 H100 上踩出难以复现的随机竞态 Bug——只要你坚持用块级原语 <code>tl.sum</code> / <code>tl.max</code> 并在循环外触发归约，Triton 的编译器后端会自动生成 100% 符合目标架构（SM80 / SM90 / SM100）内存模型与独立调度规范的 <code>shfl.sync.bfly</code> + <code>bar.sync</code> 指令序列！</p>
+</div>
+
+<h2 id="sec-generalize">5 · 从 Row Sum 走向 Assignment 2：超长行 RMSNorm 与 Online Softmax</h2>
+
+<p>千万别以为 <code>row_sum_kernel</code> 只是一个课堂上的玩具算例——它实际上是 <strong>CS336 Assignment 2 乃至生产级大模型算子库（Liger-Kernel、FlashAttention、vLLM）中最通用的“超长行分块骨架”</strong>。只要往这套 <code>for start in range(0, N, BLOCK_SIZE)</code> 骨架里填入不同的局部累加状态，你就能立刻解锁两大核心算子：</p>
+
+<h3>5.1 实战升级 A：任意宽度的超长行 Fused RMSNorm</h3>
+
+<p>Llama / Qwen 等现代 Transformer 标配的 RMSNorm 定义为：</p>
+
+<div class="formula">\[\operatorname{RMSNorm}(\mathbf{x})_j = \frac{x_j}{\sqrt{\frac{1}{N}\sum_{k=1}^{N} x_k^2 + \varepsilon}} \cdot g_j, \qquad j = 1, \dots, N\]<small>与 Row Sum 的唯一区别，是先求平方和 \(\sum x_k^2\) 得到整行标量缩放因子 \(\text{rstd} = \big(\frac{1}{N}\sum x_k^2 + \varepsilon\big)^{-1/2}\)，再回头对每个元素乘上 \(\text{rstd} \cdot g_j\)。</small></div>
+
+<p>当特征维 \(N \le 4096\) 时，单块装得下整行，一趟读入即可完成；但若模型宽度 \(N\) 很大或希望内核兼容任意长度 \(N\)，直接复用今天的雏形分块模板写一个<strong>两趟流式超长行 RMSNorm</strong>即可无惧任何维度：</p>
+
+<pre class="code-block"><code>@triton.jit
+def rmsnorm_long_row_kernel(x_ptr, g_ptr, y_ptr, x_row_stride, y_row_stride, N, eps, BLOCK_SIZE: tl.constexpr):
+    row = tl.program_id(0)
+    x_row_ptr = x_ptr + row * x_row_stride
+    y_row_ptr = y_ptr + row * y_row_stride
+
+    # Pass 1：完全复用 Row Sum 雏形分块骨架，求平方和
+    sq_acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for start in range(0, N, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols &lt; N
+        x = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        sq_acc += x * x
+    mean_sq = tl.sum(sq_acc, axis=0) / N
+    rstd = tl.rsqrt(mean_sq + eps)  # 快速硬件倒数平方根
+
+    # Pass 2：再次按块流式扫过，写出归一化结果（若行可驻留 L2，此趟几乎零 HBM 读开销！）
+    for start in range(0, N, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols &lt; N
+        x = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(g_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        y = x * rstd * g
+        tl.store(y_row_ptr + cols, y, mask=mask)</code></pre>
+
+<div class="note"><span class="tag">L2 Cache 隐藏红利</span>表面上看，上面两趟流式版把 <code>x</code> 读了两遍（理论流量 \(3MN\) 而非单块版的 \(2MN\)）。但在现代 GPU 上（A100 有 40 MB L2 Cache、H100 高达 50 MB L2 Cache），只要单个 SM 正在处理的若干行数据总大小远小于 L2 容量，Pass 1 刚刚从 HBM 拉上来的 <code>x</code> 在 Pass 2 时几乎 <strong>100% 命中高速 L2 缓存</strong>！因此你既彻底杜绝了 Register Spilling 风险，又几乎不损失任何有效带宽——这也是工业界 <code>LayerNorm</code> / <code>RMSNorm</code> 大尺寸分支的标配写法。</div>
+
+<h3>5.2 实战升级 B：超长行 Online Softmax（从 1 个累加器到 2 个统计量）</h3>
+
+<p>现在回到本模块最开头的问题：<strong>如果 4096 列甚至 128K 词表做 Softmax 装不进一个块，怎么用雏形分块骨架搞定？</strong></p>
+
+<p>在朴素安全 Softmax 里，你必须先扫一整遍找全局最大值 \(m = \max_k x_k\)，再扫第二遍求分母 \(d = \sum_k e^{x_k - m}\)，最后扫第三遍写出输出——整整 3 趟！但如果把 Row Sum 的单累加器 <code>acc</code> 升级为 Lecture 5 模块 11 学过的 <strong>Online Softmax 二元组状态 \((m_t, d_t)\)</strong>，你就能在 <strong>Pass 1 单趟扫描</strong>中同时算出精确的全局最大值与归一化分母：</p>
+
+<div class="formula">\[\begin{aligned}
+  m_{\text{new}} &= \max\!\big(m_{\text{old}},\; \max(\mathbf{x}_{\text{tile}})\big) \\
+  d_{\text{new}} &= d_{\text{old}} \cdot \exp(m_{\text{old}} - m_{\text{new}}) + \sum \exp(\mathbf{x}_{\text{tile}} - m_{\text{new}})
+\end{aligned}\]<small>在块级循环里，每个瓦片只需维护标量 <code>m_running</code>（初值 <code>-inf</code>）和 <code>d_running</code>（初值 <code>0.0</code>），尾块 <code>tl.load</code> 依然使用哨兵 <code>other=float("-inf")</code>（保证既不抬高最大值，又因 \(e^{-\infty} = 0\) 严格不污染分母求和！）。</small></div>
+
+<p>看看这两者的惊人统一：对于 <strong>Fused Cross-Entropy Loss</strong>（词表 \(V = 128{,}256\)），你甚至连 Pass 2 写出整个 \(V\) 维概率分布都不需要——只要 Pass 1 扫完所有瓦片拿到最终的 \(\log \sum_k e^{x_k} = m + \ln d\)，再用目标标签索引读出唯一的 \(x_{\text{target}}\)，直接算出标量损失 \(\mathcal{L} = m + \ln d - x_{\text{target}}\)！连 <code>logits</code> 规模的中间概率矩阵都彻底消失了！而当你在这一维 Online Softmax 外再套一层 \(Q_i K_j^\top\) 和 \(\tilde{P}_{ij} V_j\)，它就无缝生长成了 <strong>FlashAttention-2</strong>！</p>
+
+<h3>5.3 生产级再进一步：大词表 Fused Linear Cross-Entropy（不物化 Logits！）</h3>
+
+<p>在 Llama 3（词表 \(V = 128{,}256\)）和 Qwen 2.5（词表 \(V = 152{,}064\)）时代，单纯把 Softmax 写成分块内核还远远不够——因为光是把线性分类头输出 <code>logits = hidden @ lm_head.T</code> 物化到 HBM 里，在 <code>batch × seq = 16,384</code> 下就要吞掉高达 \(16{,}384 \times 152{,}064 \times 4\text{ B} \approx \mathbf{9.97\text{ GB}}\) 的纯 FP32 显存（仅这一张中间张量就吃掉 H100 八分之一的宝贵显存）！现代开源加速库（如 LinkedIn 的 <strong>Liger-Kernel</strong>、Apple 的 <strong>Cut Cross-Entropy</strong>）给出的终极解法，恰恰是把<strong>本模块的雏形分块归约思想</strong>与<strong>下一模块的矩阵乘分块</strong>融为一炉：沿着 token 维把隐藏状态切成若干小 chunk，每次只为这一小批 token 算出局部 logits、立刻在片上用超长行 Online Softmax 归约出标量 Loss 与局部梯度、随即把这块 logits 直接扔掉复用显存！显存峰值瞬间从 10 GB 暴降到几百 MB，同时端到端训练速度反升 20% 以上。你看，今天学会的这 20 行 <code>row_sum_kernel</code>，正是一切现代超长维归约与显存压缩技术的真正母版。</p>
+
+<h3>5.4 Lecture 6 四大 Triton 内核谱系定位</h3>
+
+<p>学到这里，我们已经掌握了本讲四大内核的前三个，把它们放进一张对照表，你将清晰地看到从“逐元素”到“二维分块”的阶梯式跃迁：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>内核模式</th><th>代表算子</th><th>Grid 切分方式</th><th>块内循环与数据复用</th><th>核心瓶颈与优化靶点</th></tr></thead>
+  <tbody>
+    <tr><td><strong>1. 逐元素（Elementwise）</strong></td><td><code>triton_gelu</code>（模块 06–07）</td><td>1D <code>(cdiv(N, B),)</code></td><td>无循环、无跨线程通信</td><td>纯粹 Memory-bound；靠融合消灭中间张量 HBM 往返</td></tr>
+    <tr><td><strong>2. 块内行归约（One-Shot Reduction）</strong></td><td><code>triton_softmax</code>（模块 08）</td><td>1D <code>(M,)</code>，要求 \(N \le B\)</td><td>无循环；单次 <code>tl.max/sum</code> 块内归约</td><td>受单 SM 寄存器/SRAM 上限束缚；单趟读写降 HBM 4×</td></tr>
+    <tr><td><strong>3. 雏形分块归约（Baby Tiling）</strong></td><td><code>row_sum</code> / 超长行 RMSNorm（本模块）</td><td>1D <code>(M,)</code>，\(B\) 与 \(N\) 解耦</td><td>沿列 <code>for</code> 循环私有寄存器累加 + 末步单次归约</td><td>打破行长上限、杜绝 Register Spilling、保持 100% 合并访存</td></tr>
+    <tr><td><strong>4. 二维分块（2D Tiling）</strong></td><td><code>matmul_relu</code>（模块 10）</td><td>2D <code>(cdiv(M,BM), cdiv(N,BN))</code></td><td>沿 \(K\) 维滑窗 + 片上 SRAM/Tensor Core 高度复用</td><td>将算术强度从 \(O(1)\) 跃升至 \(O(T)\)，直奔 Compute-bound 峰值！</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="sec-quiz">6 · 自测题</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [概念辨析] 为什么在 <code>row_sum_kernel</code> 中，我们选择 <code>T1 T2 T3 T4 | T1 T2 T3 T4 | T1 T2 T3 T4</code> 的条带映射，而不是让每个线程连续承包 <code>N / BLOCK_SIZE</code> 个相邻元素（即 <code>T1 T1 T1 | T2 T2 T2</code>）？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>核心原因是 <strong>GPU 全局内存合并访存（Memory Coalescing）</strong>。在每个循环步中，同一个 Warp 里的 32 个相邻线程会同时发出一次 <code>tl.load</code> 请求。采用 <code>T1 T2 T3 T4 | T1 T2 T3 T4</code> 条带模式时，同一时刻 32 个线程访问的是内存中严格连续的 32 个元素（恰好凑满一条 128 字节缓存行），硬件只需极少数次 DRAM 突发事务即可全部取回，HBM 有效带宽利用率接近 100%。相反，若采用 <code>T1 T1 T1 | T2 T2 T2</code> 模式，同一时刻相邻线程访问的地址之间会隔着步幅 \(S = N / B\)，导致每个线程的请求散落到不同缓存行里，造成严重的非合并访存与带宽浪费。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [精度与哨兵诊断] 假设有人将 <code>row_sum_kernel</code> 改成支持 BF16 输入，并且为了“省显存”把第 524 行改成了 <code>acc = tl.zeros([BLOCK_SIZE], dtype=tl.bfloat16)</code>；同时把第 530 行的 <code>other=0.0</code> 误复制成了 Softmax 里的 <code>other=float("-inf")</code>。当输入矩阵形状为 <code>(128, 4096)</code> 或 <code>(128, 4090)</code> 时，这两个改动分别会引发什么具体后果？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong><code>dtype=tl.bfloat16</code> 的后果（即使对整除的 4096 列也致命）</strong>：BF16 只有 7 位尾数，一旦某线程的局部和累到 \(256\) 左右，相邻可表示数间距（ULP）就达到 \(2.0\)，后续较小的元素会被直接截断吞噬（Swamping），导致最终行和产生严重的系统性精度漂移；而且 <code>acc</code> 驻留在高速寄存器里，压根不占 HBM 显存，省那点寄存器既没省显存又毁了精度，百害无一利！</li>
+        <li><strong><code>other=float("-inf")</code> 的后果</strong>：对于 <code>N = 4096</code>（恰好被 <code>BLOCK_SIZE = 1024</code> 整除），所有迭代步中 <code>mask</code> 全为 <code>True</code>，这个 Bug 竟然会<strong>完美潜伏、通过测试</strong>！一旦遇到不能整除的 <code>N = 4090</code>，最后一个 Tile 中 6 个越界槽位会被填入 <code>-inf</code>，执行 <code>acc += x</code> 后再经 <code>tl.sum</code>，<strong>整行输出瞬间变成 <code>-inf</code></strong>（若再叠加上 <code>+inf</code> 则直接变 <code>NaN</code>）！因此测试自定义 Triton 内核时，必须专门覆盖非 2 的幂、不能被 <code>BLOCK_SIZE</code> 整除的边界形状。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [手算走查] 设某一行向量长度为 \(N = 11\)，内容为 <code>[2, -1, 4, 3, 5, 0, -2, 6, 1, 7, -3]</code>，使用 <code>BLOCK_SIZE = 4</code> 的 <code>row_sum_kernel</code>。请写出 3 轮循环后 4 个槽位寄存器 <code>acc[0..3]</code> 的精确值，并演示末步 2 轮蝶形归约（<code>offset = 2, 1</code>）后每个 lane 得到的最终值。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>1. 三轮条带累加演化</strong>：</p>
+      <ul>
+        <li>Tile 0（<code>cols = [0, 1, 2, 3]</code>）：读入 <code>[2, -1, 4, 3]</code> → <code>acc = [2, -1, 4, 3]</code>；</li>
+        <li>Tile 1（<code>cols = [4, 5, 6, 7]</code>）：读入 <code>[5, 0, -2, 6]</code> → <code>acc = [7, -1, 2, 9]</code>；</li>
+        <li>Tile 2（<code>cols = [8, 9, 10, 11]</code>，其中 <code>col 11 &gt;= 11</code> 被掩码填 <code>0.0</code>）：读入 <code>[1, 7, -3, 0]</code> → <code>acc = [8, 6, -1, 9]</code>。</li>
+      </ul>
+      <p><strong>2. 末步蝶形归约（4 lane：L0=8, L1=6, L2=-1, L3=9）</strong>：</p>
+      <ul>
+        <li>第 1 轮（<code>offset = 2</code>，L0↔L2、L1↔L3 互换相加）：<code>L0 = 8 + (-1) = 7</code>，<code>L1 = 6 + 9 = 15</code>，<code>L2 = (-1) + 8 = 7</code>，<code>L3 = 9 + 6 = 15</code>；</li>
+        <li>第 2 轮（<code>offset = 1</code>，L0↔L1、L2↔L3 互换相加）：四个 lane 全部同时得到 <code>7 + 15 = 22</code>！核对原序列总和：\(2 - 1 + 4 + 3 + 5 + 0 - 2 + 6 + 1 + 7 - 3 = \mathbf{22}\)，完全一致。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [微架构权衡] 同样是对 <code>BLOCK_SIZE = 1024</code> 的向量执行归约，为什么现代 GPU 要采用“Warp 内用 <code>shfl.sync.bfly</code>、跨 Warp 才用 Shared Memory”的两级混合方案，而不干脆全程用 Shared Memory 或者全程用 Warp Shuffle？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>为什么不能全程只用 Warp Shuffle？</strong>因为 <code>shfl.sync</code> 硬件交叉开关仅存在于单个 Warp 的 32 条线程内部，不同 Warp 之间在物理上无法互相窥探对方寄存器，因此跨 Warp 汇总必须借助块内所有 Warp 共享的片上存储（Shared Memory）加一次 <code>bar.sync</code> 同步。</li>
+        <li><strong>为什么不全程用 Shared Memory？</strong>如果 1024 个元素全程在 Shared Memory 中做 \(\log_2 1024 = 10\) 轮树形归约，不仅要消耗 4 KB 共享内存、每一轮都要执行昂贵的 <code>bar.sync</code> 同步屏障和 Shared Memory 读写指令，还容易踩 Bank Conflict；而采用两级方案后，99% 的数据交换都在寄存器本地折叠和 Warp Shuffle 里零屏障消化掉了，Shared Memory 用量从 4 KB 暴降至 16 字节（仅 4 个 Warp 代表），全块同步屏障从 10 次骤降至 1 次！</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [Assignment 2 工程思考] 当一个矩阵非常“矮胖”（例如只有 \(M = 4\) 行，但每行长达 \(N = 1{,}048{,}576\) 列）时，上面“一行一个 Block”的 <code>row_sum_kernel[(M,)]</code> 在 132 个 SM 的 H100 上会发生什么严重的性能缺陷？应如何进一步改造并行调度？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>性能缺陷（严重 SM 饥饿 / 低并行度）</strong>：启动网格 <code>(M,)</code> 仅仅派发了 <strong>4 个 Thread Block</strong>！在拥有 132 个 SM 的 H100 上，足足有 <strong>128 个 SM（超过 96% 的芯片面积）全程完全空转</strong>，仅靠 4 个 SM 根本发不出足够的并发访存请求来打满 3.35 TB/s 的 HBM 带宽！</p>
+      <p><strong>工业界标准解法——Split-K / 两阶段并行归约（Two-Pass / Atomic Reduction）</strong>：不再让 1 个 Block 独吞整行 100 万列，而是把列维也拆成 \(S\) 个大段（例如每行派发 <code>S = 64</code> 个 Block，组成二维 Grid <code>(M, S)</code>，总计 256 个 Block 彻底填满 H100 的 132 个 SM！）。每个 Block 用相同的雏形分块逻辑归约自己负责的那 \(N/S\) 列，然后：① 要么用 <code>tl.atomic_add(out_ptr + row, partial_sum)</code> 汇总到最终输出（注意先将 <code>out</code> 清零，且需评估原子冲突度）；② 要么将 \(M \times S\) 个部分和写入一个极小的临时缓冲张量，再启一个极快的第二阶段归约内核把每行的 \(S\) 个部分和归约为最终标量（无原子非确定性，完全可复现）。</p>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_08.html"><span class="dir">← 上一模块</span>8 · 归约一：Fused Softmax</a>
+  <a class="next" href="module_10.html"><span class="dir">下一模块 →</span>10 · Tiled Matmul+ReLU 与总复盘</a>
+</div>
+
+</div></main>
+</body>
+</html>

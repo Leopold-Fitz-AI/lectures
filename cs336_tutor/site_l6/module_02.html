@@ -1,0 +1,704 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 2 · 五大微架构性能约束 · CS336 L6 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html" class="active">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+
+<main>
+<div class="content">
+  <div class="kicker">MODULE 2 · 第一部分 · 硬件复习与性能直觉</div>
+  <h1>五大微架构性能约束：从 Warp 到 Wave Quantization</h1>
+  <p class="lede">本模块对应 <code>lecture_06.py</code> 第 76–143 行与 trace 第 43–90 步，专门回答一个残酷的问题：<strong>为什么两段数学完全等价的 GPU 内核，一段能跑满 B200，另一段却慢出 20 倍？</strong>答案藏在硬件暴露出来的五道隐形性能红线里——<strong>① Warp 锁步与控制分化</strong>、<strong>② 寄存器占用率（Occupancy）与线程粗化</strong>、<strong>③ 共享内存 32-Bank 冲突与 XOR Swizzling</strong>、<strong>④ HBM 128B 合并访存</strong>、<strong>⑤ B200 148-SM 波次量化（Wave Quantization）</strong>。这一章我们将逐条做硬核手算，并现场揭开原讲稿中一处精彩的 <code>64 vs 128</code> 源码勘误。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-warps">约束一：Warp（32 线程锁步）、控制分化与零开销切换</a></li>
+      <li><a href="#sec-occupancy">约束二：Warp Occupancy 寄存器手算、64 vs 128 勘误与线程粗化</a></li>
+      <li><a href="#sec-card-volkov">论文深读一：Volkov — Better Performance at Lower Occupancy</a></li>
+      <li><a href="#sec-banks">约束三：Shared Memory 32-Bank 冲突与 XOR Swizzling 证明</a></li>
+      <li><a href="#sec-coalescing">约束四：HBM 128B Memory Coalescing（合并访存）</a></li>
+      <li><a href="#sec-wave">约束五：Block Occupancy 与 B200 148-SM Wave Quantization</a></li>
+      <li><a href="#sec-card-streamk">论文深读二：Wave Quantization 与 Stream-K 工作中心分解</a></li>
+      <li><a href="#sec-summary">五大约束全景诊断对照表</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-warps">1 · 约束一：Warp（32 线程锁步）、控制分化与零开销切换</h2>
+
+  <h3>1.1 为什么最小硬件调度单位不是 1 个线程，而是 32 个线程？</h3>
+  <p>虽然你在编程模型里声明了成千上万个“逻辑线程”，但硅片面积是有限的。如果像 CPU 那样给每个线程配一套独立的取指、译码、分支预测与乱序发射电路，芯片里 80% 的晶体管都会被控制逻辑吃光，留给真正算浮点的 ALU 所剩无几。NVIDIA GPU 采取的折中方案是 <strong>SIMT（Single Instruction, Multiple Threads）</strong>：在 Thread Block 内部，硬件按连续线程编号每 <strong>32 个线程</strong>捆绑成一束，称为一个 <strong>Warp（线程束）</strong>。例如，一个包含 64 个线程的 Block 在 SM 上会被自动切成 2 个 Warp（对应讲稿 step 45 的经典图示）：</p>
+
+  <pre class="code-block"><code>| TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT | TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT |
+             Warp 0 (32 threads)                Warp 1 (32 threads)</code></pre>
+
+  <p>整个 Warp 共用一套指令发射与控制逻辑，32 个线程在每个时钟周期以<strong>锁步（Lockstep）</strong>方式对各自私有寄存器中的数据执行同一条机器指令。这就是为什么写 CUDA/Triton 时，Block 大小几乎总是 32 的整数倍（常见 128、256、512、1024）：如果你把 Block 设成 33 个线程，硬件依然必须分配 2 个完整的 Warp，第二个 Warp 里整整 31 条通道全程空转，直接浪费近一半的执行槽位！</p>
+
+  <h3>1.2 控制分化（Control Divergence）：分支是如何把并行打回串行的？</h3>
+  <p>锁步执行在遇到条件分支 <code>if (cond) { A } else { B }</code> 时会付出沉重代价。如果同一个 Warp 内的 32 个线程计算出的 <code>cond</code> <strong>完全一致</strong>（全真或全假），那么整个 Warp 只需执行对应的一条分支，没有任何性能损失——这说明 <strong>Warp 之间的分化是免费的，只有 Warp 内部的分化才昂贵</strong>。</p>
+
+  <p>但如果同一个 Warp 里前 9 个线程满足条件走 <code>A</code>，后 23 个线程走 <code>B</code>（对应讲稿 steps 48–49）：</p>
+
+  <pre class="code-block"><code>Pass 1 (执行 A，掩码屏蔽后 23 线程): | AAAAAAAAA....................... |
+Pass 2 (执行 B，掩码屏蔽前  9 线程): | .........BBBBBBBBBBBBBBBBBBBBBBB |</code></pre>
+
+  <p>硬件别无选择，只能靠一个 32-bit <strong>活动掩码（Active Execution Mask）</strong>把两条分支<strong>串行执行</strong>：第一趟点亮前 9 个线程跑 <code>A</code>，其余 23 个通道虽然占着算力单元却什么也不写；跑完后翻转掩码，第二趟点亮后 23 个线程跑 <code>B</code>，前 9 个通道干等，最后在汇合点重新并拢。若一段代码在 Warp 内触发了 \(K\) 路互不相交的分支分化，最坏情况下吞吐直接暴跌至 \(1/K\)！</p>
+
+  <div class="note">
+    <span class="tag">进阶辨析：Volta (SM70+) 独立线程调度（ITS）消除了分化惩罚吗？</span>
+    很多读者听说过“从 Volta 架构起 NVIDIA 引入了 Independent Thread Scheduling，每个线程都有自己的程序计数器（PC）和调用栈，不再严格锁步”。<strong>千万别误解</strong>：ITS 解决的是旧架构下线程间用锁通信可能死锁的<em>语义正确性</em>问题（允许分化分支交错推进），但它<strong>并没有</strong>给每个线程配独立取指口！同一时钟周期内，一个 Warp Scheduler 依然只能发射一条指令给拥有相同 PC 的那部分线程，其余线程依旧被掩码静默。因此在 A100 / H100 / B200 上，<strong>Warp 内控制分化的吞吐代价依然 100% 存在</strong>。
+  </div>
+
+  <h3>1.3 零开销上下文切换（Zero-Cost Warp Context Switching）</h3>
+  <p>讲稿第 91 行（step 50）点出了 GPU 隐藏 HBM 高延迟（~500 周期）的终极法宝：<strong>SM 同时驻留多个 Warp，当 Warp 0 发起一次 HBM 读取而被阻塞时，Warp Scheduler 可以在下一个时钟周期以 0 周期开销立刻切换到就绪的 Warp 1 继续发射算术指令！</strong></p>
+
+  <p>为什么 CPU 切换线程需要几千个时钟周期（陷入内核、把通用寄存器压栈、刷新流水线与 TLB），而 GPU 切换 Warp 却是<strong>字面意义的 0 开销</strong>？答案就在模块 1 见过的那块 <strong>256 KB 物理寄存器文件</strong>里：GPU 根本不在切换时搬运寄存器！所有驻留在 SM 上的活跃 Warp 的全部寄存器都被静态切分、常驻在 256 KB 的物理寄存器文件之中。切换 Warp 只需要硬件调度器把当前执行指针（Warp ID）从 <code>0</code> 拨到 <code>1</code>，连一个字节的内存都不必拷贝。这一物理机制直接引出了我们的第二大约束——<strong>Occupancy（占用率）</strong>。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=42">step 42</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=43">step 43</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=45">step 45</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=47">step 47</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=48">step 48</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=50">step 50</a></div>
+
+  <h2 id="sec-occupancy">2 · 约束二：Warp Occupancy 寄存器手算、64 vs 128 勘误与线程粗化</h2>
+
+  <h3>2.1 寄存器容量如何锁死 SM 上的并发 Warp 数？</h3>
+  <p>既然所有驻留 Warp 的寄存器必须同时装进单颗 SM 的 <strong>256 KB（65,536 个 32-bit 寄存器）</strong>里，那单线程用得越奢侈，同一时刻能挤上这颗 SM 的线程就越少。CUDA/PTX 架构规定单个线程最多使用 <strong>255 个 32-bit 寄存器</strong>（超出部分将发生灾难性的 Register Spilling，溢出到极慢的 Local Memory），而一颗现代旗舰 SM（A100 / H100 / B200）硬件支持的最大并发 Warp 上限均为 <strong>64 个 Warps</strong>（即 \(64 \times 32 = 2{,}048\) 个并发线程）。</p>
+
+  <p>由此定义 <strong>Warp Occupancy（线程束占用率）</strong>：</p>
+  <div class="formula">\[\text{Occupancy} = \frac{\text{单 SM 实际常驻活跃 Warp 数}}{\text{单 SM 硬件最大并发 Warp 数（64）}}\]
+  <small>当每线程仅使用 \(\le 32\) 个寄存器时，\(2048 \times 32 = 65{,}536\) 恰好装满 256 KB，寄存器不构成瓶颈（可达 100% Occupancy）；一旦每线程寄存器数超过 32，并发 Warp 上限便开始被寄存器文件反向压低。</small></div>
+
+  <h3>2.2 逐行复算原讲稿代码，并抓出 <code>64 vs 128</code> 源码勘误！</h3>
+  <p>让我们直接看 <code>lecture_06.py</code> 第 98–113 行的原版代码（steps 56–65）：</p>
+
+  <pre class="code-block"><code># line 98 (step 56): 讲稿展示的文字说明
+text("- Example: thread block has 64 threads, each using 160 registers, SM has 65536 registers")
+
+# lines 101-113 (steps 57-65): 紧接着实际执行的 Python 代码
+num_threads_per_block = 128
+num_registers_per_thread = 160
+
+max_registers = 65536  # Registers allowed per SM
+max_warps = 64         # Concurrent warps allowed per SM
+
+assert num_registers_per_thread <= 255
+num_registers_per_block = num_threads_per_block * num_registers_per_thread  # @inspect -> 20480 (step 62)
+num_blocks = max_registers // num_registers_per_block                       # @inspect -> 3     (step 63)
+num_warps = num_blocks * num_threads_per_block / 32                         # @inspect -> 12.0  (step 64)
+occupancy = num_warps / max_warps                                           # @inspect -> 0.1875 (step 65)</code></pre>
+
+  <div class="warn">
+    <span class="tag">源码精读勘误：64 threads vs 128 threads，以及一个惊人的算术巧合</span>
+    细心的读者一眼就会发现：第 98 行的讲稿文字写的是 <strong><code>thread block has 64 threads</code></strong>，但第 101 行实际运行的 Python 代码写的却是 <strong><code>num_threads_per_block = 128</code></strong>！我们把两种口径并排手算一遍，竟会撞见一个极其有趣的整数巧合：
+    <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>计算步骤</th><th>Trace 真实执行（128 threads/block）</th><th>按文字说明计算（64 threads/block）</th><th>差异分析</th></tr></thead>
+      <tbody>
+        <tr><td>单 Block 消耗寄存器</td><td>\(128 \times 160 = \mathbf{20{,}480}\)（step 62）</td><td>\(64 \times 160 = 10{,}240\)</td><td>差 2×</td></tr>
+        <tr><td>单 SM 容纳 Block 数</td><td>\(\lfloor 65{,}536 / 20{,}480 \rfloor = \mathbf{3}\)（step 63）</td><td>\(\lfloor 65{,}536 / 10{,}240 \rfloor = 6\)</td><td>差 2×（余数均为 4,096 regs！）</td></tr>
+        <tr><td>单 SM 活跃总线程数</td><td>\(3 \times 128 = 384\) 线程</td><td>\(6 \times 64 = 384\) 线程</td><td><strong>完全相同！</strong></td></tr>
+        <tr><td>单 SM 活跃 Warp 数</td><td>\(384 / 32 = \mathbf{12.0}\)（step 64）</td><td>\(384 / 32 = 12.0\)</td><td><strong>完全相同！</strong></td></tr>
+        <tr><td><strong>Warp Occupancy</strong></td><td>\(12.0 / 64 = \mathbf{0.1875}\)（<strong>18.75%</strong>，step 65）</td><td>\(12.0 / 64 = \mathbf{0.1875}\)（<strong>18.75%</strong>）</td><td><strong>巧合相等！</strong></td></tr>
+      </tbody>
+    </table>
+    </div>
+    <strong>为什么会巧合相等？</strong>因为 \(\frac{65{,}536}{10{,}240} = 6.4\)，向下取整为偶数 \(6\)，除以 2 正好等于 \(\lfloor 3.2 \rfloor = 3\)！但请千万别以为 Block 大小永远不影响 Occupancy：假设每线程用 <strong>140 个寄存器</strong>，试试看会发生什么？
+    <ul>
+      <li>若 64 threads/block：每块 \(64 \times 140 = 8{,}960\) regs \(\implies \lfloor 65536 / 8960 \rfloor = 7\) 块 \(\implies 14\) Warps（<strong>21.875%</strong>）；</li>
+      <li>若 128 threads/block：每块 \(128 \times 140 = 17{,}920\) regs \(\implies \lfloor 65536 / 17920 \rfloor = 3\) 块 \(\implies 12\) Warps（<strong>18.75%</strong>）——由于 7 是奇数，凑不出第 4 个 128 线程大块，硬生生白丢了 2 个 Warp！</li>
+    </ul>
+    更进一步，真实 NVIDIA 硬件按 <strong>256 寄存器/Warp</strong> 的粒度分配寄存器（即每线程实际占用会向上取整到 8 的倍数，如 160 恰好是 8 的倍数，若是 161 则立刻跳档到 168），而且 Shared Memory 用量与每 SM 最大 Block 数（如 32 块）也会与寄存器共同取最小值：
+    \[N_{\text{blocks/SM}} = \min\!\left(\left\lfloor\frac{R_{\SM}}{R_{\text{block}}}\right\rfloor,\;\left\lfloor\frac{S_{\SM}}{S_{\text{block}}}\right\rfloor,\;\left\lfloor\frac{W_{\max}}{W_{\text{block}}}\right\rfloor,\;B_{\max}\right)\]
+  </div>
+
+  <h4>寄存器悬崖（Register Cliff）与 SMEM 联合限幅实战</h4>
+  <p>在真实调优中，Occupancy 并不是随寄存器数量平滑下降的斜坡，而是一级级陡峭跌落的<strong>台阶（Register Cliff）</strong>。以 <code>num_threads_per_block = 128</code>（每块 4 Warps）为例，观察每线程寄存器数跨越临界点时的剧烈跳变：</p>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>每线程寄存器数</th><th>单 Block 消耗寄存器</th><th>单 SM 容纳 Block 数</th><th>单 SM 活跃 Warps</th><th>Warp Occupancy</th><th>工程诊断</th></tr></thead>
+    <tbody>
+      <tr><td><strong>32 regs</strong></td><td>\(4{,}096\)</td><td>16</td><td>64</td><td><strong>100.0%</strong></td><td>寄存器满载且触及 64-Warp 上限</td></tr>
+      <tr><td><strong>64 regs</strong></td><td>\(8{,}192\)</td><td>8</td><td>32</td><td><strong>50.0%</strong></td><td>经典甜点区，延迟隐藏通常已充分</td></tr>
+      <tr><td><strong>128 regs</strong></td><td>\(16{,}384\)</td><td>4</td><td>16</td><td><strong>25.0%</strong></td><td>重型算子（如高复用 GEMM）常见档位</td></tr>
+      <tr><td><strong>129 regs（+1！）</strong></td><td>按粒度升至 \(17{,}408\)</td><td><strong>3（悬崖！）</strong></td><td>12</td><td><strong>18.75%</strong></td><td>仅多用 1 个寄存器，并发直接掉四分之一</td></tr>
+      <tr><td><strong>160 regs（讲稿值）</strong></td><td>\(20{,}480\)</td><td>3</td><td>12</td><td><strong>18.75%</strong></td><td>余 4,096 寄存器闲置，凑不出第 4 块</td></tr>
+      <tr><td><strong>255 regs（硬顶）</strong></td><td>\(32{,}640\)</td><td>2</td><td>8</td><td><strong>12.5%</strong></td><td>极限粗化区；再多 1 个即触发 Local Memory 溢出</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>同样地，假设一个 Block 虽然只用了 64 个寄存器/线程（寄存器允许驻留 8 块），但如果它为了做多级流水线申请了 <strong>96 KB 的 Shared Memory</strong>，在单 SM 可用 SMEM 约 228 KB 的 B200 上，\(\lfloor 228 / 96 \rfloor = 2\) 块，单 SM 立刻被 SMEM 锁死在仅 2 个 Block（8 Warps，12.5% Occupancy）。因此在阅读 Nsight Compute 报告时，必须同时盯着 <em>Registers per Thread</em> 与 <em>Shared Memory per Block</em> 两条瓶颈柱。</p>
+
+  <h3>2.3 打破迷思：Low Occupancy 一定慢吗？线程粗化与利特尔法则</h3>
+  <p>看到上面的 <code>occupancy = 0.1875</code>（只有 18.75%！），很多初学者会本能地警铃大作：“完蛋了，SM 空了 80%，性能一定烂透了！”</p>
+  <p>但讲稿第 96–97 行（steps 54–55）立刻泼了一盆清醒的冷水：<em>"Low occupancy isn't necessarily bad if each thread is doing more work. Example: thread coarsening (each thread processes multiple elements)."</em></p>
+
+  <p>为什么 18.75% 的 Occupancy 有时反而比 100% 跑得更快？用排队论的<strong>利特尔法则（Little's Law）</strong>算一笔物理账就彻底明白了：</p>
+  <div class="formula">\[\text{在途字节数（Bytes in Flight）} = \text{带宽（Bandwidth）} \times \text{延迟（Latency）}\]
+  <small>以 B200 为例：HBM 带宽 \(8\;\text{TB/s}\) 平摊到 148 颗 SM，每颗 SM 约需打满 \(54\;\text{GB/s}\)。设 HBM 访存延迟 \(L \approx 500\;\text{ns}\)，则单颗 SM 只需同时维持 \(54\;\text{GB/s} \times 500\;\text{ns} = 27\;\text{KB}\) 的在途内存请求即可彻底饱和 HBM 带宽！</small></div>
+
+  <p>怎么把这 27 KB 的在途请求塞满流水线？你有两条完全不同的路可走：</p>
+  <ul>
+    <li><strong>路线一：高 TLP（线程级并行 / 高 Occupancy）</strong>——开 64 个 Warp（2,048 个线程），每个线程只发起 1 个 4B 读请求（每次仅搬 1 个元素），合计 \(2048 \times 4 = 8\;\text{KB}\) 还不够，需连续发几波。</li>
+    <li><strong>路线二：高 ILP（指令级并行 / 线程粗化 Thread Coarsening）</strong>——哪怕只开 12 个 Warp（384 个线程，Occupancy 仅 18.75%），但每个线程一口气同时处理 <strong>8 个独立元素</strong>（例如用 128-bit 向量加载指令 <code>ld.global.v4.b32</code> 连续发射 2 条无依赖加载，共 32B/线程），单 SM 在途请求照样高达 \(384 \times 32 = 12.3\;\text{KB}\)，再加上更多寄存器让每个线程把矩阵分块或中间结果牢牢锁在片上做完一整串独立算术，反而减少了重复索引计算与共享内存往返！</li>
+  </ul>
+  <p>记住这个伏笔：到了<strong>模块 7（潜入 PTX 汇编）</strong>，你会亲眼在 Triton 编译出的 <code>var/triton_gelu-ptx.txt</code> 里抓到铁证——Triton 编译器自动把 <code>BLOCK_SIZE = 1024</code> 映射成仅 128 个物理线程，让<strong>每个线程自动粗化处理 8 个元素</strong>！</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=51">step 51</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=54">step 54</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=55">step 55</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=56">step 56</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=62">step 62</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=63">step 63</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=64">step 64</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=65">step 65</a></div>
+
+  <h2 id="sec-card-volkov">3 · 论文深读一：Better Performance at Lower Occupancy</h2>
+
+  <div class="paper-card" id="paper-volkov">
+    <h3>Better Performance at Lower Occupancy（及 UC Berkeley 博士论文 <em>Understanding Latency Hiding on GPUs</em>）</h3>
+    <div class="paper-meta"><span class="org">UC Berkeley</span> · Vasily Volkov · GTC 2010 / PhD Dissertation 2016 · <a href="https://www.nvidia.com/content/GTC-2010/pdfs/2238_GTC2010.pdf">GTC 2010 Slides</a> · <a href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2016/EECS-2016-143.pdf">UCB Tech Report EECS-2016-143</a></div>
+    <div class="tldr">一句话定位：GPU 性能调优史上最具颠覆性的经典文献——用严谨实验与利特尔法则击碎“Occupancy 越高越好”的教科书教条，证明“多用寄存器做线程粗化、以 ILP 换 TLP”才是现代高性能 GEMM 与融合内核的真正秘诀。</div>
+
+    <h4>背景与问题意识</h4>
+    <p>CUDA 早期官方指南反复灌输一条直觉：为了隐藏几百周期的内存延迟，程序员应竭力压低单线程寄存器用量，把 Occupancy 推到 75% 甚至 100%。但 Volkov 在为 NVIDIA 优化手写 SGEMM 和 FFT 时发现了一个完全反直觉的现象：他写出的最快矩阵乘法内核，<strong>Occupancy 往往只有 25%–50%</strong>；强行用 <code>--maxrregcount</code> 压低寄存器去换 100% Occupancy，速度反而暴跌！</p>
+
+    <h4>核心洞见：隐藏延迟靠的是总并发度 \(C = \text{TLP} \times \text{ILP}\)</h4>
+    <ul>
+      <li><strong>延迟隐藏的双引擎</strong>：根据利特尔法则，要填满算术流水线（延迟 ~4–20 周期）和内存流水线（延迟 ~400 周期），硬件关心的是每颗 SM <strong>总计有多少条相互独立、可以同时在途的指令</strong>，而不在乎这些指令是来自 64 个“瘦线程”（高 TLP、低 ILP），还是来自 16 个“壮线程”（低 TLP、高 ILP）。</li>
+      <li><strong>寄存器分块（Register Tiling）的复利</strong>：在 GEMM 中，如果让单个线程负责计算一个 \(8 \times 8\)（64 个输出元素）的小块而不是 1 个元素，它只需多消耗约 80 个寄存器，却能把从 Shared Memory 读取 \(A\) 和 \(B\) 的次数直接砍掉 <strong>8 倍</strong>！这就是为什么高算术强度的现代 CUTLASS / Triton GEMM 内核往往每个线程吃掉 128–255 个寄存器，Occupancy 只有 12.5%–25%，却能把 Tensor Core 跑到 90% 峰值。</li>
+      <li><strong>唯一红线</strong>：允许低 Occupancy，但<strong>绝不允许无意义地触发 Register Spilling</strong>（超过 255 寄存器硬顶导致数据落盘到 Local Memory），也不允许低到单 SM 连 1–2 个 Warp/Scheduler 都凑不齐。</li>
+    </ul>
+
+    <h4>影响与传承</h4>
+    <p>Volkov 的这套理论直接重塑了 cuBLAS、CUTLASS、Triton 乃至 FlashAttention 的设计基因。今天你在 Triton 中调整 <code>BLOCK_M / BLOCK_N / num_warps</code> 时，本质上就是在 <strong>Volkov 权衡曲线</strong>上寻找 TLP（更多并发 Warp）与 ILP/复用（更大每线程工作集）的最佳甜点。</p>
+  </div>
+
+  <h2 id="sec-banks">4 · 约束三：Shared Memory 32-Bank 冲突与 XOR Swizzling 证明</h2>
+
+  <h3>4.1 物理结构：32 个独立 SRAM Bank 与冲突规则</h3>
+  <p>片上 Shared Memory 之所以能飙出 ~40 TB/s 的聚合带宽，靠的不是把一块大 SRAM 做成 32 端口（多端口 SRAM 面积会爆炸），而是把整块共享内存切成了 <strong>32 个完全独立、可同时并行读写的单端口存储体——称为 Bank（<code>B00</code> 到 <code>B31</code>）</strong>，每个 Bank 宽度为 <strong>4 字节（32-bit word，正好放一个 FP32 浮点数）</strong>（<code>lecture_06.py</code> 第 116–120 行，steps 67–71）。</p>
+
+  <p>连续的 4 字节字按轮询（Cyclic）方式依次落入 32 个 Bank，因此字节地址 \(a\) 对应的 Bank 编号精确为：</p>
+  <div class="formula">\[\text{bank}(a) = \left\lfloor \frac{a}{4} \right\rfloor \bmod 32\]
+  <small>对于 <code>float32</code> 数组 <code>smem[i]</code>，元素 <code>smem[i]</code> 落在 <code>Bank (i mod 32)</code>；因此 <code>smem[0]</code> 与 <code>smem[32]</code>、<code>smem[64]</code> 全部住在同一个 <code>B00</code> 里！</small></div>
+
+  <p>同一时钟周期内，当一个 Warp 的 32 个线程同时访问 Shared Memory 时，硬件遵循两条铁律（step 72）：</p>
+  <ol>
+    <li><strong>理想无冲突（Conflict-Free）</strong>：32 个线程恰好分别访问 32 个不同的 Bank → <strong>1 个时钟周期</strong>全部并行完成！</li>
+    <li><strong>广播豁免（Broadcast，step 72 括号原话 <em>"if not the same exact location"</em>）</strong>：如果多个线程访问的是同一个 Bank 里的<strong>完全相同的地址</strong>，硬件自带广播线路把同一个字同时分发给所有请求线程，<strong>0 冲突</strong>！</li>
+    <li><strong>Bank 冲突（\(k\)-way Bank Conflict）</strong>：如果同一周期内有 \(k\) 个线程访问同一个 Bank 里的<strong>\(k\) 个不同地址</strong>，因为单端口 Bank 每周期只能吐出一个地址的数据，硬件被迫把这 \(k\) 次访问<strong>串行化为 \(k\) 个事务</strong>，有效带宽瞬间暴跌至 \(1/k\)！</li>
+  </ol>
+
+  <h3>4.2 最坏灾难：矩阵列访问触发 32-Way Bank Conflict</h3>
+  <p>假设我们在 Shared Memory 中按行主序存放一个 \(32 \times 32\) 的 FP32 矩阵 <code>M[row][col]</code>。每一行恰好有 32 个元素（128 字节），正好铺满 <code>B00 .. B31</code>。现在看两种访问方式：</p>
+  <ul>
+    <li><strong>按行访问</strong>：线程 \(t \in \{0,\dots,31\}\) 读 <code>M[r][t]</code> → 地址索引 \(32r + t \equiv t \pmod{32}\)，32 个线程分别落在 <code>B00 .. B31</code>，<strong>1 周期完工，0 冲突</strong>。</li>
+    <li><strong>按列访问</strong>：线程 \(t \in \{0,\dots,31\}\) 读 <code>M[t][c]</code> → 地址索引 \(32t + c \equiv c \pmod{32}\)，<strong>全部 32 个线程一头撞进同一个 <code>Bank c</code> 的 32 个不同行地址！</strong>触发最惨烈的 <strong>32-way Bank Conflict</strong>——共享内存被活生生拖慢 32 倍，有效带宽从 40 TB/s 跌到 1.25 TB/s，竟然比片外 HBM 还慢 6 倍！</li>
+  </ul>
+  <p>更要命的是，在矩阵乘法 \(C = A \cdot B\) 或矩阵转置中，<strong>你天生躲不开列访问</strong>（<code>lecture_06.py</code> 第 124 行，step 75）：读完 \(A\) 的行，必然要读 \(B\) 的列！</p>
+
+  <h3>4.3 两大经典解法：Padding vs XOR Swizzling 数学证明</h3>
+  <p>面对 32-way 列冲突，工程界演化出两代解法：</p>
+  <ul>
+    <li><strong>一代解法：Padding（列填充 +1）</strong>——把数组声明为 <code>float M[32][33]</code>，每行末尾故意空出 1 个不用的元素。此时元素 <code>(r, c)</code> 的线性索引是 \(33r + c \equiv r + c \pmod{32}\)。固定列 \(c\)、变化行 \(r = 0..31\) 时，Bank 编号依次为 \((c, c+1, \dots, c+31) \bmod 32\)，全部不同，冲突归零！<br>
+    <em>缺点</em>：白白浪费 \(1/33 \approx 3\%\) 的宝贵片上 SMEM，更重要的是它<strong>破坏了 16 字节 / 128 字节的内存对齐</strong>，让向量化加载（<code>ld.global.v4</code>）与 Hopper/Blackwell 的硬件 TMA 异步搬运极为别扭。</li>
+    <li><strong>二代神技：XOR Swizzling（异或交错寻址，step 76 重点）</strong>——保持数组物理紧凑为标准的 \(32 \times 32\)（零空间浪费、完美保持 128B 对齐！），只在写入和读取共享内存时，把逻辑坐标 \((r, c)\) 映射到物理列：
+    <div class="formula">\[c' = c \oplus r \qquad\text{（按位异或，Bitwise XOR）}\]
+    <small>硬件计算一次 XOR 仅需单周期整数指令，且因为 \((c \oplus r) \oplus r = c\)，编解码完全对称！</small></div>
+    </li>
+  </ul>
+
+  <p><strong>定理（XOR Swizzling 的双方向零冲突严格证明）</strong>：在 \(2^k\) 个 Bank 的共享内存上（此处 \(k=5, 2^5=32\)），将逻辑位置 \((r, c)\) 存入物理位置 \((r, c \oplus r)\)，则无论是按行访问还是按列访问，均严格 <strong>0 Bank 冲突</strong>。</p>
+  <p><strong>证明</strong>：物理位置 \((r, c')\) 的 Bank 编号即为 \(c' = c \oplus r \in \{0, \dots, 31\}\)（可视为 5 维二元向量空间 \(\mathbb{F}_2^5\) 中的元素）：</p>
+  <ol>
+    <li><strong>按行访问（固定行 \(r\)，\(c\) 取遍 \(0..31\)）</strong>：若两个不同列 \(c_1 \ne c_2\) 落入同一 Bank，则 \(c_1 \oplus r = c_2 \oplus r\)，两边同时异或 \(r\) 得 \(c_1 = c_2\)，矛盾！故映射 \(c \mapsto c \oplus r\) 是双射，32 个元素占满全部 32 个 Bank。</li>
+    <li><strong>按列访问（固定列 \(c\)，\(r\) 取遍 \(0..31\)）</strong>：若两个不同行 \(r_1 \ne r_2\) 落入同一 Bank，则 \(c \oplus r_1 = c \oplus r_2\)，两边同时异或 \(c\) 得 \(r_1 = r_2\)，矛盾！故映射 \(r \mapsto c \oplus r\) 同样是双射，32 个元素依然占满全部 32 个 Bank！\(\blacksquare\)</li>
+  </ol>
+
+  <p>为了让你彻底内化这个优雅的魔法，下面给出一个 <strong>\(4 \times 4\)（4 个 Bank：<code>B0..B3</code>）缩微版</strong>的物理布局手算表（单元格里标注的是存入该 Bank 的逻辑元素 \((r, c)\)）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>物理行 \(r\)</th><th>Bank 0（\(c'=0\)）</th><th>Bank 1（\(c'=1\)）</th><th>Bank 2（\(c'=2\)）</th><th>Bank 3（\(c'=3\)）</th></tr></thead>
+    <tbody>
+      <tr><td><strong>\(r = 0\) (00)</strong></td><td><code>(0, 0)</code></td><td><code>(0, 1)</code></td><td><code>(0, 2)</code></td><td><code>(0, 3)</code></td></tr>
+      <tr><td><strong>\(r = 1\) (01)</strong></td><td><code>(1, 1)</code></td><td><code>(1, 0)</code></td><td><code>(1, 3)</code></td><td><code>(1, 2)</code></td></tr>
+      <tr><td><strong>\(r = 2\) (10)</strong></td><td><code>(2, 2)</code></td><td><code>(2, 3)</code></td><td><code>(2, 0)</code></td><td><code>(2, 1)</code></td></tr>
+      <tr><td><strong>\(r = 3\) (11)</strong></td><td><code>(3, 3)</code></td><td><code>(3, 2)</code></td><td><code>(3, 1)</code></td><td><code>(3, 0)</code></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>拿手指点一下逻辑第 0 列——<code>(0,0), (1,0), (2,0), (3,0)</code> 恰好斜着分布在 <code>B0, B1, B2, B3</code>！再点一下逻辑第 2 列——<code>(0,2), (1,2), (2,2), (3,2)</code> 恰好分布在 <code>B2, B3, B0, B1</code>！每一行、每一列都是完美的拉丁方，零空间浪费、零 Bank 冲突，这就是 CuTe / CUTLASS 与 Triton 底层共享内存 Swizzling 的数学真身。</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 800 360" width="800" height="360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Shared Memory 朴素行主序 Bank 冲突与 XOR Swizzling 无冲突对比图">
+      <rect x="0" y="0" width="800" height="360" rx="10" fill="#faf8f3"/>
+      <text x="400" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">图 2.1 · Shared Memory Bank 冲突灾难 vs XOR Swizzling（4-Bank 缩微直观演示）</text>
+
+      <!-- 左 panel：朴素行主序 -->
+      <rect x="24" y="48" width="364" height="292" rx="10" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="206" y="72" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#a1522c">朴素布局：c' = c（按列读触发 N-way 冲突！）</text>
+
+      <!-- Bank 表头左 -->
+      <rect x="84" y="88" width="68" height="26" rx="4" fill="#a1522c"/>
+      <text x="118" y="105" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">Bank 0</text>
+      <rect x="158" y="88" width="68" height="26" rx="4" fill="#f3efe5" stroke="#e5dfd0"/>
+      <text x="192" y="105" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#78705d">Bank 1</text>
+      <rect x="232" y="88" width="68" height="26" rx="4" fill="#f3efe5" stroke="#e5dfd0"/>
+      <text x="266" y="105" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#78705d">Bank 2</text>
+      <rect x="306" y="88" width="68" height="26" rx="4" fill="#f3efe5" stroke="#e5dfd0"/>
+      <text x="340" y="105" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" fill="#78705d">Bank 3</text>
+
+      <!-- 矩阵格子 左 -->
+      <!-- Row 0 -->
+      <text x="54" y="143" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">r=0</text>
+      <rect x="84" y="122" width="68" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.8"/>
+      <text x="118" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#a1522c">(0,0)</text>
+      <rect x="158" y="122" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="192" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(0,1)</text>
+      <rect x="232" y="122" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="266" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(0,2)</text>
+      <rect x="306" y="122" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="340" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(0,3)</text>
+
+      <!-- Row 1 -->
+      <text x="54" y="181" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">r=1</text>
+      <rect x="84" y="160" width="68" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.8"/>
+      <text x="118" y="180" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#a1522c">(1,0)</text>
+      <rect x="158" y="160" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="192" y="180" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(1,1)</text>
+      <rect x="232" y="160" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="266" y="180" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(1,2)</text>
+      <rect x="306" y="160" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="340" y="180" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(1,3)</text>
+
+      <!-- Row 2 -->
+      <text x="54" y="219" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">r=2</text>
+      <rect x="84" y="198" width="68" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.8"/>
+      <text x="118" y="218" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#a1522c">(2,0)</text>
+      <rect x="158" y="198" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="192" y="218" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(2,1)</text>
+      <rect x="232" y="198" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="266" y="218" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(2,2)</text>
+      <rect x="306" y="198" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="340" y="218" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(2,3)</text>
+
+      <!-- Row 3 -->
+      <text x="54" y="257" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">r=3</text>
+      <rect x="84" y="236" width="68" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.8"/>
+      <text x="118" y="256" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#a1522c">(3,0)</text>
+      <rect x="158" y="236" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="192" y="256" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(3,1)</text>
+      <rect x="232" y="236" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="266" y="256" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(3,2)</text>
+      <rect x="306" y="236" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="340" y="256" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(3,3)</text>
+
+      <!-- 底部结论左 -->
+      <rect x="44" y="280" width="328" height="48" rx="6" fill="#fbf0e5"/>
+      <text x="208" y="299" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">读逻辑第 0 列：全挤在 Bank 0 → 串行排队！</text>
+      <text x="208" y="317" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">32×32 矩阵下触发 32-way 冲突，吞吐暴跌至 1/32</text>
+
+      <!-- 右 panel：XOR Swizzling -->
+      <rect x="412" y="48" width="364" height="292" rx="10" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="594" y="72" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#1f5a4c">XOR Swizzling：c' = c XOR r（行/列均 0 冲突！）</text>
+
+      <!-- Bank 表头右 -->
+      <rect x="472" y="88" width="68" height="26" rx="4" fill="#1f5a4c"/>
+      <text x="506" y="105" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">Bank 0</text>
+      <rect x="546" y="88" width="68" height="26" rx="4" fill="#1f5a4c"/>
+      <text x="580" y="105" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">Bank 1</text>
+      <rect x="620" y="88" width="68" height="26" rx="4" fill="#1f5a4c"/>
+      <text x="654" y="105" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">Bank 2</text>
+      <rect x="694" y="88" width="68" height="26" rx="4" fill="#1f5a4c"/>
+      <text x="728" y="105" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">Bank 3</text>
+
+      <!-- 矩阵格子 右 (标亮逻辑第 0 列：(0,0)在B0, (1,0)在B1, (2,0)在B2, (3,0)在B3) -->
+      <!-- Row 0 -->
+      <text x="442" y="143" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">r=0</text>
+      <rect x="472" y="122" width="68" height="32" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="506" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">(0,0)</text>
+      <rect x="546" y="122" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="580" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(0,1)</text>
+      <rect x="620" y="122" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="654" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(0,2)</text>
+      <rect x="694" y="122" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="728" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(0,3)</text>
+
+      <!-- Row 1 -->
+      <text x="442" y="181" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">r=1</text>
+      <rect x="472" y="160" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="506" y="180" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(1,1)</text>
+      <rect x="546" y="160" width="68" height="32" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="580" y="180" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">(1,0)</text>
+      <rect x="620" y="160" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="654" y="180" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(1,3)</text>
+      <rect x="694" y="160" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="728" y="180" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(1,2)</text>
+
+      <!-- Row 2 -->
+      <text x="442" y="219" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">r=2</text>
+      <rect x="472" y="198" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="506" y="218" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(2,2)</text>
+      <rect x="546" y="198" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="580" y="218" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(2,3)</text>
+      <rect x="620" y="198" width="68" height="32" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="654" y="218" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">(2,0)</text>
+      <rect x="694" y="198" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="728" y="218" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(2,1)</text>
+
+      <!-- Row 3 -->
+      <text x="442" y="257" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">r=3</text>
+      <rect x="472" y="236" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="506" y="256" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(3,3)</text>
+      <rect x="546" y="236" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="580" y="256" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(3,2)</text>
+      <rect x="620" y="236" width="68" height="32" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="654" y="256" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">(3,1)</text>
+      <rect x="694" y="236" width="68" height="32" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="728" y="256" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">(3,0)</text>
+
+      <!-- 底部结论右 -->
+      <rect x="432" y="280" width="328" height="48" rx="6" fill="#e9f2ee"/>
+      <text x="596" y="299" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">读逻辑第 0 列：散落到 B0, B1, B2, B3 → 1 周期并发！</text>
+      <text x="596" y="317" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">零额外 SMEM 浪费 · 保持 128B 对齐 · 行/列对称无冲突</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2.1 解读：</strong>以 4×4（4 个 Bank）直观展示 32×32（32 个 Bank）的精确规律。左图按逻辑第 0 列读取时，全部元素垂直压在同一列 <code>Bank 0</code> 上被迫串行；右图经 <code>c' = c XOR r</code> 重排后，任意逻辑行与任意逻辑列均恰好占满全部不同 Bank，单周期 100% 并发完成。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=66">step 66</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=67">step 67</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=72">step 72</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=73">step 73</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=74">step 74</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=75">step 75</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=76">step 76</a></div>
+
+  <h2 id="sec-coalescing">5 · 约束四：HBM 128B Memory Coalescing（合并访存）</h2>
+
+  <p>刚才说的是片上 Shared Memory 的 Bank 冲突；一旦数据来自片外 HBM，另一条截然不同但同样致命的硬件红线接管了性能——<strong>Memory Coalescing（合并访存）</strong>（<code>lecture_06.py</code> 第 127–131 行，steps 77–81）。</p>
+
+  <p>当一个 Warp 中的 32 个线程同时执行一条全局内存加载指令（如 <code>ld.global.f32</code>）时，SM 的加载存储单元（LSU）不会傻傻地向 HBM 发出 32 个零散的小请求，而是把这 32 个地址按 <strong>128 字节缓存行（L1 Cache Line，底层的 L2/HBM 传输扇区 Sector 为 32 字节）</strong>自动归并成尽可能少的内存事务：</p>
+
+  <pre class="code-block"><code>Cache Line 0 (128B): M00 M01 M02 M03 ... M31   &lt;-- 32 threads × 4 bytes = 128 bytes (1 transaction!)
+Cache Line 1 (128B): M32 M33 M34 M35 ... M63   &lt;-- 下一条 128B 缓存行</code></pre>
+
+  <p>把两种典型访问模式的 HBM 有效带宽账本算出来，差距触目惊心：</p>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>Warp 访问模式（32 线程各读 1 个 FP32 = 共需 128B 有用数据）</th><th>触及 128B L1 行 / 32B 扇区数</th><th>实际搬运字节数（按 32B Sector / 128B Line）</th><th>有效带宽利用率</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>连续对齐访问（Full Coalescing）</strong>：线程 \(t\) 读 <code>x[base + t]</code>（<code>base</code> 32 元素对齐）</td>
+        <td><strong>1 条</strong> L1 行 / <strong>4 个</strong> Sector</td>
+        <td>128 B / 128 B</td>
+        <td><strong>100%</strong>（8.0 TB/s 理论满血）</td>
+      </tr>
+      <tr>
+        <td><strong>非对齐偏移 1 元素</strong>：线程 \(t\) 读 <code>x[base + 1 + t]</code></td>
+        <td><strong>2 条</strong> L1 行 / <strong>5 个</strong> Sector</td>
+        <td>160 B / 256 B</td>
+        <td>80%（Sector）/ 50%（Line）</td>
+      </tr>
+      <tr>
+        <td><strong>步幅 = 2（偶数下标）</strong>：线程 \(t\) 读 <code>x[2*t]</code></td>
+        <td><strong>2 条</strong> L1 行 / <strong>8 个</strong> Sector</td>
+        <td>256 B / 256 B</td>
+        <td><strong>50%</strong>（一半带宽搬了废数据）</td>
+      </tr>
+      <tr>
+        <td><strong>步幅 \(\ge 32\)（如行主序按列读）</strong>：线程 \(t\) 读 <code>M[t][c]</code></td>
+        <td><strong>32 条</strong> L1 行 / <strong>32 个</strong> Sector</td>
+        <td>1,024 B / 4,096 B</td>
+        <td><strong>12.5%</strong>（Sector）至 <strong>3.1%</strong>（Line）！</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>这正好与 Lecture 5 的 DRAM Burst Mode（行缓冲突发模式）前后呼应：在物理 DRAM 颗粒层面，每次激活行缓冲区都会批量送出连续的突发字节；在片上缓存层面，L1/L2 以 128B/32B 为最小颗粒搬运。因此，写任何 GPU 内核都必须牢记一条金律——<strong>让同一个 Warp 内相邻的线程访问物理内存上相邻的字节</strong>。这也是为什么在模块 6 与模块 8 写 Triton 内核时，我们永远沿张量的最后一个连续维度（<code>stride == 1</code>）做 <code>tl.arange(0, BLOCK_SIZE)</code> 向量化加载！</p>
+
+  <div class="insight">
+    <span class="tag">进阶实战：从 FP32 到 BF16/FP8，为什么 128-bit 向量化加载不可或缺？</span>
+    上面算的是 FP32（每元素 4 字节），32 线程各读 1 个元素正好凑齐 \(32 \times 4 = 128\;\text{B}\) 的整条缓存行。但在大语言模型训练的主战场 <strong>BF16 / FP16（每元素 2 字节）</strong> 乃至 <strong>FP8（每元素 1 字节）</strong> 中，32 线程各读 1 个标量元素分别只有 64B 与 32B：一方面指令发射次数暴增（发射同样 128B 需要 2–4 条访存指令，容易先打爆 LSU 指令发射带宽），另一方面如果基地址未按 16 字节对齐还会产生额外扇区分裂。因此，高性能 CUDA 内核（以及 Triton 编译器自动生成的 PTX）都会使用 <strong>128-bit 宽指令（如 <code>ld.global.v4.b32</code>）</strong>，让每个线程单条指令一口气搬 16 字节（即 4 个 FP32、8 个 BF16 或 16 个 FP8），整个 Warp 一条指令就能平滑吞下 <strong>512 字节（4 条满载缓存行）</strong>，把 8 TB/s 的 HBM3e 带宽榨到极致！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=77">step 77</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=78">step 78</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=79">step 79</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=80">step 80</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=81">step 81</a></div>
+
+  <h2 id="sec-wave">6 · 约束五：Block Occupancy 与 B200 148-SM Wave Quantization</h2>
+
+  <h3>6.1 波次调度与“多 12 个块，耗时翻一倍”的数学悬崖</h3>
+  <p>前四条约束全发生在<strong>单颗 SM 内部</strong>；第五条约束——<strong>Block Occupancy 与 Wave Quantization（波次量化）</strong>（<code>lecture_06.py</code> 第 133–138 行，steps 82–87）——则发生在<strong>全芯片 148 颗 SM 之间</strong>。</p>
+
+  <p>当你启动一个包含 \(B\) 个 Thread Block 的 Grid 时，GPU 全局调度器会把它们分批派发到全部 \(S\) 颗 SM 上。假设每个 Block 足够大（例如消耗较多寄存器与 SMEM），每颗 SM 同时只能容纳 \(k\) 个 Block，那么 GPU 一次并发能吞下的最大块数就是一波的容量 \(W = S \cdot k\)。最典型的重型计算内核（如大 tile GEMM）往往 \(k = 1\)，于是每波恰好运行 \(S\) 个块。</p>
+
+  <p>现在代入讲稿第 136 行（step 85）的 <strong>B200 真实算例</strong>（\(S = 148\) SMs，\(k = 1\)）：</p>
+  <ul>
+    <li>如果我们启动 <strong>148 个 Thread Blocks</strong>：全芯片 148 颗 SM 每颗分 1 块，<strong>1 个波次</strong>全部跑完，SM 满载率 100%，总耗时 \(1 \cdot T_{\text{block}}\)。</li>
+    <li>如果我们只多启动 12 个块，总共启动 <strong>160 个 Thread Blocks</strong>：
+      <ul>
+        <li><strong>Wave 0（主波）</strong>：148 颗 SM 全部满载，跑完前 148 个块（耗时 \(T_{\text{block}}\)）；</li>
+        <li><strong>Wave 1（尾波 Tail Wave）</strong>：剩下的 <strong>12 个块</strong>被派发给 12 颗 SM，而另外整整 <strong>136 颗 SM（占全芯片 91.9% 的算力！）彻底闲置空转</strong>，却依然要完整耗费一整个 \(T_{\text{block}}\) 才能结束整个 Kernel！</li>
+      </ul>
+    </li>
+  </ul>
+
+  <p>由此导出全芯片平均有效 SM 利用率的精确公式：</p>
+  <div class="formula">\[\text{Effective SM Utilization}(B) = \frac{B}{W \cdot \lceil B / W \rceil}, \qquad W = S \cdot k\]
+  <small>代入 B200（\(W = 148\)）与 \(B = 160\)：\(\text{Util}(160) = \frac{160}{148 \times 2} = \frac{160}{296} \approx \mathbf{54.05\%}\)！工作量仅仅增加了 \(12 / 148 = 8.1\%\)，但墙钟时间却暴增 <strong>+100%</strong>，有效算力利用率从 100% 一夜跌回 54%！</small></div>
+
+  <p>在最极端的情况下（\(B = 149\)），多出来的区区 1 个块（+0.68% 工作量）会让 147 颗 SM 空转一整波，有效利用率暴跌至 \(\frac{149}{296} = \mathbf{50.34\%}\)——这正是你在 Lecture 5 见过的矩阵乘法锯齿悬崖（1792 → 1793）在 B200 时代的重演！</p>
+
+  <h3>6.2 工程对策：整除对齐、缩块提波数与持久化内核</h3>
+  <p>如何驯服 Wave Quantization？工程上有三级武器：</p>
+  <ol>
+    <li><strong>维度 / 分块整除对齐（讲稿 step 87 解法）</strong>：在设计模型隐藏维、batch size 或 Triton <code>BLOCK_M / BLOCK_N</code> 尺寸时，尽量让总块数 \(B\) 成为 \(S = 148\)（或 \(W\)）的整数倍，或者落在锯齿波峰附近（例如 148、296、444），避开 149–180 这种死亡悬崖区。</li>
+    <li><strong>摊薄尾波（增大总波数）</strong>：当总波数从 2 波增加到 20 波时，哪怕最后一个尾波空了一半，摊薄到全程的浪费也仅剩 \(\frac{0.5}{20} = 2.5\%\)。因此在 \(M, N\) 较小时适当减小 tile 尺寸（或启用 Split-K 沿 \(K\) 维并行切分），能立刻把 1.1 波的灾难拉平。</li>
+    <li><strong>工作中心动态分解（Persistent Kernel / Stream-K）</strong>：不再死板地“1 个输出 Tile = 1 个 Block”，而是固定只启动恰好 \(S = 148\) 个常驻 Block，让它们像流水线工人一样按需切分并瓜分全部计算任务（详见下方论文卡片）。</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 800 350" width="800" height="350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="B200 148-SM Wave Quantization 尾波空转时间线与锯齿利用率曲线图">
+      <rect x="0" y="0" width="800" height="350" rx="10" fill="#faf8f3"/>
+      <text x="400" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">图 2.2 · B200（148 SM）Wave Quantization：160 块尾波空转（左）与锯齿利用率悬崖（右）</text>
+
+      <!-- 左侧：时间线图 -->
+      <rect x="20" y="44" width="366" height="288" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.5"/>
+      <text x="203" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#2a251d">B = 160 Blocks 在 148 颗 SM 上的执行时间线</text>
+
+      <!-- 坐标轴左 -->
+      <line x1="66" y1="268" x2="362" y2="268" stroke="#2a251d" stroke-width="1.5"/>
+      <polygon points="368,268 360,264 360,272" fill="#2a251d"/>
+      <text x="356" y="286" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">时间 Time</text>
+
+      <line x1="66" y1="268" x2="66" y2="86" stroke="#2a251d" stroke-width="1.5"/>
+      <polygon points="66,80 62,88 70,88" fill="#2a251d"/>
+      <text x="58" y="92" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">SM</text>
+      <text x="58" y="106" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">148</text>
+      <text x="58" y="258" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">12</text>
+      <text x="58" y="272" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0</text>
+
+      <!-- Wave 0 满载 148 SM -->
+      <rect x="74" y="98" width="132" height="168" rx="4" fill="#1f5a4c" fill-opacity="0.88"/>
+      <text x="140" y="176" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#ffffff">Wave 0（主波）</text>
+      <text x="140" y="196" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#e9f2ee">148 / 148 SMs</text>
+      <text x="140" y="214" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#e9f2ee">100% 满载</text>
+
+      <!-- Wave 1 空转 136 SM -->
+      <rect x="212" y="98" width="132" height="148" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="5 3"/>
+      <text x="278" y="162" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">136 颗 SM 空转！</text>
+      <text x="278" y="181" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#a1522c">91.9% 芯片面积闲置</text>
+
+      <!-- Wave 1 尾波 12 SM -->
+      <rect x="212" y="248" width="132" height="18" rx="3" fill="#9c7a2a"/>
+      <text x="278" y="261" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#ffffff">Wave 1: 12 Blocks</text>
+
+      <!-- 时间刻度 -->
+      <text x="140" y="286" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#1f5a4c">1 T</text>
+      <text x="278" y="286" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">2 T（翻倍！）</text>
+      <text x="203" y="314" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">平均有效利用率 = 160 / (148 × 2) = 54.05%</text>
+
+      <!-- 右侧：锯齿利用率曲线 -->
+      <rect x="402" y="44" width="378" height="288" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.5"/>
+      <text x="591" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#2a251d">有效 SM 利用率随总 Block 数 B 的锯齿跌落</text>
+
+      <!-- 网格参考线 -->
+      <line x1="454" y1="96" x2="758" y2="96" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3 3"/>
+      <text x="446" y="100" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">100%</text>
+      <line x1="454" y1="182" x2="758" y2="182" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3 3"/>
+      <text x="446" y="186" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">50%</text>
+
+      <!-- 坐标轴右 -->
+      <line x1="454" y1="268" x2="760" y2="268" stroke="#2a251d" stroke-width="1.5"/>
+      <line x1="454" y1="268" x2="454" y2="84" stroke="#2a251d" stroke-width="1.5"/>
+      <text x="446" y="272" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0%</text>
+
+      <!-- X轴映射: B=0 -> x=454, B=444 (3*148) -> x=754 (每 148 块 = 100px) -->
+      <!-- Y轴映射: 0% -> 268, 100% -> 96 (172px高) -->
+      <!-- Wave 1: (0,0) -> (148, 100%) => (454,268) -> (554,96) -->
+      <!-- Wave 2: (149, 50.3%) -> (296, 100%) => (555,181) -> (654,96) -->
+      <!-- Wave 3: (297, 66.9%) -> (444, 100%) => (655,153) -> (754,96) -->
+      <polyline points="454,268 554,96" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+      <line x1="554" y1="96" x2="555" y2="181" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="3 2"/>
+      <polyline points="555,181 654,96" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+      <line x1="654" y1="96" x2="655" y2="153" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="3 2"/>
+      <polyline points="655,153 754,96" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+
+      <!-- 关键点标圆 -->
+      <!-- B=148 (554, 96) -->
+      <circle cx="554" cy="96" r="4.5" fill="#1f5a4c"/>
+      <text x="530" y="90" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">148 (100%)</text>
+
+      <!-- B=160: x = 454 + 160/148*100 = 562, util=54.05% -> y = 268 - 0.5405*172 = 175 -->
+      <circle cx="562" cy="175" r="5" fill="#a1522c"/>
+      <line x1="562" y1="175" x2="594" y2="206" stroke="#a1522c" stroke-width="1.2"/>
+      <rect x="580" y="206" width="128" height="34" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="644" y="220" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#a1522c">B=160: 54.1%</text>
+      <text x="644" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c">讲稿实算悬崖点</text>
+
+      <!-- B=296 (654, 96) -->
+      <circle cx="654" cy="96" r="4" fill="#1f5a4c"/>
+      <text x="654" y="88" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">296</text>
+
+      <!-- B=444 (754, 96) -->
+      <circle cx="754" cy="96" r="4" fill="#1f5a4c"/>
+      <text x="748" y="88" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">444</text>
+
+      <!-- X轴刻度 -->
+      <text x="554" y="284" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">148</text>
+      <text x="654" y="284" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">296</text>
+      <text x="754" y="284" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">444</text>
+      <text x="604" y="314" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">总波数越多，尾波悬崖振幅逐步收敛（50% → 67% → 75% → …）</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2.2 解读：</strong>左图还原讲稿 step 83/85 的 B200（148 SM）波次量化实例——启动 160 个块迫使芯片跑两波，第二波 136 颗 SM 干坐板凳；右图画出锯齿利用率曲线，清晰揭示“为什么 148 块之后多加 1 块就暴跌至 50.3%，而随着总波数增大，波峰与波谷的落差逐渐收敛”。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=82">step 82</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=83">step 83</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=84">step 84</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=85">step 85</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=86">step 86</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=87">step 87</a></div>
+
+  <h2 id="sec-card-streamk">7 · 论文深读二：Wave Quantization 与 Stream-K 分解</h2>
+
+  <div class="paper-card" id="paper-streamk">
+    <h3>Stream-K: Work-centric Parallel Decomposition for Dense Matrix-Matrix Multiplication on the GPU</h3>
+    <div class="paper-meta"><span class="org">UC Davis &amp; NVIDIA Research</span> · Muhammad Osama, Duane Merrill, Cris Cecka, Michael Garland, John D. Owens · PPoPP 2023 · <a href="https://arxiv.org/abs/2301.03598">arXiv:2301.03598</a> · <a href="https://developer.nvidia.com/blog/optimizing-cuda-kernels-for-wave-quantization/">NVIDIA Wave Quantization Blog</a></div>
+    <div class="tldr">一句话定位：根治 Wave Quantization 的工业级终极方案——不再机械地“把一个输出 Tile 绑死给一个 Thread Block”，而是把全部内积乘加迭代视作一维连续工作流，精准均分给 GPU 恰好 \(S\) 个常驻 SM，彻底抹平尾波悬崖！</div>
+
+    <h4>背景与问题</h4>
+    <p>传统 Data-Parallel GEMM（以及模块 10 的基础 Tiled Matmul）让每个 Thread Block 独占一个输出分块 \(C_{i,j}\)。一旦输出分块总数 \(M_{\text{tiles}} \times N_{\text{tiles}}\) 不是 SM 数量（如 A100 的 108 或 B200 的 148）的整数倍，就会触发图 2.2 中的 <strong>Wave Quantization 尾波灾难</strong>。旧方案 Split-K 虽然能沿 \(K\) 维多切几份，却要对所有输出块一刀切、引入沉重的全局归约写回开销。</p>
+
+    <h4>核心思想：工作中心分解（Work-Centric Decomposition）</h4>
+    <ul>
+      <li><strong>全局展平工作量</strong>：设输出共有 \(T\) 个 Tile，每个 Tile 沿 \(K\) 维需要迭代 \(I\) 步，总基础计算量就是 \(W_{\text{total}} = T \times I\) 次分块乘加（MAC Iterations）。</li>
+      <li><strong>恰好 \(S\) 个持久化 CTA 均分</strong>：只启动恰好等于 SM 数（如 B200 的 148 个）的持久化 Thread Block，把前几个满波按经典方式完整算完（零额外归约！），而把原本会产生尾波的那批零散 Tile 的全部迭代次数<strong>打散均匀分摊给全部 148 颗 SM</strong>——每颗 SM 最多多算 1 步迭代，仅对跨 SM 边界切开的极少数 Tile 做轻量部分和汇总！</li>
+    </ul>
+
+    <h4>关键成果与在 CUTLASS 中的落地</h4>
+    <p>在真实深度学习常见矩阵尺寸（如 Transformer 的 QKV 投影、不规则词表投影、Decode 瘦高矩阵）上，Stream-K 在 A100 上相对经典 Data-Parallel 与 Split-K 实现平均提速 <strong>1.15×–1.6×</strong>，最坏波谷处提速高达 <strong>2× 以上</strong>，并已全面整合进 <strong>NVIDIA CUTLASS 3.x / 4.x</strong> 的默认调度器家族（模块 4 中你看到的 CUTLASS 内核正是这套工程生态的产物）。</p>
+  </div>
+
+  <h2 id="sec-summary">8 · 五大约束全景诊断对照表</h2>
+
+  <p><code>lecture_06.py</code> 第 140–142 行（steps 88–90）用两句话收束了整个第一部分：<strong>编程模型是 Grid (HBM) → Thread Block (Shared Memory) → Thread (Registers)；但真正决定运行速度的，是五大硬件微架构细节。</strong>请将下方速查表刻入工程反射弧——在后续模块的 Profiler 剖析与手写 Triton 内核时，你会反复回查它：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>微架构约束</th>
+        <th>硬件红线参数</th>
+        <th>踩坑症状</th>
+        <th>核心解法</th>
+        <th>后续模块呼应</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Warp 与控制分化</strong></td>
+        <td>32 线程锁步执行</td>
+        <td>Warp 内 <code>if/else</code> 串行，吞吐跌至 \(1/K\)</td>
+        <td>保持同 Warp 路径一致；用谓词掩码取代分支；Block 大小取 32 倍数</td>
+        <td>模块 7 PTX 谓词 <code>%p*</code></td>
+      </tr>
+      <tr>
+        <td><strong>2. Warp Occupancy</strong></td>
+        <td>65,536 regs/SM · ≤255 regs/th · 64 warps/SM</td>
+        <td>寄存器过多压低并发 Warp，或超 255 溢出 HBM</td>
+        <td>控制寄存器不溢出；适度用 <strong>Thread Coarsening</strong> 以 ILP 换 TLP</td>
+        <td>模块 7 单线程 8 元素粗化</td>
+      </tr>
+      <tr>
+        <td><strong>3. Shared Memory Bank 冲突</strong></td>
+        <td>32 Banks × 4B/Bank</td>
+        <td>同周期多地址撞同一 Bank，最坏慢 32×</td>
+        <td>Padding（+1 列）或零浪费 <strong>XOR Swizzling（<code>c' = c ^ r</code>）</strong></td>
+        <td>模块 10 Tiled Matmul SMEM</td>
+      </tr>
+      <tr>
+        <td><strong>4. HBM 合并访存</strong></td>
+        <td>128B Cache Line / 32B Sector</td>
+        <td>跨步 / 列访问拆成 32 事务，有效带宽暴跌 8×–32×</td>
+        <td>相邻线程访问连续地址（沿 <code>stride=1</code> 维向量化）</td>
+        <td>模块 6/8 连续行加载与校验</td>
+      </tr>
+      <tr>
+        <td><strong>5. Wave Quantization</strong></td>
+        <td>B200 = 148 SMs（波次容量 \(W\)）</td>
+        <td>总 Block 数略超波次整数倍（如 160），尾波空转近翻倍耗时</td>
+        <td>总块数整除 SM 数、减小 tile 增波数、或 Persistent / Stream-K</td>
+        <td>模块 3/4/10 网格与分块调优</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>现在，硬件的底层账本与五道红线已经全部清清楚楚。下一模块（<strong>模块 3 · 严谨 GPU Benchmarking</strong>），我们将正式启动秒表，看看在真实 B200 上测一次 GPU 内核耗时，究竟藏着多少让人掉坑的异步陷阱。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=88">step 88</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=89">step 89</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=90">step 90</a></div>
+
+  <h2 id="sec-quiz">9 · 分层自测题（5 题）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>【概念辨析】为什么 GPU 在 Warp 等待 HBM 读取时可以做到“0 周期上下文切换”，而 CPU 切换线程却要耗费数千周期？如果一个 Block 内包含 50 个线程，它占用几个 Warp，造成了多少比例的通道浪费？</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        因为 SM 上所有驻留 Warp 的全部寄存器状态都静态切分并常驻在 256 KB 物理寄存器文件中，切换 Warp 只需调度器更改当前发射的 Warp ID，无需像 CPU 那样将寄存器现场压栈/出栈到内存。<br>
+        50 个线程需要 \(\lceil 50 / 32 \rceil = 2\) 个 Warp（共 64 条硬件通道），其中第 2 个 Warp 有 \(64 - 50 = 14\) 条通道全程静默，通道浪费率为 \(14 / 64 = 21.875\%\)。因此 Block 线程数应始终设为 32 的整数倍。
+      </div>
+    </details>
+
+    <details>
+      <summary>【手算与勘误】某内核在 B200（每 SM 65,536 个 32-bit 寄存器，上限 64 Warps，256 KB SMEM）上运行，每线程需要 140 个寄存器（忽略 256 reg/warp 对齐与 SMEM 限制）。请分别计算当 Block 大小为 64 线程与 128 线程时，单 SM 可容纳的 Block 数、活跃 Warp 数与 Warp Occupancy。为什么 160 寄存器时 64 和 128 的 Occupancy 碰巧相等，但 140 寄存器时却不再相等？</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        <strong>① Block = 64 线程（2 Warps）</strong>：每 Block 消耗 \(64 \times 140 = 8{,}960\) regs；单 SM 容纳 \(\lfloor 65{,}536 / 8{,}960 \rfloor = 7\) 块；活跃 Warp 数 \(= 7 \times 2 = 14\)；Occupancy \(= 14 / 64 = \mathbf{21.875\%}\)。<br>
+        <strong>② Block = 128 线程（4 Warps）</strong>：每 Block 消耗 \(128 \times 140 = 17{,}920\) regs；单 SM 容纳 \(\lfloor 65{,}536 / 17{,}920 \rfloor = 3\) 块；活跃 Warp 数 \(= 3 \times 4 = 12\)；Occupancy \(= 12 / 64 = \mathbf{18.75\%}\)。<br>
+        原因：设 64 线程方案能装 \(n\) 块，则 128 线程方案能装 \(\lfloor n/2 \rfloor\) 块。160 寄存器时 \(n = 6\) 是偶数，\(2 \lfloor 6/2 \rfloor = 6\) 恰好无损；140 寄存器时 \(n = 7\) 是奇数，128 线程大块因整除截断白白浪费了相当于 1 个 64 线程块的 8,960 个寄存器槽位！
+      </div>
+    </details>
+
+    <details>
+      <summary>【数学推导】在 32-Bank Shared Memory 上存一个 \(32 \times 32\) FP32 矩阵，若采用公式 \(c' = (c + r) \bmod 32\)（循环左移 / 斜移）而不是 \(c' = c \oplus r\)（XOR），它能否同样消除行访问和列访问的 Bank 冲突？既然都能消除，为什么现代硬件指令（如 TMA / CuTe Swizzle）更偏爱 XOR 而不是模加？</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        <strong>① 能否消除</strong>：能！因为 \(\mathbb{Z}_{32}\) 是加法群：固定 \(r\) 时 \(c \mapsto (c+r)\bmod 32\) 是双射；固定 \(c\) 时 \(r \mapsto (c+r)\bmod 32\) 也是双射，行访问与列访问均 0 冲突。<br>
+        <strong>② 为何偏爱 XOR</strong>：第一，XOR 没有进位链（Carry Chain），硬件电路比加法器更小更快，且对任意 2 的幂次分块（如 16B / 128-bit 向量加载）保持局部块对齐闭合——相邻 4 个元素做高位 XOR 后仍然相邻连续，而模加跨界时会打断 128-bit 向量边界；第二，XOR 满足自反律 \((c \oplus r) \oplus r = c\)，读和写用完全相同的位操作即可互逆，无需分别维护加和减。
+      </div>
+    </details>
+
+    <details>
+      <summary>【定量权衡】在 B200（148 SMs）上运行一个大 tile 矩阵乘法（每 SM 同时驻留 1 个 Block）：方案 A 将输出切分为 \(12 \times 13 = 156\) 个 Block，方案 B 将输出切分为 \(16 \times 18 = 288\) 个 Block（假设两方案总计算量完全相同，即方案 B 的单块计算量约为方案 A 的 \(156/288\)）。忽略 tile 变小带来的少量冗余访存，哪一个方案更快？请精确计算两者的有效 SM 利用率与理论加速比。</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        <strong>方案 A（156 块）</strong>：需要 \(\lceil 156 / 148 \rceil = 2\) 波，有效 SM 利用率 \(= \frac{156}{148 \times 2} = \mathbf{52.70\%}\)（尾波仅 8 个块，140 颗 SM 空转！）。<br>
+        <strong>方案 B（288 块）</strong>：需要 \(\lceil 288 / 148 \rceil = 2\) 波，有效 SM 利用率 \(= \frac{288}{148 \times 2} = \mathbf{97.30\%}\)（尾波跑 140 块，仅 8 颗 SM 闲置）。<br>
+        在总工作量相同时，执行时间与有效 SM 利用率成反比，因此<strong>方案 B 快得多</strong>，理论加速比高达 \(\frac{97.30\%}{52.70\%} = \frac{288}{156} \approx \mathbf{1.85\times}\)！这就是为什么宁可适当缩小 tile 尺寸，也要避开刚过 148 的尾波悬崖。
+      </div>
+    </details>
+
+    <details>
+      <summary>【系统诊断】你写了一个转置核函数把 \(4096 \times 4096\) 的 FP32 矩阵 \(A\) 转置为 \(B\)（\(B[j][i] = A[i][j]\)）。初版直接让每个线程读 <code>A[row][col]</code> 并直接写 <code>B[col][row]</code>，在 B200 上实测带宽只有理论峰值的 15%。请指出初版踩中了哪条微架构红线；若引入 \(32 \times 32\) Shared Memory 分块转置后仍发现 SMEM 吞吐远低于预期，又踩中了哪条红线？如何一步到位修复？</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        <strong>① 初版踩中：HBM 非合并写（Uncoalesced Global Store）</strong>。同一 Warp 内连续线程（变化 <code>col</code>）读 <code>A[row][col]</code> 是完全合并的，但写 <code>B[col][row]</code> 时步幅高达 \(4096\) 个 float（16 KB），32 个线程的写请求打向 32 条不同缓存行，有效写带宽暴跌至 \(1/8\text{–}1/32\)！<br>
+        <strong>② 引入 \(32 \times 32\) SMEM 后踩中：Shared Memory 32-Way Bank Conflict</strong>。合并读入 <code>tile[ty][tx]</code> 后，为了合并写出到 <code>B</code>，需要按列读取 <code>tile[tx][ty]</code>（变化第一维 <code>tx</code>），恰好触发 32-way Bank Conflict。<br>
+        <strong>③ 一步到位修复</strong>：把共享内存的存取坐标改为 <strong>XOR Swizzling</strong>（写 <code>tile[ty][tx ^ ty]</code>、读 <code>tile[tx][ty ^ tx]</code>），或声明 <code>tile[32][33]</code> Padding，即可同时实现 <strong>HBM 100% 合并读 + SMEM 0 Bank 冲突转置 + HBM 100% 合并写</strong>，带宽立刻逼近 B200 HBM3e 极限！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_01.html"><span class="dir">← 上一模块</span>1 · GPU 硬件全景与编程模型</a>
+    <a class="next" href="module_03.html"><span class="dir">下一模块 →</span>3 · 严谨 GPU Benchmarking</a>
+  </div>
+
+</div>
+</main>
+</body>
+</html>

@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · Triton 范式与 GeLU 内核 · CS336 L6 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html" class="active">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">MODULE 6 · 第三部分 · Triton 内核与 PTX 底层</div>
+<h1>Triton 编程范式与第一个内核（GeLU）</h1>
+
+<p class="lede">在上一模块的三种 GeLU 大对决里，我们亲眼见证了一个令人震撼的事实：把 7 个零散的 PyTorch 算子融合成 1 个内核之后，在 \(16384 \times 16384\) 矩阵上的延迟从 <code>naive_gelu</code> 的 <strong>3.833 ms</strong> 暴跌到 <code>compiled_gelu</code> 的 <strong>1.083 ms</strong>（<code>builtin_gelu</code> 甚至低至 <strong>0.731 ms</strong>）。而 Profiler 在末尾掀开了黑盒的一角：<code>torch.compile</code> 背后自动生成并执行的，正是一段 <strong>Triton 内核</strong>。本模块将正式跨入亲手编写 GPU 内核的世界：我们先拆解从 CUDA“单线程编程”到 Triton“线程块级编程”的范式跃迁，精读 Philippe Tillet 2019 年奠基论文，再把 <code>lecture_06.py</code> 中的 <code>triton_gelu</code> 启动器与 <code>triton_gelu_kernel</code> 逐行剖析到底——包括一处隐藏在手写 \(\tanh\) 公式中、在随机正态测试里绝不会暴露、却在 \(x \gtrsim 9.8\) 时立刻引爆 <code>NaN</code> 的数值雷区。</p>
+
+<div class="page-toc">
+<div class="toc-title">本页内容</div>
+<ol>
+  <li><a href="#sec-bridge">承前启后：为什么不能只靠 <code>torch.compile</code>？</a></li>
+  <li><a href="#sec-paradigm">范式跃迁：CUDA 线程级 vs Triton 块级编程模型</a></li>
+  <li><a href="#sec-paper-triton">论文深读：Triton 奠基之作（Tillet et al., MAPL 2019）</a></li>
+  <li><a href="#sec-launcher">启动器 <code>triton_gelu</code> 逐行解剖：内存连续性、Grid 与编译期常量</a></li>
+  <li><a href="#sec-kernel">内核 <code>triton_gelu_kernel</code> 逐行解剖：坐标、指针算术与越界 Mask</a></li>
+  <li><a href="#sec-tanh-pitfall">数值深水区：手写 \(\tanh(a) = \frac{e^{2a}-1}{e^{2a}+1}\) 的 <code>NaN</code> 隐患与修复</a></li>
+  <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+</ol>
+</div>
+
+<h2 id="sec-bridge">1 · 承前启后：为什么不能只靠 <code>torch.compile</code>？</h2>
+
+<p>在上一模块（trace step 240–258）的收尾处，讲师留下了一句承上启下的关键结语：<em>"The compiled kernel is a Triton kernel."</em> 很多初学者看到 <code>torch.compile(naive_gelu)</code> 只加了一行装饰器就拿到 3.5× 加速，立刻会产生一个朴素的疑问：既然 PyTorch 2.0 的编译器（TorchInductor）已经能自动生成 Triton 内核，我们为什么还要亲手学写 Triton？</p>
+
+<p>答案藏在“编译器能看懂什么”与“算法需要怎么重组”之间的鸿沟里：</p>
+<ul>
+  <li><strong>逐元素融合（Elementwise Fusion）是编译器的舒适区</strong>：像 GeLU 这样每个输出元素 \(y_i\) 只依赖对应输入元素 \(x_i\) 的计算图，静态分析极其容易——编译器只需把相邻的乘、加、幂、\(\tanh\) 串进同一个循环体，消除中间张量的 HBM 读写即可。</li>
+  <li><strong>算法级融合（Algorithmic / Tiled Fusion）往往超出通用编译器的能力边界</strong>：一旦涉及复杂的跨线程归约、自定义分块调度（如 FlashAttention 的在线 Softmax 重缩放、带自定义量化反量化的矩阵乘、MoE 的不规则路由散列、或者特定硬件拓扑下的双缓冲流水线），编译器无法凭空发明新的数学恒等式，也难以自动推导出最优的片上 SRAM 驻留策略。</li>
+  <li><strong>理解 Triton 是读懂编译器产出与调试性能瓶颈的唯一通行证</strong>：即使日常开发以 <code>torch.compile</code> 为主，当你打开 Inductor 生成的缓存代码或 Nsight Compute 的剖析报告时，面对的依然是 Triton 内核与它编译出的 PTX/SASS 汇编。</li>
+</ul>
+
+<p>因此，CS336 Lecture 6 的教学路线设计得极其考究：先从你已经烂熟于心的逐元素算子 <strong>GeLU</strong> 入手，写出人生第一个手写 Triton 内核（本模块），紧接着打开它的 <strong>PTX 汇编</strong> 看看编译器究竟替你干了多少脏活累活（模块 7），随后逐步升级到跨线程归约的 <strong>Fused Softmax</strong>（模块 8）、超长行分块 <strong>Row Sum</strong>（模块 9），最终抵达融合了 Tensor Core 与二维分块的 <strong>Tiled Matmul + ReLU</strong>（模块 10）。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=256">step 256</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=257">step 257</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=258">step 258</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=259">step 259</a></div>
+
+<h2 id="sec-paradigm">2 · 范式跃迁：CUDA 线程级 vs Triton 块级编程模型</h2>
+
+<p>进入 <code>triton_introduction()</code>（<code>lecture_06.py</code> 第 306–315 行，trace step 260–267），讲师首先展示了一张来自 NVIDIA PTX 官方文档的经典架构图 <em>Grid with CTAs</em>（step 261）：一个 <strong>Grid（网格）</strong>由若干个 <strong>CTA（Cooperative Thread Array，即 CUDA 术语中的 Thread Block 线程块）</strong>组成，每个 CTA 内部又包含成百上千个并行执行的 <strong>Thread（线程）</strong>。这张硬件与执行模型的两层嵌套结构，恰好划出了 CUDA 与 Triton 之间最根本的分水岭。</p>
+
+<h3>2.1 CUDA 的哲学：自底向上，为每一根线程编写剧本</h3>
+
+<p>在 NVIDIA 设计的 CUDA C++ 编程模型中（step 262–264），程序员采用的是 <strong>SIMT（单指令多线程）标量视角</strong>——你写下的核函数描述的是<strong>单个线程（single thread）</strong>的行为：</p>
+<ul>
+  <li>每个线程拿到自己的全局坐标 <code>int idx = blockIdx.x * blockDim.x + threadIdx.x;</code>，然后以标量形式读写单个元素 <code>float val = x[idx];</code>。</li>
+  <li><strong>优势（Pros: fine-grained control）</strong>：你对硬件拥有近乎绝对的控制权——可以精确指定每个 Warp 的每个线程负责哪一个寄存器、如何安排 <code>__shared__</code> 内存的银行偏移（padding 消除 Bank Conflict）、何时插入 <code>__syncthreads()</code> 路障、甚至通过内联 PTX 调用特定的异步拷贝（<code>cp.async</code> / TMA）或 Warp 级洗牌（<code>__shfl_xor_sync</code>）与 Tensor Core 矩阵指令（<code>mma.sync</code> / <code>wgmma</code>）。这就是为什么极致手工打磨的 CUTLASS、FlashAttention-3 依然用 CUDA/CuTe 编写。</li>
+  <li><strong>代价（Cons: need to manage more things）</strong>：细粒度控制是一把双刃剑。一旦想把性能推过硬件峰值的 20%，程序员就必须亲自操心一系列繁琐且极易出错的微架构细节：全局内存访问是否满足 32 线程 128 字节<strong>内存合并（Memory Coalescing）</strong>？共享内存布局是否触发 32-way <strong>存储体冲突（Bank Conflict）</strong>？单线程是否做了<strong>线程粗化（Thread Coarsening）</strong>和 128-bit 向量化加载（<code>float4</code>）？同步路障是否写漏导致竞态条件或写错分支导致死锁？写一个接近 cuBLAS 速度的 CUDA 矩阵乘，往往需要上千行高度脆弱的模板代码，且换一代 GPU 架构（从 Ampere 到 Hopper 再到 Blackwell）往往还要推倒重调。</li>
+</ul>
+
+<h3>2.2 Triton 的哲学：以“线程块”为原子，把块内杂活交给编译器</h3>
+
+<p>OpenAI 开源的 Triton 语言（step 265–267）做了一次极其聪明的抽象切分：<strong>把“跨块并行”留给程序员，把“块内并行”全权交给编译器</strong>。</p>
+
+<p>在 Triton 中，你写的核函数不再描述单个线程做什么，而是描述<strong>一个线程块（在 Triton 中称为一个 Program Instance，程序实例）</strong>对<strong>一整块连续数据（Block / Tile）</strong>做什么！于是你的代码长得像 NumPy 或 PyTorch 的向量化代码：一次 <code>tl.load</code> 加载一整块长度为 <code>BLOCK_SIZE</code> 的一维向量（或 \(B_M \times B_K\) 的二维矩阵块），整块做算术运算，再一次 <code>tl.store</code> 写回全局内存。</p>
+
+<p>讲师在 step 267 用一句话高度浓缩了写一切 Triton 内核的<strong>心智模型（Conceptual framework）</strong>：</p>
+
+<div class="formula formula-quote no-mathjax">Load data into on-chip memory (SRAM / registers) → Operate on it as blocks → Write back to global memory (HBM).<small>（对应 step 267 原话：<em>"load data into shared memory, operate on it, write back to global memory"</em>。注：严格来说，对于 GeLU 这类逐元素内核，Triton 编译器甚至不需要经过 Shared Memory，而是直接把数据装入每个线程私有的高速寄存器文件完成计算；只有在块内跨线程共享或复用数据——如矩阵乘的分块或大规约——时才会动用 Shared Memory。无论是寄存器还是 Shared Memory，它们都属于极高速的片上 SRAM 层级。）</small></div>
+
+<div class="table-scroll">
+<table class="kv">
+<thead><tr><th>维度</th><th>CUDA C++（线程级 SIMT）</th><th>Triton（块级 Blocked / Tiled SPMD）</th></tr></thead>
+<tbody>
+<tr><td><strong>编程粒度</strong></td><td>标量线程（<code>threadIdx.x</code> + <code>blockIdx.x</code>）</td><td>数据块 / Program Instance（仅 <code>tl.program_id(axis)</code>）</td></tr>
+<tr><td><strong>基本数据类型</strong></td><td>标量（<code>float</code>、<code>half</code>）或手工向量（<code>float4</code>）</td><td>定长张量块（Tensor Block，各维度须为 2 的幂）</td></tr>
+<tr><td><strong>内存合并（Coalescing）</strong></td><td>程序员手动映射线程索引与内存步幅</td><td><strong>编译器自动分析块布局并向量化合并</strong></td></tr>
+<tr><td><strong>共享内存管理</strong></td><td>显式声明 <code>__shared__</code>、手动防 Bank Conflict、显式 <code>__syncthreads()</code></td><td><strong>编译器自动分配生命周期、Swizzle 防冲突并插入同步</strong></td></tr>
+<tr><td><strong>Tensor Core 调度</strong></td><td>手动调用 WMMA / MMA PTX / CuTe 布局变换</td><td>一行 <code>tl.dot(a, b)</code> 由编译器自动映射为硬件 MMA 指令</td></tr>
+<tr><td><strong>线程粗化与 ILP</strong></td><td>手动写循环展开与每线程多元素寄存器分块</td><td><strong>编译器依据 <code>BLOCK_SIZE</code> 与 <code>num_warps</code> 自动粗化</strong></td></tr>
+<tr><td><strong>开发效率与性能上限</strong></td><td>代码量 5–10×，开发周期数周；可达硬件 95–100% 理论极限</td><td>几十行 Python 即可写出接近手写 CUDA 80–95% 性能的内核</td></tr>
+<tr><td><strong>典型定位</strong></td><td>极致底层库（cuBLAS、FlashAttention-3、定制通信）</td><td>研究原型、自定义算子融合、<code>torch.compile</code> 默认后端</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="diagram-box">
+<svg viewBox="0 0 820 430" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CUDA 线程级编程模型与 Triton 块级编程模型的职责边界对比">
+  <defs>
+    <marker id="m6a-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/></marker>
+    <marker id="m6a-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/></marker>
+    <marker id="m6a-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/></marker>
+  </defs>
+  <rect x="6" y="6" width="808" height="418" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+
+  <text x="410" y="34" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">编程范式跃迁：程序员与编译器的职责切分线</text>
+
+  <!-- 左侧：CUDA -->
+  <rect x="24" y="54" width="374" height="352" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+  <rect x="24" y="54" width="374" height="34" rx="8" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+  <text x="211" y="76" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#a1522c">CUDA：线程级（Thread-Level SIMT）</text>
+
+  <!-- Grid -->
+  <rect x="44" y="102" width="334" height="46" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+  <text x="211" y="122" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">Grid（网格）：划分多个 Thread Blocks / CTAs</text>
+  <text x="211" y="139" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#78705d">Block 0 | Block 1 | Block 2 | ... | Block M-1</text>
+
+  <line x1="211" y1="148" x2="211" y2="168" stroke="#2a251d" stroke-width="1.4" marker-end="url(#m6a-ink)"/>
+
+  <!-- Block 内部：程序员全包 -->
+  <rect x="44" y="172" width="334" height="156" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="5,3"/>
+  <text x="60" y="193" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">程序员必须手动管理每一根线程与片上资源：</text>
+
+  <g font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">
+    <rect x="58" y="204" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="91" y="223" fill="#2a251d">T0 (x[0])</text>
+    <rect x="134" y="204" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="167" y="223" fill="#2a251d">T1 (x[1])</text>
+    <rect x="210" y="204" width="66" height="30" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="243" y="223" fill="#2a251d">T2 (x[2])</text>
+    <rect x="286" y="204" width="76" height="30" rx="4" fill="#ffffff" stroke="#a1522c"/><text x="324" y="223" fill="#2a251d">... T1023</text>
+  </g>
+
+  <text x="60" y="255" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 手动计算 threadIdx.x / blockDim.x 坐标</text>
+  <text x="60" y="275" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 手动对齐合并访问、写 __shared__ 与 padding</text>
+  <text x="60" y="295" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 手动插入 __syncthreads() 与 warp shuffle</text>
+  <text x="60" y="315" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 手动展开循环与 float4 向量化加载</text>
+
+  <rect x="44" y="340" width="334" height="52" rx="6" fill="#f3efe5" stroke="#e5dfd0"/>
+  <text x="211" y="362" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">结论：控制粒度极细，心智负担极重</text>
+  <text x="211" y="381" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">细粒度优化与硬件微架构强绑定</text>
+
+  <!-- 右侧：Triton -->
+  <rect x="422" y="54" width="374" height="352" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+  <rect x="422" y="54" width="374" height="34" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="609" y="76" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#1f5a4c">Triton：块级（Block-Level / Tile-Level）</text>
+
+  <!-- 程序员层 -->
+  <rect x="442" y="102" width="334" height="96" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+  <text x="458" y="122" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">① 程序员只管“跨块划分 + 块级向量算术”：</text>
+  <rect x="458" y="132" width="302" height="28" rx="4" fill="#ffffff" stroke="#1f5a4c"/>
+  <text x="609" y="151" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">Program pid: x = tl.load(ptr + offsets)</text>
+  <text x="458" y="180" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">每个实例一次操作整块 [BLOCK_SIZE]（如 1024 元素）</text>
+
+  <!-- 分界线箭头 -->
+  <line x1="609" y1="198" x2="609" y2="220" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m6a-acc)"/>
+  <rect x="525" y="201" width="168" height="17" rx="8" fill="#faf4e1" stroke="#9c7a2a"/>
+  <text x="609" y="213" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">Triton 编译器自动接管</text>
+
+  <!-- 编译器层 -->
+  <rect x="442" y="224" width="334" height="104" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+  <text x="458" y="245" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">② 编译器自动把“块”降维成最优物理线程：</text>
+  <text x="458" y="266" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 自动分配 4 个 Warp（128 线程）× 8 元素粗化</text>
+  <text x="458" y="286" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 自动生成 128-bit ld.global.v4.b32 合并访存</text>
+  <text x="458" y="306" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#2a251d">• 自动管理 Shared Memory、Swizzle 与 Tensor Core</text>
+
+  <rect x="442" y="340" width="334" height="52" rx="6" fill="#f3efe5" stroke="#e5dfd0"/>
+  <text x="609" y="362" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">结论：抽象精准落在“块”边界</text>
+  <text x="609" y="381" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">30 行 Python 换取接近专家级 CUDA 的吞吐</text>
+</svg>
+<div class="diagram-cap"><strong>图 6-1 · CUDA 线程级 vs Triton 块级编程模型的职责边界</strong>：两者面对的是完全相同的 GPU 硬件（Grid → CTA/Block → Warp → Thread），但 CUDA 要求程序员把逻辑一路写到单个线程与每一处片上同步，而 Triton 把控制权切分在线程块（Program Instance）边界——块间划分由你显式掌控，块内并行、合并访存、向量化与线程粗化全部交给编译器。</div>
+</div>
+
+<div class="insight"><span class="tag">导师点拨 · 为什么抽象层恰好落在“Block”而不是“Grid”？</span>你可能会问：既然要解放程序员，为什么不像 PyTorch/XLA 那样干脆把 Grid 也藏起来？原因在于：<strong>块间调度（算法怎么切分矩阵、沿哪一维做分块累加、如何避免跨块同步）是算法创新最密集的地方</strong>——FlashAttention 的本质就是改变了块间切分与块内在线重缩放的方式；而<strong>块内微架构优化（合并访问、Bank Conflict 消除、寄存器向量化）则是高度机械、却最消耗人类心力的部分</strong>。Triton 恰恰把“值得人类发挥创造力的算法分块”留给了你，把“容易写错又乏味的底层布局调度”全交给了编译器。这就是它一举统领 AI 编译器生态的深层原因。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=260">step 260</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=261">step 261</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=262">step 262</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=265">step 265</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=267">step 267</a></div>
+
+<h2 id="sec-paper-triton">3 · 论文深读：Triton 奠基之作与 GeLU 原始文献</h2>
+
+<div class="paper-card" id="tillet2019">
+<h3>Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations</h3>
+<div class="paper-meta"><span class="org">Harvard University</span> · Philippe Tillet, H. T. Kung, David Cox · 2019（ACM SIGPLAN MAPL Workshop）· <a href="https://www.eecs.harvard.edu/~htk/publication/2019-mapl-tillet-kung-cox.pdf">原文 PDF</a></div>
+<div class="tldr">现代 AI 算子编程语言 Triton 的诞生宣言：提出以“分块（Tile）”为一等公民的编程模型与中间表示，用单一的块级抽象打通灵活性与接近 cuBLAS/cuDNN 的极致性能。</div>
+
+<h4>背景与动机</h4>
+<p>2019 年深度学习框架正面临两难的“生产力—性能悬崖”。一端是 NVIDIA 闭源专家库（cuBLAS、cuDNN），在标准密集矩阵乘和卷积上跑得飞快，但只要研究者想尝试一点新结构（如带局部稀疏掩码的 Attention、块稀疏权重、自定义融合激活函数），就无法直接调用现成库，只能退回组合 PyTorch 算子、忍受数倍的 HBM 带宽浪费。另一端则是当时的自动代码生成编译器——无论是基于多面体模型（Polyhedral Model，如 Tensor Comprehensions、PlaidML）还是基于显式调度原语（如 Halide、TVM），它们都把计算视为“标量嵌套循环”再尝试做自动分块变换。论文尖锐指出：这些系统要么在复杂不规则访存（如稀疏或动态索引）下难以表达，要么需要极度繁琐的手工调度脚本和漫长的自动搜索（AutoTVM），且仍难以稳定匹配 cuBLAS 级别的共享内存与寄存器复用。</p>
+
+<h4>核心方法</h4>
+<p>Philippe Tillet 提出了一条截然不同的中间道路：<strong>直接在语言和中间表示（IR）中引入“Tile（数据块）”作为一等操作对象</strong>，而不是从标量循环里费力地反推分块。论文构建了三层设计：</p>
+<ul>
+  <li><strong>Triton-C 与块级 SPMD 模型</strong>（最初原型类似 C 语法，2021 年加入 OpenAI 后重塑为我们今天使用的 Python DSL <code>@triton.jit</code>）：每个程序实例处理一个多维数据块，支持块级指针算术（如 <code>x_ptr + offsets</code>）、块级掩码加载/存储、块级归约与块级矩阵乘（<code>dot</code>）。</li>
+  <li><strong>Triton-IR（基于 LLVM/后迁至 MLIR 的静态单赋值块级 IR）</strong>：引入专为分块数据流设计的类型系统，在编译期直接表达“这是一个 \(64 \times 32\) 的浮点块”，使数据流分析、死代码消除、公共子表达式消除全部提升到块粒度。</li>
+  <li><strong>全自动机器无关与机器相关优化管线</strong>：编译器自动完成三大最折磨 CUDA 程序员的任务——（1）<strong>层次化分块与线程分配</strong>（自动决定每线程负责块内的哪些子元素，即线程粗化）；（2）<strong>自动内存合并（Memory Coalescing）</strong>（分析指针步幅，确保同一 Warp 内相邻线程读取相邻地址）；（3）<strong>共享内存自动分配、生命周期复用（Liveness Analysis）与同步屏障（Barrier）自动插入</strong>，把需要跨线程复用的块自动放进 Shared Memory 并插入最少数量的同步指令。</li>
+</ul>
+
+<h4>关键数字与结果</h4>
+<p>在 NVIDIA GeForce GTX 1080 Ti 与 Tesla V100 上的系统评测显示：对于稠密矩阵乘法（SGEMM / HGEMM），Triton 仅用约 25 行块级核心代码，就达到了与 <strong>cuBLAS 持平甚至在特定形状上略优</strong>的吞吐（远超同期 TVM 与 Tensor Comprehensions）；在论文重点演示的<strong>块稀疏矩阵乘法（Block-Sparse Matmul）</strong>以及移位卷积（Shift-Conv）等非标准算子上，Triton 相比现有框架取得了显著加速，而代码量仅为手写 CUDA 专家实现的零头。</p>
+
+<h4>影响与传承</h4>
+<p>这篇发表在仅 10 页的 MAPL 研讨会上的博士工作，在 Philippe Tillet 加入 OpenAI 后爆发了惊人的生态能量。2021 年 OpenAI 正式开源 Python 版 Triton；2022–2023 年 PyTorch 2.0 宣布以 <strong>Triton 作为 TorchInductor 的默认 GPU 代码生成后端</strong>——这也正是你在上一模块 Profiler 里看到 <code>triton_poi_fused_...</code> 的直接源头！如今，从 FlashAttention 的 Triton 教学与生产实现、Liger-Kernel、Unsloth 到 vLLM/SGLang 的各类融合算子，几乎所有现代 LLM 训练与推理栈都建立在 Tillet 2019 年确立的块级抽象之上。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=265">step 265</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=266">step 266</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=267">step 267</a></div>
+</div>
+
+<div class="paper-card" id="hendrycks2016">
+<h3>Gaussian Error Linear Units (GELUs)</h3>
+<div class="paper-meta"><span class="org">UC Berkeley / UChicago</span> · Dan Hendrycks, Kevin Gimpel · 2016（arXiv:1606.08415）· <a href="https://arxiv.org/abs/1606.08415">arXiv:1606.08415</a></div>
+<div class="tldr">定义了 Transformer 早期主力激活函数 GeLU，并给出了本讲 `naive_gelu` 与 `triton_gelu_kernel` 共同采用的 \(\tanh\) 三次多项式快速近似公式。</div>
+
+<h4>核心方法与近似公式</h4>
+<p>与 ReLU 机械地用符号函数 \(\mathbf{1}[x > 0]\) 截断负值不同，GeLU 将输入 \(x\) 乘以其小于标准正态随机变量的累积分布概率 \(\Phi(x) = P(X \le x), X \sim \mathcal{N}(0, 1)\)——本质上是一种确定性的、平滑的随机正则化门控：</p>
+<div class="formula">\[\operatorname{GELU}(x) = x \cdot \Phi(x) = \frac{1}{2} x \left(1 + \operatorname{erf}\!\left(\frac{x}{\sqrt{2}}\right)\right) \approx \frac{1}{2} x \left(1 + \tanh\!\left(\sqrt{\frac{2}{\pi}}\left(x + 0.044715\, x^3\right)\right)\right)\]<small>右端的 \(\tanh\) 近似来自 Page (1977) 对正态分布函数的经典逼近，其中 \(\sqrt{2/\pi} \approx 0.7978845608\)。GPT-2、BERT、T5 等模型及 PyTorch 的 <code>approximate="tanh"</code> 模式都采用这一精确系数组合。</small></div>
+
+<h4>与本讲的关联</h4>
+<p>在 <code>lecture_06.py</code> 中，<code>naive_gelu</code>（第 698 行）、<code>builtin_gelu</code>（第 703 行）与 <code>triton_gelu_kernel</code>（第 384–387 行）实现的全部都是这个 \(\tanh\) 近似版。正如我们在第 6 节即将解剖的：正是因为 Triton 早期核心语言没有内置 <code>tl.tanh</code>，讲师不得不把 \(\tanh(a)\) 改写成指数分式 <code>(exp(2a) - 1) / (exp(2a) + 1)</code>，由此引出了一堂极其精彩的 GPU 数值稳定性实战课。</p>
+</div>
+
+<h2 id="sec-launcher">4 · 启动器 <code>triton_gelu</code> 逐行解剖：内存连续性、Grid 与编译期常量</h2>
+
+<p>现在把目光聚焦到 <code>lecture_06.py</code> 第 318–360 行（trace step 269–285）。任何 Triton 算子都由<strong>两部分代码</strong>组成：运行在 CPU（Host）上的 <strong>Python 启动器（Wrapper / Launcher）</strong>，以及运行在 GPU（Device）上的 <strong><code>@triton.jit</code> 内核函数</strong>。先来看启动器 <code>triton_gelu</code> 的完整源码：</p>
+
+<pre class="code-block"><code>def triton_gelu(x: torch.Tensor):
+    # Check input
+    assert x.is_cuda
+    assert x.is_contiguous()
+
+    # Allocate output tensor
+    y = torch.empty_like(x)
+
+    # Determine grid (elements divided into blocks)
+    # | T T T T T T T T | T T T T T T T T | T T T T T T T T | T T T T T T T T |
+    # |    Block 0      |    Block 1      |     Block 2     |    Block 3      |
+    num_elements = x.numel()  # @inspect num_elements  → 8192 (step 278)
+    BLOCK_SIZE = 1024  # Number of threads
+    num_blocks = triton.cdiv(num_elements, BLOCK_SIZE)  # @inspect num_blocks → 8 (step 280)
+
+    # Launch the kernel
+    kernel = triton_gelu_kernel[(num_blocks,)](x, y, num_elements, BLOCK_SIZE=BLOCK_SIZE)
+
+    # Write out PTX (look at this later)
+    output_ptx("triton_gelu", kernel)  # @stepover
+
+    return y</code></pre>
+
+<p>别小看这短短十几行 Host 胶水代码——几乎每一行背后都藏着一个真实的工程决策或常见报错坑。我们逐行拆解：</p>
+
+<h3>4.1 前置断言：<code>assert x.is_cuda</code> 与 <code>assert x.is_contiguous()</code>（step 275–276）</h3>
+<ul>
+  <li><strong><code>assert x.is_cuda</code></strong>：Triton 内核运行在 GPU 上，直接解引用传进去的设备显存地址指针。若不小心把 CPU 张量传进来，若无此断言，内核在 GPU 上解引用一个宿主机虚拟地址会立刻触发 <code>CUDA error: an illegal memory access</code>，报错信息晦涩且可能污染整个 CUDA 上下文。</li>
+  <li><strong><code>assert x.is_contiguous()</code></strong>：这是新手写自定义内核时最容易踩的雷！PyTorch 张量是“底层一维物理存储 + 逻辑形状 <code>shape</code> + 步幅 <code>stride</code>”的视图。当你对矩阵做 <code>x = x.T</code>（转置）或 <code>x = x[:, ::2]</code>（隔列切片）时，PyTorch <strong>不会拷贝物理内存</strong>，只修改元数据 <code>stride</code>。然而我们的 <code>triton_gelu_kernel</code> 把张量当成一条平坦连续的一维数组，直接用 <code>x_ptr + offsets</code> 线性扫过 <code>0..num_elements-1</code>！如果输入 <code>x</code> 不连续（例如是一个切片视图），内核就会静默读到视图之外的垃圾元素或以错乱的逻辑顺序写入 <code>y</code>——而 <code>torch.empty_like(x)</code> 在默认 <code>memory_format=torch.preserve_format</code> 下甚至会继承或改变步幅布局，造成灾难性的数据错位！因此，<strong>凡是假定线性一维索引的内核，入口处必须强制 <code>assert x.is_contiguous()</code></strong>（或者主动调用 <code>x = x.contiguous()</code>）。到模块 8 的 Softmax 与模块 10 的 Matmul 时，你会看到如何通过显式传递 <code>stride</code> 参数来优雅地摆脱连续性限制。</li>
+</ul>
+
+<h3>4.2 输出分配：为什么是 <code>torch.empty_like(x)</code> 而不是 <code>zeros_like</code>？（step 277）</h3>
+<p><code>torch.empty_like(x)</code> 只向 PyTorch 的缓存显存分配器（Caching Allocator）要一块与 <code>x</code> 同形状、同数据类型、同设备的显存，<strong>完全不对其做清零初始化</strong>。如果写成 <code>torch.zeros_like(x)</code>，PyTorch 会额外启动一个 <code>fill_kernel</code> 把整块输出张量在 HBM 里全部写一遍 0——对于像 GeLU 这种总访存量只有“1 次读 + 1 次写”的纯内存受限算子，多一次全量写零等于<strong>白白浪费 50% 的写入带宽、把整个算子拖慢约 33%</strong>！由于我们的内核会严格覆写 <code>[0, num_elements)</code> 内的每一个输出位置，分配未初始化的 <code>empty_like</code> 是 GPU 内核开发的铁律。</p>
+
+<h3>4.3 Grid 划分与 <code>triton.cdiv</code>：精确对照 trace 实测值（step 278–280）</h3>
+<p>调用方在 <code>triton_gelu_example()</code>（step 272）中构造了一个一维张量 <code>x = torch.randn(8192, device=cuda_if_available())</code>：</p>
+<ul>
+  <li><code>num_elements = x.numel()</code> 在 trace step 278 实测为 <strong><code>8192</code></strong>；</li>
+  <li>设定每块处理元素数 <code>BLOCK_SIZE = 1024</code>（step 279）；</li>
+  <li>计算需要启动多少个程序实例（即 Thread Blocks / CTAs）：</li>
+</ul>
+
+<div class="formula">\[\text{num\_blocks} = \operatorname{cdiv}(N, B) = \left\lceil \frac{N}{B} \right\rceil = \left\lfloor \frac{N + B - 1}{B} \right\rfloor = \left\lfloor \frac{8192 + 1024 - 1}{1024} \right\rfloor = 8\]<small>trace step 280 实测 <code>num_blocks = 8</code>。<code>triton.cdiv(a, b)</code> 等价于整数向上取整除法 <code>(a + b - 1) // b</code>。如果 <code>num_elements = 8193</code>，则 <code>cdiv(8193, 1024) = 9</code>，最后一个块（Block 8）只需处理 1 个有效元素，其余 1023 个槽位必须靠内核内的 <code>mask</code> 屏蔽！</small></div>
+
+<div class="warn"><span class="tag">关键概念勘误 · <code>BLOCK_SIZE = 1024</code> 真的是“线程数”吗？</span>请注意源码第 350 行（step 279）旁边的教学注释写着 <code>BLOCK_SIZE = 1024 # Number of threads</code>。从逻辑直觉上把每个元素想象成一个“逻辑工作单元”有助于入门，但你必须清醒地知道<strong>硬件真相恰恰相反</strong>：在 Triton 中，<code>BLOCK_SIZE</code> 是<strong>单个线程块（Program Instance）逻辑上处理的数据元素数量</strong>，而非 CUDA 物理线程数！实际的物理线程数由 Triton 启动参数 <code>num_warps</code>（默认为 <strong>4</strong>）决定：\(4 \text{ warps} \times 32 \text{ threads/warp} = \mathbf{128}\) <strong>个物理线程</strong>！也就是说，在真实硬件上，这 128 个线程每人自动包揽 \(1024 / 128 = \mathbf{8}\) <strong>个元素</strong>（线程粗化）！在下一模块（模块 7）打开真实 PTX 汇编时，你会亲眼看到 <code>.reqntid 128</code> 这行铁证！</div>
+
+<h3>4.4 启动语法 <code>kernel[(num_blocks,)](...)</code> 与 <code>tl.constexpr</code>（step 281）</h3>
+<p>Triton 借鉴了 CUDA 的三重尖括号 <code>&lt;&lt;&lt;grid, block&gt;&gt;&gt;</code> 思想，在 Python 里重载了方括号下标语法 <code>__getitem__</code>：</p>
+<ul>
+  <li><strong>Grid 规格 <code>[(num_blocks,)]</code></strong>：必须传入一个 1D、2D 或 3D 的整数元组（或接收 <code>meta</code> 字典返回元组的 lambda 函数）。这里 <code>(8,)</code> 是带尾逗号的 1 元素元组，代表一维网格，共启动 8 个并发程序实例，编号 <code>pid = 0, 1, ..., 7</code>。</li>
+  <li><strong>PyTorch Tensor 自动转指针</strong>：我们直接把 <code>torch.Tensor</code> 对象 <code>x, y</code> 作为实参传给了内核形参 <code>x_ptr, y_ptr</code>，Triton 运行时自动调用 <code>x.data_ptr()</code> 提取它们的 64 位 GPU 显存首地址指针。</li>
+  <li><strong>编译期常量 <code>BLOCK_SIZE: tl.constexpr</code></strong>：这是 Triton 最核心的元编程机制。凡是标注了 <code>tl.constexpr</code> 的参数，<strong>不是在运行时传给 GPU 寄存器的变量，而是直接参与 JIT 编译期代码生成的模板常数</strong>（类似 C++ 的 <code>template&lt;int BLOCK_SIZE&gt;</code>）。编译器借此在编译阶段就能确定向量寄存器数量、<code>tl.arange(0, 1024)</code> 的静态形状、循环展开次数以及共享内存静态大小。它的另一面是：每当你传入一个新的 <code>BLOCK_SIZE</code> 值（例如先用 512 再用 1024），Triton 都会按 <code>(函数签名, dtype, constexpr值, 16字节对齐属性)</code> 的哈希键触发一次新的 JIT 编译并缓存结果。</li>
+  <li><strong>返回值 <code>kernel</code></strong>：调用返回的是一个 <code>CompiledKernel</code> 句柄对象，因此第 357 行（step 282）紧接着就能调用 <code>output_ptx("triton_gelu", kernel)</code>，通过读取 <code>kernel.asm["ptx"]</code> 把刚编译出来的真实 GPU 汇编持久化到 <code>var/triton_gelu-ptx.txt</code>！</li>
+</ul>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=272">step 272</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=275">step 275</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=276">step 276</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=278">step 278</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=280">step 280</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=281">step 281</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=282">step 282</a></div>
+
+<h2 id="sec-kernel">5 · 内核 <code>triton_gelu_kernel</code> 逐行解剖：坐标、指针算术与越界 Mask</h2>
+
+<p>接下来把 <code>lecture_06.py</code> 第 362–391 行的设备端内核放到显微镜下逐行细看。先记住一个前提：<strong>被 <code>@triton.jit</code> 装饰的函数从来不会被 Python 解释器执行！</strong>Triton 编译器直接解析它的 Python 抽象语法树（AST），把每一行翻译成块级中间表示 TTIR，最终编译为 GPU 机器码。</p>
+
+<pre class="code-block"><code>@triton.jit
+def triton_gelu_kernel(x_ptr, y_ptr, num_elements, BLOCK_SIZE: tl.constexpr):
+    # 1. 定位本程序实例负责的数据块区间
+    pid = tl.program_id(axis=0)                 # 块编号: 0, 1, ..., num_blocks - 1
+    start = pid * BLOCK_SIZE                    # 本块起始元素下标
+    offsets = start + tl.arange(0, BLOCK_SIZE)  # 长度为 BLOCK_SIZE 的 1D 下标向量
+
+    # 2. 构造越界防护掩码（布尔向量）
+    mask = offsets &lt; num_elements
+
+    # 3. 从全局显存（HBM）按掩码加载整块数据到片上寄存器
+    x = tl.load(x_ptr + offsets, mask=mask)
+
+    # 4. 片上纯算术融合计算（零 HBM 往返！）
+    # Approx gelu is 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    a = 0.79788456 * (x + 0.044715 * x * x * x)
+    exp = tl.exp(2 * a)
+    tanh = (exp - 1) / (exp + 1)
+    y = 0.5 * x * (1 + tanh)
+
+    # 5. 按同一掩码把结果块写回全局显存（HBM）
+    tl.store(y_ptr + offsets, y, mask=mask)</code></pre>
+
+<h3>5.1 块内坐标生成：<code>tl.program_id(0)</code> 与 <code>tl.arange(0, BLOCK_SIZE)</code></h3>
+<ul>
+  <li><strong><code>pid = tl.program_id(axis=0)</code></strong>：返回当前程序实例在 Grid 第 0 维上的编号（硬件上直接映射到 PTX 特殊寄存器 <code>%ctaid.x</code>，相当于 CUDA 的 <code>blockIdx.x</code>）。当 Grid 为 <code>(8,)</code> 时，8 个实例分别拿到 <code>pid = 0, 1, 2, 3, 4, 5, 6, 7</code>，由 GPU 硬件调度器并行分发到各个 SM 上执行。</li>
+  <li><strong><code>start = pid * BLOCK_SIZE</code></strong>：标量整数，算出本块在全局数组中的起始元素偏移量。例如 Block 0 从 0 开始，Block 1 从 1024 开始，Block 7 从 7168 开始。</li>
+  <li><strong><code>offsets = start + tl.arange(0, BLOCK_SIZE)</code></strong>：生成一个长度为 <code>BLOCK_SIZE</code> 的一维整数块（类型 <code>int32[1024]</code>），内容为 \([\text{start}, \text{start}+1, \dots, \text{start}+1023]\)。注意 Triton 对 <code>tl.arange(start, end)</code> 有两条硬性规定：（1）端点必须是编译期常量 <code>tl.constexpr</code>；（2）长度 <code>end - start</code> <strong>必须是 2 的幂</strong>（如 64, 128, 256, 512, 1024）。原因非常实在：2 的幂让编译器能够用廉价的位运算（移位 <code>shl</code>、按位与 <code>and</code>）替代昂贵的整数除法/取模来将块内元素映射到各个 Warp 和线程，并天然对齐硬件 32 线程 Warp 宽度与 128 字节缓存行！</li>
+</ul>
+
+<h3>5.2 指针算术：<code>x_ptr + offsets</code> 究竟做了什么？</h3>
+<p>如果你只写过 Python 没写过 C/C++，看到“指针加整数向量”可能会一愣：<code>x_ptr</code> 是个地址，<code>offsets</code> 是元素下标（0, 1, 2, ...），难道不需要乘以 4 字节（<code>sizeof(float32)</code>）吗？</p>
+<p><strong>不需要！Triton 的指针算术完全继承了 C 语言的强类型步进语义。</strong>因为 <code>x</code> 是 <code>torch.float32</code> 张量，<code>x_ptr</code> 的静态类型是 <code>*fp32</code>（指向 32 位浮点数的指针）。当你写 <code>x_ptr + offsets</code> 时，得到的不是单个指针，而是一个<strong>包含 1024 个设备地址的指针向量（<code>*fp32[1024]</code>）</strong>，其中第 \(k\) 个地址自动按元素字节宽度缩放：</p>
+<div class="formula">\[\text{addr}_k = \text{base\_addr}(x) + \text{offsets}_k \times \operatorname{sizeof}(\text{dtype})\]<small>对于 FP32，编译器会在底层自动生成 <code>mul.wide.s32 %rd7, %r23, 4</code>（乘以 4 字节）！这也是为什么我们传给内核的是元素个数 <code>num_elements</code>（或模块 8 里的元素步幅 <code>x.stride(0)</code>），全部以“元素数”而非“字节数”为单位。</small></div>
+
+<h3>5.3 越界防护：<code>mask = offsets &lt; num_elements</code> 的绝对必要性</h3>
+<p>当 <code>num_elements = 8192</code> 且 <code>BLOCK_SIZE = 1024</code> 时，恰好整除，所有 8 个块的 8192 个偏移量全部严格小于 8192，<code>mask</code> 全为 <code>True</code>。但是，一旦遇到真实世界里任意长度的张量——比如 <code>num_elements = 8500</code>（或 <code>check_equal_1d</code> 里的 2048，或词表大小为 50257 的 logits 向量）——最后一个块（Tail Block，尾块）必然会出现“超载”：</p>
+<ul>
+  <li>以 <code>num_elements = 8500</code>、<code>BLOCK_SIZE = 1024</code> 为例：<code>cdiv(8500, 1024) = 9</code>。</li>
+  <li>前 8 个块（<code>pid = 0..7</code>）覆盖元素 <code>0..8191</code>，全部合法。</li>
+  <li>第 9 个块（<code>pid = 8</code>）的 <code>offsets</code> 为 <code>[8192, 8193, ..., 9215]</code>。其中只有前 308 个槽位（<code>8192..8499</code>）满足 <code>offsets &lt; 8500</code>，后 <strong>716 个槽位（<code>8500..9215</code>）已经越过了张量末端</strong>！</li>
+  <li>如果不加 <code>mask</code>：<code>tl.load</code> 会触发越界非法显存读取（若恰好跨过虚拟内存页边界，整个进程直接崩溃）；更可怕的是 <code>tl.store</code> 会把垃圾计算结果覆写到相邻其他张量或 PyTorch 内存分配器的元数据上，引发静默数值污染或延迟爆发的段错误！</li>
+  <li>加上 <code>mask=mask</code> 后：在 <code>tl.load(x_ptr + offsets, mask=mask)</code> 中，所有 <code>mask == False</code> 的通道<strong>不会发起硬件内存读取</strong>，而是由编译器在寄存器里直接填入默认值 <code>other</code>（未显式指定时默认为 <code>0.0</code>）；随后这些填充通道虽然照常跟着整块一起算完 GeLU（在 SIMT 架构里，整个 Warp 本就同拍执行，空转几个通道几乎零额外代价），但在最后的 <code>tl.store(y_ptr + offsets, y, mask=mask)</code> 时，硬件谓词寄存器会彻底屏蔽它们的写回操作，不碰越界显存半个字节！</li>
+</ul>
+
+<div class="diagram-box">
+<svg viewBox="0 0 820 400" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Triton GeLU 块划分与尾块越界 Mask 防护图解">
+  <defs>
+    <marker id="m6b-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/></marker>
+    <marker id="m6b-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/></marker>
+  </defs>
+  <rect x="6" y="6" width="808" height="388" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+
+  <text x="410" y="34" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">1D 网格分块与尾块越界 Mask 防护机制（以 N = 8500, BLOCK_SIZE = 1024 为例）</text>
+
+  <!-- 上半部：Grid 划分 -->
+  <text x="28" y="64" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">全局显存张量 x（有效元素 0 .. 8499，共 8500 个；cdiv(8500, 1024) = 9 个 Program Instances）：</text>
+
+  <g font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">
+    <rect x="28" y="76" width="78" height="44" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="67" y="95" font-weight="700" fill="#1f5a4c">pid = 0</text>
+    <text x="67" y="111" fill="#2a251d">0..1023</text>
+
+    <rect x="112" y="76" width="78" height="44" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="151" y="95" font-weight="700" fill="#1f5a4c">pid = 1</text>
+    <text x="151" y="111" fill="#2a251d">1024..2047</text>
+
+    <rect x="196" y="76" width="78" height="44" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="235" y="95" font-weight="700" fill="#1f5a4c">pid = 2</text>
+    <text x="235" y="111" fill="#2a251d">2048..3071</text>
+
+    <rect x="280" y="76" width="96" height="44" rx="4" fill="#f3efe5" stroke="#e5dfd0" stroke-dasharray="4,3"/>
+    <text x="328" y="102" fill="#78705d">pid = 3 .. 6</text>
+
+    <rect x="382" y="76" width="84" height="44" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="424" y="95" font-weight="700" fill="#1f5a4c">pid = 7</text>
+    <text x="424" y="111" fill="#2a251d">7168..8191</text>
+
+    <!-- 尾块 pid=8 -->
+    <rect x="472" y="76" width="110" height="44" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.8"/>
+    <text x="527" y="95" font-weight="700" fill="#9c7a2a">pid = 8 (有效)</text>
+    <text x="527" y="111" fill="#2a251d">8192..8499 (308)</text>
+
+    <rect x="582" y="76" width="208" height="44" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="5,3"/>
+    <text x="686" y="95" font-weight="700" fill="#a1522c">越界区域（危险！）</text>
+    <text x="686" y="111" fill="#a1522c">8500..9215 (716 槽位)</text>
+  </g>
+
+  <!-- 有效边界竖线 -->
+  <line x1="582" y1="68" x2="582" y2="132" stroke="#a1522c" stroke-width="2"/>
+  <text x="582" y="146" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">num_elements = 8500 边界</text>
+
+  <!-- 下半部：放大 pid=8 内部执行流 -->
+  <rect x="28" y="164" width="762" height="214" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.3"/>
+  <text x="46" y="188" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#2a251d">放大观察尾块 pid = 8 内部的四行关键张量块（长度均为 BLOCK_SIZE = 1024）：</text>
+
+  <!-- 行标签 -->
+  <g font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#2a251d">
+    <text x="46" y="220">offsets</text>
+    <text x="46" y="258">mask</text>
+    <text x="46" y="296">tl.load</text>
+    <text x="46" y="334">tl.store</text>
+  </g>
+
+  <!-- 槽位格子：展示 8192, 8193, ..., 8499 | 8500, 8501, ..., 9215 -->
+  <g font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">
+    <!-- offsets -->
+    <rect x="134" y="202" width="76" height="26" fill="#faf4e1" stroke="#9c7a2a"/><text x="172" y="219" fill="#2a251d">8192</text>
+    <rect x="210" y="202" width="76" height="26" fill="#faf4e1" stroke="#9c7a2a"/><text x="248" y="219" fill="#2a251d">8193</text>
+    <rect x="286" y="202" width="70" height="26" fill="#f3efe5" stroke="#e5dfd0"/><text x="321" y="219" fill="#78705d">...</text>
+    <rect x="356" y="202" width="76" height="26" fill="#faf4e1" stroke="#9c7a2a"/><text x="394" y="219" fill="#2a251d">8499</text>
+    <rect x="444" y="202" width="76" height="26" fill="#fbf0e5" stroke="#a1522c"/><text x="482" y="219" fill="#a1522c">8500</text>
+    <rect x="520" y="202" width="76" height="26" fill="#fbf0e5" stroke="#a1522c"/><text x="558" y="219" fill="#a1522c">8501</text>
+    <rect x="596" y="202" width="70" height="26" fill="#f3efe5" stroke="#e5dfd0"/><text x="631" y="219" fill="#78705d">...</text>
+    <rect x="666" y="202" width="96" height="26" fill="#fbf0e5" stroke="#a1522c"/><text x="714" y="219" fill="#a1522c">9215</text>
+
+    <!-- mask -->
+    <rect x="134" y="240" width="76" height="26" fill="#e9f2ee" stroke="#1f5a4c"/><text x="172" y="257" fill="#1f5a4c" font-weight="700">True</text>
+    <rect x="210" y="240" width="76" height="26" fill="#e9f2ee" stroke="#1f5a4c"/><text x="248" y="257" fill="#1f5a4c" font-weight="700">True</text>
+    <rect x="286" y="240" width="70" height="26" fill="#e9f2ee" stroke="#1f5a4c"/><text x="321" y="257" fill="#1f5a4c">...</text>
+    <rect x="356" y="240" width="76" height="26" fill="#e9f2ee" stroke="#1f5a4c"/><text x="394" y="257" fill="#1f5a4c" font-weight="700">True</text>
+    <rect x="444" y="240" width="76" height="26" fill="#fbf0e5" stroke="#a1522c"/><text x="482" y="257" fill="#a1522c" font-weight="700">False</text>
+    <rect x="520" y="240" width="76" height="26" fill="#fbf0e5" stroke="#a1522c"/><text x="558" y="257" fill="#a1522c" font-weight="700">False</text>
+    <rect x="596" y="240" width="70" height="26" fill="#fbf0e5" stroke="#a1522c"/><text x="631" y="257" fill="#a1522c">...</text>
+    <rect x="666" y="240" width="96" height="26" fill="#fbf0e5" stroke="#a1522c"/><text x="714" y="257" fill="#a1522c" font-weight="700">False</text>
+
+    <!-- tl.load -->
+    <rect x="134" y="278" width="298" height="26" fill="#e9f2ee" stroke="#1f5a4c"/><text x="283" y="295" fill="#1f5a4c" font-weight="700">从 HBM 正常读取 x[8192 .. 8499]</text>
+    <rect x="444" y="278" width="318" height="26" fill="#f0edf8" stroke="#605690"/><text x="603" y="295" fill="#605690" font-weight="700">不发访存请求，寄存器默认填 0.0</text>
+
+    <!-- tl.store -->
+    <rect x="134" y="316" width="298" height="26" fill="#e9f2ee" stroke="#1f5a4c"/><text x="283" y="333" fill="#1f5a4c" font-weight="700">将 GeLU(x) 写回 y[8192 .. 8499]</text>
+    <rect x="444" y="316" width="318" height="26" fill="#fbf0e5" stroke="#a1522c"/><text x="603" y="333" fill="#a1522c" font-weight="700">谓词屏蔽写回（禁止触碰越界显存！）</text>
+  </g>
+
+  <!-- 内部有效分割线 -->
+  <line x1="438" y1="196" x2="438" y2="352" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="4,3"/>
+  <text x="410" y="368" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">注：即使 N = 8192 恰好整除 1024，生产内核也必须始终保留 mask——内核必须对任意形状输入安全！</text>
+</svg>
+<div class="diagram-cap"><strong>图 6-2 · <code>triton_gelu_kernel</code> 的 1D 块划分与尾块越界 Mask 机制</strong>：在 <code>lecture_06.py</code> 示例中 \(N=8192\) 恰好整除 1024（8 块无尾巴），但一旦 \(N=8500\)，尾块 <code>pid=8</code> 的后 716 个槽位就会跨过张量末端。<code>mask = offsets &lt; num_elements</code> 是一条布尔向量，在底层编译为硬件谓词寄存器（如 <code>@%p1</code>），确保 <code>tl.load</code> 不读越界地址、<code>tl.store</code> 不破坏相邻显存。</div>
+</div>
+
+<h3>5.4 为什么块内 4 行算术能带来 3.5×–5× 加速？</h3>
+<p>回看第 384–387 行：</p>
+<ol>
+  <li><code>a = 0.79788456 * (x + 0.044715 * x * x * x)</code></li>
+  <li><code>exp = tl.exp(2 * a)</code></li>
+  <li><code>tanh = (exp - 1) / (exp + 1)</code></li>
+  <li><code>y = 0.5 * x * (1 + tanh)</code></li>
+</ol>
+<p>在 <code>naive_gelu</code> 里，这短短四行被 PyTorch Eager 模式拆成了 <code>mul → mul → mul → add → mul → tanh → add → mul → mul</code> 等多达 7–9 次独立的 GPU 内核启动，每一次中间结果都要从寄存器写回 HBM，下一个内核再从 HBM 读回寄存器。而在 <code>triton_gelu_kernel</code> 中，<code>x</code> 一旦被 <code>tl.load</code> 搬进每个线程的寄存器文件，中间变量 <code>x*x</code>、<code>a</code>、<code>exp</code>、<code>tanh</code> <strong>全生命周期都留在距离 ALU 零距离的片上寄存器中</strong>，直到算出最终的 <code>y</code> 才通过唯一的 <code>tl.store</code> 写回 HBM！</p>
+<p>总全局显存流量从 <code>naive_gelu</code> 的约 14–16 趟 \(N\) 骤降至理论最小值 <strong>2 趟 \(N\)</strong>（1 读 + 1 写）。对于 \(N=8192\) 个 FP32 元素，总读写仅 \(2 \times 8192 \times 4\text{ B} = 64\text{ KB}\)。更重要的是，你只写了 18 行纯 Python 代码就获得了手工算子融合的全部红利。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=283">step 283</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=284">step 284</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=285">step 285</a></div>
+
+<h2 id="sec-tanh-pitfall">6 · 数值深水区：手写 \(\tanh(a) = \frac{e^{2a}-1}{e^{2a}+1}\) 的 <code>NaN</code> 隐患与修复</h2>
+
+<p>请仔细盯住 <code>lecture_06.py</code> 第 383–386 行的注释和实现：</p>
+<pre class="code-block"><code># Compute (tl.tanh doesn't exist, use tanh(a) = (exp(2a) - 1) / (exp(2a) + 1)
+a = 0.79788456 * (x + 0.044715 * x * x * x)
+exp = tl.exp(2 * a)
+tanh = (exp - 1) / (exp + 1)
+y = 0.5 * x * (1 + tanh)</code></pre>
+
+<p>从纯数学角度看，双曲正切的定义恒等式无懈可击：</p>
+<div class="formula">\[\tanh(a) = \frac{e^a - e^{-a}}{e^a + e^{-a}} = \frac{e^{2a} - 1}{e^{2a} + 1}\]<small>在实数域 \(\mathbb{R}\) 上恒成立，且只调用了 1 次 <code>tl.exp</code>，省掉了一次指数计算——看起来非常优雅。</small></div>
+
+<p><strong>然而，在 IEEE 754 有限精度浮点世界里，这个公式是一颗定时炸弹！</strong>我们来亲手算一遍它会在什么时候爆炸：</p>
+
+<h3>6.1 精确推算爆炸阈值：只需 \(x \gtrsim 9.8\)！</h3>
+<ol>
+  <li>IEEE 754 FP32（单精度浮点数）能表示的最大有限数值是 \((2 - 2^{-23}) \times 2^{127} \approx 3.4028235 \times 10^{38}\)。</li>
+  <li>对其取自然对数：\(\ln(3.4028235 \times 10^{38}) \approx \mathbf{88.7228}\)。也就是说，只要 <code>tl.exp(z)</code> 的输入 \(z > 88.7228\)，在 FP32 下就会立刻<strong>上溢（overflow）为 <code>+inf</code></strong>！</li>
+  <li>在我们这行代码里，\(z = 2a\)，所以上溢条件是 \(a > 44.3614\)。</li>
+  <li>代回 \(a = 0.79788456 \cdot (x + 0.044715\, x^3)\)，解三次方程：
+    \[x + 0.044715\, x^3 > \frac{44.3614}{0.79788456} \approx 55.5988\]</li>
+  <li>代入 \(x = 9.8\) 验证：\(9.8 + 0.044715 \times 9.8^3 = 9.8 + 42.085 = 51.885 &lt; 55.60\)（尚安全）；代入 \(x = 10.0\)：\(10.0 + 0.044715 \times 1000 = 54.715 &lt; 55.60\)（临界边缘！）；代入 <strong>\(x = 10.1\)</strong>：\(10.1 + 0.044715 \times 1030.301 = \mathbf{56.170} > 55.60\)！精确临界点就在 <strong>\(x \approx 10.06\)</strong>！</li>
+  <li>当 \(x = 10.1\) 进入 <code>triton_gelu_kernel</code> 时：
+    <ul>
+      <li>\(a \approx 44.817\)，\(2a \approx 89.634 > 88.723\)；</li>
+      <li><code>exp = tl.exp(2 * a)</code> → <strong><code>+inf</code></strong>；</li>
+      <li><code>tanh = (inf - 1) / (inf + 1)</code> = <code>inf / inf</code> → <strong><code>NaN</code></strong>！</li>
+      <li><code>y = 0.5 * 10.1 * (1 + NaN)</code> → <strong><code>NaN</code></strong>！</li>
+    </ul>
+  </li>
+</ol>
+
+<p>如果是 <strong>FP16</strong>（最大有限值仅 \(65504\)，\(\ln(65504) \approx 11.09\)），上溢阈值会更加触目惊心：仅需 \(2a > 11.09 \implies a > 5.545 \implies x \gtrsim \mathbf{4.3}\) 就会全线变 <code>NaN</code>！而在大语言模型真实训练中，激活离群值（Activation Outliers）达到 \(10\sim 50\) 是家常便饭（这正是 LLM.int8() 等论文的著名发现）。如果把这个教学版内核直接放进生产模型，训练跑不了几百步，Loss 就会莫名其妙炸成 <code>NaN</code>！</p>
+
+<div class="warn"><span class="tag">为什么单元测试 <code>check_equal_1d</code> 完全没测出来？</span>请看 step 285 调用的 <code>check_equal_1d(triton_gelu, naive_gelu)</code>（<code>lecture_06.py</code> 第 710–714 行）：测试输入是 <code>x = torch.randn(2048)</code>，来自标准正态分布 \(\mathcal{N}(0, 1)\)。标准正态变量超过 10.06 的概率小于 \(10^{-23}\)——哪怕你把测试连续跑一亿年，<code>randn</code> 也几乎不可能抽到一个大于 10.06 的数！<strong>只用 <code>torch.randn</code> 做内核正确性验证是 GPU 工程中最危险的习惯之一</strong>：完整的数值单元测试必须覆盖大数（\(\pm 10, \pm 50, \pm 100\)）、极小数（\(10^{-7}\)）、零值、非 2 的幂长度（如 2049、10000）以及极端边界值。</div>
+
+<h3>6.2 三种工业级数值稳定改写方案</h3>
+<p>既然病根在于正 \(a\) 时 \(e^{2a}\) 会上溢，修复思路就是<strong>绝不对正大数求指数</strong>（或者直接调用硬件/库函数）：</p>
+
+<div class="table-scroll">
+<table class="kv">
+<thead><tr><th>方案</th><th>数学/代码写法</th><th>数值特性与工程评价</th></tr></thead>
+<tbody>
+<tr><td><strong>方案 A：负指数等价变换（推荐手写）</strong></td><td>利用 \(\tanh(a) = \operatorname{sign}(a) \cdot \frac{1 - e^{-2|a|}}{1 + e^{-2|a|}}\)<br><code>abs_a = tl.abs(a)</code><br><code>e = tl.exp(-2.0 * abs_a)</code><br><code>tanh = tl.where(a &gt;= 0, (1 - e)/(1 + e), (e - 1)/(1 + e))</code></td><td>指数输入 \(-2|a| \le 0\) 恒为非正数，\(e^{-2|a|} \in [0, 1]\) <strong>绝对不可能上溢</strong>！当 \(a \to +\infty\) 时 \(e \to 0\)，优雅收敛到 \(1.0\)；当 \(a \to -\infty\) 时收敛到 \(-1.0\)。仅需 1 次 <code>tl.exp</code>，全范围 FP32/FP16/BF16 安全。</td></tr>
+<tr><td><strong>方案 B：直接调用 <code>libdevice.tanh</code></strong></td><td><code>from triton.language.extra import libdevice</code><br><code>tanh = libdevice.tanh(a)</code>（新版本 Triton 亦可在 <code>tl.extra.cuda.libdevice</code> 下获取）</td><td>直接链接 NVIDIA 官方 LLVM bitcode 数学库，在底层生成带分段多项式与符号处理的精确 PTX，与 <code>torch.tanh</code> 精度对齐度最高（这也是 <code>torch.compile</code> 生成的 Triton 代码所采用的做法）。</td></tr>
+<tr><td><strong>方案 C：截断护栏（快速补丁）</strong></td><td>对极大正数走线性饱和：当 \(x > 10\) 时 \(\operatorname{GELU}(x) \approx x\)，当 \(x &lt; -10\) 时 \(\operatorname{GELU}(x) \approx 0\)</td><td>工程上简单粗暴，但在 \(|x| \approx 10\) 处引入微小不连续性，且反向传播导数需同步处理，不如方案 A/B 优雅。</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>此外，对负大数 \(x = -10.1\)，原公式虽然因为 \(e^{2a} = e^{-89.6} \to 0\) 而算出 <code>tanh = (0 - 1) / (0 + 1) = -1.0</code>、<code>y = 0.0</code>（碰巧没有溢出），但一旦在反方向出现哪怕一个 \(x = +10.1\)，原公式就会立即沦陷。<strong>养成一看到 <code>exp(x)</code> 就条件反射追问“<code>x</code> 最大能有多大、会不会超 88.7”的习惯</strong>——这正是接下来模块 8（Fused Softmax）的绝对主角！</p>
+
+<h2 id="sec-quiz">7 · 分层自测题</h2>
+
+<div class="quiz">
+<details>
+<summary>Q1（基础概念）· 用一句话概括 CUDA 与 Triton 编程模型的核心差异，并解释为什么 Triton 的“Conceptual framework”被总结为“load → operate → store”？</summary>
+<div class="answer"><span class="tag">参考答案</span><strong>CUDA 是线程级（Thread-Level SIMT）</strong>，程序员显式编写每个独立线程做什么，并自行负责内存合并、共享内存布局与同步；<strong>Triton 是块级（Block-Level / Tile-Level）</strong>，程序员只需编写每个线程块（Program Instance）如何操作整块数据，由编译器自动完成块内的线程划分、线程粗化、内存合并与共享内存管理。“load → operate → store”概括了 GPU 算子融合的本质：把数据一次性从高延迟低带宽的全局显存（HBM）加载到片上高速存储（寄存器 / SRAM），在片上连续完成所有算术融合操作，再把最终结果一次性写回 HBM，从而最小化全局显存往返次数。</div>
+</details>
+
+<details>
+<summary>Q2（工程推演）· 若把输入张量大小改为 <code>num_elements = 50257</code>（GPT-2 词表大小），<code>BLOCK_SIZE = 1024</code>，请问 <code>triton.cdiv(num_elements, BLOCK_SIZE)</code> 返回多少？最后一个 Program Instance 的 <code>pid</code> 是多少？它内部有多少个槽位的 <code>mask</code> 为 <code>True</code>，多少个为 <code>False</code>？如果不传 <code>mask</code> 会发生什么？</summary>
+<div class="answer"><span class="tag">参考答案</span>\(\operatorname{cdiv}(50257, 1024) = \lfloor (50257 + 1023) / 1024 \rfloor = \lfloor 51280 / 1024 \rfloor = \mathbf{50}\) 个块（因为 \(49 \times 1024 = 50176 &lt; 50257 &lt; 50 \times 1024 = 51200\)）。最后一个块的 <code>pid = 49</code>，其 <code>offsets</code> 为 <code>50176..51199</code>。其中 <code>50176..50256</code> 共 \(50257 - 50176 = \mathbf{81}\) 个槽位满足 <code>offsets &lt; 50257</code>（<code>mask = True</code>），其余 \(1024 - 81 = \mathbf{943}\) 个槽位为 <code>False</code>。如果不传 <code>mask</code>，<code>tl.load</code> 会越界读取 943 个非法地址，<code>tl.store</code> 会把计算结果写爆到紧邻 <code>y</code> 之后的显存区域，轻则静默破坏其他张量的数据，重则立刻触发 <code>CUDA illegal memory access</code> 导致整个进程崩溃。</div>
+</details>
+
+<details>
+<summary>Q3（编译机制）· 为什么 <code>triton_gelu_kernel</code> 的参数签名里 <code>BLOCK_SIZE</code> 必须标注 <code>tl.constexpr</code>，而 <code>num_elements</code> 不需要？如果把 <code>num_elements</code> 也标注成 <code>tl.constexpr</code> 会带来什么工程后果？</summary>
+<div class="answer"><span class="tag">参考答案</span>在 Triton 中，所有张量块的形状（如 <code>tl.arange(0, BLOCK_SIZE)</code> 生成的块长度）必须在<strong>编译期静态确定</strong>，以便编译器决定向量寄存器分配、循环展开、内存布局与指令选择，因此 <code>BLOCK_SIZE</code> 必须是 <code>tl.constexpr</code>。而 <code>num_elements</code> 只参与运行时的动态边界比较（<code>offsets &lt; num_elements</code>），无需影响块形状。如果错误地把 <code>num_elements</code> 也标成 <code>tl.constexpr</code>，那么在变长序列推理或训练场景下，每来一个不同长度的张量（如 1001、1002、1003），Triton 都会把它当作全新的编译键重新触发一次完整的 JIT 编译（耗时数百毫秒）并塞爆内核缓存，反而彻底摧毁吞吐！</div>
+</details>
+
+<details>
+<summary>Q4（数值排错）· 对一个元素为 <code>x = 12.0</code>（FP32）的张量调用本讲的 <code>triton_gelu(x)</code>，写出每一步中间变量 <code>a</code>、<code>exp</code>、<code>tanh</code>、<code>y</code> 的大致数值或特殊值，并给出一种只需 1 次 <code>tl.exp</code> 且在全实数域永不溢出的修复代码。</summary>
+<div class="answer"><span class="tag">参考答案</span>当 <code>x = 12.0</code> 时：\(x^3 = 1728\)，\(x + 0.044715 x^3 = 12 + 77.2675 = 89.2675\)，\(a = 0.79788456 \times 89.2675 \approx 71.225\)，\(2a \approx 142.45\)。由于 FP32 中 \(\ln(\text{FLT\_MAX}) \approx 88.72\)，<code>exp = tl.exp(142.45)</code> 立刻上溢为 <code>+inf</code>；紧接着 <code>tanh = (inf - 1) / (inf + 1) = NaN</code>；最终 <code>y = 0.5 * 12.0 * (1 + NaN) = NaN</code>（而正确的 \(\operatorname{GELU}(12.0) = 12.0\)）。<br>单次指数稳定修复方案：令指数输入永远 \(\le 0\)：<br><code>e = tl.exp(-2.0 * tl.abs(a))</code><br><code>tanh = tl.where(a &gt;= 0.0, (1.0 - e) / (1.0 + e), (e - 1.0) / (1.0 + e))</code><br>因为 \(-2|a| \le 0\)，所以 \(e \in [0, 1]\) 永不上溢；当 \(a = 71.225\) 时 \(e = 0.0\)，<code>tanh = 1.0</code>，<code>y = 12.0</code>，精确无误。</div>
+</details>
+
+<details>
+<summary>Q5（实战场景）· 为什么 <code>triton_gelu</code> 开头写了 <code>assert x.is_contiguous()</code>？如果用户输入的是一个转置后的二维矩阵 <code>x = torch.randn(64, 128, device="cuda").T</code>，去掉这行断言直接运行 <code>triton_gelu_kernel</code> 会发生什么？有哪些解决办法？</summary>
+<div class="answer"><span class="tag">参考答案</span><code>x = torch.randn(64, 128).T</code> 的逻辑形状是 <code>(128, 64)</code>，但底层物理内存仍按原 <code>(64, 128)</code> 行主序排列（<code>stride = (1, 128)</code>，非连续）。虽然 <code>y = torch.empty_like(x)</code> 具有相同的 <code>(128, 64)</code> 形状，但 <code>empty_like</code> 默认创建的是<strong>连续内存布局</strong>（<code>stride = (64, 1)</code>），而 <code>triton_gelu_kernel</code> 只用线性偏移 <code>0..8191</code> 读写两块内存——结果是它按原 <code>(64, 128)</code> 的物理顺序读出 <code>x</code>，却按 <code>(128, 64)</code> 的物理顺序塞进 <code>y</code>，导致 <code>y</code> 的元素与 <code>x</code> 的逻辑坐标完全错位（虽然每个元素确实被算了 GeLU，但矩阵结构全乱套了）！更糟的是，如果 <code>x</code> 是带步幅的切片（如 <code>[:, ::2]</code>），<code>x.numel()</code> 个连续偏移还会读到切片外的非法数据。<strong>解决办法</strong>：（1）最简单：在启动器中若非连续则 <code>x = x.contiguous()</code>（付出一次拷贝代价）；（2）零拷贝方案：按 2D 网格启动，显式传入 <code>stride_0, stride_1</code> 按二维坐标寻址（见模块 8 与模块 10）；（3）对于严格逐元素且 <code>x</code> 只是转置（无空洞的 permute）的场景，可以让 <code>y</code> 严格复制 <code>x</code> 的物理存储布局，使逻辑索引与物理索引同步对应。</div>
+</details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_05.html"><span class="dir">← 上一模块</span>5 · GeLU 三种实现大对决</a>
+  <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · 潜入 PTX 汇编与线程粗化</a>
+</div>
+
+</div></main>
+</body>
+</html>

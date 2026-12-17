@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 1 · GPU 硬件全景与编程模型 · CS336 L6 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html" class="active">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+
+<main>
+<div class="content">
+  <div class="kicker">MODULE 1 · 第一部分 · 硬件复习与性能直觉</div>
+  <h1>GPU 硬件全景与编程模型</h1>
+  <p class="lede">本模块对应 <code>lecture_06.py</code> 第 1–75 行与 trace 第 1–42 步，是全讲的物理底座。上一讲（Lecture 5）已经从高空俯瞰了 GPU 与内存墙；这一讲的目标是亲手测速、剖析并写出接近硬件极限的 Triton 内核。但动手写第一行内核代码之前，我们必须把两张地图精确钉在脑海里：第一张是 <strong>A100 / H100 / B200 的物理硬件地图</strong>（容量与带宽的倒金字塔，加上 Blackwell 的 TMEM 与 Hopper/Blackwell 的 Thread Block Cluster），第二张是 <strong>Thread / Thread Block (CTA) / Grid 的软件编程模型</strong>，以及两者之间那道最关键的设计契约——为什么单有“线程”不够，必须发明“线程块”。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-intro">导读：从“知道硬件”到“亲手写内核”</a></li>
+      <li><a href="#sec-hardware">A100 / H100 / B200 硬件规格与带宽倒金字塔</a></li>
+      <li><a href="#sec-new-hw">Hopper 与 Blackwell 的两条架构暗线：TMEM 与 Cluster</a></li>
+      <li><a href="#sec-card-blackwell">文献深读一：NVIDIA Blackwell Architecture Technical Brief</a></li>
+      <li><a href="#sec-prog-model">编程模型三层抽象：为什么必须发明 Thread Block？</a></li>
+      <li><a href="#sec-card-cuda">文献深读二：CUDA &amp; PTX 执行与内存层级契约</a></li>
+      <li><a href="#sec-bridge">从软件抽象到微架构现实：为何“正确”与“快”分道扬镳</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-intro">1 · 导读：从“知道硬件”到“亲手写内核”</h2>
+
+  <p>在 <code>lecture_06.py</code> 的入口函数 <code>main()</code> 中，Percy Liang 用两句话精准锚定了本讲在 CS336 系统单元中的位置：上一讲（Lecture 5）讲的是对 GPU 与性能的高层宏观理解（high-level overview of GPUs and performance），而本讲要真正下场干两件硬核工程事——<strong>测速与剖析（benchmarking / profiling）</strong>，以及<strong>手写 GPU 内核（writing kernels）</strong>。</p>
+
+  <p>这两件事在工程上是不可分割的连体婴。只写内核不测速，你根本不知道自己折腾半天的代码比 PyTorch 原生快了 5 倍还是反而慢了 3 倍；只测速不理解硬件，你盯着 Profiler 里的 <code>sm100_simt_sgemm</code> 和 <code>3.833 ms</code> 只能一头雾水，不知道瓶颈究竟在内存搬运、发射开销还是计算单元。因此，<code>main()</code> 的六个调用构成了一条极度严谨的渐进路线：</p>
+
+  <ol>
+    <li><code>review_of_gpus()</code>：用 100 行代码校准现代旗舰 GPU（直至最新的 <strong>NVIDIA B200</strong>）的硬件账本、编程抽象与五大微架构约束（模块 1–2）；</li>
+    <li><code>benchmarking_and_profiling()</code>：搭建绝不撒谎的 GPU 测速仪，学会用 PyTorch Profiler 看穿底层实际发射的 CUDA / CUTLASS 内核（模块 3–4）；</li>
+    <li><code>naive_vs_builtin_vs_compiled_gelu()</code>：以大模型标配激活函数 GeLU 为靶子，实测朴素实现、PyTorch 内置融合实现与 <code>torch.compile</code> 三者的真实差距（模块 5）；</li>
+    <li><code>triton_introduction()</code> 与 <code>triton_gelu_example()</code>：从元素级操作起步，写出第一个 Triton 融合内核，并一路扒开它编译出的真实 <strong>PTX 汇编</strong>（模块 6–7）；</li>
+    <li><code>triton_softmax_example()</code> 与 <code>triton_row_sum_example()</code>：跨越跨线程通信的门槛，先做整行装得下单个块时的 Fused Softmax，再做整行装不下时的“雏形分块（Baby Tiling）” Row Sum（模块 8–9）；</li>
+    <li><code>triton_matmul_relu_example()</code>：集大成之作——二维分块 Tiled 矩阵乘法与 ReLU 尾声融合，把 Shared Memory 复用与 Tensor Core 彻底打通（模块 10）。</li>
+  </ol>
+
+  <p>这条路线并非临时拼凑，它对应了深度学习算子的三大原型家族：<strong>元素级算子（Elementwise）</strong>、<strong>归约算子（Reduction）</strong>与<strong>二维分块矩阵算子（Tiled GEMM）</strong>。一旦你亲手把这三种原型在 Triton 中写透、算透，大语言模型中几乎所有核心算子（RMSNorm、RoPE、SwiGLU、Cross-Entropy、FlashAttention）都只是它们的变体与组合。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">step 1</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=2">step 2</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=3">step 3</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=4">step 4</a></div>
+
+  <h2 id="sec-hardware">2 · A100 / H100 / B200 硬件规格与带宽倒金字塔</h2>
+
+  <h3>2.1 从原理图看一台 GPU 的物理骨架</h3>
+  <p>在 <code>review_of_gpus()</code> 一开始，讲稿展示了极简却直击要害的硬件架构图 <code>images/gpu-hardware.png</code>。整块 GPU 芯片被清晰地划分为两片大陆：左侧是计算核心所在的硅片主体，内部排列着数十至上百个结构完全相同的 <strong>SM（Streaming Multiprocessor，流多处理器）</strong>，每个 SM 的左上角与右上角各自焊死了两块极小却极快的片上静态随机存储器（SRAM）——<strong>寄存器文件（Reg）</strong>与 <strong>L1 缓存 + 共享内存（L1 + shmem）</strong>；芯片底部是一块所有 SM 共同访问的 <strong>L2 缓存</strong>。右侧则是通过高带宽总线相连的片外动态随机存储器——<strong>HBM（High Bandwidth Memory）</strong>。</p>
+
+  <p>之所以要在每一讲反复凝视这张结构图，是因为所有 GPU 内核优化的底层剧本都只围绕一个物理矛盾展开：<strong>越靠近计算单元的存储器，速度越快、延迟越低，但物理面积越昂贵、容量越渺小；越远离计算单元的存储器，容量越庞大，但带宽越狭窄、延迟越高昂。</strong></p>
+
+  <h3>2.2 三代旗舰 GPU 精确参数对账（A100 vs H100 vs B200）</h3>
+  <p>讲稿在 <code>lecture_06.py</code> 第 42–54 行列出了三代 NVIDIA 数据中心旗舰加速卡——Ampere（A100, SM80）、Hopper（H100, SM90）与 Blackwell（B200, SM100）的完整存储容量与带宽对照表。我们在下表中逐字保留原始数值，并额外增加“全芯片汇总容量”与“B200 相对 HBM 倍率”两列，把枯燥的硬件规格转化成可以直接拿来算账的物理直觉：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>硬件指标</th>
+        <th>A100 (SM80)</th>
+        <th>H100 (SM90)</th>
+        <th>B200 (SM100)</th>
+        <th>B200 全芯片账本 / 相对 HBM 倍率</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>SM 数量（# SMs）</strong></td>
+        <td>108</td>
+        <td>132</td>
+        <td><strong>148</strong></td>
+        <td>本讲真实运行环境；Wave 调度基本模数 \(S = 148\)</td>
+      </tr>
+      <tr>
+        <td><strong>寄存器容量（每 SM）</strong></td>
+        <td>256 KB</td>
+        <td>256 KB</td>
+        <td><strong>256 KB</strong></td>
+        <td>每 SM \(65{,}536\) 个 32-bit 寄存器；全芯片 \(148 \times 256\text{ KB} = 37\text{ MB}\)</td>
+      </tr>
+      <tr>
+        <td><strong>L1 缓存 + 共享内存（每 SM）</strong></td>
+        <td>192 KB</td>
+        <td>256 KB</td>
+        <td><strong>256 KB</strong></td>
+        <td>全芯片 \(148 \times 256\text{ KB} = 37\text{ MB}\)（可配置 SMEM 上限约 228 KB/SM）</td>
+      </tr>
+      <tr>
+        <td><strong>L2 缓存容量（全芯片共享）</strong></td>
+        <td>40 MB</td>
+        <td>50 MB</td>
+        <td><strong>96–126 MB</strong></td>
+        <td>双 Die 统一架构共享 L2，约 HBM 容量的 \(1/1560\)</td>
+      </tr>
+      <tr>
+        <td><strong>HBM 显存容量（片外）</strong></td>
+        <td>80 GB</td>
+        <td>80 GB</td>
+        <td><strong>192 GB</strong></td>
+        <td>HBM3e 堆叠显存，约为全芯片寄存器总容量的 <strong>5,315 倍</strong></td>
+      </tr>
+      <tr>
+        <td><strong>寄存器聚合带宽</strong></td>
+        <td>~116 TB/s</td>
+        <td>~401 TB/s</td>
+        <td><strong>~447 TB/s</strong></td>
+        <td>约为 B200 HBM 带宽的 <strong>55.9×</strong>（延迟仅 1 周期级）</td>
+      </tr>
+      <tr>
+        <td><strong>L1 + 共享内存聚合带宽</strong></td>
+        <td>~19 TB/s</td>
+        <td>~33 TB/s</td>
+        <td><strong>~40 TB/s</strong></td>
+        <td>约为 B200 HBM 带宽的 <strong>5.0×</strong>（延迟约 25–30 周期）</td>
+      </tr>
+      <tr>
+        <td><strong>L2 缓存聚合带宽</strong></td>
+        <td>~5–8 TB/s</td>
+        <td>~12 TB/s</td>
+        <td><strong>~17 TB/s</strong></td>
+        <td>约为 B200 HBM 带宽的 <strong>2.1×</strong>（延迟约 200 周期）</td>
+      </tr>
+      <tr>
+        <td><strong>HBM 显存带宽</strong></td>
+        <td>2 TB/s</td>
+        <td>3.35 TB/s</td>
+        <td><strong>8 TB/s</strong></td>
+        <td>基准线 <strong>1.0×</strong>（延迟约 400–600 周期，最稀缺瓶颈）</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">严谨口径说明（对照 step 21）</span>
+    讲师在 <code>lecture_06.py</code> 第 56 行特别提醒：<em>"Note: the L1/L2 bandwidth numbers are rough estimates (online sources differ)."</em> 为什么官方白皮书总能把 HBM 带宽精确到小数点后两位（如 H100 SXM5 的 3.35 TB/s、B200 的 8 TB/s），而寄存器、L1/SMEM 与 L2 的聚合带宽却总带着波浪号 <code>~</code>？原因在于 HBM 是按固定引脚位宽与显存引脚速率（如 8192-bit × 8 Gbps）直接乘出来的硬物理指标，而片上缓存与寄存器带宽直接取决于<strong>实时 Boost 频率</strong>、<strong>SM 内部每周期读写端口数</strong>（如 SMEM 32 个 4 字节 Bank 每周期提供 128 字节/SM，乘以 SM 数与时钟频率）以及<strong>访问模式是否发生 Bank 冲突或 L2 分区跨 Die 访问</strong>。例如，若按 B200 \(148\) 颗 SM、每 SM 32 Bank × 4 B = 128 B/cycle、频率约 \(1.8\text{–}2.1\text{ GHz}\) 估算：
+    \[148 \times 128\;\text{B/cycle} \times 2.0\;\text{GHz} \approx 37.9\;\text{TB/s} \approx 40\;\text{TB/s}\]
+    这个手算值与表中的 <code>~40 TB/s</code> 严丝合缝！这也说明：读硬件规格表时不要死背某一个估算数字，而是要牢记<strong>各层级之间 1× → 2× → 5× → 56× 的数量级阶梯</strong>。
+  </div>
+
+  <h3>2.3 读懂三代演进背后的深层工程趋势</h3>
+  <p>把 A100、H100、B200 三列横向扫过去，有三个极容易被忽略、却直接决定现代内核写法的演进规律：</p>
+
+  <ul>
+    <li><strong>规律一：单 SM 的寄存器与 SMEM 容量几乎“冻结”，扩展全靠横向堆 SM 与纵向提带宽。</strong>从 2020 年的 A100 到 2025 年的 B200，每颗 SM 的通用寄存器文件雷打不动停在 <strong>256 KB</strong>（即 \(65{,}536\) 个 32-bit 寄存器），L1 + Shared Memory 从 192 KB 升至 256 KB 后在 B200 上也维持 256 KB 不变。这背后的物理原因很现实：在先进制程（TSMC 4NP）下，SRAM 单元的面积微缩速度已经严重放缓（SRAM Scaling 瓶颈）。因此，单颗 SM 能塞下的片上工作集（Working Set）并未随算力爆炸而成倍扩大——这正是为什么我们在模块 9 和模块 10 中必须精心设计分块（Tiling）尺寸，并且迫使 NVIDIA 在 B200 上另辟蹊径发明了专用的 <strong>TMEM</strong>。</li>
+    <li><strong>规律二：HBM 带宽三代暴涨 4 倍（2 → 3.35 → 8 TB/s），但算力涨得更快，内存墙反而更高。</strong>B200 凭借双 Die 封装和 8 颗 HBM3e 堆叠把 HBM 带宽拉到惊人的 8 TB/s、容量推到 192 GB，但在 BF16 稠密算力约 2.25 PFLOP/s（FP4 更是达到 9 PFLOP/s 级）的衬托下，B200 的 BF16 Roofline 脊点依然高达 \(2250 / 8 \approx 281\;\text{FLOP/byte}\)。这意味着在 B200 上写一个非融合的 Elementwise 算子（算术强度仅约 \(0.25\text{–}1\;\text{FLOP/byte}\)），SM 依然有超过 99% 的时间在干等 HBM。</li>
+    <li><strong>规律三：L2 缓存容量三代膨胀超过 2.5–3 倍（40 MB → 50 MB → 96–126 MB）。</strong>这一变化直接催生了现代矩阵乘内核中极为重要的 <strong>L2 Cache Swizzling（模块 10 中的 <code>GROUP_SIZE_M</code> 蛇形调度）</strong>：只要合理编排 Thread Block 的执行顺序，多个 SM 就能在 126 MB 的巨型 L2 中反复命中共享的权重分块，把原本要走 8 TB/s HBM 的流量拦在 17 TB/s 的 L2 里消化掉。</li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">B200 真实工作集容量直觉账本</span>
+    把抽象的 KB / MB / GB 映射回大语言模型的真实张量尺寸，能立刻帮你建立工程手感：
+    <ul>
+      <li><strong>HBM3e（192 GB）装什么？</strong>一个 70B 参数的 BF16 模型仅权重就占 \(70 \times 10^9 \times 2\;\text{B} = 140\;\text{GB}\)。在 80 GB 的 A100/H100 上，单卡连推理权重都装不下（必须至少双卡切分）；而在 192 GB 的 B200 上，单卡不仅完整装下 70B 权重，还余出 52 GB 给 KV Cache！但即便装下了，每生成一个 token 扫描 140 GB 权重仍需 \(140\;\text{GB} / 8\;\text{TB/s} = 17.5\;\text{ms}\)。</li>
+      <li><strong>L2 Cache（96–126 MB）装什么？</strong>LLaMA-3 8B 单个 Transformer 层的 FFN 权重矩阵（如 \(4096 \times 14336\) BF16）约占 \(112\;\text{MB}\)，刚好与 B200 的 L2 处于同一量级——这也是为什么模块 3 测速时如果不做缓存刷新（或小矩阵重复跑），极易把“L2 缓存命中速度”误测成“HBM 真实带宽”！</li>
+      <li><strong>单 SM 共享内存（256 KB 池，约 228 KB 可用 SMEM）装什么？</strong>模块 10 中的 \(64 \times 32\) FP32 分块仅占 \(64 \times 32 \times 4 = 8\;\text{KB}\)；即便扩大到生产级 \(128 \times 64\) BF16 的 \(A\)、\(B\) 双块，每阶段也只占 \((128 + 128) \times 64 \times 2 = 32\;\text{KB}\)，因此足以在单颗 SM 内开辟 <strong>4–6 级异步流水线缓冲区（Multi-Stage Software Pipelining）</strong>，让 TMA 在后台源源不断预取未来几步的分块，彻底遮盖 500 周期的 HBM 延迟。</li>
+    </ul>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 800 430" width="800" height="430" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="B200 GPU 片上片外存储架构与四级带宽阶梯图">
+      <rect x="0" y="0" width="800" height="430" rx="10" fill="#faf8f3"/>
+      <text x="400" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">图 1.1 · NVIDIA B200 物理存储层级架构与 A100 / H100 / B200 四级带宽阶梯</text>
+
+      <!-- 左侧：B200 GPU 物理骨架 -->
+      <rect x="20" y="48" width="420" height="362" rx="10" fill="#f3efe5" stroke="#c8bfa8" stroke-width="1.5"/>
+      <text x="230" y="70" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#2a251d">GPU 芯片本体（B200 = 148 颗 SM，双 Die 统一视图）</text>
+
+      <!-- 放大的一颗 SM -->
+      <rect x="36" y="84" width="246" height="196" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.8"/>
+      <rect x="36" y="84" width="246" height="26" rx="8" fill="#1f5a4c"/>
+      <rect x="36" y="100" width="246" height="10" fill="#1f5a4c"/>
+      <text x="159" y="102" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="600" fill="#ffffff">单颗 SM 内部剖析（SM #0）</text>
+
+      <!-- SM 内部存储块 -->
+      <rect x="48" y="120" width="106" height="46" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="101" y="139" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">Register File</text>
+      <text x="101" y="156" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">256 KB (65536x4B)</text>
+
+      <rect x="164" y="120" width="106" height="46" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+      <text x="217" y="139" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">TMEM (B200)</text>
+      <text x="217" y="156" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">256 KB Tensor 专用</text>
+
+      <rect x="48" y="176" width="222" height="42" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="159" y="194" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">L1 Cache + Shared Memory (SMEM)</text>
+      <text x="159" y="210" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">256 KB · 32 Banks × 4B · 片上低延迟</text>
+
+      <rect x="48" y="228" width="222" height="40" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="159" y="245" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">执行单元：CUDA Cores + 5th Tensor Cores</text>
+      <text x="159" y="261" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">4 组 Warp Scheduler · 零开销上下文切换</text>
+
+      <!-- 右侧小 SM 阵列示意 -->
+      <rect x="296" y="84" width="130" height="42" rx="6" fill="#ffffff" stroke="#a49a83" stroke-width="1.2"/>
+      <text x="361" y="102" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#2a251d">SM #1</text>
+      <text x="361" y="118" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">Reg | TMEM | SMEM</text>
+
+      <rect x="296" y="136" width="130" height="42" rx="6" fill="#ffffff" stroke="#a49a83" stroke-width="1.2"/>
+      <text x="361" y="154" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#2a251d">SM #2</text>
+      <text x="361" y="170" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">Reg | TMEM | SMEM</text>
+
+      <text x="361" y="206" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#78705d">... 共 148 颗 SM ...</text>
+
+      <rect x="296" y="224" width="130" height="56" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="4 3"/>
+      <text x="361" y="244" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">SM-to-SM 互连</text>
+      <text x="361" y="260" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">Cluster 内直接读写</text>
+      <text x="361" y="273" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">DSMEM 分布式共享内存</text>
+
+      <!-- L2 Cache -->
+      <rect x="36" y="294" width="390" height="44" rx="7" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="231" y="313" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#9c7a2a">全芯片共享 L2 Cache（96–126 MB · ~17 TB/s）</text>
+      <text x="231" y="330" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">所有 SM 共享缓存 · 截留跨 Block 复用的权重与激活</text>
+
+      <!-- HBM -->
+      <rect x="36" y="352" width="390" height="44" rx="7" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.6"/>
+      <text x="231" y="371" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">片外 HBM3e 显存（192 GB · 8 TB/s · ~500 周期延迟）</text>
+      <text x="231" y="388" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">模型权重、输入输出张量与激活驻留地（数据搬运主战场）</text>
+
+      <!-- 纵向总线箭头 -->
+      <line x1="159" y1="280" x2="159" y2="294" stroke="#78705d" stroke-width="2"/>
+      <line x1="231" y1="338" x2="231" y2="352" stroke="#a1522c" stroke-width="2.2"/>
+
+      <!-- 右侧：三代带宽阶梯柱状图（对数视觉比例） -->
+      <rect x="456" y="48" width="324" height="362" rx="10" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.5"/>
+      <text x="618" y="70" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#2a251d">四级存储聚合带宽对比（TB/s）</text>
+
+      <!-- 图例 -->
+      <rect x="488" y="82" width="12" height="10" rx="2" fill="#b8b09c"/>
+      <text x="505" y="91" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">A100</text>
+      <rect x="556" y="82" width="12" height="10" rx="2" fill="#9c7a2a"/>
+      <text x="573" y="91" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">H100</text>
+      <rect x="626" y="82" width="12" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="643" y="91" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d" font-weight="600">B200 (本讲实测)</text>
+
+      <!-- 组 1: Register -->
+      <text x="472" y="118" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">1. Register 寄存器（55.9× HBM）</text>
+      <rect x="472" y="126" width="110" height="14" rx="3" fill="#b8b09c"/>
+      <text x="588" y="137" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">~116 TB/s</text>
+      <rect x="472" y="144" width="212" height="14" rx="3" fill="#9c7a2a"/>
+      <text x="690" y="155" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#9c7a2a">~401 TB/s</text>
+      <rect x="472" y="162" width="234" height="14" rx="3" fill="#1f5a4c"/>
+      <text x="712" y="173" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">~447 TB/s</text>
+
+      <!-- 组 2: L1 + SMEM -->
+      <text x="472" y="200" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">2. L1 + Shared Memory（5.0× HBM）</text>
+      <rect x="472" y="208" width="66" height="14" rx="3" fill="#b8b09c"/>
+      <text x="544" y="219" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">~19 TB/s</text>
+      <rect x="472" y="226" width="96" height="14" rx="3" fill="#9c7a2a"/>
+      <text x="574" y="237" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#9c7a2a">~33 TB/s</text>
+      <rect x="472" y="244" width="112" height="14" rx="3" fill="#1f5a4c"/>
+      <text x="590" y="255" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">~40 TB/s</text>
+
+      <!-- 组 3: L2 -->
+      <text x="472" y="282" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">3. L2 Cache（2.1× HBM）</text>
+      <rect x="472" y="290" width="38" height="14" rx="3" fill="#b8b09c"/>
+      <text x="516" y="301" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">~5-8 TB/s</text>
+      <rect x="472" y="308" width="54" height="14" rx="3" fill="#9c7a2a"/>
+      <text x="532" y="319" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#9c7a2a">~12 TB/s</text>
+      <rect x="472" y="326" width="68" height="14" rx="3" fill="#1f5a4c"/>
+      <text x="546" y="337" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">~17 TB/s</text>
+
+      <!-- 组 4: HBM -->
+      <text x="472" y="362" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">4. 片外 HBM（1.0× 瓶颈基准）</text>
+      <rect x="472" y="370" width="22" height="12" rx="3" fill="#b8b09c"/>
+      <text x="500" y="380" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">2 TB/s</text>
+      <rect x="556" y="370" width="28" height="12" rx="3" fill="#9c7a2a"/>
+      <text x="590" y="380" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#9c7a2a">3.35 TB/s</text>
+      <rect x="472" y="388" width="46" height="14" rx="3" fill="#a1522c"/>
+      <text x="524" y="399" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#a1522c">8.0 TB/s (HBM3e)</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 1.1 解读：</strong>左侧把原讲稿 <code>gpu-hardware.png</code> 细化到 B200 单 SM 内部——注意寄存器文件（256 KB）、TMEM（256 KB）与 L1+SMEM（256 KB）构成了计算单元触手可及的片上高速区；右侧展示三代旗舰 GPU 的带宽悬崖（条长按压缩比例可视化，数值为讲稿精确值）。核心启示：把一次读写从 HBM 留在 SMEM 里快 5 倍，留在寄存器里快近 56 倍。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=6">step 6</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=7">step 7</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=8">step 8</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=10">step 10</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=14">step 14</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=17">step 17</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=20">step 20</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=21">step 21</a></div>
+
+  <h2 id="sec-new-hw">3 · Hopper 与 Blackwell 的两条架构暗线：TMEM 与 Cluster</h2>
+
+  <p>在 <code>review_of_gpus()</code> 中，讲师用两条括号批注点出了最新两代架构最关键的演进——第 57 行的 <strong>Tensor Memory（TMEM）</strong>与第 65 行的 <strong>Thread Block Cluster（分布式共享内存）</strong>。很多入门教程直接跳过这两句括号，但在 2026 年的 B200 时代，它们恰恰解释了为什么旧式寄存器优化正在发生范式转移。</p>
+
+  <h3>3.1 Blackwell 专属：Tensor Memory（TMEM）解决什么痛点？</h3>
+  <p>讲稿第 57 行写道：<em>"(B200s also have tensor memory (TMEM) for tensor cores (between registers and shared memory) that are invisible to programmer.)"</em> 要理解为什么 NVIDIA 在每颗 SM 的寄存器和共享内存之间硬生生多塞出一块 <strong>256 KB 专用片上存储器（TMEM）</strong>，必须回溯 Hopper（H100）时代遇到的“寄存器窒息”问题：</p>
+
+  <ul>
+    <li><strong>Hopper 的困境（WGMMA 吃干寄存器）</strong>：在 H100 上，为了喂饱吞吐翻倍的第 4 代 Tensor Core，一个 Warpgroup（128 个线程）执行 <code>wgmma.mma_async</code> 矩阵乘累加时，输出的 FP32 累加矩阵必须直接存放在这 128 个线程的通用寄存器文件（RF）里。以常见的 \(128 \times 256\) FP32 输出块为例，仅累加器本身就要吃掉 \(128 \times 256 = 32{,}768\) 个 32-bit 寄存器——整颗 SM 一半的通用寄存器文件（65,536 个）瞬间耗尽！留给地址计算、循环变量、Softmax 统计量或双缓冲的寄存器所剩无几，甚至被迫发生寄存器溢出（Register Spilling）落到极慢的 Local Memory（实为 HBM）。</li>
+    <li><strong>Blackwell 的解法（将累加器卸载到 TMEM）</strong>：B200 的第 5 代 Tensor Core（PTX 指令族 <code>tcgen05.mma</code>）干脆在每颗 SM 里新增一块 <strong>256 KB 的二维静态存储器 TMEM</strong>，物理组织为 <strong>128 行（Lanes）× 512 列（每单元 32-bit）</strong>：
+      \[128 \times 512 \times 4\;\text{bytes} = 262{,}144\;\text{bytes} = 256\;\text{KB}\]
+      矩阵乘的中间累加结果直接原位保存在 TMEM 中，彻底把通用寄存器解放出来，甚至允许单线程发起异步 Tensor Core 指令（<code>tcgen05.mma</code> 由单线程驱动整个 CTA 或 2-CTA 协同矩阵乘，不再需要 128 线程全部锁死在累加器上）！</li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">进阶辨析：“对程序员不可见”的精确边界</span>
+    讲师在括号里说 TMEM <em>"invisible to programmer"</em>，这是站在 <strong>PyTorch、Triton 与常规 CUDA C++ 开发者</strong>的视角说的——你无法像声明 <code>__shared__ float buf[1024]</code> 那样用 C++ 变量直接寻址 TMEM，Triton 编译器和 cuBLAS/CUTLASS 后端会自动替你调度它。但在最底层的 <strong>PTX 8.6+（<code>sm_100a</code>）与 CUTLASS 4.x / CuTe</strong> 中，TMEM 并非完全黑箱，而是通过专用指令族显式管理的：开发者（或编译器后端）用 <code>tcgen05.alloc</code> 动态分配列切片、用 <code>tcgen05.mma</code> 直接在 TMEM 上累加、算完后再用 <code>tcgen05.ld</code> 把结果搬回通用寄存器做 Epilogue（如 ReLU/Softmax），最后 <code>tcgen05.dealloc</code> 释放。理解这一层，你在模块 4 看到 B200 Profiler 里冒出 <code>cutlass3x_sm100_*</code> 时就会豁然开朗。
+  </div>
+
+  <h3>3.2 Hopper &amp; Blackwell：Thread Block Cluster 与 Distributed Shared Memory（DSMEM）</h3>
+  <p>讲稿第 65 行指出：<em>"(H100s and B200s also have thread block clusters that enable distributed shared memory.)"</em> 在传统的 CUDA 三层结构（Grid → Thread Block → Thread）里，不同 Thread Block 之间是<strong>完全老死不相往来</strong>的：Block A 绝不能直接读取 Block B 的 Shared Memory，哪怕它们物理上就住在隔壁的两颗 SM 上，也必须绕一大圈写回 L2/HBM 再让对方读出来。</p>
+
+  <p>从 H100（Hopper）和 B200（Blackwell）开始，NVIDIA 在 Grid 与 Thread Block 之间正式插入了第四层编程抽象——<strong>Thread Block Cluster（线程块簇）</strong>：</p>
+  <ul>
+    <li><strong>物理保证</strong>：一个 Cluster 内的若干个 Thread Block（常见为 2、4、8，硬件上限 16 个 CTA）会被硬件保证同时调度到<strong>同一个 GPC（Graphics Processing Cluster，图形处理簇）内相邻的一组 SM</strong> 上并发驻留。</li>
+    <li><strong>SM-to-SM 专用高速互联</strong>：同一 Cluster 内的任意线程，可以通过硬件直连网络直接读写同簇其他 SM 上的 Shared Memory——这套跨 SM 的共享内存池被称为 <strong>Distributed Shared Memory（\(\DSMEM\)）</strong>。</li>
+    <li><strong>两大杀手级应用</strong>：其一是 <strong>TMA Multicast（多播）</strong>——当矩阵乘中相邻 2 个或 4 个 CTA 需要同一块 \(A\) 或 \(B\) 矩阵分块时，只需从 HBM 读<strong>一次</strong>，由片上 TMA 引擎直接广播进簇内所有 SM 的 Shared Memory，成倍削减 HBM 与 L2 流量；其二是 B200 上的 <strong>2-CTA Cooperative MMA</strong>——两颗相邻 SM 联手共享各自的一半操作数、共同完成一块超大矩阵乘（如 \(M=256\)），把分块复用率再推上一层楼。</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=22">step 22</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=28">step 28</a></div>
+
+  <h2 id="sec-card-blackwell">4 · 文献深读一：NVIDIA Blackwell Architecture Technical Brief</h2>
+
+  <div class="paper-card" id="paper-blackwell">
+    <h3>NVIDIA Blackwell Architecture Technical Brief</h3>
+    <div class="paper-meta"><span class="org">NVIDIA Corporation</span> · 2024–2025 · <a href="https://resources.nvidia.com/en-us-blackwell-architecture">Official Technical Brief</a> · <a href="https://docs.nvidia.com/cuda/blackwell-tuning-guide/">Blackwell Tuning Guide</a></div>
+    <div class="tldr">一句话定位：Lecture 6 全部 442 步实测运行的真实硬件蓝图——用 10 TB/s 片间互连把两颗光罩极限裸片焊成一颗统一的 148-SM 巨兽，并以 8 TB/s HBM3e 与 SM 内置 256 KB TMEM 打破万亿参数大模型的双墙（显存墙 + 寄存器墙）。</div>
+
+    <h4>背景与动机</h4>
+    <p>单个硅芯片的物理面积受限于极紫外光刻机（EUV）的<strong>光罩尺寸极限（Reticle Limit，约 858 mm²）</strong>。Hopper H100 已经几乎触及单裸片面积天花板，如果继续按传统单裸片思路迭代，晶体管数、SM 数与 HBM 堆叠位宽都难再实现跨代跃升。同时，万亿参数 MoE 与长上下文推理对单卡显存容量（80 GB 捉襟见肘）与低精度矩阵吞吐提出了近乎苛刻的要求。</p>
+
+    <h4>核心架构突破</h4>
+    <ul>
+      <li><strong>双裸片统一芯片（Unified Dual-Die + 10 TB/s NV-HBI）</strong>：B200 将两颗光罩极限裸片通过 <strong>10 TB/s NV-High Bandwidth Interface（NV-HBI）</strong> 封装级高速总线缝合在一起。关键在于它对软件<strong>完全呈现为单颗统一 GPU</strong>（无 NUMA 裂痕，共享全局一致的 L2 缓存视图与 148 颗 SM 调度池，完全兼容现有 CUDA/Triton 编程模型）。</li>
+      <li><strong>存储层级全面跃升</strong>：搭载 8 颗 8-Hi HBM3e 堆栈，总显存跃升至 <strong>192 GB</strong>、带宽高达 <strong>8 TB/s</strong>（相对 H100 提升 2.39×，相对 A100 提升 4.0×）；共享 L2 缓存大幅扩容至 <strong>96–126 MB</strong>，为大尺寸 GEMM 提供充裕的跨 Block 权重复用缓冲。</li>
+      <li><strong>第 5 代 Tensor Core 与 256 KB TMEM</strong>：原生支持 FP64/BF16/FP16/FP8 以及全新的微缩放低精度格式 <strong>MXFP6 / MXFP4 / NVFP4</strong>（配合硬件级 Decompression Engine）；并首次在每颗 SM 内引入独立于通用寄存器文件的 <strong>256 KB Tensor Memory（TMEM）</strong>，支持异步 <code>tcgen05.mma</code> 与 2-CTA 协同计算。</li>
+      <li><strong>第 5 代 NVLink（1.8 TB/s 双向）</strong>：单卡跨卡互联带宽翻倍，支撑 72 卡机架级 NVLink 域（GB200 NVL72），为下一讲（Lecture 7/8 多卡并行）奠定物理底座。</li>
+    </ul>
+
+    <h4>与本讲 442 步 Trace 的直接印证</h4>
+    <table class="kv">
+      <thead><tr><th>硬件特性</th><th>B200 物理参数</th><th>在 Lecture 6 Trace 中的直接体现</th></tr></thead>
+      <tbody>
+        <tr><td>计算架构代号</td><td>Blackwell <code>sm_100</code></td><td>模块 4 Profiler 中真实出现 <code>cutlass3x_sm100_simt_sgemm_*</code></td></tr>
+        <tr><td>SM 总数</td><td>148 SMs</td><td>模块 2（step 85）Wave Quantization 实例 <code>160 → 148 + 12</code></td></tr>
+        <tr><td>HBM3e 带宽</td><td>8 TB/s（理论峰值）</td><td>模块 5 GeLU 实测 2.15 GB 读写仅耗时 <code>0.731 ms</code>（实测有效带宽近 3 TB/s 级）</td></tr>
+        <tr><td>单 SM 寄存器上限</td><td>256 KB = 65,536 regs</td><td>模块 2（steps 57–65）Occupancy 寄存器手算基准 <code>max_registers = 65536</code></td></tr>
+      </tbody>
+    </table>
+
+    <h4>工程启示</h4>
+    <p>不要以为“硬件升级了，写内核就不重要了”。恰恰相反：B200 的算力与带宽绝对值越高，<strong>非融合算子、Kernel Launch 延迟和 Wave Quantization 尾波造成的相对浪费就越刺眼</strong>。在模块 3 中你将亲眼看到，在 B200 上哪怕矩阵乘到 \(1024 \times 1024\)，内核实际计算快到几乎被 Python/CUDA 发射延迟淹没！</p>
+  </div>
+
+  <h2 id="sec-prog-model">5 · 编程模型三层抽象：为什么必须发明 Thread Block？</h2>
+
+  <p>看清了硅片上的物理电路后，接下来看程序员如何指挥这数十万条并发执行流。<code>lecture_06.py</code> 第 59–75 行（steps 23–36）用极其凝练的语言定义了 GPU 编程模型的三层核心抽象，并引用了 NVIDIA PTX 官方文档经典的 <code>grid-with-CTAs.png</code> 结构图：</p>
+
+  <ul>
+    <li><strong>Thread（线程）</strong>：最小逻辑执行单元，在数据的一小片（通常是一个或几个标量元素）上运行同一份内核代码，拥有完全私有的<strong>寄存器（Registers）</strong>。</li>
+    <li><strong>Thread Block / CTA（线程块 / 协同线程阵列，Concurrent Thread Array）</strong>：由一组逻辑相邻的线程构成的协作团队（例如 64、128、256 或 1024 个线程）。注意两个等价术语：CUDA C++ 文档惯称 <em>Thread Block</em>，而更底层的 PTX 汇编规范与硬件微架构文档惯称 <em>CTA</em>——在模块 7 读真实 PTX 时，你会看到块编号寄存器就叫 <code>%ctaid.x</code>！</li>
+    <li><strong>Grid（网格）</strong>：一次 Kernel 启动所派发的全部 Thread Block 的集合（可组织为 1D、2D 或 3D 网格，例如模块 6 的 1D GeLU Grid、模块 10 的 2D Matmul Grid）。</li>
+  </ul>
+
+  <h3>5.1 第一性追问：为什么不能只有 Thread 和 Grid？</h3>
+  <p>这是初学者最常滑过去、却决定你是否真正懂 GPU 的灵魂拷问（<code>lecture_06.py</code> 第 67–74 行，steps 29–36）：<em>"Why thread blocks?"</em> 既然每个线程都能靠全局索引 <code>idx</code> 找到自己的数据，多加一层“线程块”是不是脱裤子放屁？</p>
+
+  <p>把算子劈成两半来看，答案立刻浮出水面：</p>
+
+  <h4>情况 A：元素级算子（Elementwise，如 GeLU / ReLU / 向量加法）</h4>
+  <p>数学上，元素级算子就是对每个位置独立施加同一个标量函数：</p>
+  <div class="formula">\[y_i = f(x_i), \qquad i = 0, 1, \dots, N - 1\]<small>各元素 \(i\) 与 \(j\)（\(i \ne j\)）之间<strong>零数据依赖、零通信需求</strong>。此时最自然的抽象确实是“每线程负责一个（或固定几个）元素”。即使没有线程块，逻辑上也完全跑得通。</small></div>
+
+  <h4>情况 B：非元素级算子（Non-Elementwise，如 Softmax / Row Sum / Matrix Multiplication）</h4>
+  <p>一旦算子出现跨元素交互，纯线程模型瞬间崩溃：</p>
+  <ul>
+    <li><strong>Softmax</strong>：计算第 \(i\) 行第 \(j\) 个输出 \(\frac{e^{x_{i,j} - m_i}}{\sum_k e^{x_{i,k} - m_i}}\) 时，负责列 \(j\) 的线程必须先知道<strong>整行所有线程</strong>的最大值 \(m_i\) 与指数和 \(\ell_i\)——线程之间必须通信与归约！</li>
+    <li><strong>Matrix Multiplication</strong>：计算 \(C = A B\) 中每个元素 \(C_{i,j} = \sum_k A_{i,k} B_{k,j}\) 时，同一行的多个输出线程要反复使用相同的 \(A_{i,k}\)，同一列的多个输出线程要反复使用相同的 \(B_{k,j}\)——线程之间必须<strong>共享并复用已加载的数据</strong>！</li>
+  </ul>
+
+  <p><strong>如果线程之间需要通信和共享数据，它们该把数据放在哪？</strong></p>
+  <p>唯一全芯片可见的存储器是 HBM（经由 L2），但正如我们在第 2 节算过的账：HBM 带宽只有 8 TB/s、延迟高达 ~500 周期；更致命的是，因为 Grid 的规模可以远超 GPU 上的 SM 数量（例如同时启动 10,000 个块，而 B200 只有 148 颗 SM，只能分波次排队执行），<strong>硬件根本不可能在任意两个分散在不同 SM（甚至还没被调度上片！）的线程之间提供低开销全局同步栅栏</strong>——若强行互相等待，系统立刻死锁！</p>
+
+  <p>于是，<strong>Thread Block（CTA）作为“片上协作原子”应运而生</strong>，它与硬件签下了一条铁律契约：</p>
+
+  <div class="formula formula-quote no-mathjax">硬件保证：一个 Thread Block 内的全部线程必定被同时调度到同一颗 SM 上，共享该 SM 私有的片上 Shared Memory（~40 TB/s，~25 周期延迟），并支持零死锁的块内同步栅栏。<small>作为交换，程序保证：不同 Thread Block 之间彼此独立，可以以任意顺序、任意并行度调度到任意 SM 上（从而让同一份代码在 20 个 SM 的笔记本显卡和 148 个 SM 的 B200 上无缝自动缩放！）。</small></div>
+
+  <p>请反复品味这两句话的对称美：<strong>块内强协作（靠 SM 内的 Shared Memory 与同步），块间零依赖（换取跨代硬件的透明可扩展性）</strong>。正是这一条契约，支撑了整个 CUDA 生态二十年的生命力，也解释了为什么讲稿第 74 行会埋下全讲最重要的伏笔：<em>"In Triton, think natively in terms of thread blocks (later)."</em>——CUDA 逼着程序员写单个线程的代码、再去操心线程块内如何手工协同；而 Triton 直接把编程视角抬高一层，让你天生就以 <strong>Thread Block（在 Triton 里称为一个 Program Instance）</strong> 为最小编程单元，把块内的共享内存搬运、同步与合并访存交给编译器自动处理！</p>
+
+  <h3>5.2 软硬件五层一一映射黄金表</h3>
+  <p>把编程模型的逻辑层级与 GPU 芯片的物理资源逐行对齐，就得到了读懂后续全部 9 个模块的“罗塞塔石碑”：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>软件编程抽象</th>
+        <th>对应物理硬件实体</th>
+        <th>绑定存储介质（B200）</th>
+        <th>同步与通信能力</th>
+        <th>Triton 视角对应物</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Grid（网格）</strong></td>
+        <td>整颗 GPU（148 SMs）</td>
+        <td>片外 HBM3e（192 GB · 8 TB/s）与 L2（96–126 MB）</td>
+        <td>通常以 Kernel 边界同步；块间应保持无序独立</td>
+        <td><code>kernel[grid](...)</code> 启动的全部程序实例</td>
+      </tr>
+      <tr>
+        <td><strong>Thread Block Cluster</strong>（H100 / B200）</td>
+        <td>同一 GPC 内相邻的一组 SM（2–16 颗）</td>
+        <td>Distributed Shared Memory（\(\DSMEM\)）</td>
+        <td>跨 SM 簇内栅栏 + TMA 多播 + 直接读写邻块 SMEM</td>
+        <td>编译器在 SM90/SM100 后端自动或通过参数启用</td>
+      </tr>
+      <tr>
+        <td><strong>Thread Block / CTA</strong></td>
+        <td><strong>单颗 SM</strong>（不可跨 SM 拆分）</td>
+        <td>SM 私有 Shared Memory（256 KB 池 · ~40 TB/s）</td>
+        <td><code>__syncthreads()</code> 块内低延迟硬件栅栏</td>
+        <td><strong>单个 Program</strong>（<code>tl.program_id</code> 标识，思考核心！）</td>
+      </tr>
+      <tr>
+        <td><strong>Warp（32 线程组）</strong></td>
+        <td>SM 内单个 Warp Scheduler / Sub-core</td>
+        <td>同组线程寄存器可直连互换（Warp Shuffle）</td>
+        <td>SIMT 锁步执行，<code>shfl.sync</code> 单周期寄存器通信</td>
+        <td>由 Triton 编译器自动映射（模块 7 PTX 可见）</td>
+      </tr>
+      <tr>
+        <td><strong>Thread（线程）</strong></td>
+        <td>单条执行通道（Lane / CUDA Core）</td>
+        <td>线程私有寄存器（0–255 个 32-bit · ~447 TB/s）</td>
+        <td>纯标量指令流（可经线程粗化处理多个元素）</td>
+        <td>对 Triton 程序员隐藏，编译后落为 PTX <code>%tid.x</code></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 800 390" width="800" height="390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="软件编程模型到硬件物理单元的五层精确映射图">
+      <rect x="0" y="0" width="800" height="390" rx="10" fill="#faf8f3"/>
+      <text x="400" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">图 1.2 · GPU 编程模型（左）到物理硬件层级（右）的映射契约与 Triton 切入层</text>
+
+      <!-- 标题栏 -->
+      <text x="190" y="56" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">软件抽象层（Programming Model）</text>
+      <text x="610" y="56" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">物理执行与存储层（Hardware Reality）</text>
+
+      <!-- 行 1: Grid -> GPU/HBM -->
+      <rect x="28" y="68" width="324" height="50" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="44" y="89" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#2a251d">Grid（网格）</text>
+      <text x="44" y="107" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">全部并发 Thread Block 的 1D / 2D / 3D 集合</text>
+
+      <line x1="352" y1="93" x2="438" y2="93" stroke="#9c7a2a" stroke-width="1.8" stroke-dasharray="4 3"/>
+      <polygon points="446,93 436,88 436,98" fill="#9c7a2a"/>
+      <text x="398" y="86" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#9c7a2a">波次派发</text>
+
+      <rect x="448" y="68" width="324" height="50" rx="7" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="464" y="89" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#a1522c">整颗 GPU · HBM3e + L2</text>
+      <text x="464" y="107" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">148 SMs · 192 GB HBM (8 TB/s) · 96-126 MB L2</text>
+
+      <!-- 行 2: Cluster -> GPC/DSMEM -->
+      <rect x="28" y="130" width="324" height="50" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.4" stroke-dasharray="5 3"/>
+      <text x="44" y="151" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#605690">Thread Block Cluster（H100 / B200）</text>
+      <text x="44" y="169" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">2–16 个协作 CTA，支持 TMA 多播与跨块直连</text>
+
+      <line x1="352" y1="155" x2="438" y2="155" stroke="#605690" stroke-width="1.8" stroke-dasharray="4 3"/>
+      <polygon points="446,155 436,150 436,160" fill="#605690"/>
+      <text x="398" y="148" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#605690">同 GPC</text>
+
+      <rect x="448" y="130" width="324" height="50" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="464" y="151" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#605690">GPC 相邻 SM 组 · DSMEM</text>
+      <text x="464" y="169" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">SM-to-SM 片上网络直连分布式共享内存</text>
+
+      <!-- 行 3: CTA -> SM (高亮 Triton 切入层) -->
+      <rect x="20" y="190" width="760" height="62" rx="9" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="2"/>
+      <rect x="28" y="196" width="324" height="50" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="44" y="216" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#1f5a4c">Thread Block / CTA（Triton 编程视角）</text>
+      <text x="44" y="235" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">一个 tl.program_id 实例 · 块内共享数据与归约</text>
+
+      <line x1="352" y1="221" x2="438" y2="221" stroke="#1f5a4c" stroke-width="2.2"/>
+      <polygon points="446,221 436,216 436,226" fill="#1f5a4c"/>
+      <text x="398" y="213" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">绑定 1 SM</text>
+
+      <rect x="448" y="196" width="324" height="50" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="464" y="216" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#1f5a4c">单颗 SM · Shared Memory + TMEM</text>
+      <text x="464" y="235" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">256 KB SMEM (~40 TB/s) · 块内零死锁栅栏</text>
+
+      <!-- 行 4: Warp -> Warp Scheduler -->
+      <rect x="28" y="264" width="324" height="50" rx="7" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="44" y="285" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#9c7a2a">Warp（32 线程硬件调度组）</text>
+      <text x="44" y="303" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">同指令锁步执行（SIMT）· 硬件最小调度单位</text>
+
+      <line x1="352" y1="289" x2="438" y2="289" stroke="#9c7a2a" stroke-width="1.8" stroke-dasharray="4 3"/>
+      <polygon points="446,289 436,284 436,294" fill="#9c7a2a"/>
+      <text x="398" y="282" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#9c7a2a">零开销切换</text>
+
+      <rect x="448" y="264" width="324" height="50" rx="7" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="464" y="285" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#9c7a2a">Warp Scheduler · Sub-core</text>
+      <text x="464" y="303" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">每 SM 最多 64 并发 Warps · Warp Shuffle 直连</text>
+
+      <!-- 行 5: Thread -> Lane / Register -->
+      <rect x="28" y="326" width="324" height="50" rx="7" fill="#ffffff" stroke="#a49a83" stroke-width="1.4"/>
+      <text x="44" y="347" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#2a251d">Thread（单线程 · CUDA 编程视角）</text>
+      <text x="44" y="365" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">PTX 中以 %tid.x 标识，处理 1 个或粗化后的多元素</text>
+
+      <line x1="352" y1="351" x2="438" y2="351" stroke="#78705d" stroke-width="1.8" stroke-dasharray="4 3"/>
+      <polygon points="446,351 436,346 436,356" fill="#78705d"/>
+      <text x="398" y="344" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">私有槽位</text>
+
+      <rect x="448" y="326" width="324" height="50" rx="7" fill="#f3efe5" stroke="#a49a83" stroke-width="1.4"/>
+      <text x="464" y="347" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#2a251d">CUDA Core / Lane · 私有寄存器</text>
+      <text x="464" y="365" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">0–255 个 32-bit 寄存器/线程 · ~447 TB/s</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 1.2 解读：</strong>绿色高亮带标出了全讲最核心的设计分水岭——<strong>Thread Block / CTA</strong>。传统 CUDA 迫使你站在最底层（Thread）写标量逻辑并手动操纵 Shared Memory 与 Warp；Triton 则直接把你安放在绿色高亮层，以整个 Block 为操作对象（向量与分块操作），由编译器向下生成最优的 Warp、合并访存与 PTX 寄存器代码。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=23">step 23</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=24">step 24</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=25">step 25</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=26">step 26</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=27">step 27</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=29">step 29</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=32">step 32</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=34">step 34</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=35">step 35</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=36">step 36</a></div>
+
+  <h2 id="sec-card-cuda">6 · 文献深读二：CUDA &amp; PTX 执行与内存层级契约</h2>
+
+  <div class="paper-card" id="paper-cuda-ptx">
+    <h3>CUDA C++ Programming Guide &amp; Parallel Thread Execution (PTX) ISA Specification</h3>
+    <div class="paper-meta"><span class="org">NVIDIA Corporation</span> · Official Architecture &amp; Virtual ISA Reference · <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">CUDA C++ Guide</a> · <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/">PTX ISA Spec</a></div>
+    <div class="tldr">一句话定位：现代 GPU 并行计算的“宪法”——通过 Grid / Cluster / CTA / Thread 的独立性契约实现“写一次、跨十年硬件自动缩放”，同时借由虚拟指令集 PTX 把高层语言（CUDA / Triton）与物理芯片微架构（SASS）优雅解耦。</div>
+
+    <h4>背景与核心哲学：透明可扩展性（Transparent Scalability）</h4>
+    <p>早期的图形处理器每次换代都会推翻旧指令集和核心数量，程序员几乎无法写出经得起时间考验的通用计算代码。2006 年随 G80 诞生的 CUDA 架构与 PTX 虚拟指令集做对了一件极其深远的架构决策：<strong>在“程序语义”层面刻意隐去 GPU 到底有多少颗 SM</strong>，只允许程序描述“我要启动多少个彼此独立的 CTA（Thread Block）”。如果显卡只有 8 颗 SM，硬件调度器就把 1,000 个 CTA 排成 125 波跑完；十年后换上 148 颗 SM 的 B200，同一份 PTX 经驱动 JIT 编译成 <code>sm_100</code> 机器码（SASS），7 波就跑完——代码一行不用改，性能自动放大十几倍。</p>
+
+    <h4>核心机制：三层状态空间与虚拟指令集</h4>
+    <ul>
+      <li><strong>执行层级契约</strong>：PTX 官方规范（正是本讲 step 24 所引 <code>grid-with-CTAs.png</code> 的出处）用 CTA（Concurrent Thread Array）定义共享内存与同步栅栏（<code>bar.sync</code>）的边界。Hopper / Blackwell 起补充 Cluster 层级与 <code>barrier.cluster</code>，仅当程序显式请求簇协作时才打破单 SM 边界。</li>
+      <li><strong>正交的内存状态空间（State Spaces）</strong>：PTX 将数据明确标注为 <code>.reg</code>（线程私有寄存器）、<code>.shared</code>（CTA 共享内存）、<code>.global</code>（片外 HBM 全局显存）、<code>.local</code>（线程私有溢出区，物理上落在 L1/L2/HBM）与 <code>.const</code>（只读常量缓存）。模块 7 读 <code>var/triton_gelu-ptx.txt</code> 时，你会亲眼看到每一条 <code>ld.global.*</code> 和 <code>st.global.*</code> 指令都严格遵循这套空间命名。</li>
+      <li><strong>向前兼容的两段式编译</strong>：高级代码（CUDA C++ 或 Triton Python）先编成架构无关（或代际兼容）的文本汇编 <strong>PTX</strong>；运行时由 NVIDIA 驱动内置的 <code>ptxas</code> 编译器将其翻译为针对具体芯片（如 <code>sm_80</code> / <code>sm_90</code> / <code>sm_100</code>）的二进制机器码 <strong>SASS</strong>，完成真正的物理寄存器分配、指令重排与流水线排程。</li>
+    </ul>
+
+    <h4>抽象的另一面：性能泄露</h4>
+    <p>CUDA/PTX 契约完美保证了<strong>正确性（Correctness）</strong>的硬件无关性，却从来不保证<strong>性能（Performance）</strong>的硬件无关性。正如你在下一节与模块 2 会看到的：Warp 大小固定为 32、共享内存 Bank 固定为 32、HBM 事务按 128B 对齐、SM 寄存器上限固定为 65,536、B200 恰好有 148 颗 SM——只要代码无视这些“写在芯片电路里、却藏在抽象层底下”的微架构常数，完全正确的程序就可能慢出 10× 到 30×。</p>
+  </div>
+
+  <h2 id="sec-bridge">7 · 从软件抽象到微架构现实：为何“正确”与“快”分道扬镳</h2>
+
+  <p>在 <code>lecture_06.py</code> 第 76–83 行（steps 37–42），讲师做了一个极为精彩的思想转折，开启了模块 1 到模块 2 的桥梁：</p>
+
+  <div class="formula formula-quote no-mathjax">“Programming model provides an abstraction of the hardware. In principle, don't need to think about anything else (for correctness). In practice, performance is very sensitive to the hardware, so need to understand it to obtain high performance.”<small>—— <code>lecture_06.py</code> lines 77–79（steps 38–40）：写对程序只需懂编程模型，写快程序必须穿透到硬件微架构。</small></div>
+
+  <p>这正是系统工程中最经典的<strong>“泄露抽象定律（Law of Leaky Abstractions）”</strong>在 GPU 上的终极体现。举一个你马上会在模块 2 与模块 5 亲手验证的直觉例子：</p>
+  <ul>
+    <li>从纯编程模型（正确性）来看，让 32 个线程按行读一个矩阵和按列读同一个矩阵，算出来的数学结果分毫不差；</li>
+    <li>但落到物理硬件上，按行读触发 <strong>100% 合并访存（1 次 128B 事务）</strong> 且在共享内存里 <strong>0 Bank 冲突</strong>，而按列读却可能触发 <strong>32 次零散事务</strong> 或 <strong>32-way Bank 冲突</strong>，吞吐瞬间暴跌一个数量级以上；</li>
+    <li>同理，从正确性来看，启动 148 个 Block 和启动 160 个 Block 都能算出精确答案，但在 148 SM 的 B200 上，多出来的 12 个 Block 会硬生生拉出第二个几乎空转的尾波（Wave Quantization），让整卡耗时接近翻倍。</li>
+  </ul>
+
+  <p>因此，记住本讲总纲的前两条铁律：<strong>懂编程模型（PyTorch / Triton / PTX）给你正确性，懂硬件细节（Warp、Occupancy、Bank Conflict、Coalescing、Wave Quantization）给你性能。</strong>下一模块（模块 2），我们就逐一拆解这五大微架构性能约束，并亲手复算讲稿里的寄存器 Occupancy 账本（顺便抓出原讲稿里一个极其隐蔽的 <code>64 vs 128</code> 源码勘误！）。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=37">step 37</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=38">step 38</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=39">step 39</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=40">step 40</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=41">step 41</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=42">step 42</a></div>
+
+  <h2 id="sec-quiz">8 · 分层自测题（5 题）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>【概念辨析】为什么元素级算子（如 GeLU）逻辑上只需要 Thread 抽象，而 Softmax 与矩阵乘法必须依赖 Thread Block (CTA) 抽象？硬件对一个 Thread Block 做了哪两项关键承诺？</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        元素级算子 \(y_i = f(x_i)\) 各元素之间零数据依赖，无需线程间通信；而 Softmax 需要整行求最大值与指数和（跨线程归约），矩阵乘法需要让同行同列的输出线程反复复用同一块输入矩阵（跨线程数据共享）。若经由片外 HBM 通信，既慢（带宽差 5× 以上、延迟差 20×）又无法跨尚未同时上片的块做全局同步。<br>
+        硬件对 Thread Block（CTA）的两项关键承诺是：<strong>① 同一个 CTA 内的所有线程保证被同时调度到同一颗 SM 上常驻运行</strong>；<strong>② 它们共享该 SM 的高速片上 Shared Memory 并支持零死锁的块内同步栅栏（<code>__syncthreads()</code>）</strong>。作为交换，不同 CTA 之间彼此独立，换取跨不同 SM 数量 GPU 的透明可扩展性。
+      </div>
+    </details>
+
+    <details>
+      <summary>【定量推导】根据 B200 规格表（148 SMs，每 SM 256 KB 寄存器与 256 KB L1+SMEM，HBM 192 GB / 8 TB/s，寄存器带宽 ~447 TB/s，L1+SMEM ~40 TB/s），计算：(1) B200 全芯片寄存器总容量是多少 MB？(2) 全芯片 HBM 容量是全芯片寄存器总容量的多少倍？(3) 若 B200 每 SM 的 SMEM 含 32 个 4-byte Bank，在 2.0 GHz 频率下无冲突满载的理论聚合带宽是多少 TB/s？与讲稿估算值吻合吗？</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        (1) 全芯片寄存器总容量 \(= 148 \times 256\;\text{KB} = 37{,}888\;\text{KB} = 37\;\text{MB}\)（按 \(1\;\text{MB} = 1024\;\text{KB}\) 计）。<br>
+        (2) 容量比 \(= \frac{192 \times 1024\;\text{MB}}{37\;\text{MB}} \approx 5{,}315\times\)（即使按十进制 GB/MB 算也超过 5,000 倍），而带宽比正好倒过来——寄存器带宽约为 HBM 的 \(447 / 8 \approx 55.9\times\)。<br>
+        (3) 单 SM 每周期无冲突读取 \(= 32 \times 4 = 128\;\text{bytes/cycle}\)。全芯片 148 颗 SM 在 2.0 GHz 下理论带宽 \(= 148 \times 128\;\text{B} \times 2.0 \times 10^9\;\text{Hz} = 3.789 \times 10^{13}\;\text{B/s} \approx 37.9\;\text{TB/s}\)，在 Boost 频率 ~2.1 GHz 时正好落到约 <strong>~40 TB/s</strong>，与讲稿表中的估算值高度吻合。
+      </div>
+    </details>
+
+    <details>
+      <summary>【架构机制】Blackwell（B200）在每颗 SM 中新增了 256 KB 的 Tensor Memory（TMEM）。它是为了解决 Hopper（H100）上的哪一个核心性能瓶颈而设计的？为什么讲稿说它“位于寄存器与共享内存之间且对常规程序员不可见”？</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        在 Hopper 上，第 4 代 Tensor Core（WGMMA）必须将庞大的 FP32 矩阵乘累加器存放在通用寄存器文件中，一个 \(128 \times 256\) 的输出分块就会吃掉半颗 SM 的通用寄存器，造成极严重的<strong>寄存器压力（Register Pressure）</strong>与溢出（Spilling），拖垮 Occupancy 与流水线重叠。<br>
+        Blackwell 的 TMEM（每 SM 128 lanes × 512 cols × 4B = 256 KB）专门承接第 5 代 Tensor Core（<code>tcgen05.mma</code>）的矩阵累加结果，把通用寄存器彻底解放出来。它位于计算核心与 SMEM 之间（专为 Tensor Core 供数与累加，算完再 <code>tcgen05.ld</code> 读回通用寄存器做 Epilogue）；对于 PyTorch/Triton/常规 CUDA 开发者，无法像 <code>__shared__</code> 变量一样直接声明，而是由编译器后端与 cuBLAS/CUTLASS 自动管理，因此讲稿称之为“对程序员不可见”。
+      </div>
+    </details>
+
+    <details>
+      <summary>【工程权衡】H100 / B200 引入了 Thread Block Cluster 与 Distributed Shared Memory (DSMEM)，允许跨 SM 读写彼此的共享内存。为什么 NVIDIA 不干脆让全芯片 148 颗 SM 组成一个超级大 Cluster 互相直连，而是限制在单个 GPC 内的 2–16 个 CTA？</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        两个硬物理限制：<strong>① 片上互联成本与延迟</strong>——全芯片 148 颗 SM 之间做低延迟点对点交叉开关（Crossbar）的面积与功耗呈二次方爆炸，且物理走线跨越双 Die 后延迟会退化到接近甚至超过 L2，失去“高速共享内存”的意义；限制在同一个 GPC 内相邻 SM 才能维持极短导线与高带宽。<br>
+        <strong>② 调度碎片与死锁风险</strong>——Cluster 要求簇内所有 CTA <strong>必须同时驻留</strong>在相邻 SM 上才能启动（Gang Scheduling）。如果 Cluster 过大，极易因为少量 SM 被其他内核占用或寄存器/SMEM 碎片而无法凑齐整簇，严重拉低整卡利用率并破坏 CUDA 的透明可扩展性。
+      </div>
+    </details>
+
+    <details>
+      <summary>【实践诊断】一位同学在写一个大型矩阵乘法（\(4096 \times 4096\)）时，为了避免学习 Shared Memory，决定直接让每个线程独自算一个输出元素 \(C_{i,j}\)：在循环里直接从 HBM 读 \(A[i, k]\) 和 \(B[k, j]\)。代码跑出来的结果完全正确，但在 B200 上实测性能不到峰值的 2%。请用本模块学到的存储层级与编程模型知识，定量诊断为什么它会慢到惨不忍睹，并指出改造方向。</summary>
+      <div class="answer"><span class="tag">参考答案</span>
+        这份代码只用了 <strong>Thread + HBM</strong>，完全抛弃了 <strong>Thread Block + Shared Memory</strong> 的数据复用能力。<br>
+        <strong>定量诊断</strong>：计算每个输出元素 \(C_{i,j}\) 需要执行 \(K = 4096\) 次乘加（\(2K = 8192\) FLOPs），但每一步循环都要从 HBM 读 2 个 FP32 元素（\(8\) bytes），总计每元素读取 \(8K = 32{,}768\) bytes，算术强度仅 \(\AI = \frac{2K}{8K} = 0.25\;\text{FLOP/byte}\)（若靠 L1/L2 碰巧命中一小部分也远低于脊点）。即使在 8 TB/s HBM3e 的 B200 上，受带宽封顶的实际吞吐最多只有 \(8\;\text{TB/s} \times 0.25 = 2\;\text{TFLOP/s}\)，相对 FP32/TF32/BF16 Tensor Core 数百至数千 TFLOP/s 的峰值算力连零头都不到！<br>
+        <strong>改造方向</strong>：按 Thread Block 将 \(A\)、\(B\) 切成 \(B_M \times B_K\) 与 \(B_K \times B_N\) 的分块，协作搬入 <strong>SM 私有 Shared Memory（~40 TB/s）</strong> 甚至寄存器/TMEM 中复用 \(O(B)\) 次，把全局 HBM 访问量骤降 \(B\times\)、把算术强度推过 Roofline 脊点（这正是模块 10 Tiled Matmul 的核心思路）。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="index.html"><span class="dir">← 上一页</span>⌂ 总览与路线</a>
+    <a class="next" href="module_02.html"><span class="dir">下一模块 →</span>2 · 五大微架构性能约束</a>
+  </div>
+
+</div>
+</main>
+</body>
+</html>

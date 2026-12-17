@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · 严谨 GPU Benchmarking · CS336 L6 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html" class="active">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+<main><div class="content">
+  <div class="kicker">MODULE 3 · 第二部分 · 测速、剖析与融合实证</div>
+  <h1>严谨 GPU Benchmarking：从异步陷阱到缩放定律</h1>
+  <p class="lede">本模块对应讲座源码 <code>lecture_06.py:145–205, 680–693</code>（trace steps 91–162）。在第一部分建立起 B200 硬件规格与五大微架构约束之后，讲师没有立刻跳去写 Triton 内核，而是先把所有系统工程师必须遵守的铁律摆上桌面：<strong>不先学会准确测速，一切优化都是盲人摸象</strong>。GPU 与 CPU 之间的异步执行模型会让天真的 <code>time.time()</code> 给出相差两个数量级的虚假读数；预热不足、流队列排空、L2 缓存污染与时钟频率爬升都会扭曲结论。本模块将逐行剖析课程自研的 <code>benchmark()</code> 函数，完整还原 B200 上 <code>dim=256..8192</code> 矩阵乘的真实毫秒级测量轨迹，并借助 Roofline 模型反推为何耗时先呈现“常数平台”再跃迁为“立方缩放”。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-loop">性能优化的三步铁律：Benchmark → Change → Benchmark</a></li>
+      <li><a href="#sec-async">GPU 异步执行模型与四大经典测速陷阱</a></li>
+      <li><a href="#sec-code">逐行解剖 <code>benchmark()</code> 与 <code>torch.cuda.Event</code> 底层机制</a></li>
+      <li><a href="#sec-scaling">B200 实测全景：<code>dim=256..8192</code> 的常数平台与立方缩放</a></li>
+      <li><a href="#sec-roofline">定量反推：为什么常数平台高达 0.70 ms，而 8192 仅跑 62.3 TFLOP/s？</a></li>
+      <li><a href="#sec-cards">深度延伸卡片：Roofline 模型与工业级 Benchmark 规范</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-loop">1 · 性能优化的三步铁律：Benchmark → Change → Benchmark</h2>
+
+  <p>进入 <code>benchmarking_and_profiling()</code> 函数时，讲师用短短三行文字写下了 GPU 系统工程的“成功配方”（Recipe for success）：</p>
+
+  <div class="formula formula-quote no-mathjax">1. Benchmark and profile your code &nbsp;→&nbsp; 2. Make changes &nbsp;→&nbsp; 3. Benchmark and profile your code again<small>系统优化的本质是一场受控科学实验：每一次代码改动之前必须有基线读数与瓶颈定位，改动之后必须用完全相同的测速协议复验增益。</small></div>
+
+  <p>很多初学者在写高性能算子或做 CS336 Assignment 2 时，最容易犯的错误就是“凭感觉优化”——看到某个循环顺眼就手动展开，听说某项技术流行就强行套用，改了半天却从未先测过瓶颈到底在哪里。更危险的是：在高度复杂的 GPU 流水线中，直觉往往会背叛你。例如，你为了减少分支而多用了 30 个寄存器，结果触发了模块 2 讨论的寄存器墙，把 SM 的 warp occupancy 直接砍半，最终核函数不升反降。如果没有严谨的“测速—改动—再测速”闭环，这种负优化甚至会被当作“更优雅的实现”合并进代码库。</p>
+
+  <p>在这个闭环中，<strong>Benchmarking（基准测速）</strong> 与 <strong>Profiling（性能剖析）</strong> 承担着截然不同却严格互补的两个角色：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>维度</th><th>Benchmarking（本模块）</th><th>Profiling（下一模块）</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>核心问题</strong></td><td>“整个操作一共花了多长时间？”（How long does it take?）</td><td>“时间具体花在了哪些内核与硬件单元上？”（Where is time spent?）</td></tr>
+        <tr><td><strong>输出形态</strong></td><td>端到端壁钟耗时（wall-clock time，单位 ms）或吞吐量（TFLOP/s、TB/s）</td><td>按内核拆解的调用次数、Self CUDA 时间、CPU 调度栈与硬件计数器</td></tr>
+        <tr><td><strong>不可替代的价值</strong></td><td>1）横向比较不同实现谁更快；2）纵向刻画性能如何随张量规模缩放（scaling）</td><td>1）定位真正拖慢全局的热点；2）揭开黑盒，看清 PyTorch 底层到底发射了什么内核</td></tr>
+        <tr><td><strong>典型工具</strong></td><td>自研 <code>torch.cuda.Event</code> 计时器、<code>torch.utils.benchmark</code>、<code>triton.testing.do_bench</code></td><td><code>torch.profiler</code>（Kineto）、NVIDIA Nsight Systems（<code>nsys</code>）、Nsight Compute（<code>ncu</code>）</td></tr>
+        <tr><td><strong>观测失真风险</strong></td><td>侵入开销极低，最接近真实部署耗时；但无法告诉你“为什么慢”</td><td>需要挂载 CUPTI 钩子与采样缓冲，会引入毫秒级 CPU 监控开销（下一模块实证）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>讲师特别指出：PyTorch 官方提供了封装完善的 <code>torch.utils.benchmark</code> 模块（详见 §6 工程卡片），但在课堂上我们选择<strong>亲手从零编写一个二十行的 <code>benchmark()</code> 函数</strong>。原因不是“造轮子”，而是为了把 GPU 计时的每一个底层细节——预热、显式流同步、硬件事件打点、多轮采样——完全摊开在阳光下。只有亲手写过一次 <code>torch.cuda.Event</code> 计时器，你才能在未来读懂别人论文里的 benchmark 脚本有没有作弊或踩坑。</p>
+
+  <p>从软件工程的方法论视角看，“Benchmark → Change → Benchmark”其实是在防止两类最常见的科研与工程事故：第一类是<strong>过度优化非瓶颈代码</strong>（根据阿姆达尔定律，若某个激活函数只占整步训练时间的 2%，哪怕你花两周把它的速度提升 100 倍，端到端吞吐也只提升不到 2%）；第二类是<strong>跨硬件平台移植时的盲目照搬</strong>。同一段算子在 A100（108 SM、40 MB L2、2 TB/s HBM）上的最优分块参数，搬到 B200（148 SM、96–126 MB L2、8 TB/s HBM）上完全可能因为波次量化或 L2 驻留边界变化而退化。唯有把测速协议固化为自动化回归脚本，每一次算法改动和硬件升级才能真正站得住脚。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=92">step 92</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=94">step 94</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=97">step 97</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=100">step 100</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=105">step 105</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=106">step 106</a></div>
+
+  <h2 id="sec-async">2 · GPU 异步执行模型与四大经典测速陷阱</h2>
+
+  <p>如果你习惯了写纯 CPU 的 Python 或 C++ 代码，测一个函数的耗时只需要在前后各打一次 <code>time.perf_counter()</code> 然后相减。但把这套写法原封不动搬到 PyTorch CUDA 代码上，几乎必然测出离谱的假结果。根源在于 <strong>CUDA 的核心运行哲学是“主机与设备异步解耦”（Host–Device Asynchronous Execution）</strong>。</p>
+
+  <p>当 CPU 执行一行 <code>c = a @ b</code> 时，Python 解释器调用 PyTorch 的 C++ 分发器（ATen Dispatcher），分发器再调用 cuBLASLt 选定一个内核，最后通过 CUDA Driver API（如 <code>cuLaunchKernelEx</code>）把一条“执行命令”推入 GPU 的命令队列（CUDA Stream）中。<strong>命令一入队，CPU 端的 <code>a @ b</code> 调用就立刻返回了！</strong> 此时 GPU 可能连这条指令的第一个线程块都还没开始调度。这种异步设计在正常训练中极具优势——它允许 CPU 提前把后续十几层神经网络的内核排进队列，让 GPU 永不断粮；但在测速时，它制造了四个经典的“测速陷阱”：</p>
+
+  <h3>陷阱一：忘记同步，测到的只是“发令时间”而非“跑步时间”</h3>
+  <p>如果你直接写 <code>t0 = time.time(); c = a @ b; t1 = time.time()</code>，且张量维度是 \(8192 \times 8192\)，GPU 实际需要约 17.65 ms 才能算完，但 <code>t1 - t0</code> 可能只报告 <strong>0.03 ms</strong>！你测到的仅仅是 CPU 把内核启动包塞进 CUDA 驱动队列的时间，就像发令枪一响、裁判还没等百米选手冲线就按下了停表。更隐蔽的变体是：如果你在循环里连续测两个算子 <code>op1()</code> 和 <code>op2()</code>，只在 <code>op2()</code> 后面加了同步，那么 <code>op1()</code> 遗留的 GPU 工作就会被错算到 <code>op2()</code> 的账上。</p>
+
+  <h3>陷阱二：不做 Warmup（预热），把冷启动开销误当成稳态性能</h3>
+  <p>GPU 内核的第一次执行往往比稳态执行慢上十倍甚至百倍，背后有四重冷启动机制同时叠加：</p>
+  <ol>
+    <li><strong>CUDA 上下文与库句柄初始化</strong>：首次调用 cuBLAS / cuDNN 时，PyTorch 需要懒加载（lazy init）对应的共享库、创建 <code>cublasHandle_t</code> 并申请几 MB 到几十 MB 的工作区显存（workspace）；</li>
+    <li><strong>JIT 编译与 PTX 汇编翻译</strong>：对于 <code>torch.compile</code>、Triton 内核，或是显卡架构比预编译二进制更新时的 PTX 代码，首次调用会触发完整的编译管线（几十毫秒到数秒）；</li>
+    <li><strong>PyTorch 显存缓存分配器预热</strong>：PyTorch 的 <code>CUDACachingAllocator</code> 在首次需要新显存块时必须向底层 <code>cudaMalloc</code> 申请物理页（昂贵的驱动同步调用），后续复用池中显存时则是纯 CPU 指针操作，几乎零开销；</li>
+    <li><strong>GPU 动态调频（Boost Clock Ramp-up）</strong>：空闲 GPU 为了省电会处于低频状态（P8 电源档位，仅几百 MHz），前几次高负载计算才会把核心频率推升到 P0 满血频率（约 1.8–2.1 GHz）。</li>
+  </ol>
+  <p>因为在真实的语言模型训练和推理中，同一个矩阵乘或激活内核会被连续调用成千上万次，真正决定账单的是<strong>稳态耗时（steady-state latency）</strong>。因此必须在正式计时前执行 <code>num_warmups</code> 次热身，并紧跟一次 <code>torch.cuda.synchronize()</code>，确保冷启动尾巴彻底落幕。</p>
+
+  <h3>陷阱三：用 CPU 墙钟裹住 GPU，混入主机调度抖动</h3>
+  <p>即便你在前后都加上了 <code>torch.cuda.synchronize()</code>，使用 <code>time.perf_counter()</code> 依然存在精度损耗：<code>synchronize()</code> 本身需要经由 PCIe 总线完成中断/轮询唤醒、操作系统内核态切换与 Python 线程调度，这些主机侧杂音对于微秒级小内核（例如下一模块仅需 4.8 μs 的 <code>add(2048)</code>）而言就是巨大的测量噪声。正确做法是使用 GPU 硬件原生支持的 <strong><code>torch.cuda.Event(enable_timing=True)</code></strong>，让时间戳直接由 GPU 命令处理器在硬件时钟域内打下。</p>
+
+  <h3>陷阱四：单次采样掩盖方差，且未剔除数据准备开销</h3>
+  <p>现代数据中心 GPU 存在后台时钟微调、显存刷新周期与多租户 PCIe 抖动，单次测试随时可能撞上异常毛刺。因此必须重复 <code>num_trials</code> 次取统计量（均值或中位数）。同时，输入张量 <code>x, y = torch.randn(...)</code> 的分配与随机数生成绝不能放进被计时的循环里——注意源码中 <code>run_operation1</code> 与 <code>run_operation2</code>（<code>lecture_06.py:680–693</code>）的精巧设计：它们先在 GPU 上一次性构造好随机张量，然后返回一个无参闭包 <code>lambda: operation(x, y)</code> 交给 <code>benchmark()</code>，从而把“准备数据”和“执行算子”干净地切割开。</p>
+
+  <h3>进阶隐蔽陷阱：GPU 功耗墙、热节流与 L2 缓存记忆效应</h3>
+  <p>即使避开了上述四大入门陷阱，在撰写正式系统论文或评估大规模训练内核时，还有两类硬件物理效应会悄悄污染测速结论：</p>
+  <ul>
+    <li><strong>动态时钟频率漂移（DVFS / Thermal Throttling）</strong>：数据中心 GPU（如 B200 TDP 可达 1000 W）会根据实时功耗与结温动态调节 SM 频率。刚刚从空闲状态苏醒的“冷卡”在最初几百毫秒内往往能短暂冲上更高的 Boost 频率，随后随着芯片升温回落到稳态基准频率。如果你先测方案 A（撞上冷卡高主频）再测方案 B（芯片已热机降频），就会凭空制造出 5%–15% 的虚假加速比！严谨的基准测试要么先跑几秒的“热机负载”让温度与频率稳定，要么在拥有管理员权限的机器上使用 <code>nvidia-smi -lgc</code> 锁定核心频率，同时交替轮询（interleave）测试方案 A 与方案 B。</li>
+    <li><strong>连续复用输入张量带来的 L2 缓存驻留</strong>：由于 <code>run_operation2</code> 返回的闭包每次都复用同一对显存地址 <code>x, y</code>，当 <code>x, y, z</code> 的总字节数小于 B200 的 96–126 MB L2 缓存容量时，第 1 次热身已经把输入矩阵完整搬进了片上 L2 缓存，后续正式 trial 实际上是在以约 17 TB/s 的 L2 带宽读数，而非 8 TB/s 的 HBM3e 带宽！在真实 Transformer 前向传播中，上一层写出的激活张量如果很小确实可能留在 L2 中被下一层复用，但大批量大权重则必然从 HBM 流出——因此做显存带宽敏感算子对比时，必须明确说明当前测的是“L2 热缓存态”还是“HBM 冷缓存态”。</li>
+  </ul>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CPU-GPU 异步执行与 torch.cuda.Event 计时原理对比图">
+      <defs>
+        <marker id="arr-ink3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#4d4736"/>
+        </marker>
+        <marker id="arr-warn3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a1522c"/>
+        </marker>
+        <marker id="arr-acc3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+
+      <!-- 背景框 -->
+      <rect x="10" y="10" width="800" height="145" rx="8" fill="#fbf0e5" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="26" y="34" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#a1522c">× 错误示范：无同步的 time.time()（仅测到 CPU 入队发令耗时）</text>
+
+      <!-- 错误示范 CPU 泳道 -->
+      <text x="26" y="68" font-family="-apple-system, sans-serif" font-size="12" font-weight="600" fill="#4d4736">CPU Host</text>
+      <line x1="100" y1="64" x2="785" y2="64" stroke="#d4ccb8" stroke-width="1.5"/>
+      <rect x="130" y="50" width="68" height="26" rx="4" fill="#fff" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="164" y="67" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#2a251d">t0=time()</text>
+      <rect x="208" y="50" width="102" height="26" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <text x="259" y="67" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#2a251d">launch(a @ b)</text>
+      <rect x="320" y="50" width="68" height="26" rx="4" fill="#fff" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="354" y="67" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#2a251d">t1=time()</text>
+      <text x="415" y="67" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#a1522c">← t1 - t0 ≈ 0.03 ms（严重低估！）</text>
+
+      <!-- 错误示范 GPU 泳道 -->
+      <text x="26" y="122" font-family="-apple-system, sans-serif" font-size="12" font-weight="600" fill="#4d4736">GPU Stream</text>
+      <line x1="100" y1="118" x2="785" y2="118" stroke="#d4ccb8" stroke-width="1.5"/>
+      <path d="M 260 76 L 315 103" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arr-warn3)"/>
+      <rect x="320" y="104" width="420" height="28" rx="5" fill="#a1522c" fill-opacity="0.18" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="530" y="122" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="600" fill="#a1522c">真实 GEMM 计算（17.65 ms）—— 此时 CPU 早已结束计时！</text>
+
+      <!-- 正确示范背景框 -->
+      <rect x="10" y="168" width="800" height="152" rx="8" fill="#e9f2ee" stroke="#c5ddd3" stroke-width="1"/>
+      <text x="26" y="192" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#1f5a4c">✓ 课程标准：Warmup + torch.cuda.Event 硬件打点 + torch.cuda.synchronize()</text>
+
+      <!-- 正确示范 CPU 泳道 -->
+      <text x="26" y="226" font-family="-apple-system, sans-serif" font-size="12" font-weight="600" fill="#4d4736">CPU Host</text>
+      <line x1="100" y1="222" x2="785" y2="222" stroke="#b8cfc5" stroke-width="1.5"/>
+      <rect x="108" y="208" width="90" height="26" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="153" y="225" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#5c4d22">warmup+sync</text>
+      <rect x="210" y="208" width="86" height="26" rx="4" fill="#fff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="253" y="225" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#1f5a4c">start.rec()</text>
+      <rect x="304" y="208" width="82" height="26" rx="4" fill="#fff" stroke="#78705d" stroke-width="1.2"/>
+      <text x="345" y="225" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#2a251d">run() 入队</text>
+      <rect x="394" y="208" width="76" height="26" rx="4" fill="#fff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="432" y="225" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#1f5a4c">end.rec()</text>
+      <rect x="478" y="208" width="218" height="26" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="1.2" stroke-dasharray="4,2"/>
+      <text x="587" y="225" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#605690">cuda.synchronize() 阻塞等待</text>
+      <rect x="704" y="208" width="84" height="26" rx="4" fill="#1f5a4c"/>
+      <text x="746" y="225" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#fff">elapsed()</text>
+
+      <!-- 正确示范 GPU 泳道 -->
+      <text x="26" y="282" font-family="-apple-system, sans-serif" font-size="12" font-weight="600" fill="#4d4736">GPU Stream</text>
+      <line x1="100" y1="278" x2="785" y2="278" stroke="#b8cfc5" stroke-width="1.5"/>
+      <rect x="108" y="265" width="84" height="24" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="150" y="281" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10.5" fill="#5c4d22">热身完成</text>
+
+      <!-- 队列箭头与气泡标注 -->
+      <circle cx="253" cy="278" r="6" fill="#1f5a4c"/>
+      <text x="253" y="306" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">T_start</text>
+      <line x1="253" y1="234" x2="253" y2="269" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="3,2"/>
+
+      <rect x="262" y="266" width="88" height="24" rx="3" fill="#fff" stroke="#9c7a2a" stroke-width="1.2" stroke-dasharray="3,2"/>
+      <text x="306" y="282" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10" fill="#9c7a2a">调度气泡(~0.4ms)</text>
+
+      <rect x="354" y="264" width="330" height="28" rx="5" fill="#1f5a4c" fill-opacity="0.2" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="519" y="282" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="600" fill="#1f5a4c">GPU 内核执行（流内严格顺序：T_start → Kernel → T_end）</text>
+
+      <circle cx="692" cy="278" r="6" fill="#1f5a4c"/>
+      <text x="692" y="306" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">T_end</text>
+      <path d="M 692 270 L 692 238" stroke="#605690" stroke-width="1.3" marker-end="url(#arr-ink3)"/>
+
+      <!-- 测量跨度括弧 -->
+      <line x1="253" y1="254" x2="692" y2="254" stroke="#1f5a4c" stroke-width="1.5" marker-start="url(#arr-acc3)" marker-end="url(#arr-acc3)"/>
+      <text x="472" y="250" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600" fill="#1f5a4c">start_event.elapsed_time(end_event) = T_end - T_start (ms)</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-1：CPU–GPU 异步执行流与 <code>torch.cuda.Event</code> 硬件事件打点原理。</strong> 上半部展示省略同步时 <code>time.time()</code> 仅量到 CPU 发射开销的致命失真；下半部展示课程 <code>benchmark()</code> 的完整时间线——尤其值得留意的是：由于前一轮末尾执行了 <code>synchronize()</code> 排空了流，<code>T_start</code> 落点与真正内核起跑之间依然存在约 0.4–0.7 ms 的主机分发气泡，这正是 §5 解开“小矩阵 0.70 ms 常数平台之谜”的关键伏笔。</div>
+  </div>
+
+  <h2 id="sec-code">3 · 逐行解剖 <code>benchmark()</code> 与 <code>torch.cuda.Event</code> 底层机制</h2>
+
+  <p>现在我们把 <code>lecture_06.py:180–204</code> 与辅助函数 <code>run_operation1 / run_operation2</code>（<code>lecture_06.py:680–693</code>）的完整源码摆在眼前，逐行检查每一处工程设计：</p>
+
+  <pre class="code-block"><code>def run_operation2(dim: int, operation: Callable) -&gt; Callable:
+    # Setup: 在计时外预先在 GPU 上构造两个 dim × dim FP32 随机矩阵
+    x = torch.randn(dim, dim, device=cuda_if_available())
+    y = torch.randn(dim, dim, device=cuda_if_available())
+    return lambda : operation(x, y)
+
+def benchmark(run: Callable, num_warmups: int = 1, num_trials: int = 3) -&gt; float:
+    """Benchmark `func` by running it `num_trials`. Return the average time."""
+    # 1. Warmup：消除 JIT、cuBLAS 句柄初始化、显存池分配与低频爬升
+    for _ in range(num_warmups):
+        run()
+    torch.cuda.synchronize()  # 必须等热身工作彻底清空！
+
+    # 2. 正式多轮计时
+    times: list[float] = []
+    for trial in range(num_trials):
+        # 启用 GPU 硬件时间戳记录
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+
+        start_event.record()  # 向默认 CUDA Stream 写入起始事件标记
+        run()                 # 向同一 Stream 推入待测算子内核
+        end_event.record()    # 向同一 Stream 写入结束事件标记
+
+        torch.cuda.synchronize()  # 等待 GPU 执行至 end_event 之后
+
+        # elapsed_time 返回毫秒 (ms)，硬件分辨率约 0.5 μs
+        times.append(start_event.elapsed_time(end_event))
+
+    mean_time = mean(times)
+    return mean_time</code></pre>
+
+  <p>这段代码看似平实，却暗藏四个极易被忽略的底层细节，每一条都值得在脑海中过一遍：</p>
+
+  <ol>
+    <li><strong><code>enable_timing=True</code> 为何不能省略？</strong> 在 CUDA 中，<code>cudaEvent_t</code> 默认既可用于流间同步，也可用于计时；但在 PyTorch 里，<code>torch.cuda.Event()</code> 默认设置 <code>enable_timing=False</code>（底层传入 <code>cudaEventDisableTiming</code> 标志以降低同步开销）。如果忘记显式开启 <code>enable_timing=True</code>，调用 <code>elapsed_time()</code> 会直接抛出运行时异常。</li>
+    <li><strong>为什么必须把 <code>start_event</code>、<code>run()</code>、<code>end_event</code> 放在同一个 CUDA Stream 中？</strong> CUDA 保证<em>同一条 Stream</em> 内的所有命令（包括 kernel launch 和 event record）严格按 FIFO（先入先出）顺序执行。因此，GPU 硬件命令处理器一定是在 <code>start_event</code> 落笔之后才开始跑 <code>run()</code> 发射的全部内核，并在这些内核全部执行完毕后才为 <code>end_event</code> 落笔。如果待测函数内部偷偷开了多条自定义 Stream 却没有在返回前把它们汇合回默认流，<code>end_event</code> 就会提前触发，导致漏计耗时。</li>
+    <li><strong>为什么在调用 <code>elapsed_time()</code> 之前必须 <code>torch.cuda.synchronize()</code>（或 <code>end_event.synchronize()</code>）？</strong> <code>end_event.record()</code> 本身也是异步的！它只是把一条“写时间戳”的命令排进了队列末尾。如果不等 GPU 真正走到 <code>end_event</code> 就调用 <code>start_event.elapsed_time(end_event)</code>，CUDA 会立刻报错 <code>CUDA error: device not ready</code>。值得注意的是，在只需等待该事件完成时，<code>end_event.synchronize()</code> 比全局的 <code>torch.cuda.synchronize()</code> 更轻量；而在单流基准测试中，用全局同步则多了一层安全垫——确保不存在任何游离在外部流上的残留工作。</li>
+    <li><strong>实测方差有多大？看 Trace 里的真实数据！</strong> 在 <code>lecture_06.py:169–170</code>，讲师先对 <code>dim=1024</code> 的矩阵乘单独跑了一次 <code>benchmark(matmul)</code>。追踪 trace steps 119–147 的实时变量面板（<code>@inspect times</code> 与 <code>@inspect mean_time</code>），我们在 B200 上看到的 3 轮真实采样值是：
+      <ul>
+        <li>Trial 1（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=127">step 127</a>）：<code>0.967008 ms</code></li>
+        <li>Trial 2（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=135">step 135</a>）：<code>0.840640 ms</code></li>
+        <li>Trial 3（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=143">step 143</a>）：<code>0.910368 ms</code></li>
+        <li>均值 <code>mean_time</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=145">step 145</a> / <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=147">step 147</a>）：<strong><code>0.906005 ms</code></strong></li>
+      </ul>
+      短短三次连续运行的极差就高达 <code>0.126 ms</code>（相对波动约 14%）！而且注意：就在几毫秒之后，下面循环里再次测 <code>dim=1024</code>（step 154），均值降到了 <code>0.707808 ms</code>——因为第一次 <code>matmul</code> 之后 GPU 时钟与缓存状态进一步趋于平稳。这直接印证了为何生产级基准测试通常需要更多热身（如 10–25 次）和更多采样（如 50–100 次，取中位数或截尾均值）。</li>
+  </ol>
+
+  <div class="warn"><span class="tag">工程警示 · 容易漏掉的隐藏细节</span>本课程为了演示清晰，默认 <code>num_warmups=1, num_trials=3</code>。在你在 CS336 Assignment 2 中跑正式报告数据时，请务必注意两点：（1）<strong>加大 <code>num_warmups</code>（建议 ≥ 5）与 <code>num_trials</code>（建议 ≥ 20）</strong>，并同时报告均值与标准差（或中位数）；（2）对于小于 L2 缓存容量的中等张量（B200 的 L2 达 96–126 MB！），连续复用同一对输入矩阵 <code>x, y</code> 会导致数据常驻 L2 缓存而非从 HBM 读取（下一模块 <code>add(2048)</code> 将亲眼见证 10.4 TB/s 突破 HBM 上限的奇观！），若要测真实的冷缓存 HBM 带宽，必须在每轮试验前清空 L2 缓存（详见 §6）。</div>
+
+  <p>再往底层追问一层：<code>torch.cuda.Event</code> 在硬件上究竟是如何记录时间的？GPU 的前端命令处理器（Command Processor / GigaThread Engine）维护着一个独立于 CPU 的片上全局高精度计数器（Global Timer，步进分辨率通常在 0.5 μs 量级）。当驱动程序把 <code>start_event.record()</code> 译成一条写时间戳指令放入流对应的环形命令缓冲区（pushbuffer）时，CPU 不会停顿；直到 GPU 前端按序消费到这条命令时，硬件才会将当前的全局计数值写入一段预先映射好的主机可见页锁定内存（pinned memory）槽位中。待 <code>end_event</code> 对应的槽位也被写满并经由 <code>synchronize()</code> 确认可见后，<code>elapsed_time()</code> 只需把两个硬件时间戳做差并换算成毫秒返回即可。这种完全基于设备端时间戳的设计，在流非空（批处理循环）的场景下可以把计时误差压到微秒以内，远胜操作系统壁钟。</p>
+
+  <p>此外，对于训练场景下的端到端前向加反向（forward + backward）基准测试，同样只需把 <code>run_operation2</code> 推广为包含 <code>loss.backward()</code> 与 <code>optimizer.zero_grad(set_to_none=True)</code> 的闭包即可——但务必注意<strong>不要把梯度累加导致的显存泄漏或计算图残留带入下一轮 trial</strong>，否则第 2 轮以后你测的就不再是单步耗时，而是不断膨胀的残留图开销。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=107">step 107</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=114">step 114</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=118">step 118</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=121">step 121</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=126">step 126</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=127">step 127</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=145">step 145</a></div>
+
+  <h2 id="sec-scaling">4 · B200 实测全景：<code>dim=256..8192</code> 的常数平台与立方缩放</h2>
+
+  <p>接下来，讲师执行了本模块最具启发性的实验（<code>lecture_06.py:173–177</code>）：固定运算为方阵乘法 \(C = A B\)（其中 \(A, B \in \mathbb{R}^{d \times d}\)，默认数据类型为 <code>torch.float32</code>），令维度 \(d\) 从 256 开始每次翻倍，一路测到 8192，观察耗时如何随问题规模缩放。</p>
+
+  <p>在看实测结果之前，让我们先用理论计算做好预测。两个 \(d \times d\) 的 FP32 矩阵相乘，其精确计算量、最小内存搬运量与理论算术强度（Arithmetic Intensity, AI）分别为：</p>
+
+  <div class="formula">\[\operatorname{FLOPs}(d) = 2 d^3, \qquad \operatorname{Bytes}_{\min}(d) = 3 \times 4 d^2 = 12 d^2\;\text{B}, \qquad \operatorname{AI}(d) = \frac{2 d^3}{12 d^2} = \frac{d}{6}\;\text{FLOP/byte}\]<small>每当维度 \(d\) 翻倍（\(d \to 2d\)）：矩阵内存占用增长 \(4\times\)（平方缩放），计算量暴涨 \(8\times\)（立方缩放），而算术强度线性翻倍（\(d/6\)）。</small></div>
+
+  <p>如果 GPU 时刻处于满载状态，那么维度每翻一倍，耗时在访存受限区应该增长约 \(4\times\)，在算力受限区应该增长整整 \(8\times\)。但 B200 上的真实 trace 数据（steps 150–160）却呈现出完全不同的两段式结构：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>维度 \(d\)</th>
+          <th>实测耗时 (ms)</th>
+          <th>较前档倍率</th>
+          <th>总计算量 (\(2d^3\))</th>
+          <th>三矩阵体积 (\(12d^2\))</th>
+          <th>算术强度 (\(d/6\))</th>
+          <th>有效算力 (TFLOP/s)</th>
+          <th>主导阶段</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>256</code></td>
+          <td><strong>0.744 ms</strong> <small>(0.7439)</small></td>
+          <td>—</td>
+          <td>33.55 MFLOPs</td>
+          <td>0.79 MB</td>
+          <td>42.7 FLOP/B</td>
+          <td>0.05 TFLOP/s</td>
+          <td>固定开销平台区</td>
+        </tr>
+        <tr>
+          <td><code>512</code></td>
+          <td><strong>0.699 ms</strong> <small>(0.6991)</small></td>
+          <td>0.94×</td>
+          <td>268.4 MFLOPs</td>
+          <td>3.15 MB</td>
+          <td>85.3 FLOP/B</td>
+          <td>0.38 TFLOP/s</td>
+          <td>固定开销平台区</td>
+        </tr>
+        <tr>
+          <td><code>1024</code></td>
+          <td><strong>0.708 ms</strong> <small>(0.7078)</small></td>
+          <td>1.01×</td>
+          <td>2.147 GFLOPs</td>
+          <td>12.58 MB</td>
+          <td>170.7 FLOP/B</td>
+          <td>3.03 TFLOP/s</td>
+          <td>固定开销平台区</td>
+        </tr>
+        <tr>
+          <td><code>2048</code></td>
+          <td><strong>0.756 ms</strong> <small>(0.7564)</small></td>
+          <td>1.07×</td>
+          <td>17.18 GFLOPs</td>
+          <td>50.33 MB</td>
+          <td>341.3 FLOP/B</td>
+          <td>22.71 TFLOP/s</td>
+          <td>过渡拐点（膝部）</td>
+        </tr>
+        <tr>
+          <td><code>4096</code></td>
+          <td><strong>2.629 ms</strong> <small>(2.6289)</small></td>
+          <td><strong>3.48×</strong></td>
+          <td>137.4 GFLOPs</td>
+          <td>201.33 MB</td>
+          <td>682.7 FLOP/B</td>
+          <td>52.28 TFLOP/s</td>
+          <td>算力爬坡 → 立方缩放</td>
+        </tr>
+        <tr>
+          <td><code>8192</code></td>
+          <td><strong>17.651 ms</strong> <small>(17.6509)</small></td>
+          <td><strong>6.71×</strong></td>
+          <td>1.100 TFLOPs</td>
+          <td>805.31 MB</td>
+          <td>1365.3 FLOP/B</td>
+          <td><strong>62.29 TFLOP/s</strong></td>
+          <td>FP32 算力受限立方区</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>这张表里的数字简直是一堂活生生的硬件物理课！从 <code>dim=256</code> 到 <code>dim=2048</code>，矩阵乘的计算量暴涨了整整 \(8^3 = \mathbf{512\times}\)（从 33.55 MFLOPs 激增到 17.18 GFLOPs），可实测耗时却稳稳趴在 <strong>0.70–0.76 ms</strong> 的水平线上几乎一动不动——<code>dim=512</code> 甚至因测量微波动比 <code>dim=256</code> 还快了 0.04 ms！而一旦跨过 <code>dim=2048</code> 这个拐点，耗时立刻昂首起飞：<code>2048 → 4096</code> 猛跳 <strong>3.48×</strong>，<code>4096 → 8192</code> 暴涨 <strong>6.71×</strong>，直逼理论上的立方极限 \(2^3 = 8\times\)。讲师在 step 162 用一句话精辟总结了这一现象：</p>
+
+  <div class="formula formula-quote">“Note: time is roughly constant when dimension is small, then cubic scaling.”<small>维度较小时耗时近似常数（受限于固定开销与 GPU 并行度未打满），越过拐点后迅速收敛为 \(O(d^3)\) 立方缩放。</small></div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="B200 FP32 矩阵乘 dim=256..8192 双对数缩放曲线与有效算力爬升图">
+      <defs>
+        <linearGradient id="platGrad3" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stop-color="#faf4e1" stop-opacity="0.9"/>
+          <stop offset="100%" stop-color="#faf4e1" stop-opacity="0.35"/>
+        </linearGradient>
+        <linearGradient id="cubGrad3" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stop-color="#e9f2ee" stop-opacity="0.35"/>
+          <stop offset="100%" stop-color="#e9f2ee" stop-opacity="0.95"/>
+        </linearGradient>
+      </defs>
+
+      <!-- 标题 -->
+      <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">B200 FP32 Matmul (a @ b) 实测耗时缩放（双对数坐标）与有效算力爬升</text>
+
+      <!-- 左图区域：Log-Log 耗时曲线 (x: 80..470, y: 55..295) -->
+      <!-- x 坐标映射：256->100, 512->170, 1024->240, 2048->310, 4096->380, 8192->450 (每翻倍 +70px) -->
+      <!-- y 坐标映射（log10(t_ms) 从 -0.4 (0.4ms) 到 +1.5 (31.6ms)）：y = 295 - (log10(t)+0.4)/1.9 * 230 -->
+      <!-- 0.5ms -> log=-0.301 -> y=283; 1ms -> log=0 -> y=247; 2ms -> log=0.301 -> y=210; 5ms -> log=0.699 -> y=162; 10ms -> log=1 -> y=125; 20ms -> log=1.301 -> y=89 -->
+      <rect x="80" y="55" width="230" height="240" fill="url(#platGrad3)"/>
+      <rect x="310" y="55" width="160" height="240" fill="url(#cubGrad3)"/>
+      <line x1="310" y1="55" x2="310" y2="295" stroke="#9c7a2a" stroke-width="1.2" stroke-dasharray="4,3"/>
+
+      <!-- 区域标签 -->
+      <text x="195" y="76" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#9c7a2a">常数平台区 (Overhead-bound)</text>
+      <text x="195" y="92" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">耗时 ≈ 0.70–0.76 ms（几乎水平）</text>
+      <text x="390" y="76" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#1f5a4c">立方缩放区 (O(d³))</text>
+      <text x="390" y="92" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">斜率趋近 3（d×2 → t×8）</text>
+
+      <!-- 网格线 -->
+      <g stroke="#e5dfd0" stroke-width="1">
+        <line x1="80" y1="247" x2="470" y2="247"/>
+        <line x1="80" y1="210" x2="470" y2="210"/>
+        <line x1="80" y1="125" x2="470" y2="125"/>
+        <line x1="80" y1="89" x2="470" y2="89"/>
+      </g>
+      <!-- 坐标轴 -->
+      <line x1="80" y1="55" x2="80" y2="295" stroke="#2a251d" stroke-width="1.5"/>
+      <line x1="80" y1="295" x2="470" y2="295" stroke="#2a251d" stroke-width="1.5"/>
+
+      <!-- Y 轴刻度 -->
+      <g font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d" text-anchor="end">
+        <text x="73" y="286">0.5</text>
+        <text x="73" y="250">1.0</text>
+        <text x="73" y="213">2.0</text>
+        <text x="73" y="165">5.0</text>
+        <text x="73" y="128">10</text>
+        <text x="73" y="92">20</text>
+      </g>
+      <text x="26" y="175" text-anchor="middle" transform="rotate(-90 26 175)" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4d4736">耗时 (ms, 对数刻度)</text>
+
+      <!-- X 轴刻度 -->
+      <g font-family="ui-monospace, monospace" font-size="10.5" fill="#4d4736" text-anchor="middle">
+        <text x="100" y="313">256</text>
+        <text x="170" y="313">512</text>
+        <text x="240" y="313">1024</text>
+        <text x="310" y="313">2048</text>
+        <text x="380" y="313">4096</text>
+        <text x="450" y="313">8192</text>
+      </g>
+      <text x="275" y="336" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4d4736">矩阵维度 dim（FP32 方阵 d × d）</text>
+
+      <!-- 理论斜率=3 参考虚线（经过 8192->17.2ms, 4096->2.15ms, 2048->0.269ms） -->
+      <!-- 17.2ms: log=1.236 -> y=97; 2.15ms: log=0.332 -> y=206; 0.4ms -> y=295 (approx x=325) -->
+      <line x1="323" y1="295" x2="450" y2="97" stroke="#605690" stroke-width="1.3" stroke-dasharray="5,4"/>
+      <text x="366" y="268" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#605690">纯计算 O(d³) 渐近线</text>
+
+      <!-- 实测折线：
+           256: 0.744 -> log=-0.128 -> y=262
+           512: 0.699 -> log=-0.155 -> y=265
+           1024: 0.708 -> log=-0.150 -> y=265
+           2048: 0.756 -> log=-0.121 -> y=261
+           4096: 2.629 -> log=0.420 -> y=196
+           8192: 17.651 -> log=1.247 -> y=96 -->
+      <polyline points="100,262 170,265 240,265 310,261 380,196 450,96" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+
+      <!-- 数据点与标注 -->
+      <g fill="#1f5a4c">
+        <circle cx="100" cy="262" r="4.5"/>
+        <circle cx="170" cy="265" r="4.5"/>
+        <circle cx="240" cy="265" r="4.5"/>
+        <circle cx="310" cy="261" r="4.5"/>
+        <circle cx="380" cy="196" r="4.5"/>
+        <circle cx="450" cy="96" r="5"/>
+      </g>
+      <g font-family="ui-monospace, monospace" font-size="10" font-weight="600" fill="#1f5a4c">
+        <text x="100" y="251" text-anchor="middle">0.74</text>
+        <text x="170" y="281" text-anchor="middle">0.70</text>
+        <text x="240" y="253" text-anchor="middle">0.71</text>
+        <text x="303" y="250" text-anchor="end">0.76</text>
+        <text x="372" y="188" text-anchor="end">2.63 ms</text>
+        <text x="444" y="88" text-anchor="end">17.65 ms</text>
+      </g>
+      <!-- 倍率标注 -->
+      <text x="355" y="232" font-family="-apple-system, sans-serif" font-size="10" font-weight="600" fill="#a1522c">×3.48</text>
+      <text x="424" y="152" font-family="-apple-system, sans-serif" font-size="10" font-weight="600" fill="#a1522c">×6.71</text>
+
+      <!-- 右图区域：有效算力柱状图 vs B200 FP32 SIMT 峰值 (~75 TFLOP/s) (x: 530..795, y: 55..295) -->
+      <line x1="540" y1="55" x2="540" y2="295" stroke="#2a251d" stroke-width="1.5"/>
+      <line x1="540" y1="295" x2="795" y2="295" stroke="#2a251d" stroke-width="1.5"/>
+
+      <!-- 峰值虚线：80 TFLOP/s -> y=60, 75 TFLOP/s -> y=75, scale: 295 - tflops * 2.9 -->
+      <line x1="540" y1="78" x2="795" y2="78" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="5,3"/>
+      <text x="793" y="72" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#a1522c">B200 FP32 SIMT 理论峰值 (~75 TFLOP/s)</text>
+
+      <!-- Y 轴刻度 -->
+      <g font-family="ui-monospace, monospace" font-size="10" fill="#78705d" text-anchor="end">
+        <text x="534" y="298">0</text>
+        <text x="534" y="237">20</text>
+        <text x="534" y="179">40</text>
+        <text x="534" y="121">60</text>
+      </g>
+      <text x="502" y="175" text-anchor="middle" transform="rotate(-90 502 175)" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4d4736">有效算力 (TFLOP/s)</text>
+
+      <!-- 柱子：256(0.05), 512(0.38), 1024(3.03), 2048(22.71), 4096(52.28), 8192(62.29) -->
+      <!-- x centers: 562, 602, 642, 682, 722, 762; width=26 -->
+      <rect x="549" y="293" width="26" height="2" rx="2" fill="#9c7a2a"/>
+      <rect x="589" y="292" width="26" height="3" rx="2" fill="#9c7a2a"/>
+      <rect x="629" y="286" width="26" height="9" rx="2" fill="#9c7a2a"/>
+      <rect x="669" y="229" width="26" height="66" rx="2" fill="#1f5a4c" fill-opacity="0.65"/>
+      <rect x="709" y="143" width="26" height="152" rx="2" fill="#1f5a4c" fill-opacity="0.82"/>
+      <rect x="749" y="114" width="26" height="181" rx="2" fill="#1f5a4c"/>
+
+      <g font-family="ui-monospace, monospace" font-size="9.5" font-weight="600" fill="#2a251d" text-anchor="middle">
+        <text x="562" y="288">0.05</text>
+        <text x="602" y="287">0.38</text>
+        <text x="642" y="281">3.0</text>
+        <text x="682" y="223">22.7</text>
+        <text x="722" y="137">52.3</text>
+        <text x="762" y="108" fill="#1f5a4c">62.3</text>
+      </g>
+      <g font-family="ui-monospace, monospace" font-size="9.5" fill="#4d4736" text-anchor="middle">
+        <text x="562" y="312">256</text>
+        <text x="602" y="312">512</text>
+        <text x="642" y="312">1K</text>
+        <text x="682" y="312">2K</text>
+        <text x="722" y="312">4K</text>
+        <text x="762" y="312">8K</text>
+      </g>
+      <text x="665" y="336" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4d4736">规模越大，硬件算力利用率越高（8K 达 ~82%）</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-2：B200 实测 FP32 矩阵乘缩放曲线（左）与有效算力爬升（右）。</strong> 数据严格取自 <code>lecture_06.json</code> steps 150–160。左图清晰呈现“先水平平台、后斜率趋近 3”的典型两相特征；右图揭示了一个常被忽视的事实——在 <code>dim=8192</code> 下达到 62.29 TFLOP/s 已经逼近 B200 FP32 CUDA Core 的 ~75 TFLOP/s 理论天花板，而在 <code>dim=256</code> 下利用率连千分之一都不到。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=150">step 150</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=152">step 152</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=154">step 154</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=156">step 156</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=158">step 158</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=160">step 160</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=162">step 162</a></div>
+
+  <h2 id="sec-roofline">5 · 定量反推：为什么常数平台高达 0.70 ms，而 8192 仅跑 62.3 TFLOP/s？</h2>
+
+  <p>敏锐的读者盯着上表一定会立刻冒出两个非常犀利的物理问题——把这两个问题彻底想通，你的 GPU 系统直觉就会立刻领先同龄人一大截。</p>
+
+  <h3>追问一：<code>dim=256</code> 到 <code>2048</code> 的平台为什么高达 ~0.70 ms？</h3>
+  <p>如果你提前偷看一眼下一模块（Module 4）的 Profiler 输出，会发现一件令人拍案叫绝的事：在 PyTorch Profiler 里，<code>matmul(dim=2048)</code> 的纯 GPU 内核执行时间其实是 <strong>0.330 ms</strong>（330.366 μs），而 <code>matmul(dim=128)</code> 的纯 GPU 内核时间甚至只有 <strong>0.0045 ms</strong>（4.544 μs）！那为什么在这里用 <code>torch.cuda.Event</code> 测出来的 <code>dim=256..2048</code> 却统统落在 <strong>0.70–0.76 ms</strong> 呢？</p>
+
+  <p>答案就藏在<strong>“排空流后的主机分发气泡”（Host Dispatch Bubble on an Empty Stream）</strong>里！回顾图 3-1 与 <code>benchmark()</code> 的代码顺序：</p>
+  <ol>
+    <li>上一轮循环末尾调用了 <code>torch.cuda.synchronize()</code>，这意味着进入新一轮 <code>trial</code> 时，GPU 的命令队列是<strong>彻底空的</strong>；</li>
+    <li>CPU 先执行 <code>start_event.record()</code>：由于流是空的，GPU 几乎立刻就执行了这条记录命令，把硬件时钟 \(T_{\text{start}}\) 刻了下来；</li>
+    <li>接下来，CPU 才开始调用 Python 闭包 <code>run()</code> → 触发 <code>a @ b</code> → 经过 Python 字节码、<code>edtrace</code> 教学追踪器的运行时挂钩、PyTorch C++ Dispatcher、cuBLASLt 启发式选择与 <code>cuLaunchKernelEx</code> 驱动入队 → 然后再执行 <code>end_event.record()</code>；</li>
+    <li>在这段约 <strong>0.4–0.7 ms</strong> 的主机侧分发窗口里，GPU 早已刻下了 \(T_{\text{start}}\)，却只能空转干等命令到达！于是 <code>elapsed_time</code> 测到的其实是：</li>
+  </ol>
+
+  <div class="formula">\[T_{\text{measured}}(d) \approx \max\!\Big(T_{\text{dispatch}},\; T_{\text{dispatch\_before\_launch}} + T_{\text{GPU\_kernel}}(d)\Big) \approx T_0 + c \cdot d^3\]<small>用我们实测的 <code>4096</code> 与 <code>8192</code> 数据反推验证：假设固定基线开销 \(T_0 \approx 0.45\;\text{ms}\)，则纯计算部分 \(T_{\text{comp}}(4096) \approx 2.629 - 0.45 = 2.179\;\text{ms}\)，\(T_{\text{comp}}(8192) \approx 17.651 - 0.45 = 17.201\;\text{ms}\)，两者之比为 \(17.201 / 2.179 = \mathbf{7.89\times}\)——与理论立方倍率 \(2^3 = 8.00\times\) 几乎严丝合缝！</small></div>
+
+  <p>更进一步，即便剥离了主机分发延迟，小矩阵在 B200 上本身也存在第二重物理地板——<strong>SM 并行度不足（Under-occupancy）与硬件启动延迟</strong>。B200 拥有多达 <strong>148 个 SM</strong>，当 <code>dim=256</code> 时，按 \(32 \times 32\) 切块总共才产生 \((256/32)^2 = 64\) 个线程块，连一半 SM 都填不满，其余 84 个 SM 全程睡大觉！只有在 <code>dim ≥ 2048</code> 之后，线程块数量成百上千、足以排满多轮完整的 SM 波次（waves），硬件才真正进入高利用率状态。</p>
+
+  <div class="insight"><span class="tag">导师点睛 · 如何消除“空流调度气泡”？</span>为什么生产级测速工具（如 <code>triton.testing.do_bench</code>）能把 <code>dim=256</code> 测到几十微秒而不是 0.70 ms？秘诀在于<strong>批处理打点（Batched Timing）或流预填充（Stream Flooding）</strong>：把 <code>start_event.record()</code> 放在循环外，连续发射 \(K=100\) 次 <code>run()</code> 后再写 <code>end_event.record()</code>，最后除以 \(K\)；或者在 <code>start_event</code> 之前先塞一个短睡眠内核（<code>torch.cuda._sleep</code>）故意把流堵住几毫秒，让 CPU 有充裕时间提前把 <code>start_event</code>、<code>run()</code> 和 <code>end_event</code> 全部排进队列。这样当睡眠内核结束时，GPU 看到的是一条紧挨着排满的无缝命令流，气泡彻底消失！</div>
+
+  <h3>追问二：B200 号称 2.25 PFLOP/s，为什么 <code>dim=8192</code> 只跑出 62.3 TFLOP/s？</h3>
+  <p>这是极容易让新手陷入自我怀疑的问题：“我明明租了最顶级的 Blackwell B200，算力不是 2250 TFLOP/s 吗？怎么算个 \(8192 \times 8192\) 矩阵乘才 62 TFLOP/s，差了三十多倍？”</p>
+
+  <p>原因在于<strong>数据类型与计算单元的根本差异</strong>！源码中 <code>torch.randn(dim, dim)</code> 默认生成的是 <strong>IEEE 754 FP32（<code>torch.float32</code>）</strong> 张量，且 PyTorch 默认关闭 TF32 加速（<code>torch.backends.cuda.matmul.allow_tf32 = False</code>）。在这种默认设置下，cuBLAS <em>严禁使用 Tensor Core</em>，只能把全部乘加运算派发给传统的 <strong>FP32 SIMT CUDA Core</strong>（下一模块的内核名 <code>simt_sgemm_f32_f32_f32_f32_f32</code> 将提供铁证！）。我们来核对一下 B200 在两种硬件路径下的 Roofline 脊点（Ridge Point）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>计算路径（B200）</th><th>理论峰值算力</th><th>HBM3e 带宽</th><th>Roofline 脊点 \(\operatorname{AI}^*\)</th><th>方阵进入算力受限的临界维度 \(d^* = 6\operatorname{AI}^*\)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>FP32 SIMT CUDA Core</strong>（本实验默认）</td><td>~75–80 TFLOP/s</td><td>8 TB/s</td><td><strong>~9.4–10 FLOP/B</strong></td><td>仅需 \(d^* \approx 60\)（极易算力饱和）</td></tr>
+        <tr><td><strong>BF16 / FP16 Tensor Core</strong>（大模型训练主力）</td><td>2,250 TFLOP/s</td><td>8 TB/s</td><td><strong>~281 FLOP/B</strong></td><td>需 \(d^* \approx 1688\)（\(d/6\) 按 2 B/元素实为 \(d/3 \implies d^* \approx 844\)）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>一目了然！在 FP32 SIMT 模式下，B200 的天花板本来就在 75–80 TFLOP/s 左右，因此 <code>dim=8192</code> 跑出的 <strong>62.29 TFLOP/s</strong> 实际上已经榨出了约 <strong>80%–83% 的 FP32 硬件峰值</strong>，是相当扎实的 cuBLAS/CUTLASS 成绩！这也顺便解释了为何在现实大模型训练中，没有人会用纯 FP32 跑前向矩阵乘——只要切到 BF16 或开启 <code>torch.set_float32_matmul_precision('high')</code>（启用 TF32 Tensor Core），同一张 B200 的吞吐就能瞬间跃升一个数量级以上。</p>
+
+  <h3>追问三：从 L2 缓存边界看 <code>dim=2048 → 4096</code> 的另一重物理跃迁</h3>
+  <p>除了固定分发开销被淹没之外，仔细核对 §4 表格中的“三矩阵总体积”一列，还会发现一个与 B200 硬件规格高度吻合的临界边界：</p>
+  <ul>
+    <li>当 <code>dim = 256, 512, 1024, 2048</code> 时，三个 FP32 矩阵 \(A, B, C\) 的总占用分别为 <strong>0.79 MB、3.15 MB、12.58 MB、50.33 MB</strong>——全部稳稳小于 B200 的 <strong>96–126 MB L2 Cache</strong>！这意味着在热身之后，这些小矩阵几乎完全驻留在片上 L2 缓存中，每次矩阵乘的分块复用甚至不必真正穿透到 HBM3e；</li>
+    <li>当 <code>dim = 4096</code> 时，三矩阵总占用骤增至 <strong>201.33 MB</strong>，首次大幅突破 L2 容量上限；到了 <code>dim = 8192</code>，三矩阵高达 <strong>805.31 MB</strong>，远远超出 L2，所有输入与输出都必须实打实地穿越 HBM3e。不过幸运的是，此时矩阵乘的算术强度也同步攀升到了 682.7 和 1365.3 FLOP/byte，远远高于 FP32 脊点（~10 FLOP/byte），因此 HBM 搬运被漫长的乘加计算彻底掩盖（latency hiding），最终表现出的仍然是干净的算力受限立方缩放。</li>
+  </ul>
+
+  <h3>追问四：CS336 实战测速检查表（Benchmarking Checklist）</h3>
+  <p>为了帮你在作业与日常科研中一次写出无懈可击的 GPU 测速代码，我们把本模块的所有要点浓缩为一张六项自查清单：</p>
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>检查项</th><th>错误做法</th><th>正确做法</th><th>避免的失真</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>输入准备</strong></td><td>在计时循环内调用 <code>torch.randn</code> 或 <code>.to('cuda')</code></td><td>用闭包预先在 GPU 上分配好输入张量</td><td>混入随机数生成与 PCIe 拷贝耗时</td></tr>
+        <tr><td><strong>热身预热</strong></td><td>直接从第 1 次调用开始计时</td><td>运行 ≥5 次 warmup 后紧跟 <code>torch.cuda.synchronize()</code></td><td>混入 JIT 编译、cuBLAS 初始化与冷卡低频</td></tr>
+        <tr><td><strong>硬件打点</strong></td><td>仅用 <code>time.time()</code> 且缺同步</td><td>使用 <code>torch.cuda.Event(enable_timing=True)</code> + 流内配对记录</td><td>只测到主机入队发令时间或引入 OS 调度抖动</td></tr>
+        <tr><td><strong>空流气泡</strong></td><td>每轮排空流后只测 1 次微秒级小内核</td><td>采用批处理循环（单对 Event 包 \(K\) 次）或 <code>do_bench</code></td><td>亚毫秒级主机分发气泡淹没真实 GPU 内核耗时</td></tr>
+        <tr><td><strong>缓存口径</strong></td><td>小张量连续复用且不说明缓存态</td><td>大张量突破 L2（如 GeLU 用 <code>dim=16384</code>）或显式清空 L2</td><td>把 17 TB/s 的 L2 带宽误当成 8 TB/s HBM 带宽</td></tr>
+        <tr><td><strong>统计稳健性</strong></td><td>只跑 1 次或仅报单次最小值</td><td>重复多次（≥20 次），报告中位数 / 均值与标准差 / IQR</td><td>单次时钟波动或后台抖动误导优化决策</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="sec-cards">6 · 深度延伸卡片：Roofline 模型与工业级 Benchmark 规范</h2>
+
+  <div class="paper-card" id="paper-roofline">
+    <h3>Roofline: An Insightful Visual Performance Model for Multicore Architectures</h3>
+    <div class="paper-meta"><span class="org">UC Berkeley</span> · Samuel Williams, Andrew Waterman, David Patterson · 2009 · <em>Communications of the ACM</em>, 52(4), 65–76</div>
+    <div class="tldr">一句话定位：只需“峰值算力”与“内存带宽”两个硬件参数，就能在一张双对数坐标图上精确划出任何内核的性能天花板，把漫无目的的调优变成目标明确的瓶颈手术。</div>
+
+    <h4>核心公式与物理直觉</h4>
+    <p>Roofline 模型将任意计算核的可达性能（Attainable Performance，单位 FLOP/s）表述为“硬件算力上限”与“内存带宽乘以算术强度”两者的较小值：</p>
+    <div class="formula">\[P_{\text{attainable}}(\operatorname{AI}) = \min\!\Big(P_{\text{peak}},\;\; B_{\text{peak}} \times \operatorname{AI}\Big), \qquad \operatorname{AI} = \frac{\text{总浮点运算数 (FLOPs)}}{\text{总 HBM 读写字节数 (Bytes)}}\]<small>在双对数图上，左侧是斜率为 1 的内存带宽斜坡（Memory-bound），右侧是水平的峰值算力屋顶（Compute-bound），两者交点即脊点 \(\operatorname{AI}^* = P_{\text{peak}} / B_{\text{peak}}\)。</small></div>
+
+    <h4>在本模块实验中的映射</h4>
+    <p>我们的 <code>dim=256..8192</code> 实验其实揭示了经典双段 Roofline 之外的<strong>第三段天花板——延迟/调度屋顶（Latency / Launch-bound Roof）</strong>：当内核执行时间短到与 CPU 分发延迟或 GPU 启动延迟同一量级（微秒至亚毫秒）时，即便 \(\operatorname{AI} = 170.7\) 远超 FP32 脊点 10 FLOP/B（如 <code>dim=1024</code>），实测性能仍然被死死按在 3.03 TFLOP/s。因此完整的 GPU 性能诊断永远是三段式的：<strong>先看是否发射受限（Latency-bound）→ 再看是否访存受限（Memory-bound）→ 最后看是否算力受限（Compute-bound）</strong>。</p>
+  </div>
+
+  <div class="paper-card" id="paper-benchmark-spec">
+    <h3>工程规范卡片：PyTorch <code>torch.utils.benchmark</code> 与 Triton <code>do_bench</code></h3>
+    <div class="paper-meta"><span class="org">PyTorch Team / OpenAI Triton</span> · 官方基准测试标准库 · <a href="https://pytorch.org/tutorials/recipes/recipes/benchmark.html">PyTorch Benchmark Recipe</a></div>
+    <div class="tldr">一句话定位：把课程手写的 20 行 <code>benchmark()</code> 升级到论文发表与生产验收级别，解决自适应迭代次数、L2 缓存清空与流饱和三大细节。</div>
+
+    <h4>三大工业级增强机制</h4>
+    <ol>
+      <li><strong>自适应内循环（<code>Timer.blocked_autorange</code>）</strong>：<code>torch.utils.benchmark.Timer</code> 会自动估算单次调用耗时，将足够多次调用打包进同一个计时区间（例如总长达到 0.2 秒），从而把 CPU 分发与计时器调用开销摊薄到可忽略水平，并自动报告四分位距（IQR）以暴露抖动。</li>
+      <li><strong>L2 缓存清空（L2 Cache Flushing）</strong>：Triton 的 <code>triton.testing.do_bench</code> 在每次正式 trial 之前，会分配一块大于 GPU L2 容量（例如 256 MB）的临时缓存并执行一次 <code>cache.zero_()</code> 写入，强行把输入张量从 L2 驱逐回 HBM。如果不做这一步，所有小于 96 MB 的张量在 B200 上测出的都是 L2 带宽（~17 TB/s）而非真实 HBM 带宽（8 TB/s）。</li>
+      <li><strong>分位数报告（<code>quantiles=[0.5, 0.2, 0.8]</code>）</strong>：面对多租户集群或偶发垃圾回收带来的右偏长尾分布，中位数（p50）比算术均值抗噪得多，能真实反映内核的稳态表现。</li>
+    </ol>
+    <div class="note"><span class="tag">Assignment 2 实战建议</span>在作业的 Benchmarking 环节，务必先用课程自研的 <code>torch.cuda.Event</code> 代码亲手复现一次以理解原理；若对比自己写的 Triton kernel 与 PyTorch 原生实现时发现小张量耗时反常趋同，立刻排查是否存在“空流调度气泡”或“L2 缓存命中偏差”。</div>
+  </div>
+
+  <h2 id="sec-quiz">7 · 自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>【概念辨析】为什么在 PyTorch 中对 GPU 矩阵乘直接用 <code>time.perf_counter()</code> 包裹会得到虚假的极小耗时？只把 <code>torch.cuda.synchronize()</code> 加在结束时刻、而不在开始时刻或 warmup 后加，又会出什么问题？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）因为 CUDA 内核发射是<strong>异步</strong>的：CPU 调用 <code>a @ b</code> 只是把命令推入 CUDA Stream 即刻返回，不加同步测到的仅是主机发令开销（几十微秒），远小于 GPU 实际计算耗时。（2）如果不在 warmup 之后、正式计时开始之前加同步，那么前序未完成的异步 GPU 任务（如 warmup 本身或数据生成 <code>torch.randn</code>）就会与待测算子在 GPU 队列中串联，其剩余执行时间会被错误地计入正式 trial 的耗时中，导致结果虚高。</div>
+    </details>
+    <details>
+      <summary>【源码细节】在 <code>lecture_06.py</code> 的 <code>benchmark()</code> 中，<code>start_event.record()</code> 与 <code>end_event.record()</code> 之间没有调用同步，只在 <code>end_event.record()</code> 之后调用了一次 <code>torch.cuda.synchronize()</code>。为什么这样做依然能准确框住 <code>run()</code>？如果删掉最后那句 <code>synchronize()</code> 会发生什么？</summary>
+      <div class="answer"><span class="tag">参考答案</span>同一条 CUDA Stream 内的所有操作严格按 FIFO 顺序在 GPU 上执行，因此 GPU 硬件保证依次完成：刻下 <code>start_event</code> 时间戳 → 执行 <code>run()</code> 发射的全部内核 → 刻下 <code>end_event</code> 时间戳。如果删掉末尾的 <code>torch.cuda.synchronize()</code>（且不调用 <code>end_event.synchronize()</code>），CPU 会在 GPU 尚未执行到 <code>end_event</code> 时就立刻调用 <code>start_event.elapsed_time(end_event)</code>，导致 PyTorch/CUDA 直接抛出运行时错误（事件尚未完成，无法读取耗时）。</div>
+    </details>
+    <details>
+      <summary>【数据反推】在 B200 实测中，<code>dim=4096</code> 耗时 2.629 ms，<code>dim=8192</code> 耗时 17.651 ms，比值是 6.71× 而非恰好 8.00×。请结合本模块推导的两项物理因素给出定量解释。</summary>
+      <div class="answer"><span class="tag">参考答案</span>原因有二：（1）<strong>固定基线开销的摊薄效应</strong>：单轮排空流计时包含约 \(T_0 \approx 0.45\;\text{ms}\) 的固定分发/启动开销。扣除后纯计算时间约为 \(2.179\;\text{ms}\) 与 \(17.201\;\text{ms}\)，比值立即上升至 \(17.201 / 2.179 = 7.89\times\)，几乎完全符合 \(2^3 = 8\times\) 立方缩放。（2）<strong>硬件算力利用率的边际提升</strong>：<code>dim=4096</code> 时有效算力为 52.3 TFLOP/s，到 <code>dim=8192</code> 时由于波次量化损失更小、K 维累加循环更长、指令级流水线更饱满，有效算力进一步爬升到 62.3 TFLOP/s，从而使总耗时倍率略小于 8×。</div>
+    </details>
+    <details>
+      <summary>【Roofline 计算】假设将本模块的矩阵乘改为 BF16（每元素 2 字节），并在 B200（BF16 Tensor Core 峰值 2250 TFLOP/s，HBM3e 带宽 8 TB/s）上运行。方阵维度 \(d\) 至少需要多大，才能使算术强度跨过 B200 的 BF16 Roofline 脊点？</summary>
+      <div class="answer"><span class="tag">参考答案</span>B200 BF16 脊点为 \(\operatorname{AI}^* = \frac{2.25 \times 10^{15}}{8 \times 10^{12}} = 281.25\;\text{FLOP/byte}\)。对 BF16 方阵乘，总 FLOPs 为 \(2d^3\)，最小 HBM 读写量为 \(3 \times 2 d^2 = 6 d^2\;\text{bytes}\)，因此算术强度 \(\operatorname{AI}(d) = \frac{2d^3}{6d^2} = \frac{d}{3}\)。令 \(\frac{d}{3} \ge 281.25\)，解得 \(d \ge \mathbf{844}\)（工程上考虑 80% 带宽利用率与分块开销，通常需 \(d \ge 1024\text{–}2048\) 才能真正吃满 Tensor Core）。</div>
+    </details>
+    <details>
+      <summary>【实战排障】你在 Assignment 2 中测一个 <code>dim=2048</code> 的自定义逐元素融合内核，使用 <code>benchmark()</code> 单轮排空流写法测得 0.68 ms，但用 Profiler 看内核纯 CUDA 时间只有 0.006 ms。请诊断差距的来源，并给出两种改进基准测试脚本的具体做法。</summary>
+      <div class="answer"><span class="tag">参考答案</span>差距来源（约 0.67 ms）是<strong>空流状态下的主机分发气泡</strong>：上一轮 <code>synchronize()</code> 排空了 GPU 队列，使得 <code>start_event.record()</code> 立即落笔后，GPU 必须空等 CPU 完成 Python 闭包调用、参数校验与内核启动。两种改进方案：（1）<strong>批处理计时</strong>：在 <code>start_event.record()</code> 与 <code>end_event.record()</code> 之间连续执行 \(K=100\) 次 <code>run()</code>，最后用 <code>elapsed_time / K</code> 计算均摊耗时；（2）<strong>流预填充 / 改用 <code>triton.testing.do_bench</code></strong>：在 <code>start_event</code> 之前向流中压入短时延迟内核以保持队列非空，同时配合清空 L2 缓存与增大测试维度（如 <code>dim=16384</code>）确保时间由真实 HBM 访存主导。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_02.html"><span class="dir">← 上一模块</span>2 · 五大微架构性能约束</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>4 · Profiler 与 CUTLASS 解码</a>
+  </div>
+</div></main>
+</body>
+</html>

@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8 · 归约一：Fused Softmax · CS336 L6 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L6</a><span>Kernels &amp; Triton 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 硬件复习与性能直觉</div>
+    <a href="module_01.html">1 · GPU 硬件全景与编程模型</a>
+    <a href="module_02.html">2 · 五大微架构性能约束</a>
+    <div class="nav-group">第二部分 · 测速、剖析与融合实证</div>
+    <a href="module_03.html">3 · 严谨 GPU Benchmarking</a>
+    <a href="module_04.html">4 · Profiler 与 CUTLASS 解码</a>
+    <a href="module_05.html">5 · GeLU 三种实现大对决</a>
+    <div class="nav-group">第三部分 · Triton 内核与 PTX 底层</div>
+    <a href="module_06.html">6 · Triton 范式与 GeLU 内核</a>
+    <a href="module_07.html">7 · 潜入 PTX 汇编与线程粗化</a>
+    <a href="module_08.html" class="active">8 · 归约一：Fused Softmax</a>
+    <a href="module_09.html">9 · 归约二：Row Sum 雏形分块</a>
+    <div class="nav-group">第四部分 · 终极融合与全讲复盘</div>
+    <a href="module_10.html">10 · Tiled Matmul+ReLU 与总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 6<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=1">打开原始 Trace · 442 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">MODULE 8 · 第三部分 · Triton 内核与 PTX 底层</div>
+<h1>跨线程归约（一）：Fused Softmax 与 4× 带宽跃升</h1>
+<p class="lede">在模块 6 与模块 7 里，我们啃透了逐元素算子（Elementwise）GeLU：每个元素都是“各自为政的孤岛”，线程之间完全不需要交谈，PTX 里甚至连一条共享内存或同步指令都没有。但真正撑起大语言模型核心的算子——<strong>Attention 中的 Softmax、输出头的交叉熵归一化、每一层的 RMSNorm / LayerNorm</strong>——全都属于<strong>归约算子（Reduction）</strong>：输出中的每一个元素都依赖整行的全局最大值与总和，线程之间必须跨界协作通信。本模块对应 <code>lecture_06.py</code> 第 393–486 行（trace steps 294–337）：我们将先为 <code>naive_softmax</code> 算清一笔精确到单行的 HBM 流量账（\(8MN + 3M\) vs 融合版 \(2MN\) = <strong>理论 4× 加速</strong>），再解剖 <code>[[5, 5, 5], [0, 0, 100]]</code> 上的数值稳定性与那个令人着迷的 FP32 次正规数实测值 <code>3.7835e-44</code>，最后逐行剖析 <code>triton_softmax_kernel</code> 中 <code>next_power_of_2</code>、<code>other=float("-inf")</code> 哨兵与 <code>x_row_stride</code> 指针步长的精妙设计。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-chasm">跨越鸿沟：从“零通信”逐元素算子到“跨线程协作”归约算子</a></li>
+    <li><a href="#sec-cards">深度卡片：Triton 官方 Fused Softmax 教程与 Online Softmax 论文</a></li>
+    <li><a href="#sec-ledger"><code>naive_softmax</code> 逐行 HBM 流量精算：4× 理论加速从何而来？</a></li>
+    <li><a href="#sec-numerical">数值稳定性与次正规数探案：解剖 <code>[[5,5,5],[0,0,100]]</code> 与 <code>3.7835e-44</code></a></li>
+    <li><a href="#sec-kernel"><code>triton_softmax</code> 逐行解剖：2 的幂次块、<code>-inf</code> 哨兵与 <code>x_row_stride</code></a></li>
+    <li><a href="#sec-hardware-perf">底层透视与工程调优：三级硬件归约、混合精度红利与 <code>num_warps</code> 带宽实算</a></li>
+    <li><a href="#sec-boundary">融合的物理天花板：反向传播对称性与超长行的出路</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-chasm">1 · 跨越鸿沟：从“零通信”逐元素算子到“跨线程协作”归约算子</h2>
+
+<p>讲座在 step 297–298 用两句极简的话切开了整堂课的后半场：“<em>So far, we've looked at elementwise operations in Triton (e.g., GeLU). Now let us look at operations that aggregate over multiple values.</em>” 这短短一跃，在 GPU 并行计算中是一道本质性的分水岭：</p>
+
+<ul>
+  <li><strong>逐元素算子（Elementwise，如 GeLU）</strong>：输出 \(y_i = f(x_i)\) 仅依赖单个输入 \(x_i\)。数据流是纯粹并行的直线，我们可以把长度为 \(N\) 的张量像切香肠一样随意劈成任意块大小，块与块、线程与线程之间<strong>零数据依赖、零通信</strong>。</li>
+  <li><strong>行归约算子（Row-wise Reduction，如 Softmax）</strong>：给定 \(M \times N\) 矩阵 \(X\)，第 \(i\) 行第 \(j\) 列元素的输出为：
+  \[\softmax(X)_{i,j} = \frac{\exp(X_{i,j} - m_i)}{\sum_{k=0}^{N-1} \exp(X_{i,k} - m_i)}, \qquad m_i = \max_{0 \le k &lt; N} X_{i,k}\]
+  它包含两道横贯整行 \(N\) 个元素的全局依赖——先归约求行最大值 \(m_i\)，再归约求指数和 \(l_i = \sum_k e^{X_{i,k} - m_i}\)。这意味着负责同一行的所有线程必须交换彼此寄存器里的局部结果！</li>
+</ul>
+
+<p>在 GPU 架构里，<strong>跨线程块（Inter-Block）的通信代价极其高昂</strong>——不同 CTA 之间没有内置硬件同步屏障，想要交换数据只能各自写回慢速的全局显存 HBM，甚至启动第二个内核才能看到彼此的结果。相反，<strong>线程块内部（Intra-Block）的通信却快如闪电</strong>：同一个 CTA 内的所有线程驻留在同一颗 SM 上，可以通过 Warp 内寄存器直连洗牌指令（Warp Shuffle，延迟仅约 2 周期）与片上共享内存（Shared Memory，延迟约 20–30 周期）极速完成树形归约，全程无需触碰一次 HBM！</p>
+
+<p>因此，Fused Softmax 的核心映射策略水到渠成（对照讲座 <code>images/triton-softmax.png</code>，step 322）：<strong>让每一个 Program Instance（硬件线程块）独立承包矩阵的完整一行（One Program Instance = One Row）</strong>！只要单行长度 \(N\) 装得进一个线程块的片上资源（寄存器 + Shared Memory），整行数据就只需从 HBM 读进来 <strong>1 次</strong>，在片上完成 <code>max</code>、减法、<code>exp</code>、<code>sum</code>、除法全部五步运算，最后把归一化概率写回 HBM <strong>1 次</strong>！</p>
+
+<p>值得一提的是，讲座在动手写代码之前，特意在 step 302–303 用两行纯文本给出了一组极具伏笔的微型算例：</p>
+<pre class="code-block"><code>[0 0 0]      =&gt;   [1/3 1/3 1/3]     # 全部相等 → 均匀分布
+[1 1 -inf]   =&gt;   [1/2 1/2 0  ]     # 出现 -inf → 指数化为 0，完全退出归一化竞争</code></pre>
+<p>第二行里的 <code>-inf</code> 绝非随手举例——它同时预告了大语言模型中最常见的两类真实需求：一是<strong>因果注意力掩码（Causal Mask）</strong>，通过把未来 token 的注意力分数置为 \(-\infty\) 让其权重严格归零；二是本模块内核中用 <strong><code>other=float("-inf")</code></strong> 给非 2 的幂次行尾填补越界槽位，让填充位在 <code>max</code> 与 <code>sum</code> 中像隐形人一样彻底消失。</p>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=295">step 295</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=297">step 297</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=298">step 298</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=300">step 300</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=302">step 302</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=303">step 303</a></div>
+
+<h2 id="sec-cards">2 · 深度卡片：Triton 官方 Fused Softmax 教程与 Online Softmax 论文</h2>
+
+<div class="paper-card" id="triton-softmax-tut">
+  <h3>Triton Official Tutorial 02 · Fused Softmax</h3>
+  <div class="paper-meta"><span class="org">OpenAI / Triton-Lang</span> · Philippe Tillet et al. · 官方核心入门教程 · <a href="https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html">在线原文</a></div>
+  <div class="tldr">全世界 GPU 开发者接触 Triton 算子融合的“第二课”（紧随 Vector Add 之后）：用不到 25 行代码演示如何把内存受限的五步 Softmax 融合成单内核，并在宽行矩阵上取得超越 PyTorch 原生 <code>torch.softmax</code> 与近 4× 朴素版的惊人带宽利用率。</div>
+
+  <h4>核心设计模式与生产级增强</h4>
+  <p>本讲的 <code>triton_softmax</code> 严格脱胎于这篇官方教程的骨架（step 299 明确给出原链接），两者共享“每行一个 Block + <code>next_power_of_2(N)</code> + <code>other=-inf</code> 哨兵 + 行步长 <code>row_stride</code>”的经典四件套。与教学极简版相比，官方教程的生产版额外加入了两项值得记住的硬件级调度技巧：</p>
+  <ul>
+    <li><strong>持久化内核循环（Persistent Kernel / Grid-Stride Row Loop）</strong>：当行数 \(M\) 极大（例如 \(M = 4096\) 或 \(65536\)）时，与其一口气发射 \(M\) 个短暂的线程块，官方教程先查询 GPU 的 SM 总数与当前内核单 SM 可驻留块数（Occupancy），只启动恰好填满所有 SM 的 <code>num_programs</code> 个常驻块，再让每个块用 <code>for row_idx in tl.range(row_start, n_rows, row_step, num_stages=num_stages)</code> 循环领任务。这不仅彻底消除了海量小块的启动与调度开销，还能配合 <code>num_stages</code> 开启<strong>异步多阶段软件流水线</strong>——在计算第 \(k\) 行 Softmax 的同时，后台 DMA 已经把第 \(k+1\) 行预取进了片上缓存！</li>
+    <li><strong>超越 PyTorch 原生实现的秘密</strong>：在官方教程的 A100 / H100 基准测试曲线中，当列数 \(N\) 处于 \(1024 \sim 8192\) 区间时，手写 Triton Fused Softmax 往往稳定跑出约 <strong>80%–90% 的硬件峰值 HBM 带宽</strong>，不仅比朴素 PyTorch 实现快 <strong>~3.8×–4.0×</strong>，甚至常常小幅领先 PyTorch 内置 CUDA <code>softmax</code>（因为 Triton 针对特定行宽静态特化了 <code>BLOCK_SIZE</code> 与向量化路径，少了通用库的多分支分发开销）。</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=299">step 299</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=322">step 322</a></div>
+</div>
+
+<div class="paper-card" id="milakov2018">
+  <h3>Online Normalizer Calculation for Softmax（在线归约 Softmax 的理论基石）</h3>
+  <div class="paper-meta"><span class="org">NVIDIA</span> · Maxim Milakov, Natalia Gimelshein · 2018（arXiv:1805.02867）· <a href="https://arxiv.org/abs/1805.02867">arXiv:1805.02867</a></div>
+  <div class="tldr">把传统“两遍扫描（3-pass / 2-pass）”的安全 Softmax 压缩为真正的“单遍扫描（Online 1-pass）”归约——它既是超长行分块 Softmax 的核心数学工具，也是后来 FlashAttention 得以诞生的直接先驱。</div>
+
+  <h4>核心思想：用单次遍历同时维护“运行最大值”与“重缩放分母”</h4>
+  <p>本模块中的 <code>triton_softmax_kernel</code> 假设整行 \(N\) 个元素可以一次性装入片上高速存储，因此从 HBM 只读 1 遍就能在片上先算 <code>tl.max</code> 再算 <code>tl.sum</code>。但假如行长高达 \(N = 128{,}000\)（例如 128K 词表 Cross-Entropy 或超长上下文 Attention），单块 SRAM 根本装不下一整行！如果按朴素分块去做，必须先把整行从 HBM 扫一遍求 \(m\)，再从 HBM 扫第二遍算 \(\sum e^{x-m}\)，再扫第三遍写出结果——HBM 流量立刻退化成 3 读 1 写！</p>
+  <p>Milakov 与 Gimelshein 发现了一个满足<strong>结合律（Associative）</strong>的二元组状态更新公式：每读入一个新元素（或新分块 \(B_j\)，其块内最大值为 \(\tilde{m}_j\)、块内指数和为 \(\tilde{l}_j\)），只需将历史累计状态 \((m, l)\) 更新为：</p>
+  <div class="formula">\[m_{\text{new}} = \max(m,\; \tilde{m}_j), \qquad l_{\text{new}} = l \cdot e^{m - m_{\text{new}}} + \tilde{l}_j \cdot e^{\tilde{m}_j - m_{\text{new}}}\]<small>仅需 1 遍遍历 HBM 即可同时得到精确的全局最大值 \(m\) 与全局分母 \(l\)（无需回读），随后只需再扫 1 遍归一化输出（若像 FlashAttention 一样同步重缩放加权值矩阵 \(O\)，甚至连第 2 遍都省掉了！）。这也是从本模块（单块 Softmax）过渡到模块 9（超长行分块归约）和 Assignment 2（FlashAttention-2 Triton 内核）的黄金桥梁。</small></div>
+</div>
+
+<h2 id="sec-ledger">3 · <code>naive_softmax</code> 逐行 HBM 流量精算：4× 理论加速从何而来？</h2>
+
+<p>在写 Triton 内核之前，讲座先给出了一个 5 行纯 PyTorch 写的 <code>naive_softmax</code>（<code>lecture_06.py</code> lines 420–441，trace steps 312–319），并亲自带着我们逐行给每一条语句记了一本极其严谨的 <strong>HBM 内存读写账本</strong>：</p>
+
+<pre class="code-block"><code>def naive_softmax(x: torch.Tensor):
+    # M: number of rows, N: number of columns
+    M, N = x.shape
+
+    # 1. Compute the max of each row (MN reads, M writes)
+    x_max = x.max(dim=1)[0]
+
+    # 2. Subtract off the max (MN + M reads, MN writes)
+    x = x - x_max[:, None]
+
+    # 3. Exponentiate (MN reads, MN writes)
+    numerator = torch.exp(x)
+
+    # 4. Compute normalization constant (MN reads, M writes)
+    denominator = numerator.sum(dim=1)
+
+    # 5. Normalize (MN reads, MN writes)
+    y = numerator / denominator[:, None]
+
+    # Total: 5MN + M reads, 3MN + 2M writes
+    # In principle, should have MN reads, MN writes (speedup of 4x!)
+    return y</code></pre>
+
+<p>在 PyTorch Eager 模式下，这 5 行代码会依次向 GPU 发射 <strong>5 个彼此独立的 CUDA 内核</strong>。因为 GPU 上前一个内核结束后，片上寄存器与共享内存会瞬间清空，每一个中间张量（<code>x_max</code>、平移后的 <code>x</code>、<code>numerator</code>、<code>denominator</code>）都必须老老实实写回 HBM，再由下一个内核重新从 HBM 读回 SM！我们把这笔账逐行摊开核算：</p>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>步骤 &amp; 代码</th>
+        <th>输入读取量（元素数）</th>
+        <th>输出写入量（元素数）</th>
+        <th>操作类型</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>① <code>x_max = x.max(dim=1)[0]</code>（step 314）</td>
+        <td>\(MN\)（读 <code>x</code>）</td>
+        <td>\(M\)（写 <code>x_max</code>）</td>
+        <td>行归约内核</td>
+      </tr>
+      <tr>
+        <td>② <code>x = x - x_max[:, None]</code>（step 315）</td>
+        <td>\(MN + M\)（读 <code>x</code> 与 <code>x_max</code>）</td>
+        <td>\(MN\)（写新 <code>x</code>）</td>
+        <td>广播减法内核</td>
+      </tr>
+      <tr>
+        <td>③ <code>numerator = torch.exp(x)</code>（step 316）</td>
+        <td>\(MN\)（读平移后 <code>x</code>）</td>
+        <td>\(MN\)（写 <code>numerator</code>）</td>
+        <td>逐元素指数内核</td>
+      </tr>
+      <tr>
+        <td>④ <code>denominator = numerator.sum(dim=1)</code>（step 317）</td>
+        <td>\(MN\)（读 <code>numerator</code>）</td>
+        <td>\(M\)（写 <code>denominator</code>）</td>
+        <td>行归约内核</td>
+      </tr>
+      <tr>
+        <td>⑤ <code>y = numerator / denominator[:, None]</code>（step 318）</td>
+        <td>\(MN\)（严格含 <code>denominator</code> 为 \(MN+M\)）</td>
+        <td>\(MN\)（写 <code>y</code>）</td>
+        <td>广播除法内核</td>
+      </tr>
+      <tr>
+        <td><strong><code>naive_softmax</code> 合计（讲座账本）</strong></td>
+        <td><strong>\(5MN + M\)</strong>（严格计 \(5MN + 2M\)）</td>
+        <td><strong>\(3MN + 2M\)</strong></td>
+        <td><strong>总流量 \(8MN + 3M\)（严格 \(8MN + 4M\)）</strong></td>
+      </tr>
+      <tr>
+        <td><strong><code>triton_softmax</code> 融合版（理论下限）</strong></td>
+        <td><strong>\(MN\)</strong>（仅 1 次 <code>tl.load</code>）</td>
+        <td><strong>\(MN\)</strong>（仅 1 次 <code>tl.store</code>）</td>
+        <td><strong>总流量 \(2MN\)（1 个内核！）</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p>请核对最后两行的比值！当列数 \(N\) 较大（例如 Transformer 注意力序列长度 \(N = 2048\) 或词表大小 \(N = 50257\)）时，低阶项 \(3M\) 相比 \(8MN\) 微不足道，于是两者的 HBM 内存流量比值精确收敛到：</p>
+
+<div class="formula">\[\text{理论加速比} = \frac{\text{HBM\_Bytes}(\text{naive\_softmax})}{\text{HBM\_Bytes}(\text{triton\_softmax})} = \frac{(5MN + M) + (3MN + 2M)}{MN + MN} = \frac{8MN + 3M}{2MN} = 4 + \frac{3}{2N} \xrightarrow{N \gg 1} \mathbf{4\times}\]<small>注：即便把第 5 行读取长度为 \(M\) 的 <code>denominator</code> 也计入（总读 \(5MN + 2M\)，总流量 \(8MN + 4M\)），比值 \(4 + \frac{2}{N}\) 在大 \(N\) 下依然精确收敛到 <strong>4×</strong>！</small></div>
+
+<p>再检验一下 Softmax 的算术强度：每个元素总共只有约 5 次基本浮点运算（1 次比较求 max、1 次减法、1 次 exp、1 次加法求 sum、1 次除法），即便融合到极限的 \(2MN\) 流量（FP32 下 8 字节/元素），算术强度也只有不足 \(1 \text{ FLOP/B}\)，比 H100 的屋顶线拐点低两个数量级！因此 Softmax 是彻头彻尾的 <strong>纯显存带宽受限（Memory-Bound）算子</strong>——把 HBM 搬运量砍掉 \(3/4\)，就是实打实的 <strong>4× 物理墙钟加速</strong>！</p>
+
+<div class="note"><span class="tag">隐形红利 · 除了 4× 带宽加速，融合还省下巨额显存峰值（VRAM Capacity）！</span>
+除了墙钟时间快 4 倍，算子融合在 LLM 训练中还有一个常常比速度更救命的副产品——<strong>大幅削减峰值显存占用（Activation Memory）</strong>。不妨算一笔真实的词表 Logits 账：假设单卡批量大小 \(B = 4\)、序列长度 \(L = 2048\)（即 \(M = 8192\) 行）、词表大小 \(N = 128{,}256\)（Llama-3 规格），仅一个 FP32 Logits 矩阵 <code>x</code> 就占用了 \(8192 \times 128256 \times 4\text{ B} \approx \mathbf{4.20\text{ GB}}\)。如果运行 <code>naive_softmax</code>，第 2 行的平移张量 <code>x - x_max</code> 要在显存里新开辟 <strong>4.20 GB</strong>，第 3 行的 <code>numerator = exp(x)</code> 又要新开辟 <strong>4.20 GB</strong>，再加上输出 <code>y</code> 的 4.20 GB——在执行第 5 行除法的一瞬间，仅一个 Softmax 就会同时霸占 <strong>超过 12–16 GB 显存</strong>（反向传播若把中间张量留在计算图里更是雪上加霜，直接触发 CUDA OOM 崩溃）！而融合后的 <code>triton_softmax</code> 不在 HBM 中物化任何中间张量，峰值显存只包含输入 <code>x</code> 与输出 <code>y</code> 两份，立省 <strong>8.4 GB 以上显存</strong>！这也是现代训练框架（如 Liger-Kernel、Unsloth）不惜手写融合 Softmax + Cross-Entropy Triton 内核的核心动因。</div>
+
+<div class="diagram-box">
+  <svg viewBox="0 0 820 370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Naive Softmax 五次往返 HBM 与 Triton Fused Softmax 单次往返 HBM 对比图">
+    <defs>
+      <marker id="m8a-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/></marker>
+      <marker id="m8a-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/></marker>
+      <marker id="m8a-vio" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/></marker>
+    </defs>
+    <rect x="6" y="6" width="808" height="358" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+
+    <!-- 上半：Naive Softmax -->
+    <text x="26" y="34" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#a1522c">A · naive_softmax（5 个独立内核 → 5MN+M 读 + 3MN+2M 写 = 8MN+3M 流量）</text>
+
+    <!-- 5 个内核盒子 -->
+    <g font-family="ui-monospace, monospace" font-size="10.5" text-anchor="middle">
+      <rect x="26" y="48" width="136" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/><text x="94" y="66" font-weight="700" fill="#a1522c">K1: max(dim=1)</text><text x="94" y="83" fill="#78705d">R:MN  W:M</text>
+      <rect x="180" y="48" width="136" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/><text x="248" y="66" font-weight="700" fill="#a1522c">K2: x - x_max</text><text x="248" y="83" fill="#78705d">R:MN+M  W:MN</text>
+      <rect x="334" y="48" width="136" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/><text x="402" y="66" font-weight="700" fill="#a1522c">K3: torch.exp</text><text x="402" y="83" fill="#78705d">R:MN  W:MN</text>
+      <rect x="488" y="48" width="136" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/><text x="556" y="66" font-weight="700" fill="#a1522c">K4: sum(dim=1)</text><text x="556" y="83" fill="#78705d">R:MN  W:M</text>
+      <rect x="642" y="48" width="152" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/><text x="718" y="66" font-weight="700" fill="#a1522c">K5: num / den</text><text x="718" y="83" fill="#78705d">R:MN(+M)  W:MN</text>
+    </g>
+
+    <!-- HBM 长条 -->
+    <rect x="26" y="130" width="768" height="30" rx="5" fill="#f3efe5" stroke="#78705d" stroke-width="1.4"/>
+    <text x="410" y="150" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">慢速全局显存 HBM（每次内核切换都必须整块落盘并重新读出！）</text>
+
+    <!-- 10 条往返箭头 -->
+    <g stroke="#a1522c" stroke-width="1.5" marker-end="url(#m8a-warn)">
+      <line x1="74" y1="130" x2="74" y2="96"/>   <line x1="114" y1="92" x2="114" y2="126"/>
+      <line x1="228" y1="130" x2="228" y2="96"/> <line x1="268" y1="92" x2="268" y2="126"/>
+      <line x1="382" y1="130" x2="382" y2="96"/> <line x1="422" y1="92" x2="422" y2="126"/>
+      <line x1="536" y1="130" x2="536" y2="96"/> <line x1="576" y1="92" x2="576" y2="126"/>
+      <line x1="698" y1="130" x2="698" y2="96"/> <line x1="738" y1="92" x2="738" y2="126"/>
+    </g>
+
+    <!-- 分隔线 -->
+    <line x1="26" y1="180" x2="794" y2="180" stroke="#e5dfd0" stroke-width="1.3" stroke-dasharray="4,4"/>
+
+    <!-- 下半：Triton Fused Softmax（对照 images/triton-softmax.png） -->
+    <text x="26" y="206" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#1f5a4c">B · triton_softmax_kernel（1 个融合内核，每行 1 个 Program Instance → 仅 MN 读 + MN 写 = 2MN，4× 提速！）</text>
+
+    <!-- 左侧输入矩阵 -->
+    <g font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">
+      <rect x="26" y="224" width="114" height="24" rx="4" fill="#f3efe5" stroke="#d5cdbc"/><text x="83" y="240" fill="#78705d">row 0</text>
+      <rect x="26" y="254" width="114" height="28" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="1.6"/><text x="83" y="272" font-weight="700" fill="#605690">row 1 ← pid=1</text>
+      <rect x="26" y="288" width="114" height="24" rx="4" fill="#f3efe5" stroke="#d5cdbc"/><text x="83" y="304" fill="#78705d">row 2</text>
+      <rect x="26" y="318" width="114" height="24" rx="4" fill="#f3efe5" stroke="#d5cdbc"/><text x="83" y="334" fill="#78705d">row 3</text>
+    </g>
+    <text x="83" y="356" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">HBM 输入矩阵 (M×N)</text>
+
+    <!-- 箭头进入单 Program Instance 虚线框 -->
+    <line x1="142" y1="268" x2="174" y2="268" stroke="#605690" stroke-width="2" marker-end="url(#m8a-vio)"/>
+
+    <!-- 片上融合虚线容器 -->
+    <rect x="180" y="220" width="614" height="114" rx="10" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5" stroke-dasharray="6,4"/>
+    <text x="487" y="324" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">单个 Program Instance（pid = row_idx）：全部计算驻留片上寄存器 / SRAM，零中间 HBM 往返</text>
+
+    <g font-family="-apple-system, PingFang SC, sans-serif" text-anchor="middle">
+      <rect x="196" y="236" width="124" height="66" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="258" y="261" font-size="12" font-weight="700" fill="#605690">1. load row</text>
+      <text x="258" y="281" font-family="ui-monospace, monospace" font-size="10.5" fill="#605690">tl.load(-inf)</text>
+
+      <rect x="346" y="236" width="134" height="66" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="413" y="261" font-size="12" font-weight="700" fill="#1f5a4c">2. subtract max</text>
+      <text x="413" y="281" font-family="ui-monospace, monospace" font-size="10.5" fill="#1f5a4c">x - tl.max(x,0)</text>
+
+      <rect x="506" y="236" width="130" height="66" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="571" y="261" font-size="12" font-weight="700" fill="#1f5a4c">3. exp + sum</text>
+      <text x="571" y="281" font-family="ui-monospace, monospace" font-size="10.5" fill="#1f5a4c">tl.exp, tl.sum</text>
+
+      <rect x="662" y="236" width="118" height="66" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="721" y="261" font-size="12" font-weight="700" fill="#9c7a2a">4. normalize</text>
+      <text x="721" y="281" font-family="ui-monospace, monospace" font-size="10.5" fill="#9c7a2a">num/den + store</text>
+    </g>
+
+    <g stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m8a-acc)">
+      <line x1="320" y1="269" x2="342" y2="269"/>
+      <line x1="480" y1="269" x2="502" y2="269"/>
+      <line x1="636" y1="269" x2="658" y2="269"/>
+    </g>
+  </svg>
+  <div class="diagram-cap"><strong>图 8-1 · <code>naive_softmax</code>（5 核 8MN+3M 流量）vs <code>triton_softmax_kernel</code>（单核 2MN 流量）</strong>：上半图揭示了 PyTorch Eager 模式在 5 个独立内核之间疯狂倒腾 HBM 的根源；下半图还原了讲座 <code>images/triton-softmax.png</code> 的片上单行融合流水线——每行只进出 HBM 各一次，理论加速比直达 4×。</div>
+</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=311">step 311</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=314">step 314</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=315">step 315</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=316">step 316</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=317">step 317</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=318">step 318</a></div>
+
+<h2 id="sec-numerical">4 · 数值稳定性与次正规数探案：解剖 <code>[[5,5,5],[0,0,100]]</code> 与 <code>3.7835e-44</code></h2>
+
+<p>请仔细端详讲座在 <code>lecture_06.py</code> lines 405–408（steps 305–309）精心挑选的那个 \(2 \times 3\) 测试矩阵：</p>
+
+<pre class="code-block"><code>x = torch.tensor([
+    [5., 5, 5],
+    [0,  0, 100],
+], device=cuda_if_available())</code></pre>
+
+<p>不要以为 <code>100</code> 是讲师随手敲的数字——<strong>它是经过精确计算选出来的 IEEE 754 FP32 上溢测试炮弹！</strong></p>
+
+<h3>4.1 为什么必须先减去行最大值（Safe Softmax）？</h3>
+<p>在第二行 <code>[0, 0, 100]</code> 中，如果直接按教科书裸公式 \(\frac{e^{x_j}}{\sum_k e^{x_k}}\) 计算而不减去行最大值 \(m = 100\)：</p>
+<ul>
+  <li>正如我们在模块 6 算过的，FP32 的最大有限值约为 \(3.4028 \times 10^{38}\)，其自然对数上溢红线是 \(\ln(\text{FLT\_MAX}) \approx \mathbf{88.7228}\)；</li>
+  <li>因为 \(100 &gt; 88.7228\)，\(e^{100} \approx 2.688 \times 10^{43}\) 直接在 FP32 中上溢成 <strong><code>+inf</code></strong>！</li>
+  <li>于是分母变成 \(1 + 1 + (+\infty) = +\infty\)，最后一个元素的概率变成 \(\frac{+\infty}{+\infty} = \mathbf{\text{NaN}}\)！</li>
+</ul>
+<p>利用 Softmax 的<strong>平移不变性（Shift Invariance）</strong>，分子分母同乘 \(e^{-m_i}\)，先执行 <code>x_row = x_row - max(x_row)</code>：</p>
+<ul>
+  <li>第 0 行 <code>[5, 5, 5]</code> 减最大值 5 → <code>[0, 0, 0]</code> → 指数 <code>[1, 1, 1]</code> → 归一化 <code>[1/3, 1/3, 1/3]</code>；</li>
+  <li>第 1 行 <code>[0, 0, 100]</code> 减最大值 100 → <code>[-100, -100, 0]</code> → 所有输入都保证 \(\le 0\)，于是所有指数都严格落在 <strong>\([0, 1]\)</strong> 之间，<strong>彻底杜绝上溢</strong>，且最大元素对应的指数恒为 \(e^0 = 1\)，故分母恒 \(\ge 1\)，<strong>彻底杜绝除以 0</strong>！</li>
+</ul>
+
+<h3>4.2 实测结果里的惊人细节：为什么 <code>exp(-100)</code> 是 <code>3.783505853677006e-44</code>？</h3>
+<p>打开 trace step 320（<code>y1 = naive_softmax(x)</code>）和 step 335（<code>y2 = triton_softmax(x)</code>），你会看到两个实现输出了<strong>比特级完全一模一样</strong>的 FP32 张量：</p>
+
+<pre class="code-block"><code>y1 = [[0.3333333432674408, 0.3333333432674408, 0.3333333432674408],
+      [3.783505853677006e-44, 3.783505853677006e-44, 1.0]]
+y2 = [[0.3333333432674408, 0.3333333432674408, 0.3333333432674408],
+      [3.783505853677006e-44, 3.783505853677006e-44, 1.0]]</code></pre>
+
+<p>等等！拿起计算器算一下真实的数学值 \(e^{-100}\)：</p>
+<div class="formula">\[e^{-100} \approx \mathbf{3.720075976 \times 10^{-44}} \neq \mathbf{3.783505854 \times 10^{-44}}\]<small>为什么相对误差竟然高达 \(1.7\%\)？！难道 GPU 算错了？绝对不是——这是 IEEE 754 <strong>次正规数（Subnormal / Denormal Number）</strong> 渐进下溢机制留下的精准指纹！</small></div>
+
+<p>我们来做一次法医级的 IEEE 754 比特验尸：</p>
+<ol>
+  <li><strong>FP32 最小正规数（Min Normal）</strong>是 \(2^{-126} \approx 1.1755 \times 10^{-38}\)。而 \(e^{-100} \approx 3.72 \times 10^{-44}\) 比它小了将近 <strong>6 个数量级</strong>！</li>
+  <li>幸运的是，IEEE 754 标准在指数全 0（<code>exp = 0x00</code>）时启用<strong>次正规数（Subnormal）</strong>编码，放弃隐含前导 <code>1</code>，最小步长（量子单位）精确等于：
+  \[\Delta_{\text{sub}} = 2^{-126} \times 2^{-23} = 2^{-149} \approx 1.4012984643 \times 10^{-45}\]</li>
+  <li>把精确值 \(e^{-100}\) 除以这个最小量子步长：
+  \[\frac{e^{-100}}{2^{-149}} = \frac{3.720075976 \times 10^{-44}}{1.401298464 \times 10^{-45}} \approx 26.5473 \xrightarrow{\text{四舍五入}} \mathbf{27} \quad(\text{十六进制 }\texttt{0x0000001b})\]</li>
+  <li>乘回去验证：\(27 \times 2^{-149} = \mathbf{3.783505853677006 \times 10^{-44}}\)——与 trace step 320 和 step 335 里的 16 位有效数字<strong>丝毫不差，比特级完全吻合</strong>！</li>
+</ol>
+
+<div class="insight"><span class="tag">前后呼应 · 连回模块 7 的 PTX 发现</span>
+还记得我们在模块 7 解码 PTX 时特意指出的那个修饰符吗？Triton 默认生成的是<strong>不带 <code>.ftz</code> 的 <code>ex2.approx.f32</code></strong>！如果当时编译器开启了 Flush-To-Zero（<code>.ftz</code>），次正规数 <code>0x0000001b</code> 就会被直接粗暴地刷成 <code>0.0</code>。正因为 PyTorch 的 <code>torch.exp</code> 和 Triton 的 <code>tl.exp</code> 都忠实保留了 IEEE 754 次正规数，<code>y1</code> 和 <code>y2</code> 才得以在 <code>e^{-100}</code> 这个极端点上算出完全一致的 <code>27 × 2^-149</code>！而在实际训练的交叉熵损失中，这恰好避免了 <code>log(0) = -inf</code> 的边界悲剧（虽然生产级实现仍应直接融合 <code>log_softmax</code>）。</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=305">step 305</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=307">step 307</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=320">step 320</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=335">step 335</a></div>
+
+<h2 id="sec-kernel">5 · <code>triton_softmax</code> 逐行解剖：2 的幂次块、<code>-inf</code> 哨兵与 <code>x_row_stride</code></h2>
+
+<p>现在来看本模块的主角——位于 <code>lecture_06.py</code> lines 444–486（trace steps 324–334）的宿主机启动器与 Triton 融合内核源码：</p>
+
+<pre class="code-block"><code>def triton_softmax(x: torch.Tensor):
+    y = torch.empty_like(x)
+
+    # Determine grid
+    M, N = x.shape                          # Number of rows x number of columns
+    block_size = triton.next_power_of_2(N)  # Each block contains all the columns (N=3 → 4)
+    num_blocks = M                          # Each block is a row (M=2 → 2 blocks)
+
+    # Launch kernel
+    triton_softmax_kernel[(M,)](
+        x_ptr=x, y_ptr=y,
+        x_row_stride=x.stride(0), y_row_stride=y.stride(0),
+        num_cols=N, BLOCK_SIZE=block_size
+    )
+    return y
+
+
+@triton.jit
+def triton_softmax_kernel(x_ptr, y_ptr, x_row_stride, y_row_stride, num_cols, BLOCK_SIZE: tl.constexpr):
+    assert num_cols &lt;= BLOCK_SIZE
+
+    # Process each row independently
+    row_idx = tl.program_id(0)
+    col_offsets = tl.arange(0, BLOCK_SIZE)
+
+    # Read from global memory (only 1 pass!)
+    x_start_ptr = x_ptr + row_idx * x_row_stride
+    x_ptrs = x_start_ptr + col_offsets
+    x_row = tl.load(x_ptrs, mask=col_offsets &lt; num_cols, other=float("-inf"))
+
+    # Compute entirely on-chip (registers / shared memory)
+    x_row = x_row - tl.max(x_row, axis=0)
+    numerator = tl.exp(x_row)
+    denominator = tl.sum(numerator, axis=0)
+    y_row = numerator / denominator
+
+    # Write back to global memory (only 1 pass!)
+    y_start_ptr = y_ptr + row_idx * y_row_stride
+    y_ptrs = y_start_ptr + col_offsets
+    tl.store(y_ptrs, y_row, mask=col_offsets &lt; num_cols)</code></pre>
+
+<p>短短 20 行内核里，暗藏着<strong>四个每一位 Triton 工程师都必须烂熟于心的设计精髓</strong>：</p>
+
+<h3>5.1 为什么必须调用 <code>triton.next_power_of_2(N)</code>（Line 450，step 327）？</h3>
+<p>对于我们的测试张量 <code>x</code>，形状是 \(M = 2, N = 3\)。但 Triton <strong>严格禁止</strong>你写 <code>tl.arange(0, 3)</code>，而必须向上取整到大于等于 \(N\) 的最小 2 的幂次：<code>block_size = triton.next_power_of_2(3) = 4</code>（如果 \(N = 3000\)，则取 <code>4096</code>）。原因有二：</p>
+<ol>
+  <li><strong>硬件树形归约的二叉树拓扑</strong>：底层实现 <code>tl.max(x_row, axis=0)</code> 和 <code>tl.sum(numerator, axis=0)</code> 时，GPU 依靠的是 Warp 内蝴蝶洗牌（<code>shfl.sync.bfly</code>，步幅按 \(16 \to 8 \to 4 \to 2 \to 1\) 折半）与块内折半归约树。长度为 \(2^k\) 的块天然构成一颗完美平衡二叉树，零分支分化、零奇数尾巴特判。</li>
+  <li><strong>静态地址位运算与向量对齐</strong>：正如模块 7 所见，2 的幂次维度让编译器把一切乘除和取模替换成单周期位移（<code>shl</code>）与掩码（<code>and</code>）。</li>
+</ol>
+<p>当然，向上取整的直接副作用就是出现了<strong>填充槽位（Padding Slots）</strong>——例如 \(N = 3, \text{BLOCK\_SIZE} = 4\) 时，下标 <code>col = 3</code> 并不属于矩阵，必须用掩码 <code>mask = col_offsets &lt; num_cols</code> 把它拦在内存读写门外。而这一拦，立刻引出了整个模块最经典的面试题：</p>
+
+<h3>5.2 为什么 <code>other</code> 必须是 <code>float("-inf")</code> 而绝对不能是默认的 <code>0.0</code>（Line 474）？</h3>
+<p>在模块 6 的 GeLU 里，我们写的是 <code>tl.load(x_ptr + offsets, mask=mask)</code>，省略了 <code>other</code>（默认填 <code>0.0</code>），因为逐元素算子中越界槽位的计算结果永不影响有效槽位，最后被 <code>tl.store</code> 屏蔽掉就万事大吉。<strong>但在归约算子 Softmax 里，越界槽位的值会被卷进 <code>tl.max</code> 与 <code>tl.sum</code> 这两场全行大合唱里！</strong></p>
+
+<p>如果我们手滑把 <code>other</code> 写成 <code>0.0</code>（或干脆忘了写 <code>other</code>），会立刻触发<strong>双重灾难</strong>：</p>
+<ul>
+  <li><strong>灾难一：污染最大值 <code>tl.max</code></strong>。假设某一行全是负数，例如 <code>x = [-5.0, -3.0, -2.0]</code>（这在带 Mask 或负 Logits 的网络中比比皆是）。填充位 <code>col = 3</code> 填入 <code>0.0</code> 后，块内向量变成 <code>[-5.0, -3.0, -2.0, 0.0]</code>，于是 <code>tl.max</code> 算出的最大值是错误的 <strong><code>0.0</code></strong>（而非 <code>-2.0</code>），全行平移基准瞬间错位！</li>
+  <li><strong>灾难二：更致命地，哪怕全行都是正数，也必会污染分母 <code>tl.sum</code>！</strong> 拿讲座里的第一行 <code>[5.0, 5.0, 5.0]</code> 验证！如果 <code>col = 3</code> 填的是 <code>0.0</code>，虽然最大值仍是 <code>5.0</code>，但减完最大值后第 4 个填充槽位变成 \(0.0 - 5.0 = -5.0\)，取指数得 \(e^{-5} \approx 0.006738 \neq 0\)！于是分母变成了 \(1 + 1 + 1 + 0.006738 = 3.006738\)，原本精确的 <code>[1/3, 1/3, 1/3]</code> 被悄无声息地污染成 <code>[0.33258, 0.33258, 0.33258]</code>——<strong>概率之和不再等于 1！</strong> 如果全行是 <code>[0.0, 0.0, 0.0]</code>，填充位更是贡献出整整一个 \(e^{0} = 1.0\)，把 <code>[1/3, 1/3, 1/3]</code> 直接砸烂成 <code>[1/4, 1/4, 1/4]</code>！</li>
+</ul>
+
+<p>相反，看看把填充槽位设为 <strong><code>other = float("-inf")</code></strong> 时发生的数学奇迹：</p>
+<div class="formula">\[\max(x_{\text{valid}},\; -\infty) = x_{\text{valid}}, \qquad -\infty - m = -\infty, \qquad \exp(-\infty) = \mathbf{0.0}\]<small>在代数结构上，\(-\infty\) 既是<strong>最大值半群 \((\mathbb{R}\cup\{-\infty\}, \max)\) 的单位元（Identity Element）</strong>，经过指数映射 \(\exp\) 后又恰好变成<strong>加法群 \((\mathbb{R}, +)\) 的单位元 \(0.0\)</strong>！一颗哨兵同时完美中和了两步归约！</small></div>
+
+<div class="diagram-box">
+  <svg viewBox="0 0 820 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="other=0.0 错误哨兵与 other=-inf 正确哨兵在 Softmax 归约中的逐格演变对比">
+    <rect x="6" y="6" width="808" height="328" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+
+    <text x="410" y="32" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">哨兵机制生死对比（示例行：x = [-5, -3, -2]，N = 3 → BLOCK_SIZE = 4，槽位 3 为越界填充位）</text>
+
+    <!-- 左侧：错误 other = 0.0 -->
+    <rect x="22" y="48" width="378" height="270" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+    <text x="211" y="72" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#a1522c">✗ 错误写法：other = 0.0（或省略 other）</text>
+
+    <g font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">
+      <text x="46" y="102" text-anchor="start" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">1. tl.load 后：</text>
+      <rect x="136" y="86" width="54" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="163" y="102" fill="#2a251d">-5.0</text>
+      <rect x="194" y="86" width="54" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="221" y="102" fill="#2a251d">-3.0</text>
+      <rect x="252" y="86" width="54" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="279" y="102" fill="#2a251d">-2.0</text>
+      <rect x="310" y="86" width="74" height="24" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/><text x="347" y="102" font-weight="700" fill="#a1522c">0.0 (毒!)</text>
+
+      <text x="46" y="142" text-anchor="start" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#a1522c" font-weight="700">2. tl.max = 0.0（已被污染！真最大值应为 -2.0）</text>
+
+      <text x="46" y="178" text-anchor="start" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">3. exp(x-m)：</text>
+      <rect x="136" y="162" width="54" height="24" rx="3" fill="#f3efe5" stroke="#d5cdbc"/><text x="163" y="178" fill="#2a251d">0.0067</text>
+      <rect x="194" y="162" width="54" height="24" rx="3" fill="#f3efe5" stroke="#d5cdbc"/><text x="221" y="178" fill="#2a251d">0.0498</text>
+      <rect x="252" y="162" width="54" height="24" rx="3" fill="#f3efe5" stroke="#d5cdbc"/><text x="279" y="178" fill="#2a251d">0.1353</text>
+      <rect x="310" y="162" width="74" height="24" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/><text x="347" y="178" font-weight="700" fill="#a1522c">1.0000</text>
+
+      <text x="46" y="218" text-anchor="start" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#a1522c" font-weight="700">4. tl.sum = 1.1918（凭空多出一个 +1.0！）</text>
+
+      <rect x="38" y="236" width="346" height="66" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="211" y="258" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">写回结果：[0.0057, 0.0418, 0.1136]</text>
+      <text x="211" y="280" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">有效概率总和仅 0.161（彻底崩坏！）</text>
+    </g>
+
+    <!-- 右侧：正确 other = -inf -->
+    <rect x="420" y="48" width="378" height="270" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="609" y="72" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13" font-weight="700" fill="#1f5a4c">✓ 正确写法：other = float("-inf")</text>
+
+    <g font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">
+      <text x="444" y="102" text-anchor="start" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">1. tl.load 后：</text>
+      <rect x="534" y="86" width="54" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="561" y="102" fill="#2a251d">-5.0</text>
+      <rect x="592" y="86" width="54" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="619" y="102" fill="#2a251d">-3.0</text>
+      <rect x="650" y="86" width="54" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="677" y="102" fill="#2a251d">-2.0</text>
+      <rect x="708" y="86" width="74" height="24" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/><text x="745" y="102" font-weight="700" fill="#605690">-inf</text>
+
+      <text x="444" y="142" text-anchor="start" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#1f5a4c" font-weight="700">2. tl.max = -2.0（-inf 是 max 的单位元，零干扰）</text>
+
+      <text x="444" y="178" text-anchor="start" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">3. exp(x-m)：</text>
+      <rect x="534" y="162" width="54" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="561" y="178" fill="#2a251d">0.0498</text>
+      <rect x="592" y="162" width="54" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="619" y="178" fill="#2a251d">0.3679</text>
+      <rect x="650" y="162" width="54" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="677" y="178" fill="#2a251d">1.0000</text>
+      <rect x="708" y="162" width="74" height="24" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/><text x="745" y="178" font-weight="700" fill="#605690">0.0000</text>
+
+      <text x="444" y="218" text-anchor="start" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#1f5a4c" font-weight="700">4. tl.sum = 1.4177（exp(-inf) = 0，sum 零干扰）</text>
+
+      <rect x="436" y="236" width="346" height="66" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="609" y="258" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">写回结果：[0.0351, 0.2595, 0.7054]</text>
+      <text x="609" y="280" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#1f5a4c">有效概率总和精确等于 1.0000 ✓</text>
+    </g>
+  </svg>
+  <div class="diagram-cap"><strong>图 8-2 · 填充槽位哨兵 <code>other=0.0</code> vs <code>other=float("-inf")</code> 的逐格推演</strong>：在归约算子中，掩码屏蔽的填充位依然参与块内 <code>tl.max</code> 与 <code>tl.sum</code>。只有填入 <code>-inf</code>，才能同时在 <code>max</code> 与 <code>exp → sum</code> 两道归约中保持绝对数学中性。</div>
+</div>
+
+<div class="warn"><span class="tag">微妙边界 · 如果整行输入本身全都是 -inf 呢？</span>
+顺便思考一个在因果注意力（Causal Attention）或 Padding Mask 里真实发生过的经典 Bug：如果某个完全被 Mask 掉的序列行全是 <code>-inf</code>（即 <code>[-inf, -inf, -inf]</code>），那么 <code>m = tl.max(x_row) = -inf</code>，紧接着执行 <code>x_row - m = (-inf) - (-inf) = NaN</code>！因此在写支持全 Mask 行的生产级 Attention Softmax 时，往往需要把 <code>m</code> 保护性地写成 <code>tl.where(m == float("-inf"), 0.0, m)</code>，或者在最终输出前将全 Mask 行置零。</div>
+
+<h3>5.3 <code>x_row_stride</code> 与非连续张量处理（Lines 456、472、483）</h3>
+<p>留意一下：与模块 6 的 <code>triton_gelu</code> 不同，<code>triton_softmax</code> 并没有写 <code>assert x.is_contiguous()</code>，而是额外向内核传入了两个步长参数：<code>x_row_stride = x.stride(0)</code> 和 <code>y_row_stride = y.stride(0)</code>（step 331）。这是通向二维张量指针算术（模块 10 的 Tiled Matmul）的第一块垫脚石！</p>
+<p>对于一个 \(M \times N\) 的二维张量，第 <code>row_idx</code> 行第 <code>col</code> 列元素的地址公式为：</p>
+<div class="formula">\[\text{addr}(r, c) = \text{base\_ptr} + r \cdot \text{stride}_0 + c \cdot \text{stride}_1\]<small>在行主序（Row-Major）连续矩阵中，\(\text{stride}_0 = N\)、\(\text{stride}_1 = 1\)。但在切片视图（如 <code>x = big[:, :100]</code>，此时 <code>big</code> 宽 1024，则 <code>x.stride(0) = 1024 &gt; N = 100</code>）或显存对齐 Padding 矩阵中，相邻两行之间存在空隙（<code>x.stride(0) != N</code>）！</small></div>
+<p>通过传入 <code>x_row_stride = x.stride(0)</code>，内核用 <code>x_start_ptr = x_ptr + row_idx * x_row_stride</code> 精确定位每一行的起点，完美兼容行间带空隙的切片张量——甚至不需要事先调用 <code>.contiguous()</code> 触发昂贵的显存深拷贝！</p>
+<p>但火眼金睛的你也一定发现了内核第 473 行 <code>x_ptrs = x_start_ptr + col_offsets</code> 隐含的一个前提假设：它默认了<strong>行内元素是紧挨着存放的（即 <code>x.stride(1) == 1</code>）</strong>！如果有人传入一个转置矩阵 <code>x = torch.randn(N, M, device='cuda').T</code>（此时 <code>x.stride(0) = 1, x.stride(1) = M</code>），<code>col_offsets</code> 就必须乘以 <code>x_col_stride = x.stride(1)</code> 才不会读错；同时要注意，一旦 <code>stride(1) != 1</code>，行内读取就变成了跨步非合并访存（Uncoalesced），带宽会暴跌，所以生产代码中通常会在启动器里加一句 <code>assert x.stride(-1) == 1</code>（或对非单位尾步长调用 <code>.contiguous()</code>）。</p>
+
+<h3>5.4 正确性双保险验证（Lines 416–417，steps 336–337）</h3>
+<p>在模块末尾，讲座用 <code>check_equal_2d(pytorch_softmax, naive_softmax)</code>（step 336）和 <code>check_equal_2d(pytorch_softmax, triton_softmax)</code>（step 337）在 \(2048 \times 2048\) 随机矩阵上完成了 <code>atol=1e-6</code> 的端到端校验。注意 \(N = 2048\) 恰好是一个 2 的幂次，同时 \(2048 \times 4\text{ B} = 8\text{ KB}\) 轻松装进单个线程块的片上高速资源里，让整个融合内核在极速寄存器与 Warp Shuffle 的协同下丝滑跑通。</p>
+
+<h2 id="sec-hardware-perf">6 · 底层透视与工程调优：三级硬件归约、混合精度红利与 <code>num_warps</code> 带宽实算</h2>
+
+<p>在模块 7 里，我们拆解 GeLU 的 PTX 汇编时发现全文既没有 <code>ld.shared</code> / <code>st.shared</code>，也没有 <code>bar.sync</code>。那么，当我们把一行 <code>tl.max(x_row, axis=0)</code> 和 <code>tl.sum(numerator, axis=0)</code> 写进 <code>triton_softmax_kernel</code> 后，Triton 编译器在底层究竟动用了哪些硬件机制，才能让 128 个甚至 256 个彼此独立的线程在短短几十个时钟周期内算出整行 2048 个元素的最大值与总和？</p>
+
+<h3>6.1 <code>tl.max</code> 与 <code>tl.sum</code> 的三级硬件归约流水线</h3>
+<p>假设 \(N = 2048\)，<code>BLOCK_SIZE = 2048</code>，编译器分配 <code>num_warps = 8</code>（共 256 个硬件线程），于是每个线程通过线程粗化（模块 7）持有 \(2048 / 256 = 8\) 个元素。一次完整的 <code>tl.max</code> 或 <code>tl.sum</code> 在底层的 PTX / SASS 中被严格展开为<strong>自底向上的三级接力</strong>：</p>
+<ol>
+  <li><strong>第一级：线程私有寄存器归约（Thread-Local Reduction，0 通信开销）</strong>。每个线程先在自己私有的 8 个寄存器里做 7 次串联 <code>max.f32</code>（或 <code>add.f32</code>），把 8 个数压成 1 个线程局部标量。这一步完全在线程内部闭环，不需要任何同步或内存读写。</li>
+  <li><strong>第二级：Warp 内部蝴蝶洗牌归约（Intra-Warp Butterfly Shuffle，~10–15 周期）</strong>。同一个 Warp 里的 32 个线程锁步执行 5 轮 <strong><code>shfl.sync.bfly.b32</code></strong> 指令，交换距离按 \(\Delta = 16 \to 8 \to 4 \to 2 \to 1\) 逐轮折半：第 1 轮线程 \(t\) 与 \(t \oplus 16\) 互换寄存器并取最大值，第 2 轮与 \(t \oplus 8\) 互换，直到第 5 轮结束后，Warp 内全部 32 个线程的寄存器里都同时拿到了该 Warp 全部 \(32 \times 8 = 256\) 个元素的归约结果！全程<strong>零 Shared Memory 访问、零显式块同步</strong>。</li>
+  <li><strong>第三级：跨 Warp 共享内存汇总与广播（Inter-Warp Shared Memory Reduction，仅 2 次 <code>bar.sync</code>）</strong>。因为不同 Warp 之间无法直接互相读取寄存器，这 8 个 Warp 的 0 号通道（Lane 0）各自把自己的 Warp 归约值写入一块极小的片上共享内存（仅需 \(8 \times 4 = 32\) 字节！），执行第一次线程块同步屏障 <code>bar.sync 0</code>；接着由 Warp 0 读出这 8 个数、再用 3 轮 <code>shfl.sync.bfly</code>（\(\Delta = 4 \to 2 \to 1\)）算出全行 2048 个元素的最终全局值并写回 Shared Memory；最后经过第二次 <code>bar.sync 0</code>，所有 8 个 Warp 同时读回该标量完成广播。</li>
+</ol>
+<p>回头对照模块 6 开头所讲的 Triton 范式跃迁：如果用原生 CUDA C++ 手写这套三级归约，你需要精心编写 <code>__shfl_xor_sync(0xffffffff, val, offset)</code>、声明 <code>__shared__ float smem[32]</code>、小心翼翼处理 <code>warp_id == 0</code> 的越界保护并反复核对两次 <code>__syncthreads()</code> 是否落入分支分化死锁；而在 Triton 里，这一切全部浓缩成了干净利落的 <strong><code>tl.max(x_row, axis=0)</code></strong> 与 <strong><code>tl.sum(numerator, axis=0)</code></strong> 两行代码！</p>
+
+<h3>6.2 混合精度训练中的黄金法则：BF16/FP16 访存 + FP32 片上归约</h3>
+<p>在真实的大语言模型（Llama-3、GPT-4、DeepSeek）训练与推理中，注意力分数矩阵 \(S = QK^\top / \sqrt{d_k}\) 或输出头 Logits 通常以 <strong>BF16 或 FP16</strong>（每元素仅 2 字节）存放在 HBM 里。如果直接拿低精度硬算 Softmax，会立刻遭遇灾难：</p>
+<ul>
+  <li><strong>FP16 的致命窄动态范围</strong>：FP16 最大有限值只有 65,504（\(\ln 65504 \approx 11.09\)），最小正规数约为 \(6.1 \times 10^{-5}\)（\(\ln(6.1 \times 10^{-5}) \approx -9.7\)）。即便减去了最大值，任何比最大值小 10 以上的元素取指数都会迅速掉入精度极低的次正规区甚至下溢成 0；更糟的是，10 位尾数在累加几千个项时极易产生严重的舍入截断误差。</li>
+  <li><strong>BF16 的致命低尾数精度</strong>：虽然 BF16 拥有与 FP32 相同的 8 位指数（不会轻易上溢），但它只有 <strong>7 位尾数</strong>（机器精度 \(\epsilon \approx 7.8 \times 10^{-3}\)）。当行长 \(N = 4096\) 时，逐次累加分母 \(l = \sum e^{x_j - m}\) 极易发生“大数吃小数”，导致最终概率分布之和偏离 1.0 高达数个百分点，严重破坏训练稳定性！</li>
+</ul>
+<p>而在融合 Triton Softmax 内核中，我们几乎可以<strong>零代价地免费获得全 FP32 精度</strong>！只需在 <code>tl.load</code> 之后立刻调用 <code>x_row = x_row.to(tl.float32)</code>，整套 <code>max → sub → exp → sum → div</code> 全程在 FP32 寄存器内完成，最后 <code>tl.store(y_ptrs, y_row.to(x_ptr.dtype.element_ty), mask=mask)</code> 时再转回 BF16/FP16 写回 HBM。为什么说这是“免费午餐”？因为 Softmax 是彻头彻尾的 <strong>Memory-Bound（带宽受限）算子</strong>！从 HBM 读 BF16、写 BF16 把总显存流量直接砍半（从 \(8MN\) 字节降至 \(4MN\) 字节，比 FP32 融合版还快一倍！），而在片上寄存器里把算术升级到 FP32 所增加的那一点计算周期，完全被 HBM 访存延迟彻底掩盖！</p>
+
+<h3>6.3 <code>num_warps</code> 调优、SM 占有率与 4× 带宽的真实落地条件</h3>
+<p>在讲座的教学版 <code>triton_softmax</code>（line 454）中，我们没有显式传入 <code>num_warps</code>（Triton 默认 <code>num_warps = 4</code>，即每块 128 线程）。但一旦矩阵行宽 \(N\) 从教学例子的 3 增长到真实模型的 4096 或 16384，固定 4 个 Warp 就会让单线程分摊高达 \(16384 / 128 = 128\) 个元素，导致寄存器爆表并触发灾难性的 <strong>Register Spilling（寄存器溢出到 Local Memory）</strong>！因此，Triton 官方 02-fused-softmax 教程给出了一条极具实战价值的启发式配置律：</p>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>行宽块大小 <code>BLOCK_SIZE</code></th>
+        <th>推荐 <code>num_warps</code>（硬件线程数）</th>
+        <th>每线程元素数（粗化因子）</th>
+        <th>单行 FP32 片上占用</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>\(\le 1024\)</td><td><code>4</code>（128 线程）</td><td>\(\le 8\) 元素/线程</td><td>\(\le 4\text{ KB}\)</td></tr>
+      <tr><td>\(2048\)</td><td><code>8</code>（256 线程）</td><td>\(8\) 元素/线程</td><td>\(8\text{ KB}\)</td></tr>
+      <tr><td>\(4096 \sim 8192\)</td><td><code>16</code>（512 线程）</td><td>\(8 \sim 16\) 元素/线程</td><td>\(16 \sim 32\text{ KB}\)</td></tr>
+      <tr><td>\(16384 \sim 32768\)</td><td><code>32</code>（1024 线程，单块硬件上限）</td><td>\(16 \sim 32\) 元素/线程</td><td>\(64 \sim 128\text{ KB}\)（逼近溢出红线）</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>同时，切勿忘记我们在模块 2（五大微架构约束）里学过的 <strong>Wave Quantization（波次量化）与 SM 饱和度</strong>！为什么在讲座的 \(2 \times 3\) 小矩阵上跑 <code>triton_softmax</code> 根本测不出 4× 加速？因为网格大小只有 <code>num_blocks = M = 2</code>——在一块拥有 <strong>132 颗 SM</strong> 的 H100（或 <strong>148 颗 SM</strong> 的 B200）上，只有 2 颗 SM 在干活，其余超过 <strong>98.5% 的算力与带宽引擎都在发呆</strong>，执行时间完全被几十微秒的 Python / CUDA Kernel Launch 固定开销主导！只有当行数 \(M\) 足够大（例如 Transformer 训练中 <code>batch_size=8, num_heads=32, seq_len=2048</code> 会一次性产生 \(M = 8 \times 32 \times 2048 = 524{,}288\) 行！）时，全部 SM 才能被源源不断的线程块塞满，彻底摊薄启动开销与尾波效应，此时 <code>triton_softmax</code> 才能把有效 HBM 吞吐拉满到接近 <strong>85%–90% 硬件标称带宽</strong>，兑现理论账本里的 <strong>~4× 实测加速</strong>！</p>
+
+<p>进一步思考一个在真实工程选型中经常出现的问题：既然 <code>torch.compile(naive_softmax)</code> 也能自动把那 5 行 PyTorch 代码融合成一个 Triton 内核，我们为什么还要亲手掌握 <code>triton_softmax_kernel</code>？答案在于<strong>定制边界与端到端融合能力</strong>。纯独立的 Softmax 的确可以交给 <code>torch.compile</code>；但一旦 Softmax 嵌入在更复杂的自定义算子内部——例如需要<strong>融合在线因果掩码与 ALiBi 位置偏置</strong>、需要将 <strong>Softmax 与交叉熵损失（Cross-Entropy）及反向梯度直接合一</strong>（避免把 4 GB 概率矩阵写回 HBM），或者需要升级为 <strong>FlashAttention 中的分块 Online Softmax</strong>——通用编译器就无法洞悉你的代数重排技巧，唯有掌握本模块这 20 行块级归约范式，才能真正拿到打开高性能自定义算子大门的钥匙。</p>
+
+<h2 id="sec-boundary">7 · 融合的物理天花板：反向传播对称性与超长行的出路</h2>
+
+<p>在结束本模块前，顺带提一句常在面试与作业中被追问的<strong>Softmax 反向传播（Backward Pass）</strong>：给定上游梯度 \(g = \frac{\partial \mathcal{L}}{\partial y}\) 与前向输出概率 \(y = \softmax(x)\)，输入梯度具有极其优雅的逐行归约形式：</p>
+<div class="formula">\[\frac{\partial \mathcal{L}}{\partial x_j} = y_j \left(g_j - \sum_{k=0}^{N-1} y_k g_k\right)\]<small>你会惊喜地发现：它的计算图结构与前向 Softmax 如出一辙！同样是每个 Program Instance 承包一行，一次性把 <code>y_row</code> 与 <code>g_row</code> 读入片上，调用一次 <code>dot = tl.sum(y_row * g_row, axis=0)</code> 完成跨线程点积归约，再原地算出 <code>dx_row = y_row * (g_row - dot)</code> 写回 HBM——把朴素实现的多内核往返压缩为单内核 2 读 1 写！</small></div>
+
+<p>然而，无论是前向还是反向，本模块的 <code>triton_softmax_kernel</code> 都紧系在内核第 465 行的那道铁律上：</p>
+<p><code>assert num_cols &lt;= BLOCK_SIZE</code></p>
+<p>想一想真实大模型中的维度吧！Llama-3 的词表大小是 <strong>\(N = 128{,}256\)</strong>，现代长上下文模型的注意力序列长度动辄 <strong>\(N = 65{,}536\) 甚至 \(1{,}048{,}576\)</strong>！如果我们试图把 \(N = 128{,}256\) 喂给 <code>triton_softmax</code>：</p>
+<ul>
+  <li>首先，<code>triton.next_power_of_2(128256) = 131072</code>；</li>
+  <li>加载一整行 FP32 需要 \(131072 \times 4\text{ B} = \mathbf{512\text{ KB}}\)——这远远超过了一整颗 H100 SM 全部物理寄存器文件（256 KB）与全部 Shared Memory（228 KB）的物理容量总和！</li>
+  <li>要么 Triton 编译器直接抛出资源超限错误，要么 <code>ptxas</code> 被迫把几十万字节全部溢出（Spill）到慢速 Local Memory（HBM），性能瞬间崩盘！</li>
+</ul>
+
+<div class="insight"><span class="tag">承上启下 · 迎接模块 9：当一整行装不进一个块</span>
+为了突破单块片上存储的物理上限，我们不能再指望“一口吞下整行”，而必须把超长的一行切成若干固定大小的<strong>分块（Tiles，例如 <code>BLOCK_SIZE = 1024</code>）</strong>，让同一个线程块沿着列方向用 <code>for</code> 循环逐块滑过整行、在极小的寄存器累加器里不断汇总——这就是讲座在下一模块（<code>triton_row_sum_example</code>）引入的<strong>“雏形分块（Baby Tiling）”</strong>，也是将 Milakov &amp; Gimelshein 的 Online Softmax 与二维分块矩阵乘法真正落地的第一步！</div>
+
+<div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=323">step 323</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=327">step 327</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=331">step 331</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=335">step 335</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=336">step 336</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_06.json&amp;step=337">step 337</a></div>
+
+<h2 id="sec-quiz">8 · 分层自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>Q1 ·（HBM 流量精算）对一个 \(M = 4096, N = 2048\) 的 FP32 矩阵执行 Softmax，分别计算 <code>naive_softmax</code>（按讲座账本 \(8MN + 3M\)）与 <code>triton_softmax</code>（\(2MN\)）的总 HBM 字节搬运量，并验证在 3.35 TB/s 的 H100 上两者的理论时间下限各是多少微秒？</summary>
+    <div class="answer"><span class="tag">参考答案</span>\(MN = 4096 \times 2048 = 8{,}388{,}608\) 元素。① <code>naive_softmax</code> 元素读写总量 \(= 8 \times 8{,}388{,}608 + 3 \times 4096 = 67{,}121{,}152\)，乘以 FP32 的 4 字节得 <strong>268.48 MB</strong>；在 3.35 TB/s（\(3.35\text{ GB/ms}\)）下理论下限为 \(0.26848 / 3.35 \approx \mathbf{80.1\;\mu\text{s}}\)。② <code>triton_softmax</code> 元素读写总量 \(= 2MN = 16{,}777{,}216\)，乘以 4 字节得 <strong>67.11 MB</strong>；理论下限为 \(0.06711 / 3.35 \approx \mathbf{20.0\;\mu\text{s}}\)。两者精确相差 <strong>4.00×</strong>！</div>
+  </details>
+  <details>
+    <summary>Q2 ·（哨兵机制反证）如果把 <code>triton_softmax_kernel</code> 第 474 行的 <code>other=float("-inf")</code> 误写为 <code>other=0.0</code>，并传入讲座测试矩阵的第一行 <code>[5.0, 5.0, 5.0]</code>（\(N = 3, \text{BLOCK\_SIZE} = 4\)），请手算此时内核错误输出的前 3 个值是多少？为什么哪怕这一行全都是正数、最大值没被污染，结果依然是错的？</summary>
+    <div class="answer"><span class="tag">参考答案</span>加载进块内的 4 元素向量为 <code>[5.0, 5.0, 5.0, 0.0]</code>。虽然 <code>tl.max</code> 仍正确得出 <code>5.0</code>，但减最大值后得到 <code>[0.0, 0.0, 0.0, -5.0]</code>；取指数后得到 <code>[1.0, 1.0, 1.0, e^-5]</code>，其中 \(e^{-5} \approx 0.00673795\)！因此分母 <code>tl.sum</code> 变成 \(3 + e^{-5} \approx 3.00673795\)，写回的前 3 个值为 \(1 / 3.00673795 \approx \mathbf{0.332586}\)（而非精确的 \(0.333333\)），误差高达 \(7.5 \times 10^{-4}\)，直接打穿 <code>atol=1e-6</code> 测试！因为 <code>0.0</code> 不是指数后的加法零元（\(e^{0} = 1 \neq 0\)），只有 <code>-inf</code> 经过 <code>exp</code> 才等于 <code>0.0</code>。</div>
+  </details>
+  <details>
+    <summary>Q3 ·（IEEE 754 数值侦探）为什么在讲座 trace step 320 和 step 335 中，矩阵第二行 <code>[0, 0, 100]</code> 经过 Safe Softmax 后，前两个元素的结果不是 <code>0.0</code>、也不是精确的 \(e^{-100} \approx 3.7201 \times 10^{-44}\)，而是 <code>3.783505853677006e-44</code>？如果换用 BF16 精度计算，前两个元素会变成多少？</summary>
+    <div class="answer"><span class="tag">参考答案</span>① 减去最大值 100 后前两个元素为 \(-100\)，数学值 \(e^{-100} \approx 3.72008 \times 10^{-44}\) 小于 FP32 最小正规数 \(2^{-126} \approx 1.1755 \times 10^{-38}\)，落入 FP32 <strong>次正规数区间</strong>（步长量子为 \(2^{-149} \approx 1.4013 \times 10^{-45}\)）。\(3.72008\times 10^{-44} / 2^{-149} \approx 26.547\) 四舍五入为整数 27，故编码为 \(27 \times 2^{-149} = 3.783505853677006 \times 10^{-44}\)。② 若用 <strong>BF16</strong>（8 位指数、7 位尾数），最小次正规数量子是 \(2^{-126 - 7} = 2^{-133} \approx 9.18 \times 10^{-41}\)，由于 \(e^{-100} \approx 3.72 \times 10^{-44} \ll \frac{1}{2} \times 2^{-133}\)，它在 BF16 下会直接下溢为精确的 <strong><code>0.0</code></strong>！</div>
+  </details>
+  <details>
+    <summary>Q4 ·（非连续张量与 Stride 陷阱）假设构造张量 <code>big = torch.randn(64, 1024, device='cuda')</code>，然后取两个视图：视图 A 为 <code>xA = big[:, :500]</code>；视图 B 为 <code>xB = big.T</code>。请问本模块的 <code>triton_softmax</code> 能否正确计算 <code>xA</code>？能否正确计算 <code>xB</code>？为什么？</summary>
+    <div class="answer"><span class="tag">参考答案</span>① <strong><code>xA</code> 可以完全正确计算！</strong> <code>xA</code> 的 shape 为 <code>(64, 500)</code>，stride 为 <code>(1024, 1)</code>。虽然它不连续（<code>xA.is_contiguous() == False</code>），但它的行内步长 <code>stride(1) == 1</code>，而行间跨度 <code>x_row_stride = xA.stride(0) = 1024</code> 已准确传入内核，<code>row_idx * 1024 + col_offsets</code> 精确落回每行前 500 个连续元素。② <strong><code>xB</code> 会算错！</strong> <code>xB = big.T</code> 的 shape 为 <code>(1024, 64)</code>，stride 为 <code>(1, 1024)</code>。内核里写死了 <code>x_ptrs = x_start_ptr + col_offsets</code>（隐含假设列步长 = 1），导致每个块沿着行主序连续读了原矩阵里错误位置的 64 个元素！修复方式是同时传入 <code>x_col_stride = x.stride(1)</code>，或在启动器里检查 <code>if x.stride(-1) != 1: x = x.contiguous()</code>（后者同时保证了合并访存效率）。</div>
+  </details>
+  <details>
+    <summary>Q5 ·（架构拓展）如果让你在 <code>triton_softmax_kernel</code> 中顺便融合进一个 <strong>Causal Attention Mask</strong>（只保留每行满足 <code>col_offsets &lt;= row_idx</code> 的下三角元素，其余上三角概率强制为 0），只需改动内核里的哪一行代码？这样融合省掉了多少额外 HBM 流量？</summary>
+    <div class="answer"><span class="tag">参考答案</span>只需改动第 474 行的掩码条件（或把掩码合并进 <code>tl.load</code> / 加载后 <code>tl.where</code>）：将 <code>tl.load</code> 的掩码改为 <code>mask=(col_offsets &lt; num_cols) &amp; (col_offsets &lt;= row_idx)</code>（前提是 \(M = N\) 的方阵因果掩码），并且依然保持 <code>other=float("-inf")</code>！这样一来，所有上三角位置连 HBM 都不用读，直接以 <code>-inf</code> 进片上计算，在 <code>tl.max</code> 中被忽略，在 <code>tl.exp</code> 后精确变成 <code>0.0</code>！注意 <code>tl.store</code> 的掩码仍保持 <code>mask=col_offsets &lt; num_cols</code>，以确保上三角输出位置被正确写入 <code>0.0</code>。这一行改动彻底消灭了朴素 PyTorch 中 <code>scores.masked_fill(causal_mask, -inf)</code> 额外产生的 <strong>1 次完整 \(MN\) 读 + 1 次完整 \(MN\) 写（还省掉读布尔 mask 矩阵的流量）</strong>！</div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_07.html"><span class="dir">← 上一模块</span>7 · 潜入 PTX 汇编与线程粗化</a>
+  <a class="next" href="module_09.html"><span class="dir">下一模块 →</span>9 · 归约二：Row Sum 雏形分块</a>
+</div>
+
+</div></main>
+</body>
+</html>

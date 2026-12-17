@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CS336 Lecture 4 模块 09：Router FP32、z-loss 求导、小数据微调过拟合、ST-MoE 限定结论与 MiniCPM、Qwen upcycling。">
+<title>模块 09 · 稳定性、微调与 Upcycling · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航">
+  <button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button>
+  <div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div>
+  <div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div>
+  <nav></nav>
+  <div class="foot">Stanford CS336<br>Lecture 4 · Attention Alternatives and MoE<br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div>
+</aside>
+<main id="main-content"><div class="content">
+  <div class="kicker">MODULE 09 · PDF p.48–53 · MoE 稳定性与训练流程</div>
+  <h1>稳定性、微调与 Upcycling：让稀疏模型训得稳、接得上</h1>
+  <p class="lede">router 参数量不大，却通过 Top-K 决定每个 token 的计算路径；一次看似微小的 logit 舍入，可能改变专家概率甚至选择集合。与此同时，MoE 的大量条件参数在小数据微调中可能过拟合，而从零训练稀疏模型又会放弃 dense checkpoint 已有的能力。本模块把三页问题连成一条训练链：用 FP32 与 z-loss 稳定路由，用限定清楚的数据与参数子集讨论微调，再通过复制、切分、router 初始化和继续训练，把 dense 模型转化为会逐渐分化的 MoE。</p>
+
+  <div class="note"><span class="tag">本模块核心问题</span>学完后你应能回答：为什么 BF16 中 \(128.5\) 可能与 \(128\) 不可区分，而 FP32 router 能保留差异？softmax 对共同偏置不变，为什么 z-loss 却会变，且它不等于 balance loss？p.49–50 的图和配方各能支持多强的结论？upcycling 如何初始化专家与 router，为什么继续训练后才真正分化？MiniCPM 与 Qwen 的 total、active、routed、shared 各应怎样计数？</div>
+
+  <div class="page-toc"><div class="toc-title">本页内容</div><ol>
+    <li><a href="#sec-map">原始材料逐页地图</a></li>
+    <li><a href="#sec-fp32">Router FP32：128 与 128.5 的完整算例</a></li>
+    <li><a href="#sec-zloss">z-loss：定义、导数与共同偏置</a></li>
+    <li><a href="#sec-finetune">稳定性证据与小数据微调</a></li>
+    <li><a href="#sec-upcycling">Upcycling：复制、切分与 router 初始化</a></li>
+    <li><a href="#sec-cases">MiniCPM 与 Qwen 案例</a></li>
+    <li><a href="#sec-initialization">初始化函数保持的数值与形状例</a></li>
+    <li><a href="#sec-pitfalls">易错点与证据边界</a></li>
+    <li><a href="#sec-recap">逻辑串联</a></li>
+    <li><a href="#sec-quiz">五道分层自测</a></li>
+  </ol></div>
+
+  <h2 id="sec-map">原始材料逐页地图</h2>
+  <p>p.48–53 覆盖从数值稳定性到训练初始化的六个环节。下表把“原页结论”“本页补充推导”和“不能外推的内容”分开，尤其避免从图像曲线或单个模型配方中编造普遍数字。</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>原始页</th><th>核心材料</th><th>本页展开</th><th>证据边界</th></tr></thead>
+    <tbody>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=48">PDF p.48</a></td><td>MoE 稳定性问题；router 可单独使用 Float 32，有时配合 z-loss。</td><td>构造 10 个 128 与 1 个 128.5 的 BF16 舍入例，计算 softmax 概率变化。</td><td>只把 router 转 FP32，不等于全模型所有计算都用 FP32。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=49">PDF p.49</a></td><td>z-loss 稳定性及移除 z-loss 的对照图。</td><td>推导 log-sum-exp 平方及其梯度，做共同偏置数值例。</td><td>不从图中读取或编造精确 loss、步数和提升百分比。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=50">PDF p.50</a></td><td>小数据微调可能过拟合；Zoph 等的参数子集方案与 DeepSeek 的 1.4M SFT 配方。</td><td>限定结论适用的模型、数据和参数范围。</td><td>不把“微调非 MoE MLP”或“1.4M”写成普适法则。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=51">PDF p.51</a></td><td>能否利用预训练 LM 初始化 MoE，即 upcycling。</td><td>分解为专家复制／切分、router 初始化、继续训练和专家分化。</td><td>权重复用不是免费获得成熟专家，仍需训练。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=52">PDF p.52</a></td><td>MiniCPM：top-2、8 experts、约 4B active，约 520B tokens 继续训练。</td><td>补全讲义案例口径约 13.6B total，并解释 total／active 不可简单互推。</td><td>规模数字是该案例配置，不是 upcycling 的固定比例。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=53">PDF p.53</a></td><td>Qwen 从 1.8B 模型初始化，top-4，60 experts with 4 shared。</td><td>明确 60 routed + 4 shared = 64；每 token 选 4 routed，并有 4 shared。</td><td>不把 top-4 错读成在全部 64 个专家中总共只激活 4 个。</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="sec-fp32">Router FP32：一个 0.5 的 logit 差异怎样被抹掉</h2>
+  <p>router 的输入和主体网络可以使用低精度，但 router logits 的计算、softmax 或相关辅助损失可单独保留 FP32。原因不是“低精度一定错误”，而是 router 对细小分数差特别敏感：Top-K 是离散选择，一旦低精度表示让两个 logits 变成同一个数，后续 stable softmax 再规范也无法找回已经丢失的差值。</p>
+  <p>构造 11 个专家的 logits：前 10 个都是 \(128\)，最后一个是 \(128.5\)。以 BF16 的最近偶数舍入为例，在 \(128\) 附近相邻可表示值的间隔为 1，\(128.5\) 位于 \(128\) 与 \(129\) 的中点，可舍入到 \(128\)。于是低精度表示可能变成 11 个完全相同的 logits。这个间隔结论针对该数值区间的 BF16，<strong>不能泛化成 FP16 也有同样网格</strong>。</p>
+  <div class="formula left">\[\begin{aligned}
+  x&=[\underbrace{128,\ldots,128}_{10\text{ 个}},128.5],\\
+  \operatorname{round}_{\mathrm{BF16}}(x)&=[\underbrace{128,\ldots,128}_{10\text{ 个}},128]\quad\text{（本例舍入口径）}.
+  \end{aligned}\]</div>
+  <p>未舍入时，减去最大值 \(128.5\) 不改变 softmax，高 logit 的专家概率为</p>
+  <div class="formula">\[p_{\max}=\frac{e^{128.5}}{10e^{128}+e^{128.5}}
+  =\frac{e^{0.5}}{10+e^{0.5}}
+  \approx\boxed{0.1415366745}.\]</div>
+  <p>其余每个专家的概率为 \(1/(10+e^{0.5})\approx0.0858463326\)。若舍入后 11 个 logits 全相等，softmax 只能给出</p>
+  <div class="formula">\[p_i=\frac1{11}\approx\boxed{0.0909090909},\qquad i=1,\ldots,11.\]</div>
+  <p>因此，最高概率从真实的 \(p_{\max}\) 降到舍入后的 \(1/11\)，其<strong>相对原最高概率的下降</strong>为</p>
+  <div class="formula">\[\frac{p_{\max}-1/11}{p_{\max}}
+  =1-\frac{1}{11p_{\max}}
+  \approx\boxed{35.76994\%}\approx35.77\%.\]</div>
+  <p>这里必须说清比较方向：若反过来从均匀概率升到 \(p_{\max}\)，相对增幅约 \(55.69\%\)；本页的 \(35.77\%\) 是“信息被舍入抹掉后，原最高概率相对自身下降”的口径。softmax 的减最大值技巧只能防止指数溢出，不能恢复输入表示阶段已经丢失的 0.5。FP32 router 的价值正是在关键选择前保留更细的数值分辨率。</p>
+  <p>“router 用 FP32”还意味着要明确混合精度边界：可以在 router 线性层、softmax 和辅助损失处保留 FP32，再把选中专家所需的激活按模型设计转换为其他精度；它不表示专家 FFN、attention 和所有通信都自动变成 FP32。FP32 也不是消除一切路由波动的保证——两个真实 logits 若极接近，数据或参数的微小变化仍可能交换 Top-K 顺序。它解决的是可表示分辨率不足这一类风险，而不是让离散选择变成连续函数。评估时应分别检查 logits 的存储精度、计算精度、softmax 精度和跨设备传输精度。</p>
+  <svg viewBox="0 0 960 390" role="img" aria-labelledby="m9-svg-title m9-svg-desc" style="display:block;width:100%;height:auto;margin:20px 0;background:#fafaf8;border:1px solid #dedbd3;border-radius:12px">
+    <title id="m9-svg-title">BF16 舍入前后最高 router 概率的教学算例</title>
+    <desc id="m9-svg-desc">十个 logit 为 128，一个为 128.5。未舍入时最高概率约 0.14154，舍入成全相等后每个概率约 0.09091，最高概率相对自身下降约 35.77%。</desc>
+    <g font-family="system-ui,-apple-system,sans-serif" fill="#263442">
+      <text x="480" y="36" text-anchor="middle" font-size="19" font-weight="600">教学算例：不是 PDF p.49 的曲线数字化</text>
+      <text x="80" y="82" font-size="16">原始 logits：10 × 128，1 × 128.5</text>
+      <text x="80" y="111" font-size="15" fill="#687680">减最大值后：10 × −0.5，1 × 0</text>
+      <rect x="80" y="142" width="620" height="52" rx="8" fill="#e7f1eb"/>
+      <rect x="80" y="142" width="435" height="52" rx="8" fill="#75a084"/>
+      <text x="730" y="175" font-size="18">pmax ≈ 0.1415367</text>
+      <text x="80" y="237" font-size="16">BF16 本例舍入后：11 × 128</text>
+      <text x="80" y="266" font-size="15" fill="#687680">所有 logits 相同，softmax 只能均匀分配</text>
+      <rect x="80" y="297" width="620" height="52" rx="8" fill="#f0ece7"/>
+      <rect x="80" y="297" width="280" height="52" rx="8" fill="#bd8f76"/>
+      <text x="730" y="330" font-size="18">1 / 11 ≈ 0.0909091</text>
+      <text x="500" y="377" text-anchor="middle" font-size="15" fill="#9a654c">最高概率相对下降：(0.1415367 − 0.0909091) / 0.1415367 ≈ 35.77%</text>
+    </g>
+  </svg>
+
+  <h2 id="sec-zloss">z-loss：惩罚 log-sum-exp，而不是直接惩罚专家不均</h2>
+  <p>令 router logits 为 \(x\in\mathbb R^N\)。忽略可选的批平均和系数，z-loss 定义为</p>
+  <div class="formula">\[Z(x)=\log\sum_{j=1}^{N}e^{x_j},\qquad \boxed{L_z(x)=Z(x)^2=\left(\log\sum_{j=1}^{N}e^{x_j}\right)^2}.\]</div>
+  <p>因为 \(\partial Z/\partial x_i=e^{x_i}/\sum_je^{x_j}=p_i\)，所以完整梯度为</p>
+  <div class="formula">\[\boxed{\frac{\partial L_z}{\partial x_i}=2Z(x)p_i},\qquad
+  \nabla_xL_z=2\left(\log\sum_je^{x_j}\right)\softmax(x).\]</div>
+  <p>若实际目标写成 \(\beta L_z\)，梯度整体再乘 \(\beta\)。这个形式有几个直接后果：softmax 概率越大的专家，分到的 z-loss 梯度越大；当 \(Z&gt;0\) 时，梯度下降倾向压低 logits，使 log-sum-exp 下降；它约束的是 router logits 的整体尺度，而不是 \(f_iP_i\) 所刻画的专家负载相关性。</p>
+  <h3>共同偏置：softmax 完全不变，z-loss 却会改变</h3>
+  <p>给所有 logits 加同一个标量 \(c\)，即 \(x'_j=x_j+c\)，有</p>
+  <div class="formula left">\[\begin{aligned}
+  p'_i&=\frac{e^{x_i+c}}{\sum_je^{x_j+c}}=\frac{e^{x_i}}{\sum_je^{x_j}}=p_i,\\
+  Z(x+c\mathbf1)&=\log\sum_je^{x_j+c}=Z(x)+c,\\
+  L_z(x+c\mathbf1)&=(Z(x)+c)^2\ne L_z(x)\quad\text{通常成立}.
+  \end{aligned}\]</div>
+  <p><strong>数值例：</strong>取 \(x=[0,0]\)。此时 \(p=[.5,.5]\)，\(Z=\ln2\approx.6931471806\)，</p>
+  <div class="formula left">\[\begin{aligned}
+  L_z([0,0])&=(\ln2)^2\approx\boxed{0.4804530139},\\
+  \nabla_xL_z&=2\ln2\times[.5,.5]=[\ln2,\ln2]\approx[.693147,.693147].
+  \end{aligned}\]</div>
+  <p>加共同偏置 \(c=1\)，得到 \(x'=[1,1]\)。softmax 仍是 \([.5,.5]\)，硬 Top-K 排序也不变；但</p>
+  <div class="formula left">\[\begin{aligned}
+  Z(x')&=\ln(2e)=1+\ln2\approx1.6931471806,\\
+  L_z(x')&=(1+\ln2)^2\approx\boxed{2.8667473750},\\
+  \nabla_{x'}L_z&=(1+\ln2)[1,1]\approx[1.693147,1.693147].
+  \end{aligned}\]</div>
+  <p>如果此时计算 balance loss，softmax 概率与硬分配都未变，所以相应 \(f,P\) 也不变；z-loss 却从约 0.48045 变为 2.86675。这个对照直接证明二者不是同一目标。这里的共同标量 \(c\) 是数学构造，不是模块 07 中每专家各自不同的 V3 bias \(b_i\)。</p>
+
+  <h2 id="sec-finetune">从 p.49 稳定性图到 p.50 微调：结论要限定在证据内</h2>
+  <div class="paper-card">
+    <h3>ST-MoE：稳定 router 与可迁移稀疏专家</h3>
+    <div class="paper-meta">Zoph 等 · 2022 · <a href="assets/lecture_04.pdf#page=48">PDF p.48</a> · <a href="assets/lecture_04.pdf#page=49">PDF p.49</a> · <a href="assets/lecture_04.pdf#page=50">PDF p.50</a></div>
+    <div class="tldr">讲义将 FP32 router、可选 z-loss 和微调参数子集放在同一篇工作的稳定性／迁移语境中：它们分别处理数值、logit 尺度和小数据适应问题。</div>
+    <p>p.49 用对照图讨论移除 z-loss 后的稳定性。本页只保留“z-loss 是该实验中的稳定化手段”这一定性信息，不从图中编造精确数值，也不声称任何 MoE 去掉 z-loss 都必然在固定某一步发散。FP32 与 z-loss 可以组合，但机制不同：前者保留数值分辨率，后者通过额外目标约束 log-sum-exp。</p>
+    <p>p.50 指出稀疏 MoE 在较小微调数据上可能过拟合，并把 Zoph 等方案概括为<strong>微调非 MoE MLP 这一参数子集</strong>。这不是“所有 MoE 永远只能更新非 MoE MLP”的普遍定理，也不是“只更新 router”或“所有专家必须冻结”的同义句。是否有效要结合该工作的模型、任务、数据规模和冻结范围理解。</p>
+  </div>
+  <p>同页右侧的 DeepSeek 方案是使用大量数据，并给出 <strong>1.4M SFT</strong>。这是一个具体训练配方的数据量，不是“达到 1.4M 条就不会过拟合”的门槛，也不能推出更少数据必然失败。数据混合、任务多样性、学习率、更新参数、正则化与基础模型都会改变结论。</p>
+  <div class="insight"><span class="tag">两条方案不必互相排斥</span>参数子集方案试图减少在小数据上自由适应的条件参数，大量 SFT 则从数据侧缓解过拟合。课程把二者并列，是在展示不同工程选择，而不是宣布唯一最佳实践。评估时应报告微调集规模、可训练参数清单、验证集与基线，而不是只写“MoE 容易过拟合”。</div>
+
+  <h2 id="sec-upcycling">Upcycling：dense checkpoint 怎样变成 MoE 起点</h2>
+  <p><a href="assets/lecture_04.pdf#page=51">PDF p.51</a> 提出的问题是：能否利用已经预训练的 LM 初始化 MoE，而不是丢弃 dense 权重、从头训练全部专家？完整流程可拆成四个决定。</p>
+  <ol>
+    <li><strong>复制 dense FFN：</strong>把原 FFN 权重复制到多个专家。初始化时各专家函数相同，因此 dense 学到的变换被保留；但总参数增加，后续必须让专家接触不同 token 与梯度才会分化。</li>
+    <li><strong>切分 dense FFN：</strong>若要更细粒度专家，可按中间神经元切 \(W^{(1)}\) 的行与 \(W^{(2)}\) 的对应列。切分保持矩阵形状对齐，但不等于任意切碎张量，也不保证 Top-K 后仍与原函数完全一致。</li>
+    <li><strong>初始化新 router：</strong>原 dense 模型没有专家选择器，需要新增并初始化 router。设计上常希望早期不要极端塌缩到少数专家，让各专家获得训练信号；具体随机、均匀或其他初始化属于实现选择，不能把某一种当作 upcycling 定义。</li>
+    <li><strong>继续训练并促使分化：</strong>不同专家收到不同 token 子集，门控加权和专家梯度随之不同，原本相同或切分得到的函数才逐渐专门化。router 也同步学习怎样的输入应走哪条路径。</li>
+  </ol>
+  <p>设 dense FFN 为 \(F(x)=W^{(2)}\sigma(W^{(1)}x)\)，其中 \(W^{(1)}\in\mathbb R^{d_{ff}\times d}\)、\(W^{(2)}\in\mathbb R^{d\times d_{ff}}\)。复制到专家 \(e\) 后，若初始 \(F_e=F\)，且所选专家门控满足 \(\sum_{e\in\mathcal S(x)}g_e(x)=1\)，则</p>
+  <div class="formula">\[y(x)=\sum_{e\in\mathcal S(x)}g_e(x)F_e(x)
+  =\left(\sum_{e\in\mathcal S(x)}g_e(x)\right)F(x)=F(x).\]</div>
+  <p>这说明在<strong>复制完全相同且门控归一化</strong>的条件下，即使 Top-K 只选一个子集，初始 MoE 分支也能保持原 dense 函数。若实际架构还做缩放、共享专家或非归一化门控，应按该架构重算，不能直接套用。</p>
+  <p>切分则可用下标集合写清形状。把中间维划分成互不相交的 \(\mathcal I_e\)，令</p>
+  <div class="formula">\[W^{(1)}_e=W^{(1)}[\mathcal I_e,:]\in\mathbb R^{|\mathcal I_e|\times d},\qquad
+  W^{(2)}_e=W^{(2)}[:,\mathcal I_e]\in\mathbb R^{d\times|\mathcal I_e|}.\]</div>
+  <p>若所有切分专家都以系数 1 求和，并且每个中间神经元恰好出现一次，则 \(\sum_eW^{(2)}_e\sigma(W^{(1)}_ex)=W^{(2)}\sigma(W^{(1)}x)\)。但 Top-K 只选部分切分或改成平均门控时，这个恒等式通常不成立，需要继续训练恢复并扩展能力。</p>
+
+  <h2 id="sec-cases">重要案例卡片：MiniCPM 与 Qwen 的数字应该怎样读</h2>
+  <div class="paper-card">
+    <h3>Sparse Upcycling：从 dense checkpoint 启动稀疏训练</h3>
+    <div class="paper-meta">Komatsuzaki 等 · 2022 · <a href="assets/lecture_04.pdf#page=51">讲义 PDF p.51</a></div>
+    <div class="tldr">核心价值不是“把参数量复制几倍”本身，而是让 MoE 从已有语言模型能力出发，把训练预算用于路由学习和专家分化，而不是重新学会 dense 权重中已有的一切。</div>
+    <p>阅读任何 upcycling 案例，都应问四件事：dense 的哪些权重被复用，专家采用复制还是切分，router 如何进入训练，以及继续训练用了多少 token。只报告总参数增加，无法说明初始化是否保持函数，也无法说明专家是否已经真正专门化。</p>
+  </div>
+  <div class="paper-card">
+    <h3>MiniCPM：约 13.6B total、约 4B active，top-2 的 8 专家案例</h3>
+    <div class="paper-meta">Upcycling 实例 · <a href="assets/lecture_04.pdf#page=52">讲义 PDF p.52</a></div>
+    <div class="tldr">该案例使用 8 个专家、每 token top-2，讲义口径约 13.6B total、约 4B active，并以约 520B tokens 的继续训练展示相对 base model 的增益。</div>
+    <p><strong>total</strong> 统计整个模型的参数，<strong>active</strong> 统计一个 token 前向路径上被激活的参数口径；二者还包含非专家主干等部分，不能仅用 \(13.6\times2/8\) 来推 active，也不能用 \(4\times8/2\) 反推 total。约 520B tokens 是该案例继续训练量，不是任何 upcycling 都必须达到的固定预算。幻灯片说“shows gains”，本页不另行编造具体基准提升。</p>
+  </div>
+  <div class="paper-card">
+    <h3>Qwen MoE：60 routed + 4 shared，而不是“总共只有 top-4”</h3>
+    <div class="paper-meta">从 Qwen 1.8B 初始化 · <a href="assets/lecture_04.pdf#page=53">讲义 PDF p.53</a></div>
+    <div class="tldr">模型共有 \(60+4=64\) 个专家；每 token 从 60 个 routed experts 中选 top-4，同时 4 个 shared experts 始终参与，因此按专家分支数计为 4 routed + 4 shared。</div>
+    <p>这里“top-k=4”修饰 routed 部分，不是在全部 64 个专家中总共只选 4 个。共享专家始终开启，不能用 router 的 top-4 把它们排除。讲义还指出它从 Qwen 1.8B 模型初始化，架构与 DeepSeekMoE 的思路相近，并把它列为早期得到确认的 upcycling 成功案例之一；这些表述不等于给出可套用到所有模型的 active 参数比例。</p>
+  </div>
+
+  <h2 id="sec-initialization">一个可复制核验的初始化例：函数相同不等于专家已分化</h2>
+  <p>用极简线性 FFN 说明函数保持。设 dense 分支为 \(F(x)=2x\)，复制成 4 个专家，每个仍满足 \(F_e(x)=2x\)。对某个输入，router 选择专家 1 和 3，归一化门控分别为 \(.6,.4\)，则</p>
+  <div class="formula">\[y=.6F_1(x)+.4F_3(x)=.6(2x)+.4(2x)=2x.\]</div>
+  <p>代入 \(x=3\)，dense 输出为 6，MoE 输出也是 \(.6\times6+.4\times6=6\)。改成另一组归一化门控，结果仍是 6，因为专家函数完全相同。总专家权重已从 1 份变成 4 份，这个 token 只激活其中 2 份，但<strong>函数保持与专家分化是两回事</strong>：此刻所有专家仍是同一个 \(2x\)，没有专门化。</p>
+  <p>继续训练后，若专家 1 收到的 token 使其学成 \(F_1(x)=2.1x\)，专家 3 学成 \(F_3(x)=1.8x\)，相同门控下输出变为</p>
+  <div class="formula">\[y=.6(2.1\times3)+.4(1.8\times3)=3.78+2.16=5.94.\]</div>
+  <p>这个玩具数例不是模型性能实验，只用于区分三个状态：复制后的初始函数、top-k 激活的参数子集、继续训练后的专家差异。真实专家含非线性和高维矩阵，router 与专家也会共同变化，不能从这两个数推测任何实际模型收益。</p>
+
+  <h2 id="sec-pitfalls">易错点与证据边界</h2>
+  <div class="warn"><span class="tag">1 · stable softmax 能修复低精度 logit 舍入</span>减最大值只改善指数计算的数值范围；若 128 与 128.5 已在表示阶段变成同一个值，softmax 无法恢复差值。</div>
+  <div class="warn"><span class="tag">2 · “相对下降 35.77%”方向写反</span>本例是从未舍入的 \(p_{\max}\approx.1415367\) 到均匀的 \(1/11\)，下降量除以原 \(p_{\max}\)，得到约 35.77%。若以均匀值为分母算上升，则是另一个百分比。</div>
+  <div class="warn"><span class="tag">3 · softmax 不变，所以 z-loss 也不变</span>共同偏置确实不改变 softmax，却使 \(Z\) 变为 \(Z+c\)，平方项及其梯度都会改变。balance loss 与 z-loss 不能因此混为一谈。</div>
+  <div class="warn"><span class="tag">4 · 给 p.49 曲线编精确数字</span>本页只使用原图的定性稳定性信息。没有可靠读取依据时，不写具体 loss、训练步数、提升百分比或普适发散时间。</div>
+  <div class="warn"><span class="tag">5 · 把 ST-MoE 参数子集和 1.4M SFT 变成普遍规则</span>前者是特定工作的微调方案，后者是 DeepSeek 具体配方。它们提供设计参考，不构成所有 MoE 的必要条件或充分保证。</div>
+  <div class="warn"><span class="tag">6 · 复制权重后立即宣称专家已经专门化</span>复制初始时专家函数相同，函数可以保持 dense 输出；只有路由分配和继续训练产生不同梯度后，专家才逐渐分化。</div>
+  <div class="warn"><span class="tag">7 · Qwen 的 64 个专家总共只激活 4 个</span>60 个 routed 中选 top-4，另有 4 个 shared 始终参与，即 4+4 条专家分支；总专家数为 64。MiniCPM 的 total／active 也不能只按 8 与 2 做简单乘法。</div>
+
+  <h2 id="sec-recap">逻辑串联：从一个小数点到一整套训练流程</h2>
+  <p>MoE 的稀疏路径由 router 决定，因此数值稳定性具有离散后果。BF16 教学例中，128 与 128.5 的差异被舍入抹掉，softmax 从有偏分布退化为均匀分布；FP32 router 保留更细分辨率，z-loss 则从目标函数侧约束 log-sum-exp。z-loss 对共同偏置敏感，而 softmax 与 balance 统计在相同条件下不变，说明它解决的不是负载均衡的同一个问题。p.49 的稳定性证据应保持定性，p.50 的微调方案也必须连同参数范围和数据配方阅读。</p>
+  <p>训练初始化则回答另一个问题：能否复用 dense 已学到的函数。upcycling 通过复制或切分 FFN、加入 router、继续训练，让 MoE 从可用 checkpoint 出发；复制可在归一化门控下保持函数，切分必须对齐矩阵形状，而真正的专家分化来自后续不同 token 与梯度。MiniCPM 的约 13.6B total／4B active、top-2／8 experts／约 520B tokens，以及 Qwen 的 60 routed + 4 shared、top-4 routed + 4 shared，都是具体设计实例，不是通用比例。至此，路由、均衡、通信、稳定性和初始化已连成完整 MoE 训练图景。</p>
+
+  <h2 id="sec-quiz">分层自测：先独立作答，再展开详细答案</h2>
+  <div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+  <div class="quiz">
+    <details><summary>1. 定量计算：10 个 logits 为 128、1 个为 128.5，为什么舍入后最高概率相对下降约 35.77%？</summary><div class="answer"><span class="tag">参考答案与推理</span>未舍入时，约去公共因子 \(e^{128}\)，最高概率为 \(p_{\max}=e^{.5}/(10+e^{.5})\approx.1415366745\)。在本例 BF16 最近偶数舍入口径下，128.5 可变为 128，11 个 logits 全相等，因此每项概率变为 \(1/11\approx.0909090909\)。下降比例为 \((p_{\max}-1/11)/p_{\max}=1-1/(11p_{\max})\approx.3576994\)，即约 35.77%。stable softmax 无法补救，因为差值在 softmax 前已被表示精度抹掉。</div></details>
+    <details><summary>2. 机制推导：写出 z-loss 的梯度，并用共同偏置说明它与 balance loss 的不同。</summary><div class="answer"><span class="tag">参考答案与推理</span>令 \(Z=\log\sum_je^{x_j}\)、\(L_z=Z^2\)，则 \(\partial Z/\partial x_i=p_i\)，所以 \(\nabla_xL_z=2Z\softmax(x)\)。对 \(x'=x+c\mathbf1\)，softmax 不变，但 \(Z'=Z+c\)、\(L_z'=(Z+c)^2\)。例如 \(x=[0,0]\) 时 \(L_z=(\ln2)^2\approx.480453\)，变为 \([1,1]\) 后是 \((1+\ln2)^2\approx2.866747\)，而 \(p=[.5,.5]\) 不变。硬排序和相应 balance 统计在该构造中不变，说明 z-loss 主要约束 logits 尺度，不是直接做专家负载均衡。</div></details>
+    <details><summary>3. 证据判读：为什么不能说“去掉 z-loss 必然在某步发散”，也不能说“1.4M SFT 是 MoE 微调安全线”？</summary><div class="answer"><span class="tag">参考答案与推理</span>p.49 是特定设置下的对照图，可支持 z-loss 的稳定性作用，但本页没有可靠的精确步数和普适频率依据，不能从图像编造定律。p.50 的 1.4M 是 DeepSeek 的具体 SFT 配方，不是理论上防止过拟合的阈值；数据组成、任务、参数子集和优化设置都会改变结果。ST-MoE 的非 MoE MLP 微调结论也须限定在其研究范围内，不能推广成所有 MoE 的唯一做法。</div></details>
+    <details><summary>4. 机制与设计：复制和切分 dense FFN 各怎样保持形状？为什么还需要 router 初始化与继续训练？</summary><div class="answer"><span class="tag">参考答案与推理</span>复制让 \(W_e^{(1)}=W^{(1)},W_e^{(2)}=W^{(2)}\)，形状与原 FFN 相同；若门控归一化且专家函数相同，初始加权和可保持 dense 输出。切分则把 \(W^{(1)}\) 的某些中间行与 \(W^{(2)}\) 的对应列一起取出，得到 \(W_e^{(1)}\in\mathbb R^{|\mathcal I_e|\times d}\)、\(W_e^{(2)}\in\mathbb R^{d\times|\mathcal I_e|}\)。dense 没有 router，必须新增并初始化，且避免早期极端塌缩。继续训练让不同专家接收不同 token 与梯度，才会从复制或切分起点逐渐专门化。</div></details>
+    <details><summary>5. 错误诊断：把 MiniCPM active 算成 \(13.6\times2/8\)，并把 Qwen 描述为“64 个专家总共激活 4 个”，错在哪里？</summary><div class="answer"><span class="tag">参考答案与推理</span>MiniCPM 的约 13.6B total 与约 4B active 是案例口径，total／active 还涉及非专家主干及具体参数统计，不能只按 8 个专家、top-2 做线性比例计算。Qwen 则是 60 个 routed experts 加 4 个 shared experts，总计 64；top-4 只作用于 routed 部分，4 个 shared 还始终参与，所以按分支数是 4 routed + 4 shared，而非全模型只激活 4 个。正确做法是分清总参数、激活参数、routed 选择和 shared 常开路径。</div></details>
+  </div>
+
+  <div class="completion"><span>能手算 FP32 示例和 z-loss 梯度，说清证据边界与 upcycling 四步，再标记完成。</span><button class="button small" type="button" data-complete="09" aria-pressed="false">标记本模块为已完成</button></div>
+  <nav class="nav-footer" aria-label="模块前后导航">
+    <a href="module_08.html"><span class="dir">上一页 · PDF p.44–47</span>← 专家并行与通信</a>
+    <a class="next" href="module_10.html"><span class="dir">下一页 · PDF p.54–56</span>DeepSeek V1／V2／V3 →</a>
+  </nav>
+</div></main>
+<button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body>
+</html>

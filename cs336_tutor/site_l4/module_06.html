@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CS336 Lecture 4 模块 06：Top-K 梯度、REINFORCE 与 baseline 无偏证明、Noisy Top-K 和 Switch input jitter。">
+<title>模块 06 · 离散路由如何训练 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css"><link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航">
+  <button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button>
+  <div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div>
+  <div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div>
+  <nav></nav>
+  <div class="foot">Stanford CS336<br>Lecture 4 · Attention Alternatives and MoE<br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div>
+</aside>
+<main id="main-content"><div class="content">
+<div class="kicker">MODULE 06 · PDF p.36–39 · 离散选择的训练</div>
+<h1>离散路由如何训练：选择不可微，路径并非全不可微</h1>
+<p class="lede">MoE 需要硬稀疏来节省计算，但 Top-K 的选择边界是普通反向传播难以处理的离散操作。解决思路不是一句“加个 softmax”就结束：固定选择后，门控和专家仍有正常梯度；若直接优化离散策略，可用 REINFORCE 构造无偏但高方差的估计；若加入随机扰动，则可探索不同专家并提高鲁棒性，却仍没有让 argTopK 本身变得可微。本模块把这三件事分开，并严格区分 Shazeer 的加性高斯 Noisy Top-K 与 Switch 的乘法 input jitter。</p>
+<div class="note"><span class="tag">本模块核心问题</span>学完后，你应能回答：Top-K mask 的梯度为何几乎处处为 0，而 gate／expert 为什么仍可微？成本形式 REINFORCE 如何写出，baseline 为何不改变期望梯度？对 \(\pi=[0.6,0.4]\)、成本 4、baseline 1.5 如何完成一步计算？Noisy Top-K 的高斯噪声在哪里加入、scale 如何学习？Switch 的均匀乘法 jitter 与它有何差别，ST-MoE 后来做了什么？</div>
+<div class="page-toc"><div class="toc-title">本页内容</div><ol>
+<li><a href="#sec-map">原始材料逐页地图与年份校正</a></li>
+<li><a href="#sec-nondiff">Top-K 不可微的准确含义</a></li>
+<li><a href="#sec-reinforce">REINFORCE：成本形式与符号方向</a></li>
+<li><a href="#sec-baseline">Baseline 无偏证明与完整算例</a></li>
+<li><a href="#sec-noisy">Shazeer Noisy Top-K</a></li>
+<li><a href="#sec-jitter">Switch 乘法 Jitter 与 ST-MoE</a></li>
+<li><a href="#sec-pitfalls">易错点与诊断清单</a></li>
+<li><a href="#sec-recap">逻辑串联</a></li>
+<li><a href="#sec-quiz">五道分层自测</a></li>
+</ol></div>
+
+<h2 id="sec-map">原始材料逐页地图与年份校正</h2>
+<p>本模块覆盖 <a class="chip" href="assets/lecture_04.pdf#page=36">PDF p.36</a> 至 <a class="chip" href="assets/lecture_04.pdf#page=39">PDF p.39</a>。讲义在这四页搭出训练方法的选择树，负载均衡损失的公式留给下一模块；本页专注于离散梯度、REINFORCE 和两类随机扰动。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>页码</th><th>原始内容</th><th>本页展开</th></tr></thead>
+<tbody>
+<tr><td><a href="assets/lecture_04.pdf#page=36">p.36</a></td><td>稀疏门控不可微；候选方案为 RL、随机扰动、启发式 balancing losses。</td><td>先区分 mask、gate、expert 三条梯度路径，再说明实践中山头通常是均衡损失，而非 RL。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=37">p.37</a></td><td>REINFORCE 可行，但没有好到成为明确赢家；方差和复杂度限制普及。</td><td>写出成本形式的 score-function 估计、baseline 无偏性、logits 上的一步更新方向。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=38">p.38</a></td><td>Shazeer et al. 2017：高斯扰动、可学习 noise scale、KeepTopK 与 softmax。</td><td>逐项解释公式，强调噪声在选择前加入，并检查它到底解决了什么、没解决什么。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=39">p.39</a></td><td>Fedus et al. 2022 的均匀乘法 jitter，目标是减少脆弱性；Zoph et al. 2022 后续移除。</td><td>对比扰动位置、分布、尺度和训练目的，不从单次表格推出普适稳定性结论。</td></tr>
+</tbody></table></div>
+<div class="correction"><span class="tag">年份校正 · Clark et al. 2022</span>p.37 图注写作“Clark et al 2020”，但 p.30 已明确写作 Clark ’22；本站统一采用 <strong>2022</strong>，不是 2020。后文讨论其 REINFORCE baseline 与路由比较时，不再延续 p.37 的年份笔误。</div>
+
+<h2 id="sec-nondiff">Top-K 不可微的准确含义：硬选择、软门控、专家参数分开看</h2>
+<p>设 router logits 为 \(z=xW_g\)，Top-K 选择集合为 \(\mathcal S(z)\)，硬 mask 为 \(m_i(z)=\mathbf1[i\in\mathcal S(z)]\)。在一个没有并列、且微小扰动不会改变 Top-K 集合的邻域里，\(\mathcal S(z)\) 是常数，因此：</p>
+<div class="formula">\[
+\frac{\partial m_i(z)}{\partial z_j}=0
+\quad\text{几乎处处成立；在选择边界／并列处通常无定义}
+\]<small>不是“每一点都严格为 0”：跨越 Top-K 边界时选择会跳变，那里普通导数不存在。工程上说“梯度为 0”，指的是几乎处处且没有可用方向。</small></div>
+<p>然而，给定一次前向已经选出的集合 \(\mathcal S\)，输出可写为：</p>
+<div class="formula">\[
+y=\sum_{i\in\mathcal S}g_i(z)E_i(x;\theta_i)
+\]<small>\(g_i\) 是选中专家的连续门控，\(E_i\) 是专家网络。把 \(\mathcal S\) 当作本次局部反向传播的固定索引后，\(g_i\) 与 \(E_i\) 仍可微。</small></div>
+<div class="formula">\[
+\frac{\partial y}{\partial \theta_i}=g_i(z)\frac{\partial E_i}{\partial\theta_i}\ (i\in\mathcal S),
+\qquad
+\frac{\partial y}{\partial z_j}=\sum_{i\in\mathcal S}\frac{\partial g_i(z)}{\partial z_j}E_i
+\]<small>未选中的专家对当前 token 没有这条前向路径，因而没有这项普通梯度；选中门控的导数形式取决于 full-softmax-mask 或 Top-K-softmax 等定义。</small></div>
+<p>所以“sparse gating decisions are not differentiable”不应被误读成整个 MoE 都不能反向传播。真实情况是：<strong>专家能学、选中门控能学，但普通路径不会告诉 router“把另一个专家换进 Top-K 会怎样”。</strong>当选择长期不变时，未选专家缺少训练信号，路由也难以通过硬索引自身探索替代分配。</p>
+<figure class="diagram">
+<svg viewBox="0 0 840 360" role="img" aria-labelledby="m06-grad-title m06-grad-desc">
+<title id="m06-grad-title">Top-K 选择与普通梯度路径</title><desc id="m06-grad-desc">logits 经硬 Top-K mask 产生选择集合，mask 对 logits 的梯度几乎处处为零；固定选择后，连续门控与选中专家到输出仍可微，REINFORCE 则通过采样策略的对数概率和成本估计离散决策梯度。</desc>
+<defs><marker id="m06-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#526c60"/></marker><marker id="m06-red-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#a25343"/></marker></defs>
+<g font-size="15" fill="#26362f">
+<rect x="24" y="80" width="126" height="60" rx="8" fill="#f7f4ec" stroke="#526c60"/><text x="87" y="116" text-anchor="middle">logits z = xWg</text>
+<rect x="210" y="24" width="155" height="60" rx="8" fill="#f8ece8" stroke="#a25343"/><text x="287" y="49" text-anchor="middle">硬 Top-K mask</text><text x="287" y="71" text-anchor="middle" font-size="13">选择集合 S</text>
+<rect x="210" y="150" width="155" height="60" rx="8" fill="#eef3ef" stroke="#526c60"/><text x="287" y="175" text-anchor="middle">连续门控 gi(z)</text><text x="287" y="197" text-anchor="middle" font-size="13">固定 S 后可微</text>
+<rect x="430" y="80" width="150" height="60" rx="8" fill="#eef3ef" stroke="#526c60"/><text x="505" y="105" text-anchor="middle">选中专家 Ei(x)</text><text x="505" y="127" text-anchor="middle" font-size="13">专家参数可微</text>
+<rect x="655" y="80" width="150" height="60" rx="8" fill="#f7f4ec" stroke="#526c60"/><text x="730" y="116" text-anchor="middle">输出 y 与成本 C</text>
+<rect x="210" y="266" width="370" height="58" rx="8" fill="#f6f0e3" stroke="#8b7444"/><text x="395" y="291" text-anchor="middle">REINFORCE：对采样策略 log πθ(a|x)</text><text x="395" y="313" text-anchor="middle" font-size="13">用 (C−b) 构造离散选择的策略梯度</text>
+</g>
+<g fill="none" stroke-width="2">
+<line x1="150" y1="95" x2="210" y2="60" stroke="#526c60" marker-end="url(#m06-arrow)"/>
+<line x1="150" y1="125" x2="210" y2="171" stroke="#526c60" marker-end="url(#m06-arrow)"/>
+<line x1="365" y1="180" x2="430" y2="125" stroke="#526c60" marker-end="url(#m06-arrow)"/>
+<line x1="365" y1="54" x2="430" y2="93" stroke="#a25343" stroke-dasharray="6 5" marker-end="url(#m06-red-arrow)"/>
+<line x1="580" y1="110" x2="655" y2="110" stroke="#526c60" marker-end="url(#m06-arrow)"/>
+<path d="M730 140 C730 250 610 295 580 295" stroke="#8b7444" stroke-dasharray="6 5" marker-end="url(#m06-arrow)"/>
+</g>
+<text x="188" y="43" text-anchor="end" font-size="13" fill="#a25343">普通 mask 梯度几乎处处 0</text>
+<text x="402" y="234" text-anchor="middle" font-size="13" fill="#526c60">固定选择后：gate／expert 正常反向传播</text>
+<figcaption>导师绘制的计算图。绿色实线表示常规可微路径，红色虚线表示硬选择造成的障碍，金色虚线表示策略梯度利用采样成本，而不是把 argTopK 误当成连续函数。</figcaption>
+</figure>
+<div class="insight"><span class="tag">三条实践路线</span>p.36 给出的分流是：用 RL 直接处理离散策略；用随机扰动增强探索与鲁棒性；用启发式负载均衡损失塑造可用路由。讲义提示实践中常用的是第三类，下一模块将推导其梯度。三类方法可以组合，并非互相排斥。</div>
+
+<h2 id="sec-reinforce">REINFORCE：把离散分配视为采样动作</h2>
+<p>令 \(a\) 是一次离散路由动作，可以是选中的专家，也可以是整个 Top-K 集合；\(\pi_\theta(a\mid x)\) 是 router 对该动作的概率。采用<strong>成本最小化</strong>形式，定义期望成本：</p>
+<div class="formula">\[
+J(\theta)=\mathbb E_{a\sim\pi_\theta(\cdot\mid x)}[C(a,x)]
+\]<small>本页用 cost 而非 reward，避免“最大化回报”和“最小化 loss”的符号混淆。若成本本身还有连续可微部分，总梯度还应加上相应的直接路径。</small></div>
+<p>在暂时把采样成本数值 \(C\) 对 \(\theta\) 的直接依赖分离出来后，利用 \(\nabla_\theta\pi_\theta=\pi_\theta\nabla_\theta\log\pi_\theta\)：</p>
+<div class="formula left">\[
+\begin{aligned}
+\nabla_\theta J
+&=\sum_a C(a,x)\nabla_\theta\pi_\theta(a\mid x)\\
+&=\sum_a\pi_\theta(a\mid x)C(a,x)\nabla_\theta\log\pi_\theta(a\mid x)\\
+&=\mathbb E_{a\sim\pi_\theta}\left[C(a,x)\nabla_\theta\log\pi_\theta(a\mid x)\right].
+\end{aligned}
+\]</div>
+<p>采样一个动作 \(a\)，就可用 \(C\nabla\log\pi_\theta(a\mid x)\) 估计离散部分的梯度。若成本还写作 \(C(a,x,\theta)\) 且存在连续依赖，更完整的乘积法则是：</p>
+<div class="formula">\[
+\nabla_\theta J
+=\mathbb E\left[\nabla_\theta C(a,x,\theta)+C(a,x,\theta)\nabla_\theta\log\pi_\theta(a\mid x)\right]
+\]<small>第一项是普通可微路径，第二项是 score-function 路径。实现时必须明确 detach 的究竟是什么，避免漏掉或重复计算。</small></div>
+<h3>成本形式下的更新方向</h3>
+<p>梯度下降执行 \(\theta\leftarrow\theta-\eta(C-b)\nabla\log\pi_\theta(a\mid x)\)。若本次成本高于 baseline，\(C-b>0\)，更新会降低该动作的对数概率方向；若低于 baseline，则提高其概率方向。这与直觉一致：比基准差的动作少选，比基准好的动作多选。若使用 reward 最大化，符号写法会不同，不能把两套公式混抄。</p>
+<div class="paper-card" id="paper-clark">
+<h3>Unified Scaling Laws for Routed Language Models（Clark et al., 2022）</h3>
+<div class="paper-meta"><span class="org">讲义锚点</span> · <a href="assets/lecture_04.pdf#page=30">p.30</a>、<a href="assets/lecture_04.pdf#page=37">p.37</a> · 年份统一为 2022</div>
+<div class="tldr">把学习式路由与 Hash 等基线放在路由模型的比较中；REINFORCE 是“原则上正确”的离散优化方案，但讲义强调其收益并未好到抵消方差与实现复杂度。</div>
+<h4>背景</h4><p>专家数量与路由方式共同决定条件计算的收益。若只报学习路由的结果而没有固定分配等基线，很难判断策略学习本身贡献了多少。</p>
+<h4>方法</h4><p>讲义图中并列 Hash、RL-R 等路由比较，并标注 REINFORCE baseline approach。其核心是用采样路由的成本和对数策略概率估计离散选择的梯度。</p>
+<h4>结果</h4><p>讲义的克制结论是“REINFORCE does work”，但“not so much better that it’s a clear win”。本页不转录图中的细小 loss 数字，也不把它改写成 RL 全面胜出。</p>
+<h4>局限</h4><p>每个 token 都有大量潜在路由动作，采样成本噪声大，信用分配困难；高方差估计与额外实现复杂度会削弱实际吸引力。</p>
+<h4>传承</h4><p>它保留了策略梯度的理论参照：判断 Top-K 近似或启发式目标时，可以追问它们相对直接离散优化省去了什么、又引入了什么偏差。</p>
+</div>
+
+<h2 id="sec-baseline">Baseline：不改变期望梯度，用数值把更新走完</h2>
+<h3>为什么 baseline 不偏心</h3>
+<p>引入 baseline \(b(x)\)，使用估计 \((C-b)\nabla\log\pi\)。只要 \(b(x)\) 在给定 \(x\) 后<strong>不依赖当前采样动作 \(a\)</strong>，它减去的项在期望中为零：</p>
+<details class="proof"><summary>展开证明：baseline 项为何严格消失</summary>
+<div class="formula left">\[
+\begin{aligned}
+\mathbb E_{a\sim\pi_\theta}[b(x)\nabla_\theta\log\pi_\theta(a\mid x)]
+&=b(x)\sum_a\pi_\theta(a\mid x)\nabla_\theta\log\pi_\theta(a\mid x)\\
+&=b(x)\sum_a\nabla_\theta\pi_\theta(a\mid x)\\
+&=b(x)\nabla_\theta\sum_a\pi_\theta(a\mid x)\\
+&=b(x)\nabla_\theta 1=0.
+\end{aligned}
+\]
+</div>
+<p>因此 \(\mathbb E[(C-b)\nabla\log\pi]=\mathbb E[C\nabla\log\pi]\)。baseline 改变单个样本的估计与方差，不改变期望。若让 \(b\) 依赖当前动作 \(a\)，上述把 \(b(x)\) 提到求和外的步骤就不再成立，通常会引入偏差。接近期望成本的 baseline 常有助降方差，但“任意 baseline 都降方差”并不成立；无偏性与降方差是两个命题。</p>
+</details>
+<h3>数值例的准备：两专家 softmax policy</h3>
+<p>设两个动作的概率为 \(\pi=[\pi_1,\pi_2]=[0.6,0.4]\)，对应 logits \(z=[z_1,z_2]\)。softmax 恒等式为：</p>
+<div class="formula">\[
+\frac{\partial\log\pi_a}{\partial z_i}=\mathbf1[i=a]-\pi_i
+\]
+\[
+\nabla_z\log\pi_1=[1-0.6,\,-0.4]=[0.4,-0.4],\qquad
+\nabla_z\log\pi_2=[-0.6,\,1-0.4]=[-0.6,0.6]
+\]</div>
+<p>先验证与成本无关的 baseline 恒等式：</p>
+<div class="formula">\[
+\sum_a\pi_a\nabla_z\log\pi_a
+=0.6[0.4,-0.4]+0.4[-0.6,0.6]=[0,0]
+\]</div>
+<h3>数值例的主计算：采样专家 2，成本 4，baseline 1.5</h3>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>步骤</th><th>代入</th><th>结果与含义</th></tr></thead>
+<tbody>
+<tr><td>1. 采样动作</td><td>\(a=E_2\)，其概率为 0.4</td><td>本次只更新与采样动作相对应的 score-function 估计。</td></tr>
+<tr><td>2. 优势形式成本差</td><td>\(C-b=4-1.5\)</td><td>\(\boxed{2.5}\)，成本高于基准。</td></tr>
+<tr><td>3. 对数概率梯度</td><td>\(\nabla_z\log\pi_2=[-\pi_1,1-\pi_2]\)</td><td>\(\boxed{[-0.6,0.6]}\)。</td></tr>
+<tr><td>4. 单样本梯度估计</td><td>\((C-b)\nabla_z\log\pi_2=2.5[-0.6,0.6]\)</td><td>\(\boxed{[-1.5,1.5]}\)。</td></tr>
+<tr><td>5. 梯度下降</td><td>\(z\leftarrow z-\eta[-1.5,1.5]\)</td><td>\(z_1\) 增加 \(1.5\eta\)，\(z_2\) 减少 \(1.5\eta\)，因此下一步专家 2 的概率下降。</td></tr>
+</tbody></table></div>
+<p>此例中若完全不用 baseline，单样本估计是 \(4[-0.6,0.6]=[-2.4,2.4]\)，方向相同、幅度更大；这不是说 baseline 在每次采样中都只缩小幅度，而是这个特定例子的结果。无偏性来自上面的期望证明，不来自单次更新“看起来更合理”。</p>
+<div class="warn"><span class="tag">为什么仍不常用</span>无偏不等于低方差，也不等于容易训练。路由动作多、成本信号嘈杂、不同 token 相互影响负载，score-function 估计可能需要很多样本；同时还要维护策略、baseline 与普通专家梯度的实现。p.37 的结论正是“可行但未形成明确胜利”，不是 REINFORCE 数学错误。</div>
+
+<h2 id="sec-noisy">Shazeer Noisy Top-K：加性高斯噪声在选择之前</h2>
+<p>p.38 给出的公式可以逐项读成“确定性 router 分数 + 随机探索幅度”，随后才做 Top-K 和 softmax：</p>
+<div class="formula left">\[
+H(x)_i=(xW_g)_i+\epsilon_i\cdot\operatorname{Softplus}\big((xW_{noise})_i\big),
+\qquad \epsilon_i\sim\mathcal N(0,1)
+\]
+\[
+\operatorname{KeepTopK}(v,k)_i=
+\begin{cases}v_i,&v_i\text{ 在 }v\text{ 的 Top-}k\text{ 中},\\-\infty,&\text{否则},
+\end{cases}
+\qquad G(x)=\softmax(\operatorname{KeepTopK}(H(x),k))
+\]</div>
+<ol>
+<li><strong>确定性部分：</strong>\((xW_g)_i\) 是专家 \(i\) 的普通 router logit。</li>
+<li><strong>随机部分：</strong>标准高斯 \(\epsilon_i\) 与一个正尺度相乘，直接加在 logit 上。高斯无界，偶发较大扰动可改变排名。</li>
+<li><strong>学习 noise scale：</strong>\(W_{noise}\) 是可学习参数，softplus 将原始输出映射为正数。模型可以调整各输入、各专家的噪声幅度；并不保证训练一定把噪声降到 0。</li>
+<li><strong>作用在选择前：</strong>先得到 \(H(x)\)，再 KeepTopK，所以噪声能够改变<strong>哪些专家进入集合</strong>，也会改变选中集合内的 softmax 门控。</li>
+<li><strong>Top-K 后 softmax：</strong>未选专家被置为 \(-\infty\)，softmax 后为 0；选中专家在集合内归一化。连续门控仍有普通梯度，但硬 mask 依旧硬。</li>
+</ol>
+<div class="note"><span class="tag">“更鲁棒”不等于“已经解决不可微”</span>随机扰动让不同专家有机会被探索，并使训练不完全依赖一条确定而脆弱的分配。讲义还指出 softmax 让模型学习对选中专家排序／加权。但在固定一次噪声与选择后，argTopK 的普通导数问题仍存在；Noisy Top-K 不是一种把离散索引变成连续函数的证明。</div>
+<div class="paper-card" id="paper-shazeer-noisy">
+<h3>Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer（Shazeer et al., 2017）</h3>
+<div class="paper-meta"><span class="org">讲义锚点</span> · <a href="assets/lecture_04.pdf#page=38">p.38</a></div>
+<div class="tldr">用 Noisy Top-K gating 把稀疏专家选择与可学习噪声尺度结合：既保留每 token 只执行少数专家，又让路由训练带有探索和鲁棒性。</div>
+<h4>背景</h4><p>扩大 dense 网络会让每个输入承担全部计算。稀疏门控希望按输入选择子网络，但确定而离散的 router 难以训练，也容易形成脆弱分配。</p>
+<h4>方法</h4><p>在 router logits 上加标准高斯乘可学习 softplus 尺度，再执行 KeepTopK 与 softmax。噪声发生在选择之前，因此能探索不同专家组合。</p>
+<h4>结果</h4><p>讲义强调两点：路由更不易脆化，softmax 支持学习专家排序与门控。本页不补写幻灯片未给出的额外性能数字。</p>
+<h4>局限</h4><p>噪声增加训练随机性，硬 Top-K 仍不光滑；尺度可学习也不代表自动获得理想探索，负载均衡与系统效率仍需其他机制。</p>
+<h4>传承</h4><p>Noisy Top-K 成为理解后续 router 扰动、Top-K-softmax 与稀疏门控训练的基础公式，也为“选择前扰动”提供了清晰参照。</p>
+</div>
+
+<h2 id="sec-jitter">Switch 乘法 Input Jitter：与加性高斯不是同一种噪声</h2>
+<p>Fedus et al.（2022）的 Switch 配方使用 input jitter：把进入 router 的输入乘以均匀随机因子，再计算路由。按讲义强调的乘法形式写为：</p>
+<div class="formula">\[
+u\sim\operatorname{Uniform}[1-\varepsilon,1+\varepsilon],\qquad
+\widetilde x=x\odot u,\qquad z_{jitter}=\widetilde xW_g
+\]<small>这是固定的乘法均匀扰动示意；具体随机张量的形状与共享维度以实现为准。关键是有界乘法扰动，而不是 Shazeer 的“高斯 × 可学习 softplus 尺度加到 logits”。</small></div>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>维度</th><th>Shazeer Noisy Top-K</th><th>Switch input jitter</th></tr></thead>
+<tbody>
+<tr><td>直接扰动对象</td><td>router logits \(xW_g\)</td><td>进入 router 的输入 \(x\)</td></tr>
+<tr><td>运算</td><td>加性：logit + noise</td><td>乘性：\(\widetilde x=x\odot u\)</td></tr>
+<tr><td>分布</td><td>标准高斯，理论上无界</td><td>均匀分布，限制在 \([1-\varepsilon,1+\varepsilon]\)</td></tr>
+<tr><td>噪声尺度</td><td>\(W_{noise}\) 可学习，softplus 保证正尺度</td><td>由预设 \(\varepsilon\) 控制，不是同一个可学习 noise 网络</td></tr>
+<tr><td>与选择的关系</td><td>直接加在 Top-K 前的 \(H(x)\)，可改变集合与门控</td><td>先扰动输入再产生 router 分数，同样可能影响选择，但作用位置更上游</td></tr>
+<tr><td>讲义中的目的</td><td>探索、学习排序，使专家分配更鲁棒</td><td>减少专家路由的脆弱性</td></tr>
+</tbody></table></div>
+<p>p.39 同时展示稳定性／质量对比表，并明确说该乘法扰动后来在 Zoph et al.（2022）的 ST-MoE 中被移除。这个历史顺序很重要：一个技巧在早期配方里出现，不代表它成为后续所有模型的必要组件；“为了鲁棒而加入”与“后续在完整配方中不再需要”可以同时为真。</p>
+<div class="paper-card" id="paper-switch-stmoe">
+<h3>从 Switch Transformer 到 ST-MoE：Jitter 的加入与移除</h3>
+<div class="paper-meta"><span class="org">Fedus et al. 2022 → Zoph et al. 2022</span> · <a href="assets/lecture_04.pdf#page=39">p.39</a></div>
+<div class="tldr">同一份讲义把 jitter 的设计动机与后续移除并列展示，提醒我们架构配方是组合优化的结果，而不是技巧只增不减的收藏夹。</div>
+<h4>背景</h4><p>稀疏路由可能对微小输入变化敏感，训练还面临稳定性问题。Switch 尝试用简单扰动增强鲁棒性。</p>
+<h4>方法</h4><p>在 router 输入上使用有界均匀乘法 jitter；它与 Shazeer 直接加到 logits 的可学习高斯噪声在位置、分布和尺度上均不同。</p>
+<h4>结果</h4><p>讲义的表述是该扰动与“less brittle experts”目标相关，并展示相应对比表；不据此宣称所有模型都获得相同的稳定比例或质量变化。</p>
+<h4>局限</h4><p>额外随机性并非无条件收益，效果依赖完整训练配方。p.39 明确记录 ST-MoE 后续移除该技巧，因此不能把它写成现代 MoE 的必备步骤。</p>
+<h4>传承</h4><p>后续工作继续从 router 精度、z-loss、均衡目标等角度处理稳定性。模块 09 会进入这些机制；本页只确立“加入—检验—移除”也是正常的技术演进。</p>
+</div>
+
+<h2 id="sec-pitfalls">易错点与诊断清单</h2>
+<div class="warn"><span class="tag">易错 1 · Top-K 不可微，所以专家没有梯度</span>错误。硬 mask 几乎处处梯度为 0；固定选择后，选中专家的参数与连续门控仍可微。未选专家只是缺少当前 token 的这条普通路径。</div>
+<div class="warn"><span class="tag">易错 2 · Baseline 会改变最优策略</span>若 baseline 不依赖当前动作，其附加项期望为 0，不改变期望梯度与目标；它主要用于控制方差。若 baseline 依赖动作，则无偏证明失效，需要重新分析。</div>
+<div class="warn"><span class="tag">易错 3 · 成本形式的更新方向写反</span>最小化成本时使用 \(z\leftarrow z-\eta(C-b)\nabla\log\pi\)。本例 \(C-b=2.5>0\)，采样专家 2 的概率下降。若改用 reward 最大化，不能照搬这套符号。</div>
+<div class="warn"><span class="tag">易错 4 · 加噪声就让 argTopK 可微</span>噪声改变前向探索分布，并不自动提供硬 mask 的普通导数。REINFORCE 的 score-function 梯度、固定选择后的 gate／expert 梯度与随机扰动是三件不同的事。</div>
+<div class="warn"><span class="tag">易错 5 · 把两种随机技巧混成“训练时加点噪声”</span>Shazeer 是 logits 上的加性高斯、可学习 softplus 尺度；Switch 是 router 输入上的乘法均匀 jitter。两者都可能影响选择，但位置、分布、参数化与后续历史不同。</div>
+<div class="warn"><span class="tag">易错 6 · 沿用 Clark 2020</span>本站按 p.30 与校正要求使用 Clark et al. 2022。p.37 的 2020 是原始页内不一致，不应在笔记和论文卡片里继续传播。</div>
+
+<h2 id="sec-recap">逻辑串联：稀疏前向与训练信号的矛盾</h2>
+<div class="formula formula-tree">
+要训练效率 → 必须硬稀疏执行少数专家<br>
+&nbsp;&nbsp;└─ Top-K mask 在固定选择邻域梯度为 0，边界处不可微<br>
+&nbsp;&nbsp;&nbsp;&nbsp;└─ 但固定 S 后，gate 与选中 expert 仍可微［常规反向传播］<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 直接优化离散动作 → REINFORCE：E[C∇logπ]<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 减不依赖动作的 baseline → 期望不变，方差可改变<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 数值例：(4−1.5)[−0.6,0.6]=[−1.5,1.5]<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 高方差与复杂度 → 有效但未成为明确赢家<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ Shazeer：选择前加可学习尺度的高斯噪声<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ Switch：router 输入乘均匀 jitter；ST-MoE 后续移除<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 实践还需 balancing losses［下一模块］
+<small>读完整条链，应能把“选择怎么前向产生”“连续参数怎么反向学习”“离散策略怎样额外估计梯度”分别回答，而不是用一句“softmax 可微”掩盖全部问题。</small>
+</div>
+
+<h2 id="sec-quiz">五道分层自测</h2>
+<div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+<div class="quiz">
+<details><summary>1. 概念辨析：为什么说 Top-K mask 的梯度“几乎处处”为 0，而不是“处处”为 0？哪些参数在固定选择后仍能学习？</summary><div class="answer"><span class="tag">参考答案与推理</span>在无并列且微扰不改变 Top-K 集合的邻域，mask 是常数，所以对 logits 的导数为 0；在选择边界或并列处，集合会跳变，普通导数通常无定义，因此只能说几乎处处。固定一次选择集合后，输出是选中门控与专家输出的加权和，门控 logits 的连续梯度和选中专家参数梯度仍存在；未选专家没有当前 token 的这条前向梯度。</div></details>
+<details><summary>2. 机制推导：从 \(J=\mathbb E[C]\) 推出成本形式 REINFORCE，并证明不依赖动作的 baseline 不改变梯度期望。</summary><div class="answer"><span class="tag">参考答案与推理</span>由 \(\nabla\pi=\pi\nabla\log\pi\)，有 \(\nabla J=\sum_aC\nabla\pi_a=\mathbb E[C\nabla\log\pi_a]\)。对 baseline \(b(x)\)，\(\mathbb E[b\nabla\log\pi]=b\sum_a\pi_a\nabla\log\pi_a=b\sum_a\nabla\pi_a=b\nabla\sum_a\pi_a=b\nabla1=0\)。因此 \(\mathbb E[(C-b)\nabla\log\pi]=\mathbb E[C\nabla\log\pi]\)。前提是 \(b\) 在给定输入后不依赖当前采样动作。</div></details>
+<details><summary>3. 定量计算：两专家概率为 \([0.6,0.4]\)，采样专家 2，成本 4，baseline 1.5。求 logits 上的单样本梯度和更新方向。</summary><div class="answer"><span class="tag">参考答案与推理</span>对 softmax，\(\nabla_z\log\pi_2=[-\pi_1,1-\pi_2]=[-0.6,0.6]\)。成本差 \(4-1.5=2.5\)，故估计为 \(2.5[-0.6,0.6]=[-1.5,1.5]\)。成本最小化的梯度下降为 \(z\leftarrow z-\eta[-1.5,1.5]\)，所以 \(z_1\) 增加 \(1.5\eta\)、\(z_2\) 减少 \(1.5\eta\)，专家 2 下一步概率下降。baseline 的无偏性由期望证明，不由这一单样本方向证明。</div></details>
+<details><summary>4. 设计权衡：Noisy Top-K 与 Switch input jitter 在位置、分布、尺度和目的上有何区别？为何都不能被描述成“让 Top-K 可微”？</summary><div class="answer"><span class="tag">参考答案与推理</span>Noisy Top-K 在 router logits 上加标准高斯乘可学习 softplus 尺度，随后 KeepTopK 与 softmax；Switch 将 router 输入乘 \([1-\varepsilon,1+\varepsilon]\) 的均匀随机因子，再计算路由。前者是直接加性、可学习尺度、高斯无界；后者是上游乘性、预设范围、均匀有界。两者都用于探索或鲁棒性并可能影响选择，但固定一次前向后硬 Top-K 仍是硬索引，普通 mask 梯度问题并未消失。</div></details>
+<details><summary>5. 错误诊断：一段笔记写“Clark 2020 证明 RL 路由明显最好；ST-MoE 延续 Switch jitter，所以该技巧是必需项”。请逐句纠正。</summary><div class="answer"><span class="tag">参考答案与推理</span>年份应为 Clark et al. 2022，不是 2020。讲义结论只是 REINFORCE 可行，收益没有明显到成为清晰赢家，方差与复杂度限制其普及，不能写成“明显最好”。p.39 还明确说 Switch 的乘法 input jitter 后来在 Zoph et al. 2022 的 ST-MoE 中被移除，因此“延续”与“必需”均错误。一个技巧的出现和移除反映完整配方中的实证取舍，不构成普适必要性证明。</div></details>
+</div>
+<div class="completion"><span>能独立证明 baseline 无偏、完成数值更新并区分两类扰动，再标记完成。</span><button class="button small" type="button" data-complete="06" aria-pressed="false">标记本模块为已完成</button></div>
+<nav class="nav-footer" aria-label="模块前后导航"><a href="module_05.html"><span class="dir">上一模块 · PDF p.26–35</span>路由机制与专家结构</a><a class="next" href="module_07.html"><span class="dir">下一模块 · PDF p.40–43</span>负载均衡与 V3 Bias →</a></nav>
+</div></main>
+<button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body></html>

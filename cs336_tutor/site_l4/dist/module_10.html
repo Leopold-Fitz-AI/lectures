@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="DeepSeek V1、V2、V3 MoE 架构演进：专家粒度、共享专家、设备与节点限制路由、负载均衡、sigmoid 与 bias 的完整推导。">
+<title>模块 10 · DeepSeek V1／V2／V3 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航">
+  <button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button>
+  <div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div>
+  <div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div>
+  <nav></nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 4<br><a href="index.html">← 返回本讲总览</a><br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div>
+</aside>
+<main id="main-content"><div class="content">
+<div class="kicker">MODULE 10 · PDF p.54–56 · DEEPSEEK MOE V1–V2–V3</div>
+<h1>DeepSeek V1／V2／V3：从细粒度专家到通信感知路由</h1>
+<p class="lede">这三页不是一张“参数越来越大”的年表，而是一条逐层暴露系统瓶颈的设计链。V1 用细粒度 routed experts 与始终开启的 shared experts 提高组合表达能力；V2 把专家撒到多设备后，必须同时管路由质量、设备计算和双向通信；V3 再把主要均衡手段从辅助损失改为动态 bias，并用节点限制与部署策略避免丢 token。学完本模块，你应能从任意一行配置还原每个 token 的完整路径，而不是把总参数与激活参数之比误读成速度倍数。</p>
+<div class="note"><span class="tag">本模块核心问题</span>① “64/4”和“160/10”究竟描述什么，为什么不能当作 Top-K？② V2 的 \(D=8,M=3\) 如何限制通信，三种均衡损失各管什么？③ V3 的 \(s+b\) 与最终门控为什么必须分开？④ “aux-loss-free”为何仍有序列级辅助损失？⑤ 原幻灯片 p.56 的两处编号问题应怎样厘清？</div>
+<div class="page-toc"><div class="toc-title">本页内容</div><ol>
+<li><a href="#sec-map">原始材料逐页地图</a></li>
+<li><a href="#sec-ledger">统一记号与三代总账</a></li>
+<li><a href="#sec-v1">V1：粒度、共享与八条路径</a></li>
+<li><a href="#sec-v2">V2：设备路由、三类损失与 dropping</a></li>
+<li><a href="#sec-v3">V3：sigmoid、bias 与节点限制</a></li>
+<li><a href="#sec-example">完整数值算例</a></li>
+<li><a href="#sec-papers">重要论文卡片</a></li>
+<li><a href="#sec-pitfalls">易错点与证据边界</a></li>
+<li><a href="#sec-recap">逻辑串联</a></li>
+<li><a href="#sec-quiz">分层自测</a></li>
+</ol></div>
+
+<h2 id="sec-map">原始材料逐页地图：三页各自新增了什么</h2>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>原始页</th><th>页面信息</th><th>正确读法与证据边界</th></tr></thead>
+<tbody>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=54">PDF p.54</a></td><td>DeepSeek MoE V1：约 16B、2.8B active；shared(2)＋fine-grained(64/4)；标准 Top-K 与专家／设备均衡。</td><td>16B 的精确论文口径是约 16.4B total、约 2.8B activated。64 是 routed expert 数，4 对应四分之一标准 FFN 的粒度；每个 token 走 2 个 shared＋6 个 routed。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=55">PDF p.55</a></td><td>V2：236B、21B active；shared(2)＋fine-grained(160/10)，6 active；新增 Top-M device routing 与 communication balancing。</td><td>论文明确为 160 个 routed 中选 6 个，另有 2 个 shared；专家部署在 \(D=8\) 个设备，每个 token 至多覆盖 \(M=3\) 个设备。斜杠后的 10 在本页没有清楚定义，不据此发明“Top-10”。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=56">PDF p.56</a></td><td>页面标题是 V3，但正文写“V2 (671B–37 active)”及“Shared(1)＋Fine-grained(258)，8 active”；新增 sigmoid、Top-M 与 aux-loss-free＋seq-wise aux。</td><td>671B／37B 属于 <strong>V3</strong>，正文“V2”是笔误；正确架构口径为 <strong>256 routed＋1 shared</strong>，不是 258 个 routed。每 token 选 8 个 routed，加 1 个 shared 共 9 条专家路径。</td></tr>
+</tbody></table></div>
+<div class="correction"><span class="tag">先修再学</span>本模块保留幻灯片的演进逻辑，但不复制其编号笔误。凡幻灯片只给简写、原论文给出精确定义的地方，以原论文机制为准；凡“160/10”这类参照不清的写法，只标记其歧义，不补造一个看似完整的解释。</div>
+
+<h2 id="sec-ledger">统一记号与三代总账：先数路径，再谈参数</h2>
+<p>对一个 MoE 子层，令输入为 \(u_t\)，共享专家数为 \(N_s\)，路由专家数为 \(N_r\)，每个 token 选择 \(K_r\) 个 routed experts。忽略归一化等公共细节，输出可写成：</p>
+<div class="formula">\[h'_t=u_t+\sum_{i=1}^{N_s}\FFN_i^{(s)}(u_t)+\sum_{i=1}^{N_r}g_{i,t}\FFN_i^{(r)}(u_t),\qquad \#\{\text{routed paths}\}=K_r\]<small>shared experts 不经 Top-K 抽签，始终执行；因此实际专家路径数是 \(N_s+K_r\)。稀疏 gate 为 0 的 routed experts 不执行对应 FFN。</small></div>
+<p>“总参数”“激活参数”“专家路径数”是三把不同的尺子。总参数包含所有专家及模型的其他部分；激活参数统计该 token 前向所触碰的参数，却不等于 FLOPs；路径数只数执行几个专家，不告诉我们每个专家多宽，也不直接给出通信字节。三代配置可放在同一张表中：</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>代际</th><th>Total／Active</th><th>专家池</th><th>每 token 路径</th><th>主要路由与均衡</th></tr></thead>
+<tbody>
+<tr><td>DeepSeekMoE 16B（V1）</td><td>约 16.4B／约 2.8B</td><td>2 shared＋64 routed；单专家为标准 FFN 的 \(1/4\)</td><td>2＋6＝<strong>8</strong></td><td>标准 Top-K；专家级与设备级辅助损失</td></tr>
+<tr><td>DeepSeek-V2</td><td>236B／21B</td><td>2 shared＋160 routed</td><td>2＋6＝<strong>8</strong></td><td>最多 \(M=3\) 个设备（共 \(D=8\)）；专家、设备、通信三类损失</td></tr>
+<tr><td>DeepSeek-V3</td><td>671B／37B</td><td>1 shared＋256 routed</td><td>1＋8＝<strong>9</strong></td><td>sigmoid affinity；bias 只改选择；最多 \(M=4\) 个节点；小型序列级辅助损失</td></tr>
+</tbody></table></div>
+<figure class="diagram">
+<svg viewBox="0 0 900 360" role="img" aria-labelledby="m10-title m10-desc">
+<title id="m10-title">DeepSeek 三代专家路径演进</title><desc id="m10-desc">V1 和 V2 都是两个共享加六个路由专家，V3 是一个共享加八个路由专家；V2 增加设备限制，V3 增加节点选择与动态 bias。</desc>
+<defs><marker id="m10-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#557568"/></marker></defs>
+<rect x="25" y="45" width="250" height="250" rx="14" fill="#f5f1e8" stroke="#a99e89"/><rect x="325" y="45" width="250" height="250" rx="14" fill="#f5f1e8" stroke="#a99e89"/><rect x="625" y="45" width="250" height="250" rx="14" fill="#f5f1e8" stroke="#a99e89"/>
+<text x="150" y="80" text-anchor="middle" font-size="23" font-weight="700" fill="#283c35">V1 · 16.4B / 2.8B</text><text x="450" y="80" text-anchor="middle" font-size="23" font-weight="700" fill="#283c35">V2 · 236B / 21B</text><text x="750" y="80" text-anchor="middle" font-size="23" font-weight="700" fill="#283c35">V3 · 671B / 37B</text>
+<text x="150" y="125" text-anchor="middle" font-size="19" fill="#365f51">2 shared + 64 routed</text><text x="150" y="160" text-anchor="middle" font-size="20" fill="#283c35">2 + 6 = 8 条路径</text><text x="150" y="205" text-anchor="middle" font-size="17" fill="#59645f">单专家粒度 1/4</text><text x="150" y="240" text-anchor="middle" font-size="17" fill="#59645f">标准 Top-K + aux losses</text>
+<text x="450" y="125" text-anchor="middle" font-size="19" fill="#365f51">2 shared + 160 routed</text><text x="450" y="160" text-anchor="middle" font-size="20" fill="#283c35">2 + 6 = 8 条路径</text><text x="450" y="205" text-anchor="middle" font-size="17" fill="#59645f">D=8，M=3 device-limited</text><text x="450" y="240" text-anchor="middle" font-size="17" fill="#59645f">expert / device / comm losses</text>
+<text x="750" y="125" text-anchor="middle" font-size="19" fill="#365f51">1 shared + 256 routed</text><text x="750" y="160" text-anchor="middle" font-size="20" fill="#283c35">1 + 8 = 9 条路径</text><text x="750" y="205" text-anchor="middle" font-size="17" fill="#59645f">M=4 node-limited</text><text x="750" y="240" text-anchor="middle" font-size="17" fill="#59645f">sigmoid + 选择 bias + 微小 seq loss</text>
+<path d="M280 170 L315 170" stroke="#557568" stroke-width="3" marker-end="url(#m10-arrow)"/><path d="M580 170 L615 170" stroke="#557568" stroke-width="3" marker-end="url(#m10-arrow)"/>
+<text x="450" y="335" text-anchor="middle" font-size="16" fill="#6a6257">扩容主线之外，真正的演进是：专家组合 → 设备通信 → 节点通信与无强辅助损失均衡</text>
+</svg>
+<figcaption>图中参数量是模型总量与每 token 激活量的口径，不是单层专家参数，也不是延迟。路径计数把 shared experts 明确算入，避免“V1 是 6 路、V3 是 8 路”的漏项。</figcaption></figure>
+
+<h2 id="sec-v1">V1：64/4 是专家粒度，八条路径才是一次前向</h2>
+<p>传统粗粒度 MoE 只有少量大专家，同一专家不得不承接差异很大的 token；不同专家又可能重复学习通用知识。DeepSeekMoE 的两个回应正好针对这两个问题：<strong>细粒度切分</strong>把一个大 FFN 的中间维切小，同时增加激活的专家个数，使 token 能组合更专门的功能；<strong>共享专家隔离</strong>让一部分专家始终开启，承接跨上下文通用的变换，routed experts 则专注差异化部分。</p>
+<p>因此 p.54 的“64/4”要拆开读：64 个 routed experts；每个专家的 FFN 中间尺寸是标准 FFN 的 \(1/4\)。它不是“64 个里选 Top-4”，更不是“激活参数只有总量四分之一”。真实选择是 \(K_r=6\)，再加 2 个 shared，总共 8 条专家路径。若只看 routed 组合，不考虑顺序和门控值，潜在子集数已经达到 \(\binom{64}{6}=74{,}974{,}368\)。这个数字说明组合空间很大，但并不证明每个子集都会被使用，也不等于模型能力提升了相同倍数。</p>
+<div class="formula">\[N_r=64,\quad K_r=6,\quad N_s=2,\quad d_{\mathrm{ff,expert}}=\frac14d_{\mathrm{ff,standard}},\quad N_{\mathrm{paths}}=8\]<small>细粒度设计要同时调整“专家多大”和“选几个”，才能在目标参数／计算预算下增加组合灵活性。路径数增加也可能降低单个矩阵的效率、增加路由与通信成本。</small></div>
+<p>V1 的标准 Top-K 使用可学习 affinity 排序，并用专家级与设备级辅助损失缓解路由塌缩和设备负载不均。这里已经出现了后两代的全部矛盾：模型希望按质量自由选择，系统希望负载均匀且通信局部；均衡约束太弱会热点，太强又会把路由拉离语言建模最优解。V2 和 V3 的差异，本质上是对这个约束施加位置与力度的重新设计。</p>
+
+<h2 id="sec-v2">V2：设备限制不是口号，三份损失也不是重复项</h2>
+<h3>先在 \(D=8\) 中限制到 \(M=3\)，再做专家选择</h3>
+<p>当 160 个 routed experts 分布到 8 个设备时，一个 token 自由选 6 个专家，最坏可能触及 6 个设备；目标设备越多，dispatch／combine 的通信目的地越多。V2 的 device-limited routing 先挑出至多 \(M=3\) 个目标设备，再只在这些设备上的专家中做 Top-6。于是 \(K_r=6\) 控制专家计算路径，\(M=3\) 控制设备覆盖，两者不可互换。\(D=8\) 是专家并行部署宽度，也不是“选 8 个专家”。</p>
+<div class="formula">\[K_r=6,\qquad D=8,\qquad M=3,\qquad 1\leq \#\{\text{devices touched by token }t\}\leq \min(K_r,M)=3\]<small>共享专家不计入 routed Top-6。设备上限约束的是通信目的地，不保证每台设备收到同样多 token；所以仍需要设备级与通信级均衡。</small></div>
+<h3>专家、设备、通信：三份账分别回答什么</h3>
+<p>专家级损失沿用 \(f_iP_i\) 结构。\(f_i\) 来自硬选择后的相对分配计数，\(P_i\) 是 token 对专家 affinity 的可微平均；梯度主要经 \(P_i\) 回到路由表示。设备级损失把专家按设备集合 \(\mathcal E_j\) 聚合，避免“每个专家看似差不多、某台设备却总账超载”。通信级损失进一步关注每台设备的收发，尤其接收热点：device-limited 已限制发送目的地数，却不能自动保证别处的接收量均匀。</p>
+<div class="formula left">\[\mathcal L_{\mathrm{ExpBal}}=\alpha_1\sum_i f_iP_i,\qquad \mathcal L_{\mathrm{DevBal}}=\alpha_2\sum_{j=1}^{D}f'_jP'_j,\qquad \mathcal L_{\mathrm{CommBal}}=\alpha_3\sum_{j=1}^{D}f''_jP''_j\]\[f'_j=\frac1{|\mathcal E_j|}\sum_{i\in\mathcal E_j}f_i,\quad P'_j=\sum_{i\in\mathcal E_j}P_i;\qquad f''_j=\frac{D}{MT}\sum_t\mathbb1(t\text{ 被送到设备 }j),\quad P''_j=\sum_{i\in\mathcal E_j}P_i\]<small>三种损失的归一化不同，不能只比较裸数值大小就判断哪份约束“更强”。它们分别服务专家利用、设备计算负载与设备间通信。</small></div>
+<h3>训练 dropping 与评估 dropping 必须分开</h3>
+<p>辅助损失只能鼓励均衡，不能给出硬容量保证。V2 在<strong>训练</strong>时使用设备级 token-dropping：按平均计算预算设定容量，优先丢弃低 affinity 的分配，以减小负载不均造成的计算浪费；同时约 10% 的训练序列受到保护，其 token 不被丢弃，让模型接触完整序列。论文训练超参部分又明确写出：<strong>评估时不丢弃任何 token</strong>。这不是前后矛盾，而是训练吞吐策略与评估完整性目标不同。</p>
+<p>因此不能笼统说“V2 一定会丢 token”，也不能反向说“V2 从不丢 token”。讨论结果时还要说明是哪个阶段、哪种分配被丢弃，以及残差主路是否仍保留。V3 则采用不同答案：训练与推理都报告不丢 token，但这依赖其均衡和部署策略，不能倒推为所有 MoE 的天然性质。</p>
+
+<h2 id="sec-v3">V3：sigmoid、bias 与“几乎无辅助损失”的精确语义</h2>
+<div class="correction"><span class="tag">p.56 两处厘清</span>页面标题和 671B／37B 配置都指向 DeepSeek-V3，所以正文“V2”应读作“V3”。架构上应是 \(N_r=256,N_s=1,K_r=8\)，共 9 条路径；“258”不能解释成 258 个 routed experts。最清楚的记法是 <strong>256 routed＋1 shared＝257 个专家实体</strong>，每 token 激活其中 9 个。</div>
+<h3>选择分数与门控权重是两条通道</h3>
+<p>V3 先用 sigmoid 计算每个 routed expert 的 affinity \(s_{i,t}\)。为做动态负载均衡，给每个专家维护一个 bias \(b_i\)，只用 \(s_{i,t}+b_i\) 决定 Top-8 集合。选中以后，乘在专家输出上的门控仍由<strong>原始</strong> \(s_{i,t}\) 构造，并在选中的 affinity 上归一化：</p>
+<div class="formula left">\[s_{i,t}=\sigmoid(u_t^\top e_i),\qquad \mathcal S_t=\operatorname{TopK}(\{s_{j,t}+b_j\}_{j=1}^{N_r},8)\]\[g'_{i,t}=\begin{cases}s_{i,t},&i\in\mathcal S_t,\\0,&i\notin\mathcal S_t,\end{cases}\qquad g_{i,t}=\frac{g'_{i,t}}{\sum_{j=1}^{N_r}g'_{j,t}}\]<small>\(b_i\) 能改变“谁被选中”，却不直接进入 \(g_{i,t}\)。分母只对被选专家的非零 \(g'\) 求和，所以选中门控之和为 1；它不是对 256 个 sigmoid 全量归一化。</small></div>
+<p>每步监测整批专家负载：过载专家的 bias 下调，欠载专家的 bias 上调。这是路由规则的在线反馈，不在主目标里强加一个很大的均衡梯度项，因而称为 auxiliary-loss-free。它不意味着训练完全没有辅助损失：V3 仍使用权重极小的 complementary sequence-wise balance loss，防止单条序列内部出现极端不均。</p>
+<div class="formula">\[L_{\mathrm{Bal}}=\alpha\sum_{i=1}^{N_r}f_iP_i,\qquad \alpha\ \text{取极小值};\qquad L_{\mathrm{total}}=L_{\mathrm{LM}}+\lambda L_{\mathrm{MTP}}+L_{\mathrm{Bal}}+\cdots\]<small>这里的省略号表示其他训练目标，不表示还有未说明的 MoE 均衡大项。准确说法是“主要依靠无辅助损失的 bias 均衡，辅以很小序列级损失”，而非绝对零辅助损失。</small></div>
+<h3>从 device-limited 到 node-limited</h3>
+<p>V3 把限制层级提升到节点：每个 token 至多发送到 \(M=4\) 个节点。节点按该节点内专家最高的 \(K_r/M\) 个 affinity 之和来评分，再保留 Top-M 节点。由于 \(K_r=8,M=4\)，每个节点先看最高的 2 个分数求和。节点限制压制跨节点通信，但并不能自动消除节点内 GPU 间路由、热点、流水并行或缓存读取成本。</p>
+<p>这条演进不是“V3 路由更自由”或“约束更少”，而是通信拓扑改变后，约束对象也改变。V2 的 \(M=3,D=8\) 是设备级配置，V3 的 \(M=4\) 是节点级配置；把两个 \(M\) 直接比较大小而不看层级，没有工程意义。</p>
+
+<h2 id="sec-example">完整数值算例：参数比、通信计数与 V3 门控</h2>
+<h3>算例 A：三个参数比都不是速度比</h3>
+<p>仅做除法，可以得到“总参数是激活参数的多少倍”：V1 为 \(16.4/2.8\approx5.8571\)，V2 为 \(236/21\approx11.2381\)，V3 为 \(671/37\approx18.1351\)。相应的激活占比为：</p>
+<div class="formula">\[2.8/16.4\approx17.0732\%,\qquad21/236\approx8.8983\%,\qquad37/671\approx5.5142\%\]<small>这些比例只描述参数口径。FLOPs 还取决于序列长度、注意力、矩阵形状和共享计算；显存要装入哪些总参数取决于分片；墙钟时间还受通信、kernel、批量与流水线影响。</small></div>
+<p>例如 V3 的总／激活参数比约为 V2 的 \(18.1351/11.2381\approx1.6137\) 倍，绝不能推出“V3 比 V2 快 1.61 倍”。甚至“激活占比更小”也不自动意味着更快，因为 671B 总参数的存放与路由系统完全不同。</p>
+<h3>算例 B：V2 通信负载项怎样得到硬计数</h3>
+<p>取一个教学微批 \(T=4\)，沿用 \(D=8,M=3\)，所以最多有 \(MT=12\) 个“token—目标设备”发送关系。假设 8 台设备的接收计数为 \([6,2,1,1,1,1,0,0]\)，总数正好 12，则 \(f''=Dc/(MT)=2c/3\)：</p>
+<div class="table-scroll"><table class="kv"><thead><tr><th>设备</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th></tr></thead><tbody><tr><td>计数 \(c_j\)</td><td>6</td><td>2</td><td>1</td><td>1</td><td>1</td><td>1</td><td>0</td><td>0</td></tr><tr><td>\(f''_j\)</td><td>4</td><td>1.3333</td><td>0.6667</td><td>0.6667</td><td>0.6667</td><td>0.6667</td><td>0</td><td>0</td></tr></tbody></table></div>
+<p>若教学示例取 \(P''=[0.20,0.15,0.15,0.15,0.10,0.10,0.10,0.05]\)，则 \(\mathcal L_{\mathrm{CommBal}}/\alpha_3=4(0.20)+1.3333(0.15)+4\times0.6667(0.15\text{ 或 }0.10)\approx1.3333\)。设备 1 的硬计数最大，对应项也最突出。这里 \(P''\) 是人为给定的可微量，\(c\) 是硬计数；不要把计数本身当成可反向传播的分数，也不要拿这个教学值去当真实训练曲线。</p>
+<h3>算例 C：同一个 bias 改集合，却不改原始门控</h3>
+<p>为看清两条通道，缩小到 4 个 routed experts、Top-2。令 logits 为 \(z=[0,1,2,-1]\)，则 sigmoid affinity 约为 \(s=[0.500000,0.731059,0.880797,0.268941]\)。无 bias 时选 E3、E2。现在只给 E4 加 \(b_4=0.7\)，其余 bias 为 0，选择分数变为：</p>
+<div class="formula">\[s+b=[0.500000,\ 0.731059,\ 0.880797,\ 0.968941]\quad\Longrightarrow\quad\mathcal S=\{E4,E3\}\]<small>E4 因 bias 超过 E2 与 E3，进入集合；E3 仍保留。选择时看 \(s+b\)，下一步却不再使用 0.968941。</small></div>
+<p>最终门控用原始 \(s_3,s_4\) 归一化：</p>
+<div class="formula">\[g_3=\frac{0.880797}{0.880797+0.268941}\approx0.76609,\qquad g_4=\frac{0.268941}{0.880797+0.268941}\approx0.23391\]<small>两者之和为 1。若误把 0.968941 代入，就把均衡控制信号混进了专家输出强度；若只缓存 \(s+b\) 而丢掉原始 \(s\)，也无法复现 V3 的定义。</small></div>
+
+<h2 id="sec-papers">重要论文卡片：架构数字背后的研究问题</h2>
+<div class="paper-card"><h3>DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models</h3>
+<div class="paper-meta"><span class="org">DeepSeek-AI 等</span> · Damai Dai 等 · 2024 · <a href="https://arxiv.org/abs/2401.06066">arXiv:2401.06066</a></div>
+<div class="tldr">V1 的机制来源：不是单纯把专家数量调大，而是在固定专家参数与计算预算的设计问题中，研究细粒度组合和共享知识隔离。</div>
+<h4>核心方法</h4><p>细粒度切分将专家中间维缩小，并相应增加 routed 激活数；shared expert isolation 将通用变换集中到始终激活的专家。16B 配置为 2 shared＋64 routed、每 token 选 6 routed，每个专家是标准 FFN 的四分之一，约 16.4B total／2.8B active。论文还给出专家级和设备级负载均衡，说明架构与系统目标从一开始就是联合问题。</p>
+<h4>影响与边界</h4><p>论文实验支持细粒度与共享设计在其对照设置中的价值，但 p.33–34 也提醒：不同模型上的 shared expert 消融并非永远同向。不能把某一组配置当成跨规模定律，更不能从专家子集的组合数直接推出泛化能力。</p></div>
+<div class="paper-card"><h3>DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model</h3>
+<div class="paper-meta"><span class="org">DeepSeek-AI</span> · 2024 · <a href="https://arxiv.org/abs/2405.04434">arXiv:2405.04434</a></div>
+<div class="tldr">把 DeepSeekMoE 扩展到 236B／21B active 后，论文同时处理注意力缓存、专家通信和训练容量，展示“稀疏 FLOPs”要变成系统收益需要多少配套机制。</div>
+<h4>核心方法</h4><p>MoE 部分使用 2 shared＋160 routed、Top-6，专家均布于 \(D=8\) 个设备并限制每 token 至多 \(M=3\) 台设备。专家级、设备级、通信级损失分别处理路由塌缩、设备负载与收发不均；训练时为容量做设备级 dropping，评估时明确不丢 token。MLA 则处理另一本缓存账，留待下一模块完整推导。</p>
+<h4>影响与边界</h4><p>它把“激活参数少”从静态模型介绍变成通信约束、容量策略与 kernel 共同兑现的工程命题。论文报告的效率结果依赖其硬件、部署与实现条件，本模块只借用机制和可复算配置，不把报告中的速度移植成普遍结论。</p></div>
+<div class="paper-card"><h3>DeepSeek-V3 Technical Report</h3>
+<div class="paper-meta"><span class="org">DeepSeek-AI</span> · 2024 · <a href="https://arxiv.org/abs/2412.19437">arXiv:2412.19437</a></div>
+<div class="tldr">在 671B／37B active 的尺度上，将 sigmoid 路由、动态选择 bias、节点限制、极小序列级损失、MLA 与 MTP 组合成联合架构。</div>
+<h4>核心方法</h4><p>256 routed＋1 shared，Top-8 routed。\(s+b\) 只决定 Top-K，原始 \(s\) 在选中项上归一化为门控；按批负载反馈更新 bias。节点限制取 \(M=4\)，并辅以极小序列级均衡损失。报告明确训练与推理均不丢 token，避免把 V2 的容量策略机械沿袭到 V3。</p>
+<h4>影响与边界</h4><p>V3 的重要性不是某个孤立 trick，而是质量目标、网络拓扑和训练稳定性的共同设计。“aux-loss-free”应理解为均衡主策略的名称，而不是对所有辅助目标的字面否定；671B／37B 也绝不等于 18.1 倍加速。</p></div>
+
+<h2 id="sec-pitfalls">易错点与证据边界</h2>
+<div class="warn"><span class="tag">配置辨认</span><ul>
+<li><strong>把 64/4 读成 Top-4：</strong>错误；V1 是 64 routed 中选 6，4 来自四分之一专家粒度。160/10 的斜杠参照在本讲中不清，不能仿照猜测成 Top-10；明确的 routed 激活数仍是 6。</li>
+<li><strong>漏算 shared：</strong>V1、V2 是 8 条路径，不是 6；V3 是 9 条，不是 8。反过来也不能说 V3 有 258 个 routed；正确是 256 routed＋1 shared。</li>
+<li><strong>混淆 \(K,D,M\)：</strong>\(K\) 数专家，\(D\) 数部署设备，\(M\) 限制设备或节点覆盖。V2 的 \(D=8\) 不是 Top-8，V3 的 \(M=4\) 也不是 Top-4。</li>
+<li><strong>把 bias 加进门控：</strong>错误；bias 只改变 Top-K 选择集合，最终乘专家输出的是原始 sigmoid affinity 的选中归一化。</li>
+<li><strong>绝对化 aux-loss-free：</strong>主要负载均衡不再依赖大的辅助损失，但仍有极小 sequence-wise loss。</li>
+<li><strong>混淆代际 dropping：</strong>V2 训练可丢、评估不丢；V3 报告训练与推理均不丢。不能用一句“DeepSeek 会／不会丢 token”覆盖所有阶段。</li>
+</ul></div>
+<p>最后，本页所有玩具 logits、设备计数和比例都只用于把公式算通，不是原图小数字的转录，也不是实测训练结果。幻灯片中的模型总量与专家配置可以核对；任何延迟、吞吐、显存占用都需要另给硬件、精度、批量、序列长度与实现条件。</p>
+
+<h2 id="sec-recap">逻辑串联：三代其实在重新分配四个矛盾</h2>
+<div class="formula left">细粒度＋共享专家　→　提高专家组合的表达能力，同时增加路由与系统复杂度<br>↓<br>V1：64 routed 选 6＋2 shared，以专家／设备辅助损失维持可用性<br>↓　专家扩展到多设备，自由 Top-K 的通信目的地增多<br>V2：160 routed 选 6＋2 shared；D=8、M=3；expert／device／communication 三账分管<br>↓　辅助损失会牵引质量目标，接收热点与跨节点流量仍需控制<br>V3：256 routed 选 8＋1 shared；sigmoid＋选择专用 bias；M=4 节点限制；微小 seq loss<br>↓<br>总参数扩大 ≠ 激活参数等比扩大 ≠ FLOPs 等比变化 ≠ 延迟按参数比下降<small>阅读任何后续 MoE，都可以沿用这条链：专家结构 → 选择规则 → 门控规则 → 均衡位置 → 通信约束 → 容量与 dropping → 五本成本账。</small></div>
+<p>三代一脉相承的是“sparse capacity”，不断变化的是<strong>在哪里施加约束</strong>：V1 主要把约束放进辅助损失，V2 把约束扩展到设备与通信，V3 把主要专家均衡移到选择前的动态 bias，并把通信限制提升到节点。理解这个“约束迁移”，比背下所有 B 数字更重要。</p>
+
+<h2 id="sec-quiz">分层自测</h2>
+<div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+<div class="quiz">
+<details><summary>1. 概念辨析：为什么 V1 的“64/4”既不是 Top-4，也不能推出激活参数占总量四分之一？</summary><div class="answer"><span class="tag">参考答案与推理</span>64 是 routed expert 数，4 表示每个专家采用标准 FFN 约 \(1/4\) 的中间维粒度。实际每 token 选 6 个 routed，另有 2 个 shared，共 8 条路径。单专家尺寸比例、专家选择数量、整模型激活参数比例是三个不同口径；整模型还含注意力、embedding 等，routed 与 shared 的尺寸及层数也影响总账。V1 的真实整模型口径约为 16.4B total／2.8B active，激活占比约 17.07%，显然不是 25%。</div></details>
+<details><summary>2. 机制推导：写出 V3 的选择与门控公式，并说明给欠载专家增加 bias 后会发生什么、不会发生什么。</summary><div class="answer"><span class="tag">参考答案与推理</span>\(s_{i,t}=\sigmoid(u_t^\top e_i)\)，用 \(s_{i,t}+b_i\) 求 Top-8 得到集合 \(\mathcal S_t\)。若被选中则 \(g'_{i,t}=s_{i,t}\)，否则为 0；再令 \(g_{i,t}=g'_{i,t}/\sum_jg'_{j,t}\)。增加欠载专家 bias 会提高其选择分数，使它更可能进入后续 token 的 Top-8，从而增加负载；它不会直接抬高该专家已选中后的输出门控，也不会改变 sigmoid affinity 本身。负载反馈在每步结束按整批统计更新，与对主损失求梯度不是同一机制。</div></details>
+<details><summary>3. 定量计算：用 \(s=[0.5,0.731059,0.880797,0.268941]\)、Top-2 和 \(b_4=0.7\) 复算选择集合与门控，并计算 V3 的总／激活参数比。</summary><div class="answer"><span class="tag">参考答案与推理</span>选择分数为 \([0.5,0.731059,0.880797,0.968941]\)，所以选 E4、E3，而不是无 bias 时的 E3、E2。门控只使用原始 \(s_3,s_4\)：分母 \(1.149738\)，故 \(g_3\approx0.76609,g_4\approx0.23391\)，和为 1。V3 的 \(671/37\approx18.1351\)，表示总参数约为每 token 激活参数的 18.14 倍；它不是速度倍数，也不是单步只读取总权重 1/18.14 的保证。</div></details>
+<details><summary>4. 设计权衡：V2 已有 device-limited routing，为何还要 device-level 与 communication-level losses？训练 dropping 又为何不能替代它们？</summary><div class="answer"><span class="tag">参考答案与推理</span>device-limited 只限制单个 token 最多触及 \(M\) 台设备，不限制所有 token 是否集中选择同一批设备。device-level loss 聚合专家负载，缓解设备计算热点；communication-level loss 用发送／接收关系构造负载项，尤其约束接收不均。训练 dropping 是容量硬兜底，可削减超预算分配，却会改变训练计算并可能造成信息损失，不能教会路由器均衡，也不能保证评估完整性。因此三者分别承担“选择范围上限、可微负载塑形、容量兜底”，不能互相取代。V2 评估明确不丢 token。</div></details>
+<details><summary>5. 错误诊断：某同学写“V2 671B／37B，258 routed 选 8，无共享；V3 aux-loss-free 所以没有任何辅助损失；总／激活比为 18.1，故推理快 18.1 倍”。请逐句修正。</summary><div class="answer"><span class="tag">参考答案与推理</span>671B／37B 是 V3，p.56 的“V2”为笔误。正确结构是 256 routed＋1 shared，每 token 选 8 routed，加 shared 共 9 条路径；不是 258 routed，也不是无共享。aux-loss-free 指主要依靠动态 bias 做负载均衡，V3 仍有权重极小的 sequence-wise auxiliary loss。最后，671/37≈18.14 只是参数口径比，推理速度还受真实 FLOPs、权重分片与读取、KV cache、通信、批量、kernel 和硬件影响，不能据此宣称 18.1 倍加速。</div></details>
+</div>
+<div class="completion"><span>能独立复原三代配置、手算 V3 门控并解释 dropping 阶段差异，再标记完成。</span><button class="button small" type="button" data-complete="10" aria-pressed="false">标记本模块为已完成</button></div>
+<nav class="nav-footer" aria-label="模块前后导航"><a href="module_09.html"><span class="dir">上一页 · PDF p.48–53</span>稳定性、微调与 Upcycling</a><a class="next" href="module_11.html"><span class="dir">下一页 · PDF p.57–58</span>MLA 与 RoPE 解耦 →</a></nav>
+</div></main><button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body></html>

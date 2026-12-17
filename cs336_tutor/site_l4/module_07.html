@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CS336 Lecture 4 模块 07：Switch 负载均衡损失求导、DeepSeek 专家与设备均衡、V3 bias 路由和 sequence-wise 辅助损失。">
+<title>模块 07 · 负载均衡与 V3 Bias · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航">
+  <button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button>
+  <div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div>
+  <div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div>
+  <nav></nav>
+  <div class="foot">Stanford CS336<br>Lecture 4 · Attention Alternatives and MoE<br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div>
+</aside>
+<main id="main-content"><div class="content">
+  <div class="kicker">MODULE 07 · PDF p.40–43 · MoE 训练目标</div>
+  <h1>负载均衡与 V3 Bias：让稀疏计算真正可利用</h1>
+  <p class="lede">Top-K 让每个 token 只计算少数专家，却不自动保证专家收到的 token 一样多。若大量 token 挤向少数专家，容量溢出、通信热点和设备等待会把稀疏激活的理论收益吞掉。本模块把“均衡”拆成三种机制：Switch 的可微代理损失、DeepSeek V1–V2 的专家与设备两级目标，以及 V3 用在线 bias 改路由、同时保留很小 sequence-wise 损失的组合。核心不是背公式，而是看清<strong>硬分配负责记账，软概率负责传梯度，bias 负责改选择</strong>。</p>
+
+  <div class="note"><span class="tag">本模块核心问题</span>学完后你应能独立回答：为什么 \(f_i\) 不可微而 \(P_i\) 可微？Switch loss 对单个 logit 的完整梯度是什么？为什么均衡时损失为 \(\alpha\) 仍不等于容量硬保证？设备聚合为什么对 \(f\) 取均值、对 \(P\) 求和？V3 的 \(s+b\) 与 \(s\) 各走哪条通道？去掉传统 batch-level LBL 的实验为什么反驳不了 bias 方案？</div>
+
+  <div class="page-toc"><div class="toc-title">本页内容</div><ol>
+    <li><a href="#sec-map">原始材料逐页地图</a></li>
+    <li><a href="#sec-switch">Switch loss：硬计数与软概率</a></li>
+    <li><a href="#sec-derivative">从概率到 logits 的完整求导</a></li>
+    <li><a href="#sec-example">N=2、T=4 全程复算</a></li>
+    <li><a href="#sec-deepseek">DeepSeek 专家级与设备级均衡</a></li>
+    <li><a href="#sec-v3">V3 bias 更新与 sequence-wise 损失</a></li>
+    <li><a href="#sec-evidence">论文卡片与 p.43 证据边界</a></li>
+    <li><a href="#sec-lab">交互实验：负载与 bias 反馈</a></li>
+    <li><a href="#sec-pitfalls">易错点</a></li>
+    <li><a href="#sec-recap">逻辑串联</a></li>
+    <li><a href="#sec-quiz">五道分层自测</a></li>
+  </ol></div>
+
+  <h2 id="sec-map">原始材料逐页地图</h2>
+  <p>四页幻灯片形成“代理梯度 → 系统聚合 → 在线控制 → 消融证据”的链条。下表区分原页直接给出的内容与为了帮助理解而补写的推导；补写算例不是论文实测结果。</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>原始页</th><th>页面给出了什么</th><th>本模块怎样展开</th><th>证据边界</th></tr></thead>
+    <tbody>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=40">PDF p.40</a></td><td>Switch Transformer 的 \(f_i,P_i\) 定义、\(L=\alpha N\sum_i f_iP_i\)，以及对 \(p_i(x)\) 的导数。</td><td>写出张量形状、softmax 链式法则、四 token 数值例。</td><td>均衡损失是训练启发式，不是容量约束。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=41">PDF p.41</a></td><td>DeepSeek V1–V2 的 per-expert 与 per-device balancing 公式。</td><td>解释 \(N',K',D,\mathcal E_d\)，复算设备内 mean 与概率 sum。</td><td>不同论文的归一化系数不能跨公式随意搬用。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=42">PDF p.42</a></td><td>V3 以 \(s+b\) 做 Top-K、以原 \(s\) 做输出门控；另有互补 sequence-wise loss。</td><td>用 \(c=[4,2,1,1]\) 做一步 sign 更新，拆开两条数据通道。</td><td>“auxiliary-loss-free”指主要均衡策略，不是整个训练完全无辅助损失。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=43">PDF p.43</a></td><td>OLMoE 的 LBL／No-LBL 对照，以及专家分配随训练变化的图。</td><td>只读趋势，并比较实验对象与 V3 bias 的机制差异。</td><td>不把图中曲线数字化，也不把 No-LBL 当成 bias 方案的消融。</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="sec-switch">Switch loss：硬计数与软概率各做什么</h2>
+  <p>设一个 Switch 层有 \(N\) 个专家，batch \(\mathcal B\) 中有 \(T\) 个 token，采用 Top-1。对 token \(x\)，router 输出概率向量 \(p(x)\in\mathbb R^N\)。Switch 将实际分配比例 \(f_i\) 与平均 router 概率 \(P_i\) 做缩放点积：</p>
+  <div class="formula">\[\begin{aligned}
+  f_i&=\frac1T\sum_{x\in\mathcal B}\mathbf 1\{\arg\max p(x)=i\},\\
+  P_i&=\frac1T\sum_{x\in\mathcal B}p_i(x),\\
+  L_{\mathrm{bal}}&=\alpha N\sum_{i=1}^{N}f_iP_i .
+  \end{aligned}\]<small>形状：\(p(x),f,P\in\mathbb R^N\)；\(f_i,P_i\) 是标量；\(\alpha\) 是标量权重；最终 \(L_{\mathrm{bal}}\) 是加入总训练损失的标量。</small></div>
+  <p><strong>\(f_i\) 是硬分配的事后计数。</strong>指示函数只记录 argmax 是否落在专家 \(i\)，在固定选择集合的邻域内，它对 logits 的导数几乎处处为零；在 argmax 跨越并列边界时，选择又会跳变。因此不能指望对 \(\mathbf 1\{\arg\max p=i\}\) 做普通反向传播。<strong>\(P_i\) 是软概率的批内平均。</strong>softmax 对每个有限 logit 都可微，所以 \(P_i\) 提供一条从辅助标量回到 router 的平滑通道。计算梯度时把当前的 \(f\) 当作固定系数，正是这个代理目标能训练的原因。</p>
+  <svg viewBox="0 0 960 330" role="img" aria-labelledby="m7-svg-title m7-svg-desc" style="display:block;width:100%;height:auto;margin:20px 0;background:#fafaf8;border:1px solid #dedbd3;border-radius:12px">
+    <title id="m7-svg-title">Switch 负载均衡的硬计数与软梯度通道</title>
+    <desc id="m7-svg-desc">router logits 经 argmax 形成不可微的硬计数 f，同时经 softmax 形成可微平均概率 P，两者点积成为均衡损失，梯度只经软概率返回。</desc>
+    <defs><marker id="m7-arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#52708a"/></marker></defs>
+    <g font-family="system-ui,-apple-system,sans-serif" font-size="16" fill="#263442">
+      <rect x="34" y="125" width="150" height="64" rx="10" fill="#e8eef3" stroke="#8ca2b4"/><text x="109" y="151" text-anchor="middle">Router logits</text><text x="109" y="174" text-anchor="middle">z(x) ∈ Rᴺ</text>
+      <rect x="286" y="42" width="170" height="66" rx="10" fill="#f6ece5" stroke="#bd8f76"/><text x="371" y="70" text-anchor="middle">argmax + 计数</text><text x="371" y="93" text-anchor="middle">硬分配 f</text>
+      <rect x="286" y="212" width="170" height="66" rx="10" fill="#e7f1eb" stroke="#75a084"/><text x="371" y="240" text-anchor="middle">softmax + 平均</text><text x="371" y="263" text-anchor="middle">软概率 P</text>
+      <rect x="582" y="125" width="154" height="64" rx="10" fill="#eee9f5" stroke="#9a88b2"/><text x="659" y="151" text-anchor="middle">αN · fᵀP</text><text x="659" y="174" text-anchor="middle">标量代理损失</text>
+      <rect x="786" y="212" width="142" height="66" rx="10" fill="#e7f1eb" stroke="#75a084"/><text x="857" y="240" text-anchor="middle">反向传播</text><text x="857" y="263" text-anchor="middle">只走 P 通道</text>
+      <path d="M184 143 C235 130 236 86 286 75" fill="none" stroke="#52708a" stroke-width="2" marker-end="url(#m7-arrow)"/>
+      <path d="M184 169 C235 184 236 232 286 245" fill="none" stroke="#52708a" stroke-width="2" marker-end="url(#m7-arrow)"/>
+      <path d="M456 75 C536 75 522 131 582 143" fill="none" stroke="#52708a" stroke-width="2" marker-end="url(#m7-arrow)"/>
+      <path d="M456 245 C536 245 522 177 582 161" fill="none" stroke="#52708a" stroke-width="2" marker-end="url(#m7-arrow)"/>
+      <path d="M736 174 C770 186 770 219 786 234" fill="none" stroke="#52708a" stroke-width="2" marker-end="url(#m7-arrow)"/>
+      <path d="M786 245 L456 245" fill="none" stroke="#75a084" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#m7-arrow)"/>
+      <text x="220" y="91" fill="#9a654c">不可微</text><text x="218" y="238" fill="#4e8060">可微</text><text x="622" y="226" fill="#4e8060">梯度</text>
+    </g>
+  </svg>
+  <p>在完全均衡的 Top-1 状态，\(f_i=P_i=1/N\)，于是</p>
+  <div class="formula">\[L_{\mathrm{bal}}=\alpha N\sum_{i=1}^{N}\frac1N\frac1N=\alpha N\cdot N\cdot\frac1{N^2}=\boxed{\alpha}.\]</div>
+  <p>这解释了为什么式中要乘 \(N\)：均衡基准不会仅因专家数改变而机械缩小。但“均衡时等于 \(\alpha\)”只是一个归一化事实，<strong>不是</strong>“任何不均衡状态的损失都严格更大”的证明，更不是对每专家 token 数施加等式约束。真实优化还受主语言建模损失、softmax 与 argmax 的一致性、batch 有限性和容量规则共同影响。</p>
+  <p>还应区分<strong>分布层面的均衡</strong>与<strong>执行层面的可行</strong>。前者可以用一个 epoch、一个 step 或一台设备上的平均计数描述，后者却取决于当前 batch 的瞬时assignment、每专家容量和最快／最慢设备之间的同步。两个 batch 可能有相同的平均 \(f\)，但一个在关键时刻出现热点，另一个没有；它们也可能有相近的辅助损失，却产生不同的溢出和通信时间。因此，训练日志里的 balance loss 应与每专家计数直方图、drop 数和设备等待一起读。把 \(L=\alpha\) 写在纸上，只说明一个理想分布下的标量值，不能替代这些执行指标。</p>
+
+  <h2 id="sec-derivative">完整求导：先看概率，再回到 softmax logits</h2>
+  <p>先对某个 token 的 \(p_i(x)\) 求偏导。\(P_i\) 中该 token 的系数是 \(1/T\)，而 \(f_i\) 自身又含一个 \(1/T\) 的硬计数：</p>
+  <div class="formula">\[\boxed{
+  \frac{\partial L_{\mathrm{bal}}}{\partial p_i(x)}
+  =\frac{\alpha N}{T}f_i
+  =\frac{\alpha N}{T^2}\sum_{y\in\mathcal B}\mathbf 1\{\arg\max p(y)=i\}}
+  \]<small>这与 <a href="assets/lecture_04.pdf#page=40">PDF p.40</a> 底部式子一致。对同一个专家 \(i\)，当前 batch 中每个 token 的 \(p_i(x)\) 都获得相同的一阶系数。</small></div>
+  <p>这个偏导是正数：梯度下降会减小 \(p_i(x)\)，而 \(f_i\) 越大，减小力度越强，这就是“使用越频繁，downweighting 越强”。不过，若只写到这里，就漏掉了 softmax 的专家间耦合。令 \(z(x)\in\mathbb R^N\) 为 logits，\(p=\softmax(z)\)，则</p>
+  <div class="formula left">\[\frac{\partial p_i}{\partial z_j}=p_i(\delta_{ij}-p_j),\qquad
+  \frac{\partial L_{\mathrm{bal}}}{\partial z_j(x)}
+  =\frac{\alpha N}{T}\sum_{i=1}^{N}f_i p_i(x)(\delta_{ij}-p_j(x)).\]</div>
+  <p>整理后得到更适合手算和实现的向量形式：</p>
+  <div class="formula">\[\boxed{
+  \frac{\partial L_{\mathrm{bal}}}{\partial z_j(x)}
+  =\frac{\alpha N}{T}\,p_j(x)\left[f_j-\sum_{i=1}^{N}f_ip_i(x)\right]}
+  \qquad\Longleftrightarrow\qquad
+  \nabla_{z(x)}L_{\mathrm{bal}}=\frac{\alpha N}{T}\,p(x)\odot\left(f-\langle f,p(x)\rangle\mathbf 1\right).
+  \]</div>
+  <p>这里 \(\odot\) 是逐元素乘法，\(\mathbf 1\in\mathbb R^N\)。对 \(j\) 求和可得梯度之和为零，符合 softmax 对共同 logit 偏置不变的事实。若 \(z(x)=Wh(x)\)，还可继续写成 \(\partial L/\partial W=\sum_x(\nabla_{z(x)}L)h(x)^\top\)。因此“硬分配不可微”并不意味着整条辅助损失没有梯度；准确说法是<strong>梯度绕过 argmax 的跳变，经由软概率及其 softmax  Jacobian 返回</strong>。</p>
+  <div class="warn"><span class="tag">局部视角</span>上述导数在当前硬分配 \(f\) 固定时成立。若参数变化使某个 token 跨过 argmax 边界，\(f\) 会离散改变，不能把这个局部导数外推成对整段路由过程的平滑描述。</div>
+
+  <h2 id="sec-example">完整算例：N=2、T=4，损失与梯度一起算</h2>
+  <p>取两个专家、四个 token，概率依次为 \((.8,.2),(.7,.3),(.6,.4),(.3,.7)\)。这是为复算构造的教学数据。前三个 token 的 Top-1 都是专家 1，最后一个选择专家 2，因此</p>
+  <div class="formula left">\[\begin{aligned}
+  f&=\left[\frac34,\frac14\right]=[.75,.25],\\
+  P_1&=\frac{.8+.7+.6+.3}{4}=.60,\qquad P_2=\frac{.2+.3+.4+.7}{4}=.40,\\
+  L_{\mathrm{bal}}&=2\alpha\left(.75\times.60+.25\times.40\right)
+  =2\alpha(.45+.10)=\boxed{1.10\alpha}.
+  \end{aligned}\]</div>
+  <p>与完全均衡时的 \(\alpha\) 相比，这个 batch 的代理损失为 \(1.10\alpha\)。对概率的偏导为</p>
+  <div class="formula">\[\frac{\partial L}{\partial p_1(x)}=\frac{2\alpha}{4}(.75)=.375\alpha,\qquad
+  \frac{\partial L}{\partial p_2(x)}=\frac{2\alpha}{4}(.25)=.125\alpha.\]</div>
+  <p>再利用 logits 梯度公式逐 token 复算。记 \(S(x)=f^\top p(x)\)，则 \(\nabla_{z_1}L=(\alpha/2)p_1(f_1-S)\)，\(\nabla_{z_2}L=(\alpha/2)p_2(f_2-S)\)：</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>token 的 \(p(x)\)</th><th>\(S=f^\top p\)</th><th>\(\partial L/\partial z_1\)</th><th>\(\partial L/\partial z_2\)</th><th>梯度下降的局部作用</th></tr></thead>
+    <tbody>
+      <tr><td>\((.8,.2)\)</td><td>.65</td><td>\(.04\alpha\)</td><td>\(-.04\alpha\)</td><td>压低专家 1、抬高专家 2</td></tr>
+      <tr><td>\((.7,.3)\)</td><td>.60</td><td>\(.0525\alpha\)</td><td>\(-.0525\alpha\)</td><td>同上，且每行两梯度相消</td></tr>
+      <tr><td>\((.6,.4)\)</td><td>.55</td><td>\(.06\alpha\)</td><td>\(-.06\alpha\)</td><td>同上</td></tr>
+      <tr><td>\((.3,.7)\)</td><td>.40</td><td>\(.0525\alpha\)</td><td>\(-.0525\alpha\)</td><td>当前硬分配仍固定，软概率先被推向均衡</td></tr>
+    </tbody>
+  </table></div>
+  <p>注意最后一个 token 明明已经选择专家 2，它对 \(z_1\) 的辅助梯度仍为正。原因是对所有 token 求和的平均概率 \(P\) 都参与损失，而不是只更新被选中专家。主损失仍会同时塑形 router 与专家，最终路由不是由这一项单独决定。</p>
+
+  <h2 id="sec-deepseek">DeepSeek V1–V2：专家均衡之外，还要看设备</h2>
+  <p>专家并行的瓶颈可以发生在设备粒度：即使专家级计数看起来尚可，若热点专家集中在同一设备，该设备仍可能拥塞。<a href="assets/lecture_04.pdf#page=41">PDF p.41</a> 先给出 \(N'\) 个 routed experts、每 token 选择 \(K'\) 个专家的专家级目标：</p>
+  <div class="formula left">\[\begin{aligned}
+  \mathcal L_{\mathrm{ExpBal}}&=\alpha_1N'\sum_{i=1}^{N'}f_iP_i,\\
+  f_i&=\frac{N'}{K'T}\sum_{t=1}^{T}\mathbf 1\{\text{token }t\text{ 选择专家 }i\},\qquad
+  P_i=\frac1T\sum_{t=1}^{T}s_{i,t}.
+  \end{aligned}\]<small>这里沿用原页符号。Top-K 使每 token 有 \(K'\) 个选择，所以 \(f_i\) 的分母是 \(K'T\)；不要把 Switch Top-1 的系数原封不动搬来。</small></div>
+  <p>设共有 \(D\) 台设备，\(\mathcal E_d\) 是设备 \(d\) 上的专家集合。设备级目标为</p>
+  <div class="formula">\[\mathcal L_{\mathrm{DevBal}}=\alpha_2\sum_{d=1}^{D}f'_dP'_d,\qquad
+  \boxed{f'_d=\frac1{|\mathcal E_d|}\sum_{j\in\mathcal E_d}f_j},\qquad
+  \boxed{P'_d=\sum_{j\in\mathcal E_d}P_j}.\]</div>
+  <p><strong>为什么一个取 mean、另一个取 sum？</strong>\(f_j\) 已是带专家数尺度的相对负载，设备内取均值表示“这台设备上的典型专家有多忙”；若再按设备专家数求和，会让专家更多的设备仅因集合更大而获得不同尺度。\(P_j\) 则是专家概率质量，设备总概率必须由组内相加得到；若取平均，会把设备整体获得的 router 概率错误缩小。两个聚合不能交换。</p>
+  <p>做一个与下一节 bias 共用的教学例：\(N'=4,K'=1,T=8\)，专家计数 \(c=[4,2,1,1]\)，固定软概率均值 \(P=[.35,.25,.2,.2]\)。设备 1 放专家 1、2，设备 2 放专家 3、4。则 \(f=N'c/(K'T)=c/2=[2,1,.5,.5]\)，</p>
+  <div class="formula left">\[\begin{aligned}
+  f'&=\left[\frac{2+1}{2},\frac{.5+.5}{2}\right]=[1.5,.5],\\
+  P'&=[.35+.25,.20+.20]=[.60,.40],\\
+  \mathcal L_{\mathrm{DevBal}}&=\alpha_2(1.5\times.60+.5\times.40)=\boxed{1.10\alpha_2}.
+  \end{aligned}\]</div>
+  <p>若同时按原页专家级公式计算，点积为 \(2(.35)+1(.25)+.5(.2)+.5(.2)=1.15\)，所以 \(\mathcal L_{\mathrm{ExpBal}}=4\alpha_1(1.15)=4.60\alpha_1\)。两个数值回答不同粒度的问题，不能因恰好都可叫“均衡损失”而混用系数。</p>
+
+  <h2 id="sec-v3">DeepSeek V3：bias 改 Top-K，原 affinity 做门控</h2>
+  <p>V3 将负载调节从主要依赖 batch-level 辅助梯度，改为对每专家维护一个在线偏置 \(b_i\)。<a href="assets/lecture_04.pdf#page=42">PDF p.42</a> 的门控可概括为</p>
+  <div class="formula">\[g'_{i,t}=\begin{cases}
+  s_{i,t},&s_{i,t}+b_i\in\operatorname{TopK}\!\left(\{s_{j,t}+b_j\mid1\le j\le N_r\},K_r\right),\\
+  0,&\text{otherwise}.
+  \end{cases}\]</div>
+  <p>这里有两个必须分开的通道：</p>
+  <ol>
+    <li><strong>选择通道：</strong>比较 \(s_{i,t}+b_i\)，决定哪些专家进入 Top-K。正 bias 让专家更容易越过选择边界，负 bias 则相反。</li>
+    <li><strong>输出通道：</strong>专家一旦被选中，输出门控使用原始 \(s_{i,t}\)，而不是 \(s_{i,t}+b_i\)。因此 bias 是路由控制器，不是偷偷乘进专家输出的缩放器。</li>
+  </ol>
+  <p>在线更新可用 sign 规则理解。令 \(c_i\) 为当前统计窗口内专家 \(i\) 的分配计数，\(\bar c=\frac1{N_r}\sum_jc_j\)，更新速度为 \(u>0\)：</p>
+  <div class="formula">\[b_i\leftarrow b_i+u\,\operatorname{sign}(\bar c-c_i).\]</div>
+  <p>若 \(c_i>\bar c\)，专家过载，更新为 \(-u\)，下一次选择分数下降；若 \(c_i<\bar c\)，专家欠载，更新为 \(+u\)。sign 只看方向，不按超载数量成比例调整。以 \(c=[4,2,1,1]\) 为例，\(\bar c=8/4=2\)，从零 bias、\(u=.001\) 出发：</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>专家</th><th>\(c_i\)</th><th>\(\bar c-c_i\)</th><th>sign</th><th>\(\Delta b_i\)</th><th>更新后 \(b_i\)</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>4</td><td>-2</td><td>-1</td><td>-.001</td><td>-.001</td></tr>
+      <tr><td>2</td><td>2</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+      <tr><td>3</td><td>1</td><td>1</td><td>+1</td><td>+.001</td><td>+.001</td></tr>
+      <tr><td>4</td><td>1</td><td>1</td><td>+1</td><td>+.001</td><td>+.001</td></tr>
+    </tbody>
+  </table></div>
+  <p>这次更新不保证下一步计数立刻变成 \([2,2,2,2]\)：是否跨越 Top-K 边界还取决于 \(s_{i,t}\) 的差距。若某 token 的选择集合没有改变，则原 \(s\) 门控与专家计算都不因 \(b\) 单独改变；只有选择集合改变时，输出才随路由改变。</p>
+  <div class="insight"><span class="tag">“Aux-loss-free”到底自由了什么</span>V3 主要以上述在线 bias 做负载均衡，但原页紧接着给出<strong>互补的 sequence-wise 辅助损失</strong>，用于防止单条序列内部出现极端不均衡。因此准确表述是“主要均衡机制不依赖传统辅助损失”，不是“整个 MoE 训练完全没有任何 balancing loss”。</div>
+  <p>原页的 sequence-wise 形式为</p>
+  <div class="formula left">\[\begin{aligned}
+  \mathcal L_{\mathrm{Bal}}&=\alpha\sum_{i=1}^{N_r}f_iP_i,\\
+  f_i&=\frac{N_r}{K_rT}\sum_{t=1}^{T}\mathbf 1\{s_{i,t}\in\operatorname{TopK}(\{s_{j,t}\mid1\le j\le N_r\},K_r)\},\\
+  s'_{i,t}&=\frac{s_{i,t}}{\sum_{j=1}^{N_r}s_{j,t}},\qquad P_i=\frac1T\sum_{t=1}^{T}s'_{i,t}.
+  \end{aligned}\]<small>它按序列统计，并以很小的 \(\alpha\) 作为互补项；本页不为这个系数编造数值。其归一化 \(s'\) 与前面的输出门控公式也应按各自定义阅读。</small></div>
+
+  <h2 id="sec-evidence">重要论文卡片：公式解决什么问题，实验能证明什么</h2>
+  <div class="paper-card">
+    <h3>Switch Transformer：把硬负载变成可优化的软代理</h3>
+    <div class="paper-meta">Fedus 等 · 2022 · <a href="assets/lecture_04.pdf#page=40">讲义 PDF p.40</a></div>
+    <div class="tldr">核心贡献在本模块的视角下很克制：用实际分配 \(f\) 加权平均概率 \(P\)，让“减少热点专家概率”成为可反向传播的训练信号。</div>
+    <p>读这篇工作时应同时记住两点。第一，损失中的 \(f\) 不是来自另一个可微 router，而是当前 Top-1 的硬统计；第二，辅助目标服务于系统效率，却并不替代后文的 capacity、padding 和 all-to-all。它能推动路由朝更可利用的分布移动，但不承诺每个 batch、每台设备都恰好等量。</p>
+  </div>
+  <div class="paper-card">
+    <h3>DeepSeekMoE V1–V2 与 V3：从两级辅助目标到在线 bias</h3>
+    <div class="paper-meta">专家／设备聚合与 V3 路由变体 · <a href="assets/lecture_04.pdf#page=41">PDF p.41</a> · <a href="assets/lecture_04.pdf#page=42">PDF p.42</a></div>
+    <div class="tldr">V1–V2 明确把专家级和设备级均衡分开；V3 又改变主要控制机制，让 bias 只改变选择，不污染输出门控。</div>
+    <p>这条演进线不是“新模型把旧公式删掉”这么简单。设备聚合关心硬件热点，bias 更新关心路由反馈，很小的 sequence-wise 损失关心单序列极端情况。三者作用的统计粒度和数据通道不同。评价一种方案时，应同时问负载是否均衡、主损失是否受干扰、输出权重是否被控制器改写，而不是只看名称里有没有“loss-free”。</p>
+  </div>
+  <div class="paper-card">
+    <h3>OLMoE 的 LBL 消融：No-LBL 不能反驳 V3 bias</h3>
+    <div class="paper-meta">讲义图示证据 · <a href="assets/lecture_04.pdf#page=43">PDF p.43</a></div>
+    <div class="tldr">p.43 比较的是该实验设置下使用与不使用传统 load balancing loss，不是“V3 bias 开启与关闭”。</div>
+    <p>原图显示，去掉 LBL 后，该设置中的专家分配更集中，验证损失趋势也更差；训练损失图的说明还明确指出，两条训练曲线都不把 LBL 本身计入训练损失。这里可以得出“在该 OLMoE 对照中，直接移除 LBL 会带来问题”，却不能推出“任何不采用传统 LBL 的方法都失败”。V3 仍有 bias 在线反馈与 sequence-wise 互补项，实验变量并不相同。</p>
+    <p>本页不从图像像素读取精确 loss、百分比或专家计数，也不把单一架构、数据与训练配置的结果提升为普适定律。要验证 bias 是否有效，需要针对 bias 本身做受控消融，并同时报告负载、质量和系统指标。</p>
+  </div>
+
+  <h2 id="sec-lab">交互实验：负载、设备聚合与一步 bias 更新</h2>
+  <p>实验默认使用 \(c=[4,2,1,1]\)、\(P=[.35,.25,.2,.2]\)，并假设两台设备各放两个专家。你可以改变计数和 \(u\)，检查三件是否始终成立：欠载专家得到正 bias；设备 \(f'\) 是设备内专家 \(f\) 的均值；设备 \(P'\) 是概率之和。面板中的“Expert loss / \(\alpha_1\)”为紧凑展示的是点积 \(\sum_i f_iP_i\)，正文 DeepSeek 专家级公式最外层的 \(N'\) 仍需另乘；设备级显示与本页公式一致。</p>
+  <div class="lab" data-lab="balance"></div>
+  <div class="note"><span class="tag">实验不是容量模拟</span>面板只复算损失与反馈方向，不模拟真实 Top-K 重排、token dropping、网络通信或训练收敛。把计数改成完全均衡可以观察损失变化，但仍不能据此声称容量得到硬保证。</div>
+
+  <h2 id="sec-pitfalls">易错点：七个“看起来差不多”其实不同</h2>
+  <div class="warn"><span class="tag">1 · 把 \(f\) 与 \(P\) 当成同一个量</span>\(f\) 是硬选择频率，\(P\) 是软概率均值。即使 \(\sum_i f_i=\sum_iP_i=1\)（Switch Top-1 情形），它们仍可在每个坐标上不同；本页算例就是 \(f=[.75,.25]\)、\(P=[.6,.4]\)。</div>
+  <div class="warn"><span class="tag">2 · 只写对 \(p_i\) 的导数，自称已完成反向传播</span>\(\alpha N f_i/T\) 是概率空间中的偏导。回到 logits 必须乘 softmax Jacobian，得到 \(p_j(f_j-f^\top p)\)；回到 router 权重还要再乘输入特征。</div>
+  <div class="warn"><span class="tag">3 · 把均衡时的 \(L=\alpha\) 当成容量证书</span>损失是软目标，容量是每专家可处理多少 assignment 的离散规则。平均负载均衡仍可能有瞬时峰值，低辅助损失也不说明没有溢出。</div>
+  <div class="warn"><span class="tag">4 · 设备内 \(f'\) 也求和、\(P'\) 也取均值</span>原式恰好相反：\(f'\) 是 mean，\(P'\) 是 sum。前者保持典型专家负载尺度，后者保留设备总概率质量。</div>
+  <div class="warn"><span class="tag">5 · 用 \(s+b\) 加权专家输出</span>V3 的 \(b\) 只用于 Top-K 竞争；选中后的门控仍是原 \(s\)。把 bias 写进输出会改变模型函数，而不再只是路由均衡。</div>
+  <div class="warn"><span class="tag">6 · 把“aux-loss-free”翻译为完全没有辅助损失</span>V3 仍保留很小的 sequence-wise balancing loss。名称描述主要策略，不应掩盖原文的互补项。</div>
+  <div class="warn"><span class="tag">7 · 用 p.43 的 No-LBL 曲线否定 bias</span>No-LBL 是移除传统损失的实验条件，bias 是另一种控制变量。两者不等价；原图没有被当作 bias 消融，也不能从中虚构精确提升数字。</div>
+
+  <h2 id="sec-recap">逻辑串联：从理论稀疏到可用稀疏</h2>
+  <p>MoE 的计算量按“实际激活专家数”增长，系统成本却按“token 如何落到设备”实现。如果路由长期偏向少数专家，理论上的稀疏并不能消除热点。Switch 的第一项补救是：先用硬计数 \(f\) 记录当前负载，再让可微概率 \(P\) 携带与负载成正比的梯度；完整链式法则说明，这个信号通过 softmax 同时调整所有专家 logits。DeepSeek 将同一思想扩展到 Top-K，并把专家负载聚合成设备负载，使训练目标更接近实际硬件瓶颈。</p>
+  <p>辅助损失毕竟要和主语言建模目标共享梯度。V3 因而把主要均衡反馈移到独立的 bias 控制器：\(s+b\) 只改选择，原 \(s\) 保留输出权重；过载降 bias、欠载升 bias，同时以很小的 sequence-wise loss 防止局部极端。p.43 提醒我们，直接拿掉均衡机制可能造成专家集中，却不能替代对 bias 的专门消融。最终判断仍是三栏账：<strong>路由质量、负载分布、系统后果</strong>。下一模块将继续算第三栏：all-to-all、capacity、padding 和 token dropping。</p>
+
+  <h2 id="sec-quiz">分层自测：先独立作答，再展开详细答案</h2>
+  <div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+  <div class="quiz">
+    <details><summary>1. 概念辨析：为什么 Switch 不让梯度直接穿过 \(f_i\)，却仍能影响硬路由？</summary><div class="answer"><span class="tag">参考答案与推理</span>\(f_i\) 含 argmax 指示函数，在固定 argmax 的邻域里计数不变，普通导数为零；跨边界时又发生跳变。因此实现把当前 \(f\) 当固定权重，让损失经 \(P_i=\frac1T\sum_xp_i(x)\) 回传。softmax 对有限 logits 可微，所以参数更新会先改变软概率；当概率排序跨过 Top-K 边界后，后续硬选择才改变。也就是说，影响硬路由是<strong>多步参数更新后的间接结果</strong>，不是对 argmax 本身求出了平滑导数。</div></details>
+    <details><summary>2. 机制推导：从 \(L=\alpha N\sum_i f_iP_i\) 推出 \(\nabla_{z(x)}L\)，并解释梯度各分量之和。</summary><div class="answer"><span class="tag">参考答案与推理</span>先有 \(\partial L/\partial p_i(x)=\alpha Nf_i/T\)。由 \(p_i=e^{z_i}/\sum_ke^{z_k}\)，得 \(\partial p_i/\partial z_j=p_i(\delta_{ij}-p_j)\)。链式求和后，\(\partial L/\partial z_j(x)=(\alpha N/T)p_j(x)(f_j-\sum_if_ip_i(x))\)，即向量式 \((\alpha N/T)p\odot(f-(f^\top p)\mathbf1)\)。各分量之和为 \((\alpha N/T)[\sum_jp_jf_j-(f^\top p)\sum_jp_j]=0\)，因为 \(\sum_jp_j=1\)。这与共同给所有 logits 加常数不改变 softmax 一致；若有人得到非零总和，通常漏了 softmax 的耦合项。</div></details>
+    <details><summary>3. 定量计算：复算 \(N=2,T=4\) 的 \(f,P,L\)，再计算 \(c=[4,2,1,1]\) 的 bias 更新。</summary><div class="answer"><span class="tag">参考答案与推理</span>前三个 token 选专家 1，最后一个选专家 2，所以 \(f=[3/4,1/4]\)。概率平均为 \(P=[(0.8+0.7+0.6+0.3)/4,(0.2+0.3+0.4+0.7)/4]=[.6,.4]\)。故 \(L=2\alpha(.75\times.6+.25\times.4)=1.10\alpha\)，而均衡基准是 \(\alpha\)。bias 例中 \(\bar c=2\)，\(\operatorname{sign}(\bar c-c)=[-1,0,1,1]\)，所以 \(u=.001\) 时 \(\Delta b=[-.001,0,.001,.001]\)。符号只决定方向，不能把 \([-2,0,1,1]\) 直接乘 \(u\) 当作 sign 更新。</div></details>
+    <details><summary>4. 设计权衡：设备级均衡为什么仍不是“每设备绝不过载”的保证？V3 bias 又改变了哪一种干预方式？</summary><div class="answer"><span class="tag">参考答案与推理</span>设备损失使用一段统计范围内的平均软概率与硬计数，是连续惩罚，不是对单批峰值设置硬约束；设备内专家形状、序列长度、网络与实现也会影响实际拥塞。即使平均负载较好，瞬时 assignment 仍可能超过 capacity。V3 bias 将主要干预从“向 router 梯度加入均衡项”改为“在线调整选择分数”：过载专家的 \(b\) 下降，欠载专家的 \(b\) 上升。但它只影响 Top-K，输出仍用原 \(s\)，并且还保留很小的 sequence-wise loss。两种方案都是负载控制，不是容量证明。</div></details>
+    <details><summary>5. 错误诊断：某同学说“p.43 已证明无辅助损失会崩，所以 V3 的 loss-free 是伪概念；而且 \(s+b\) 会同时改变专家权重”。请逐条纠正。</summary><div class="answer"><span class="tag">参考答案与推理</span>第一，p.43 的 No-LBL 是特定 OLMoE 设置下移除传统 LBL，不是 V3 bias 的消融，不能外推。第二，V3 的主要均衡机制是 bias 在线反馈，并有互补 sequence-wise loss，所以“完全无辅助损失”本来就是不准确表述，但这不使 bias 机制失效。第三，原式用 \(s+b\) 决定 Top-K 成员，用 \(s\) 作为选中专家的输出门控；bias 不直接进入输出权重。正确诊断需要分开实验对象、主要策略与互补项、选择通道与输出通道。</div></details>
+  </div>
+
+  <div class="completion"><span>能手推 Switch 梯度、设备聚合和 bias 更新，再标记完成；若仍在背结论，请回到对应算例。</span><button class="button small" type="button" data-complete="07" aria-pressed="false">标记本模块为已完成</button></div>
+  <nav class="nav-footer" aria-label="模块前后导航">
+    <a href="module_06.html"><span class="dir">上一页 · PDF p.36–39</span>← 离散路由如何训练</a>
+    <a class="next" href="module_08.html"><span class="dir">下一页 · PDF p.44–47</span>专家并行与通信 →</a>
+  </nav>
+</div></main>
+<button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body>
+</html>

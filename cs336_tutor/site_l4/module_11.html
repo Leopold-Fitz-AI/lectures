@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Multi-head Latent Attention：KV 联合低秩压缩、矩阵吸收、RoPE 冲突、解耦位置分支与 DeepSeek-V3 理论缓存账本。">
+<title>模块 11 · MLA 与 RoPE 解耦 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航">
+  <button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button>
+  <div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div>
+  <div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div>
+  <nav></nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 4<br><a href="index.html">← 返回本讲总览</a><br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div>
+</aside>
+<main id="main-content"><div class="content">
+<div class="kicker">MODULE 11 · PDF p.57–58 · MULTI-HEAD LATENT ATTENTION</div>
+<h1>MLA 与 RoPE 解耦：缓存压缩为何卡在两个投影之间</h1>
+<p class="lede">MLA 的表面故事很短：把 K、V 压到一个低维 latent，解码时少存一些数。真正困难的是让“少存”与“少算”同时成立，并且保留位置信息。没有 RoPE 时，矩阵结合律允许把 Key 上投影吸收进 Query 侧；有 RoPE 时，位置相关旋转矩阵插入两个投影之间，固定吸收不再成立。解耦 RoPE 因而把内容分支与位置分支拆开，也把真实缓存从单独的 \(c^{KV}\) 改成 \(c^{KV}\) 与 \(k^R\) 两者。本模块将沿这条因果链推到底，并用 V3 形状算出每一个元素和字节。</p>
+<div class="note"><span class="tag">本模块核心问题</span>① \(c_t^{KV},k_t^C,v_t^C\) 的形状是什么，为什么缓存 latent 仍能恢复多头 K／V？② 无 RoPE 时 \(W^{UK}\) 如何被 Query 侧吸收？③ \(R_q^\top R_k\) 为何不能被一个固定矩阵跨位置消掉？④ 解耦后到底缓存哪些张量，Query latent 为何不算历史 KV cache？⑤ 35,136 个元素与 68.625 KiB 是怎样逐项得到的？</div>
+<div class="page-toc"><div class="toc-title">本页内容</div><ol>
+<li><a href="#sec-map">原始材料逐页地图</a></li>
+<li><a href="#sec-shapes">低秩联合压缩与公式形状</a></li>
+<li><a href="#sec-absorb">无 RoPE：矩阵吸收完整算例</a></li>
+<li><a href="#sec-rope">有 RoPE：固定吸收为何失效</a></li>
+<li><a href="#sec-decouple">解耦内容分支与位置分支</a></li>
+<li><a href="#sec-cache">V3 缓存账本与交互实验</a></li>
+<li><a href="#sec-papers">重要论文卡片</a></li>
+<li><a href="#sec-pitfalls">易错点与证据边界</a></li>
+<li><a href="#sec-recap">逻辑串联</a></li>
+<li><a href="#sec-quiz">分层自测</a></li>
+</ol></div>
+
+<h2 id="sec-map">原始材料逐页地图：从一句直觉到一个必要的补丁</h2>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>原始页</th><th>页面给出的信息</th><th>需要展开的因果链</th></tr></thead>
+<tbody>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=57">PDF p.57</a></td><td>标题为“Multihead, latent attention”；基本想法是让 Q、K、V 成为低维 latent activation 的函数。</td><td>这一页只给动机，没有完整公式。必须继续区分：K／V 联合压缩直接改变历史缓存，Q 压缩服务训练激活显存，二者的目的不能混写。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=58">PDF p.58</a></td><td>列出 \(c_t^{KV}\) 缓存收益、\(W^{UK}\) 合并进 Q projection、Q 也为训练显存而压缩；随后比较无 RoPE／有 RoPE 的内积，并给出“留一些可旋转的非 latent key 维”的解法。</td><td>“只存 \(c_t^{KV}\)”是无位置分支时的核心直觉；完整 decoupled RoPE 版本还必须缓存共享的 \(k_t^R\)。旋转矩阵的位置依赖性使固定矩阵吸收失效，而不是 RoPE 与所有低秩方法天然不相容。</td></tr>
+</tbody></table></div>
+<div class="note"><span class="tag">本页采用的口径</span>机制以 DeepSeek-V2／V3 的 MLA 定义为准。缓存数字比较的是<strong>理论核心张量元素</strong>：同精度、同层数、不重复保存展开 K／V，不含元数据、对齐、临时工作区、量化 scale 或其他推理状态。它是可复算的下限式结构账，不是任何 Serving 框架的实测显存。</div>
+
+<h2 id="sec-shapes">低秩联合压缩与公式形状：一个 latent 生出全部 K／V 头</h2>
+<p>设注意力输入 \(h_t\in\mathbb R^d\)，头数为 \(n_h\)，每头内容维为 \(d_h\)，KV latent 维为 \(d_c\)，且 \(d_c\ll n_hd_h\)。采用列向量约定，K／V 联合压缩与上投影为：</p>
+<div class="formula left">\[\boxed{c_t^{KV}=W^{DKV}h_t},\qquad \boxed{k_t^C=W^{UK}c_t^{KV}},\qquad \boxed{v_t^C=W^{UV}c_t^{KV}}\]\[W^{DKV}\in\mathbb R^{d_c\times d},\qquad W^{UK},W^{UV}\in\mathbb R^{n_hd_h\times d_c},\qquad c_t^{KV}\in\mathbb R^{d_c},\quad k_t^C,v_t^C\in\mathbb R^{n_hd_h}\]<small>上标 \(D\) 表示 down-projection，\(U\) 表示 up-projection；\(C\) 表示 content 分支。把 \(k_t^C,v_t^C\) 按 \(n_h\) 段切开，就得到每个头自己的内容 Key／Value。</small></div>
+<p>这里压缩的不是“历史 token 数”，而是每个 token 在每层的 K／V 表示宽度。标准 MHA 要长期保留每个头显式的 \(k_{t,i},v_{t,i}\)；MLA 只保留较小的 \(c_t^{KV}\)，需要时用共享 latent 经不同上投影生成各头表示。它是一个学习到的低秩瓶颈，不是把已经算好的 K／V 做 ZIP 压缩，也不保证任意模型的 K／V 都能无损压到某个维度。</p>
+<h3>Query 也压缩，但它解决的是另一本账</h3>
+<div class="formula left">\[c_t^Q=W^{DQ}h_t\in\mathbb R^{d'_c},\qquad q_t^C=W^{UQ}c_t^Q\in\mathbb R^{n_hd_h}\]\[W^{DQ}\in\mathbb R^{d'_c\times d},\qquad W^{UQ}\in\mathbb R^{n_hd_h\times d'_c}\]<small>Q 压缩可减少训练时大激活的保存与相关计算压力。自回归解码只为当前 Query 计算一次，历史 Query 不再用于后续注意力，所以 \(c_t^Q\) <strong>不属于历史 KV cache</strong>。</small></div>
+<p>因此，“MLA 把 Q、K、V 都压进历史缓存”是错误描述。正确说法是：K／V 共享一个联合 latent 并缓存；Q 有自己的低秩路径，目的主要是训练激活显存；位置分支另算。只有先把三者的生命周期分开，后面的元素账才不会多数或漏数。</p>
+<h3>用张量生命周期检查公式，而不是只背符号</h3>
+<p>训练或预填充时，一整段序列会同时产生许多 \(c_t^{KV}\)、\(c_t^Q\) 与上投影激活，反向传播还可能需要保存或重算它们。逐步解码时，新 token 的 Query 只使用一次，历史 latent 与位置 Key 则会在之后每一步反复读取。于是“训练激活显存”“预填充工作区”“解码 KV cache”是三个不同集合：Q 压缩主要帮助第一类，MLA 的核心元素账主要描述第三类，而融合 kernel 的临时展开 K／V 可能出现在第二类或解码工作区，却不一定长期保存。</p>
+<div class="table-scroll"><table class="kv"><thead><tr><th>张量</th><th>当前计算中的作用</th><th>后续 token 是否还要读取</th><th>应计入哪本账</th></tr></thead><tbody>
+<tr><td>\(c_t^{KV}\)</td><td>生成当前内容 K／V 的共同 latent</td><td>要，作为所有后续 Query 的历史来源</td><td>长期 KV cache</td></tr>
+<tr><td>\(k_t^R\)</td><td>提供当前 Key 的相对位置分支</td><td>要，后续位置项仍需与它内积</td><td>长期 KV cache</td></tr>
+<tr><td>\(c_t^Q,q_t^C,q_{t,i}^R\)</td><td>形成当前位置的 Query</td><td>不要，历史 Query 不再参与新位置</td><td>当前激活／训练激活</td></tr>
+<tr><td>展开的 \(k_t^C,v_t^C\)</td><td>某些实现中的显式注意力中间量</td><td>可由缓存 latent 重建，不必另存一份长期副本</td><td>取决于 kernel 的工作区或临时激活</td></tr>
+</tbody></table></div>
+<p>形状也能帮助排错：\(W^{DKV}h_t\) 必须得到 \(d_c\) 维；\(W^{UK}c_t^{KV}\) 与 \(W^{UV}c_t^{KV}\) 都是 \(n_hd_h\) 维，再切为 \(n_h\) 个 \(d_h\) 维头。位置 Query 全体为 \(n_hd_r\) 维，而共享位置 Key 只有 \(d_r\) 维。若在缓存张量上看到 \(n_h(d_c+d_r)\)，往往误把共享 latent 复制到每头；若看到历史 \(c_t^Q\)，则应追问为何保存不再使用的 Query。</p>
+<h3>与 MQA／GQA 的省缓存方式有何不同</h3>
+<p>MQA／GQA 通过让多个 Query 头共享一组或少数几组显式 K／V 来减少缓存；MLA 则保留多头上投影，用一个联合低维 latent 作为各头 K／V 的共同来源。前者改变的是显式 KV 头数，后者改变的是 KV 表示的生成与存储方式。二者都不必然改变 Query 对历史位置的两两注意力次数，也都不能把缓存压缩比直接翻译为吞吐比。评价时应分别写清质量消融、每层缓存元素、解码读取带宽和 kernel 实现。</p>
+
+<h2 id="sec-absorb">无 RoPE：矩阵吸收完整算例</h2>
+<p>先看单个头。内容 Query 为 \(q_{t,i}^C\in\mathbb R^{d_h}\)，该头 Key 上投影为 \(W_i^{UK}\in\mathbb R^{d_h\times d_c}\)。历史位置 \(j\) 的内容 Key 是 \(k_{j,i}^C=W_i^{UK}c_j^{KV}\)。无位置旋转时，未缩放点积可以换括号：</p>
+<div class="formula">\[(q_{t,i}^C)^\top k_{j,i}^C=(q_{t,i}^C)^\top W_i^{UK}c_j^{KV}=\underbrace{\left((W_i^{UK})^\top q_{t,i}^C\right)}_{\text{新的 }d_c\text{ 维 Query}}\!{}^\top c_j^{KV}\]<small>左边先展开 Key 再做 \(d_h\) 维内积；右边把 Key 上投影折到当前 Query 上，直接与 \(d_c\) 维 latent 做内积。固定权重下两者数学等价。</small></div>
+<p>把 \(W^{UK}\) 吸收进 Query 投影，意味着推理实现不必为每个历史 token 物化完整 \(k_{j,i}^C\)。Value 侧也有对应的结合律：注意力输出先由 \(W^{UV}c_j^{KV}\) 形成，再经过输出投影时，可把 \(W^{UV}\) 与输出侧投影合并。这里的“吸收”是代数重写，不是训练时把两个矩阵随便相加，也不是说所有 kernel 一定采用同一种物化方式。</p>
+<h3>一个能逐项验算的二维例子</h3>
+<p>取 \(d_c=2,d_h=1\)，单头 \(q^C=[5]\)，\(W^{UK}=[3\ 4]\)，历史 latent \(c^{KV}=[2\ -1]^\top\)。先展开 Key：</p>
+<div class="formula left">\[k^C=W^{UK}c^{KV}=3\times2+4\times(-1)=2,\qquad (q^C)^\top k^C=5\times2=10\]<small>路径一：先算 Key，再做 Query—Key 内积。</small></div>
+<p>再把上投影吸收到 Query：\(\tilde q=(W^{UK})^\top q^C=[3\ 4]^\top\times5=[15\ 20]^\top\)，于是：</p>
+<div class="formula left">\[\tilde q^\top c^{KV}=15\times2+20\times(-1)=30-20=10\]<small>路径二得到同一个分数。真正被吸收的是 Query 与 Key 上投影的组合；缓存仍然只需要 \(c^{KV}=[2,-1]^\top\)，无需另存 \(k^C=2\)。</small></div>
+<p>这个例子也揭示了收益边界：缓存变小是结构事实，计算是否同步减少取决于维度、头数、实现和硬件。吸收后 Query 与 latent 的内积维数从 \(d_h\) 变为 \(d_c\)；若实现反复展开 K／V 或保留多份临时张量，理论缓存收益也可能被工程开销侵蚀。</p>
+
+<h2 id="sec-rope">有 RoPE：\(R_q^\top R_k\) 卡在两个投影之间</h2>
+<p>RoPE 对 Query 和 Key 施加与位置有关的正交旋转。令当前 Query 位置为 \(t\)，历史 Key 位置为 \(j\)，对应矩阵为 \(R_t,R_j\)。若直接把内容分支旋转，点积成为：</p>
+<div class="formula left">\[a_{tj,i}=(R_tq_{t,i}^C)^\top(R_jW_i^{UK}c_j^{KV})=(q_{t,i}^C)^\top\boxed{R_t^\top R_j}\,W_i^{UK}c_j^{KV}\]<small>位置矩阵现在位于 Query 侧表示与 \(W_i^{UK}\) 之间。\(R_t^\top R_j\) 随位置差变化，不能在不改变注意力的情况下被替换成一个跨所有 \(t,j\) 都相同的固定矩阵。</small></div>
+<p>无 RoPE 时，我们把固定的 \(W_i^{UK}\) 折到 Query 侧，得到可复用权重；有 RoPE 时若强行吸收，就要把 \(R_t^\top R_jW_i^{UK}\) 一并折入，但这个组合同时依赖当前位置和历史位置。它对每一对位置都可能不同，无法预先存成一个普通 Query projection。若只缓存未旋转 latent，又坚持显式重建旋转 Key，就会引入额外重算或展开张量；若缓存旋转后的完整 Key，又失去 MLA 原本想省下的核心缓存。</p>
+<h3>为什么“正交矩阵可逆”仍救不了固定吸收</h3>
+<p>RoPE 的正交性给出 \(R_t^\top R_t=I\)，所以有人以为括号里总能消成单位阵。但注意力通常有 \(t\neq j\)，旋转角不同，\(R_t^\top R_j\) 是相对位置旋转，并非 \(I\)。只有在同一位置或特殊角度下才可能消去，而一张注意力矩阵包含大量跨位置配对。</p>
+<div class="formula">\[R(\theta)=\begin{bmatrix}\cos\theta&-\sin\theta\\\sin\theta&\cos\theta\end{bmatrix},\qquad R(\theta_t)^\top R(\theta_j)=R(\theta_j-\theta_t)\neq I\ \text{（一般情形）}\]<small>例如 \(\theta_t=0,\theta_j=\pi/2\)，\(q=k=[1,0]^\top\) 时，无旋转内积为 1；旋转后 Query 仍为 \([1,0]^\top\)，Key 变为 \([0,1]^\top\)，内积变为 0。位置操作真实改变了分数，不能当作可随意移走的装饰。</small></div>
+<div class="insight"><span class="tag">一句话定位</span>问题不是“旋转矩阵没有逆”，而是<strong>相对位置矩阵插在两个待合并的投影之间，并且每个 Query—Key 位置对都不同</strong>。矩阵乘法可结合，但不可交换；这两句性质在这里缺一不可。</div>
+
+<h2 id="sec-decouple">解耦内容分支与位置分支：把可吸收和不可吸收的部分分开</h2>
+<p>解耦 RoPE 的做法是：内容 K 仍走低秩 latent，不在其中施加 RoPE；另设少量位置维，生成带 RoPE 的 Query／Key。每个头的内容 Query／Key 与位置 Query／Key 拼接，内积自然拆成两项：</p>
+<div class="formula left">\[q_{t,i}=[q_{t,i}^C;q_{t,i}^R],\qquad k_{j,i}=[k_{j,i}^C;k_j^R]\]\[q_{t,i}^R=\operatorname{RoPE}_t(W_i^{QR}c_t^Q),\qquad k_j^R=\operatorname{RoPE}_j(W^{KR}h_j)\]\[q_{t,i}^\top k_{j,i}=\underbrace{(q_{t,i}^C)^\top W_i^{UK}c_j^{KV}}_{\text{内容项，可在 Query 侧吸收}}+\underbrace{(q_{t,i}^R)^\top k_j^R}_{\text{位置项，单独计算}}\]<small>共享位置 Key \(k_j^R\in\mathbb R^{d_r}\) 被各头复用；位置 Query 是每头自己的。Value 只取内容分支 \(v_{j,i}^C\)，注意力分数的缩放维相应为 \(d_h+d_r\)。</small></div>
+<figure class="diagram">
+<svg viewBox="0 0 940 420" role="img" aria-labelledby="m11-title m11-desc">
+<title id="m11-title">MLA 解耦 RoPE 数据流和缓存</title><desc id="m11-desc">隐藏状态分别进入 KV latent 和 RoPE Key 两个缓存分支，Query 也分内容与位置两支，注意力分数是内容项与位置项之和。</desc>
+<defs><marker id="m11-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#557568"/></marker></defs>
+<rect x="30" y="155" width="120" height="62" rx="10" fill="#f5f1e8" stroke="#9a917f"/><text x="90" y="193" text-anchor="middle" font-size="21" fill="#293b34">历史 hⱼ</text>
+<rect x="220" y="55" width="185" height="72" rx="10" fill="#e6f0eb" stroke="#557568" stroke-width="2"/><text x="312" y="84" text-anchor="middle" font-size="19" fill="#294d40">cⱼᴷⱽ = Wᴰᴷⱽhⱼ</text><text x="312" y="110" text-anchor="middle" font-size="16" fill="#294d40">缓存：d𝑐 个元素</text>
+<rect x="220" y="260" width="185" height="72" rx="10" fill="#fff2d9" stroke="#aa7c32" stroke-width="2"/><text x="312" y="289" text-anchor="middle" font-size="19" fill="#725421">kⱼᴿ = RoPE(Wᴷᴿhⱼ)</text><text x="312" y="315" text-anchor="middle" font-size="16" fill="#725421">也缓存：dᵣ 个元素</text>
+<rect x="480" y="55" width="160" height="72" rx="10" fill="#f5f1e8" stroke="#9a917f"/><text x="560" y="84" text-anchor="middle" font-size="18" fill="#293b34">内容 Query</text><text x="560" y="110" text-anchor="middle" font-size="16" fill="#59645f">吸收 Wᵁᴷ 后</text>
+<rect x="480" y="260" width="160" height="72" rx="10" fill="#f5f1e8" stroke="#9a917f"/><text x="560" y="289" text-anchor="middle" font-size="18" fill="#293b34">位置 Query qₜ,ᵢᴿ</text><text x="560" y="315" text-anchor="middle" font-size="16" fill="#59645f">当前计算，不入 KV</text>
+<rect x="720" y="150" width="180" height="92" rx="12" fill="#eee9f5" stroke="#77618c" stroke-width="2"/><text x="810" y="184" text-anchor="middle" font-size="20" fill="#4d3c60">分数 = 内容项</text><text x="810" y="215" text-anchor="middle" font-size="20" fill="#4d3c60">+ 位置项</text>
+<path d="M150 175 C180 160 180 100 212 92" fill="none" stroke="#557568" stroke-width="3" marker-end="url(#m11-arrow)"/><path d="M150 195 C180 220 180 290 212 296" fill="none" stroke="#aa7c32" stroke-width="3" marker-end="url(#m11-arrow)"/>
+<path d="M405 91 L472 91" stroke="#557568" stroke-width="3" marker-end="url(#m11-arrow)"/><path d="M405 296 L472 296" stroke="#aa7c32" stroke-width="3" marker-end="url(#m11-arrow)"/>
+<path d="M640 91 C690 100 680 160 712 175" fill="none" stroke="#557568" stroke-width="3" marker-end="url(#m11-arrow)"/><path d="M640 296 C690 290 680 230 712 215" fill="none" stroke="#aa7c32" stroke-width="3" marker-end="url(#m11-arrow)"/>
+<text x="470" y="390" text-anchor="middle" font-size="17" fill="#655e54">每层每历史 token 的完整核心缓存 = cⱼᴷⱽ + kⱼᴿ，共 d𝑐 + dᵣ 个元素</text>
+</svg>
+<figcaption>绿色与金色两项都进入历史缓存；Query 分支只服务当前位置。内容项保留矩阵吸收的可能，位置项绕开低秩 Key 的旋转冲突。图中没有画展开后的完整 K／V，因为它们不是这份核心缓存必须额外长期保存的对象。</figcaption></figure>
+<p>所以 p.58 前半句“只需存 \(c_t^{KV}\)”要放到无位置分支的简化语境理解。采用解耦 RoPE 后，完整历史缓存是 \(\{c_j^{KV},k_j^R\}_{j\leq t}\)，每层每 token 有 \(d_c+d_r\) 个标量。漏掉 \(k^R\) 会使位置项无源；多存每头位置 Key 又会把共享设计算错 \(n_h\) 倍。</p>
+
+<h2 id="sec-cache">V3 缓存账本与交互实验：从元素数到 MiB／KiB</h2>
+<p>采用题目给定的 V3 形状：\(n_h=128,d_h=128,d_c=512,d_r=64,L=61\)，元素按 BF16 的 2 字节计算。MHA 对照为每层每 token 保存所有头的 K 与 V，MLA 保存每层一个联合 latent 与一个共享解耦 RoPE Key。</p>
+<div class="formula left">\[E_{\mathrm{MHA}}=2n_hd_hL=2\times128\times128\times61=\boxed{1{,}998{,}848\ \text{elements/token}}\]\[B_{\mathrm{MHA}}=1{,}998{,}848\times2=3{,}997{,}696\ \text{bytes}=\boxed{3.8125\ \mathrm{MiB/token}}\]<small>MiB 按 \(2^{20}\) 字节。这里 2 的因子是 K、V 两份，不是 BF16；BF16 的另一个 2 在元素转字节时出现。</small></div>
+<div class="formula left">\[E_{\mathrm{MLA}}=(d_c+d_r)L=(512+64)\times61=576\times61=\boxed{35{,}136\ \text{elements/token}}\]\[B_{\mathrm{MLA}}=35{,}136\times2=70{,}272\ \text{bytes}=\boxed{68.625\ \mathrm{KiB/token}}\]<small>KiB 按 \(2^{10}\) 字节。分母中没有再乘 128 个头，因为 \(c^{KV}\) 和 \(k^R\) 都是跨头共享的缓存对象。</small></div>
+<p>两者在同精度、同层数下的比值与减少比例为：</p>
+<div class="formula">\[R=\frac{1{,}998{,}848}{35{,}136}=\boxed{56.8889\ldots},\qquad 1-\frac1R=1-\frac{35{,}136}{1{,}998{,}848}=\boxed{98.2421875\%}\]<small>约 56.8889 倍的核心元素压缩，等价于减少约 98.242%。这不是“推理快 56.9 倍”，也不是所有端到端显存都减少 98.242%。</small></div>
+<div class="table-scroll"><table class="kv"><thead><tr><th>方案</th><th>每层每 token 元素</th><th>61 层每 token 元素</th><th>BF16 每 token</th><th>128K 单序列理论核心缓存</th></tr></thead><tbody>
+<tr><td>MHA</td><td>\(2\times128\times128=32,768\)</td><td>1,998,848</td><td>3.8125 MiB</td><td>488 GiB</td></tr>
+<tr><td>MLA</td><td>\(512+64=576\)</td><td>35,136</td><td>68.625 KiB</td><td>8.578125 GiB</td></tr>
+</tbody></table></div>
+<p>128K 一列取 \(n=131{,}072=2^{17}\)，直接以每 token 字节数相乘；批量为 \(B\) 时还要再乘 \(B\)。这个数字能帮助我们做容量规划，但实际分配还受分页块、对齐、并行复制、临时展开和其他状态影响。反过来，它也不含模型权重、优化器状态或训练激活，不能拿 8.578125 GiB 当作“装下 V3”的总显存。</p>
+<h3>可复算交互实验</h3>
+<div class="lab" data-lab="cache"></div>
+<p>把实验中的 <code>dr</code> 调为 0，可以观察“只算 latent、不带解耦位置 Key”的简化口径；恢复为 64 才是本页完整 V3 形状。把序列长度调大，元素／token 的比值不变，但总缓存仍随 token 数线性增长——MLA 缩小每 token 系数，并没有把历史长度从复杂度中删除。</p>
+
+<h2 id="sec-papers">重要论文卡片：MLA 的定义从哪里来</h2>
+<div class="paper-card"><h3>DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model</h3>
+<div class="paper-meta"><span class="org">DeepSeek-AI</span> · 2024 · <a href="https://arxiv.org/abs/2405.04434">arXiv:2405.04434</a></div>
+<div class="tldr">MLA 的完整机制出处：低秩 KV 联合压缩、Query 低秩压缩、矩阵吸收与 decoupled RoPE 在同一套公式中给出。</div>
+<h4>背景与核心方法</h4><p>MHA 解码需要为每个历史 token、每层、每头保存 K／V。V2 将二者联合压到 \(c_t^{KV}\)，在需要时上投影；Query 另做低秩压缩以减少训练激活。由于 RoPE 的位置矩阵阻止固定吸收，论文额外引入每头位置 Query 与共享位置 Key，将 Q／K 写成内容和位置两段的拼接。</p>
+<h4>缓存口径与影响</h4><p>论文明示无 RoPE 的 latent 直觉之外，解耦位置 Key 也要缓存，完整元素数是 \((d_c+d_r)L\)。这使“MLA 只保存 latent”成为不完整的实现描述。论文对 MHA、GQA、MQA、MLA 的比较首先按缓存标量元素计数，提醒我们把结构比较与具体精度、吞吐实验分开。</p></div>
+<div class="paper-card"><h3>DeepSeek-V3 Technical Report</h3>
+<div class="paper-meta"><span class="org">DeepSeek-AI</span> · 2024 · <a href="https://arxiv.org/abs/2412.19437">arXiv:2412.19437</a></div>
+<div class="tldr">沿用 V2 的 MLA，并在架构公式中直接把 \(c_t^{KV}\) 与 \(k_t^R\) 标为需要缓存的两项，为 61 层理论账本提供一致口径。</div>
+<h4>关键形状与联合设计</h4><p>本页使用 \(n_h=128,d_h=128,d_c=512,d_r=64,L=61\) 做同形状 MHA 对照。V3 将 MLA 与 DeepSeekMoE 组合：前者控制序列历史缓存，后者控制 FFN 激活计算，两者作用在不同子层、不同账本上，不能把 MoE 的 37B active 拿来推算 KV cache。</p>
+<h4>证据边界</h4><p>论文中的部署吞吐、量化和并行优化属于特定系统条件。本页只推导公开形状下的核心张量账，不声称复现其 Serving 性能。对研究者而言，可迁移的结论是“缓存对象＋代数重写＋位置机制必须共同设计”，而非某个孤立的压缩倍数。</p></div>
+
+<h2 id="sec-pitfalls">易错点与证据边界</h2>
+<div class="warn"><span class="tag">实现与叙述检查</span><ul>
+<li><strong>把 Q latent 算入历史 KV cache：</strong>错误。历史 Query 不再用于后续 token；Q 压缩主要服务训练激活。</li>
+<li><strong>只缓存 \(c^{KV}\)，忘记 \(k^R\)：</strong>不完整。采用解耦 RoPE 时，共享位置 Key 也必须缓存。</li>
+<li><strong>把 \(k^R\) 再乘头数：</strong>通常错误。它是跨头共享 Key；每头独有的是位置 Query。</li>
+<li><strong>认为矩阵可交换：</strong>错误。RoPE 冲突恰好来自位置矩阵处于 Query 与 Key 上投影之间，不能任意换序。</li>
+<li><strong>用正交性消掉所有 \(R_t^\top R_j\)：</strong>错误。只有同位置等特殊情况才是单位阵，跨位置一般是相对旋转。</li>
+<li><strong>把元素压缩比当延迟加速比：</strong>错误。缓存减少可缓解容量和带宽压力，但计算、kernel、通信与批量决定端到端表现。</li>
+</ul></div>
+<p>此外，3.8125 MiB 与 68.625 KiB 是跨 61 层、每 token 的理论 BF16 核心张量大小；32,768 与 576 才是单层每 token 元素数。写作时若省略“跨层”或把 MiB／MB、KiB／kB 混用，会造成近 5% 或 61 倍的误解。本页所有小数均由上述整数直接推导，没有转录幻灯片图里不可辨认的小数字。</p>
+
+<h2 id="sec-recap">逻辑串联：MLA 是三次“把对象放对位置”</h2>
+<div class="formula left">第一次：K／V 从逐头显式表示 → 联合低维 latent cᴷⱽ<br>↓　得到较小历史缓存，并可用结合律吸收固定上投影<br>第二次：RoPE 进入 Q／K → RqᵀRk 随位置变化，挡住固定吸收<br>↓　不能靠交换矩阵或正交性一般性消除<br>第三次：内容分支与位置分支解耦<br>↓　内容项继续走 cᴷⱽ 与矩阵吸收；位置项走独立 qᴿ／kᴿ<br>完整缓存：cᴷⱽ（d𝑐）＋共享 kᴿ（dᵣ）；Q latent 不属于历史 KV<br>↓<br>V3 理论账：MHA 1,998,848 元素/token vs MLA 35,136 元素/token<br>BF16：3.8125 MiB vs 68.625 KiB；约 56.8889×，减少 98.242%<small>最后一行是核心张量容量结论，不是实测吞吐结论。MLA 也没改变 dense attention 的两两交互本质；它主要压缩表示与缓存。</small></div>
+<p>把这条链与模块 1 的线性注意力对照尤其重要：线性注意力通过换括号改变历史状态的构造与序列复杂度；MLA 通过低秩表示改变注意力历史状态的存储宽度。它们可以共享“少存”的结果，却不是同一个数学机制，也不能互相替代关于精确检索能力的分析。</p>
+
+<h2 id="sec-quiz">分层自测</h2>
+<div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+<div class="quiz">
+<details><summary>1. 概念辨析：\(c_t^{KV}\)、\(c_t^Q\)、\(k_t^R\) 各自的形状、用途与缓存归属是什么？</summary><div class="answer"><span class="tag">参考答案与推理</span>\(c_t^{KV}=W^{DKV}h_t\in\mathbb R^{d_c}\)，是 K／V 联合 latent，可经 \(W^{UK},W^{UV}\) 生成全部内容 K／V，属于每层历史缓存。\(c_t^Q=W^{DQ}h_t\in\mathbb R^{d'_c}\)，用于生成当前 Query，主要减少训练激活；历史 Query 后续不再使用，所以不属于 KV cache。\(k_t^R=\operatorname{RoPE}(W^{KR}h_t)\in\mathbb R^{d_r}\)，是跨头共享的解耦位置 Key，也必须随历史缓存保存。完整每层每 token 是 \(d_c+d_r\) 个元素，而非只算 \(d_c\)。</div></details>
+<details><summary>2. 机制推导：从无 RoPE 内积推出矩阵吸收，再解释加入 \(R_t,R_j\) 后为什么同一个固定合并不再成立。</summary><div class="answer"><span class="tag">参考答案与推理</span>无 RoPE 时 \(q^\top k=q^\top W^{UK}c=( (W^{UK})^\top q)^\top c\)，所以可把固定 \(W^{UK}\) 折入 Query 侧，直接对 latent 求内积。加入位置旋转后为 \(q^\top R_t^\top R_jW^{UK}c\)。\(R_t^\top R_j=R(\theta_j-\theta_t)\) 随位置对变化，不能用一个跨所有位置固定的 Query projection 表示。正交性只保证 \(R_t^\top R_t=I\)，不能保证 \(t\neq j\) 时为单位阵；矩阵结合律也不授权交换旋转矩阵与投影矩阵。</div></details>
+<details><summary>3. 定量计算：从 V3 形状独立算出 MHA／MLA 元素数、BF16 字节数、压缩比和减少比例。</summary><div class="answer"><span class="tag">参考答案与推理</span>MHA：\(2\times128\times128\times61=1,998,848\) 元素；乘 2 字节得 3,997,696 bytes，除 \(2^{20}\) 得 3.8125 MiB。MLA：\((512+64)\times61=35,136\) 元素；乘 2 得 70,272 bytes，除 \(2^{10}\) 得 68.625 KiB。比值为 \(1,998,848/35,136=56.8889\ldots\)，减少 \(1-35,136/1,998,848=0.982421875=98.2421875\%\)。口径是 61 层核心缓存张量、同精度、无额外展开副本和元数据。</div></details>
+<details><summary>4. 设计权衡：为什么不干脆对所有 MLA 内容 Key 施加 RoPE，然后缓存旋转后的完整 Key？解耦方案付出了什么、保留了什么？</summary><div class="answer"><span class="tag">参考答案与推理</span>若缓存旋转后的完整逐头 Key，就不再只需小 latent，缓存会接近显式 MHA Key 的口径，失去主要压缩收益；若只存 latent 而每次重建所有旋转 Key，又会增加重复计算和临时张量，固定吸收也无法跨位置成立。解耦方案让大内容分支保持低秩、可吸收，只用小位置分支承担 RoPE。代价是多缓存 \(d_r\) 维共享 Key、增加位置内积和更复杂 kernel，并要按 \(d_h+d_r\) 处理分数缩放；保留的是小核心缓存和位置依赖表达。</div></details>
+<details><summary>5. 错误诊断：某实现报告“MLA 每 token 每层只缓存 512 个 BF16，所以 V3 是 34.125 KiB；128 个头因此要再乘 128；Q latent 也加入历史缓存”。找出所有错误并给出正确结果。</summary><div class="answer"><span class="tag">参考答案与推理</span>第一，512 漏掉共享 RoPE Key 的 64 维，正确是每层 576 元素。第二，\(c^{KV}\) 与 \(k^R\) 都是跨头共享缓存，不能再乘 128；128 头用于 MHA 对照和多头上投影。第三，历史 Q latent 不应进入 KV cache。正确总量为 \(576\times61=35,136\) 元素，BF16 为 70,272 bytes＝68.625 KiB/token。34.125 KiB 恰好只是漏算 \(k^R\) 的半份答案，再乘 128 和加入 Q latent 会把缓存口径彻底破坏。</div></details>
+</div>
+<div class="completion"><span>能写出两分支公式、解释位置矩阵障碍并独立复算全部缓存数字，再标记完成。</span><button class="button small" type="button" data-complete="11" aria-pressed="false">标记本模块为已完成</button></div>
+<nav class="nav-footer" aria-label="模块前后导航"><a href="module_10.html"><span class="dir">上一页 · PDF p.54–56</span>DeepSeek V1／V2／V3</a><a class="next" href="module_12.html"><span class="dir">下一页 · PDF p.59–60</span>MTP 与全讲综合复盘 →</a></nav>
+</div></main><button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body></html>

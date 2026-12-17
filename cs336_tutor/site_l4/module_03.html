@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CS336 Lecture 4 模块 03：DeepSeek Sparse Attention lightning indexer、TopK 候选、子集主 softmax、n²+nk 成本、漏选风险与 post-hoc warmup/full 训练证据。">
+<title>模块 03 · DeepSeek 稀疏注意力 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css"><link rel="icon" href="assets/favicon.svg" type="image/svg+xml"><script src="math.js"></script><script defer src="vendor/tex-svg.js"></script><script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航"><button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button><div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div><div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div><nav></nav><div class="foot">Stanford CS336<br>Lecture 4 · Attention Alternatives and MoE<br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div></aside>
+<main id="main-content"><div class="content">
+<div class="kicker">MODULE 03 · PDF p.12–13 · DeepSeek 稀疏注意力</div>
+<h1>DeepSeek 稀疏注意力：先轻量选候选，再做主 attention</h1>
+<p class="lede">Hybrid 用固定状态层减少 full attention 的数量，DSA 则保留逐 token 的主注意力，但不再让每个查询访问全部历史。<a href="assets/lecture_04.pdf#page=12">PDF p.12</a> 给出两个组件：lightning indexer 为候选打分，fine-grained token selection 只取 TopK，主 attention 随后仅在选中的 KV 上运行。这个设计把成本变成“indexer 的轻量二次项 + 主 attention 的 \(nk\) 项”，也把风险集中到一个离散问题：关键 token 若没被选入，后面的 softmax 再精确也无从恢复。</p>
+<div class="note"><span class="tag">本模块核心问题</span>学完后，你应能独立回答：indexer 的多头 ReLU 分数怎样计算、各张量是什么形状？TopK 后主 softmax 的分母为何改变？为什么总成本仍含 \(n^2\)，KV cache 为何不自动缩小？漏选为何对当前查询不可恢复？post-hoc warmup 与 full DSA 分别训练什么，GLM-4.7-Flash 表格在 64K／128K 上真正显示了什么？</div>
+<div class="page-toc"><div class="toc-title">本页内容</div><ol>
+<li><a href="#sec-map">原始材料逐页地图</a></li>
+<li><a href="#sec-indexer">Lightning indexer 公式与形状</a></li>
+<li><a href="#sec-topk">TopK 候选与子集主 softmax</a></li>
+<li><a href="#sec-cost">\(n^2\) 轻量项、\(nk\) 主项与 KV 账本</a></li>
+<li><a href="#sec-example">完整 indexer 手算与漏选数值例</a></li>
+<li><a href="#sec-training">Post-hoc 适配、warmup／full 与 RULER 表</a></li>
+<li><a href="#sec-steps">静态算法步进表</a></li>
+<li><a href="#sec-pitfalls">易错点与证据边界</a></li>
+<li><a href="#sec-recap">逻辑串联</a></li>
+<li><a href="#sec-quiz">五类分层自测</a></li>
+</ol></div>
+
+<h2 id="sec-map">原始材料逐页地图</h2>
+<p>本模块只有两页原始材料，却同时包含机制与实证。第 12 页可以逐符号推公式；第 13 页混合了模型对比图和一张训练消融表，阅读时必须先辨认每张图的模型名与任务，再决定它能支持什么结论。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>原始页</th><th>页面内容</th><th>可严谨提取的结论</th><th>必须保留的边界</th></tr></thead>
+<tbody>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=12">PDF p.12</a></td><td>“Alternative to hybrids: sparse adaptation”。正文定义 lightning indexer 分数、Top-k token selection 与选中 KV 上的 attention；指出 indexer 头数少、可 FP8、效率高，并可 post-hoc 适配。</td><td>推导出“先全候选轻量打分，再对少量候选做主 attention”的两段成本与离散漏选风险。</td><td>“lightweight”描述单次打分成本，不等于 indexer 的全体配对数不是二次；“post hoc”不等于无需训练。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=13">PDF p.13</a></td><td>标题写“DSA – Deepseek Sparse Attention (v3.2, GLM5)”，页面上部是模型能力／成本图，下部为 GLM-4.7-Flash with DSA 的 RULER 表及 prefill／decode 成本图。</td><td>用表注区分 warmup-only 与 full DSA，并比较 base、warmup、full 在不同上下文长度的结果。</td><td>标题中的 GLM5 与表中 GLM-4.7-Flash 不是可互换的名称；表中数字不能归到 GLM5，也不能据单表推出所有任务都提升。</td></tr>
+</tbody></table></div>
+
+<h2 id="sec-indexer">Lightning indexer：多头 ReLU 分数怎样产生</h2>
+<p>对查询 token 的表示 \(h_t\in\mathbb R^d\) 与一个可见的前序 token 表示 \(h_s\in\mathbb R^d\)，第 12 页定义索引分数</p>
+<div class="formula">\[I_{t,s}=\sum_{j=1}^{H^I}w_{t,j}^I\,\operatorname{ReLU}\!\left((q_{t,j}^I)^\top k_s^I\right).\]<small>\(H^I\) 是 indexer 头数；\(q_{t,j}^I\in\mathbb R^{d^I}\) 与 \(w_{t,j}^I\in\mathbb R\) 由查询 token \(h_t\) 产生，\(k_s^I\in\mathbb R^{d^I}\) 由前序 token \(h_s\) 产生。</small></div>
+<p>每个 indexer 头先做一次 \(d^I\) 维点积，再经过 ReLU，最后由查询相关的标量权重 \(w_{t,j}^I\) 加权求和。ReLU 在这里用于吞吐考虑；幻灯片还指出 indexer 头数少且可用 FP8 实现。由此可知，indexer 的 q／k 是一套<strong>为选择服务的低维表示</strong>，不要与主 attention 的 \(q_t,k_s\) 混为一谈。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>对象</th><th>形状</th><th>由谁产生</th><th>作用</th></tr></thead>
+<tbody>
+<tr><td>\(h_t,h_s\)</td><td>\(\mathbb R^d\)</td><td>查询位置 \(t\)、候选位置 \(s\)</td><td>主模型 token 表示</td></tr>
+<tr><td>\(q_{t,j}^I\)</td><td>\(\mathbb R^{d^I}\)，每个 \(t,j\)</td><td>\(h_t\)</td><td>第 \(j\) 个 indexer 头的查询向量</td></tr>
+<tr><td>\(k_s^I\)</td><td>\(\mathbb R^{d^I}\)，每个 \(s\)</td><td>\(h_s\)</td><td>所有 indexer 头共享的候选键向量</td></tr>
+<tr><td>\(w_{t,j}^I\)</td><td>标量，每个 \(t,j\)</td><td>\(h_t\)</td><td>决定当前查询怎样组合各头分数</td></tr>
+<tr><td>\(I_{t,s}\)</td><td>标量，每个可见 \((t,s)\)</td><td>上述三项</td><td>只负责 TopK 排序，不是主 attention 概率</td></tr>
+</tbody></table></div>
+<p>因为 \(w_{t,j}^I\) 是实数，ReLU 后的单头项非负并不保证最终 \(I_{t,s}\) 非负；排序应直接按加权和进行。因果场景中还要先把 \(s>t\) 排除，再对允许的 \(s\le t\) 做 TopK，不能让 indexer 通过未来候选泄漏信息。</p>
+
+<h2 id="sec-topk">TopK 候选与主 attention：选择分数不代替注意力权重</h2>
+<p>给定当前查询的索引分数行 \(I_{t,:}\)，细粒度选择机制取分数最高的 \(k\) 个候选：</p>
+<div class="formula">\[\mathcal T_t=\operatorname{TopK}_{s\in\mathcal C_t}\{I_{t,s}\},\qquad |\mathcal T_t|=k,\qquad \mathcal C_t=\{s:s\le t\}\quad(\text{因果情形}).\]<small>若可见候选不足 \(k\) 个，实际取全部可见项；下文为分析稳态成本，简记为固定预算 \(k\)。</small></div>
+<p>随后取这些位置对应的 KV entries \(\{c_s:s\in\mathcal T_t\}\)，运行主 attention。把主 attention 的 logit 记为 \(a_{t,s}\)，输出可写为</p>
+<div class="formula">\[u_t=\sum_{s\in\mathcal T_t}\alpha_{t,s}v_s,\qquad \alpha_{t,s}=\frac{\exp(a_{t,s})}{\sum_{r\in\mathcal T_t}\exp(a_{t,r})}.\]<small>分母只对 \(\mathcal T_t\) 求和。未选候选既不进分子，也不进分母；indexer 的 \(I_{t,s}\) 只决定集合，不会自动成为 \(\alpha_{t,s}\)。</small></div>
+<p>这与“先对全部位置做 softmax，再把小权重截断”不同。后者截断前已经用全集合分母计算权重，DSA 则只计算选中子集的主 logits，并在子集内重新归一化。两种方式的数值与计算量都不一样。</p>
+<figure class="diagram">
+<svg viewBox="0 0 960 390" role="img" aria-labelledby="m3-svg-title m3-svg-desc">
+<title id="m3-svg-title">DSA 的轻量索引与稀疏主注意力</title><desc id="m3-svg-desc">全部可见候选先经过轻量 indexer，TopK 只保留部分候选进入主 attention，未选候选不能参与当前查询的 softmax，完整候选表示仍需保留以供选择。</desc>
+<defs><marker id="m3-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#52616b"/></marker></defs>
+<rect x="35" y="45" width="185" height="95" rx="12" fill="#edf3f5" stroke="#829aa5"/><text x="127" y="82" text-anchor="middle" font-size="18" font-weight="700" fill="#273b44">全部可见历史</text><text x="127" y="108" text-anchor="middle" font-size="14" fill="#52616b">候选表示仍需可访问</text>
+<rect x="300" y="45" width="185" height="95" rx="12" fill="#f7f1e7" stroke="#b49a6f"/><text x="392" y="82" text-anchor="middle" font-size="18" font-weight="700" fill="#4a3d29">Lightning indexer</text><text x="392" y="108" text-anchor="middle" font-size="14" fill="#746448">每个候选做轻量打分</text>
+<rect x="565" y="45" width="160" height="95" rx="12" fill="#f4edf7" stroke="#a28aad"/><text x="645" y="82" text-anchor="middle" font-size="18" font-weight="700" fill="#463550">TopK 选择</text><text x="645" y="108" text-anchor="middle" font-size="14" fill="#715d79">只保留候选子集</text>
+<rect x="755" y="215" width="170" height="100" rx="12" fill="#eaf2ec" stroke="#7e9d88"/><text x="840" y="254" text-anchor="middle" font-size="18" font-weight="700" fill="#2d4935">主 attention</text><text x="840" y="280" text-anchor="middle" font-size="14" fill="#4e6856">在子集内计算 softmax</text><text x="840" y="301" text-anchor="middle" font-size="14" fill="#4e6856">读取选中 KV</text>
+<line x1="220" y1="92" x2="300" y2="92" stroke="#52616b" stroke-width="2" marker-end="url(#m3-arrow)"/><line x1="485" y1="92" x2="565" y2="92" stroke="#52616b" stroke-width="2" marker-end="url(#m3-arrow)"/><path d="M700 140 C790 175 825 180 840 215" fill="none" stroke="#52616b" stroke-width="2" marker-end="url(#m3-arrow)"/>
+<rect x="290" y="235" width="250" height="70" rx="10" fill="#f9ecec" stroke="#bd8585"/><text x="415" y="263" text-anchor="middle" font-size="16" font-weight="700" fill="#6c3535">未选候选不进入当前主项</text><text x="415" y="288" text-anchor="middle" font-size="13" fill="#855757">即使主相似度很高也无法补救</text>
+<path d="M610 140 C565 190 510 210 485 235" fill="none" stroke="#bd8585" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#m3-arrow)"/>
+<text x="470" y="360" text-anchor="middle" font-size="15" fill="#52616b">成本由“全候选轻量打分”与“少候选主计算”共同组成</text>
+</svg>
+<figcaption>DSA 没有沿用固定大小的递归状态，而是在原始候选集合上做内容选择。图中“未选”只针对当前查询；其他查询或其他层仍可能选中同一 token。</figcaption>
+</figure>
+
+<h2 id="sec-cost">成本与显存：indexer 的 \(n^2\) 轻量项，加主 attention 的 \(nk\) 项</h2>
+<p>设序列长度为 \(n\)，每查询选择 \(k\) 项，主 attention 的 key／value 维分别为 \(d_k,d_v\)。先用非因果上界便于和模块 01 对齐；严格因果可把平均可见配对数约为 \(n/2\) 纳入常数，不改变这里的阶数结论。</p>
+<div class="formula">\[C_{\rm idx}\approx n^2H^Id^I\ \mathrm{MAC},\qquad C_{\rm main}\approx nk(d_k+d_v)\ \mathrm{MAC}.\]<small>indexer 每个 \((t,s)\) 含 \(H^I\) 次 \(d^I\) 维点积；主项包括选中键上的 logits 与选中值上的加权和。投影、TopK 排序／选择、gather 与 softmax 初等函数另计。</small></div>
+<div class="formula">\[C_{\rm DSA}\approx \underbrace{n^2H^Id^I}_{\text{轻量但仍是二次项}}+\underbrace{nk(d_k+d_v)}_{\text{主 attention 子集项}}.\]<small>若 \(k\) 固定，主项随 \(n\) 线性，但 indexer 仍二次；若 \(k\) 随 \(n\) 增长，主项也可能成为二次。</small></div>
+<p>与 dense 主体 \(C_{\rm dense}=n^2(d_k+d_v)\) 相比，收益来自 \(H^Id^I\) 通常小于 \(d_k+d_v\)，以及 \(k/n\) 较小。代入 \(n=4096,k=128,d_k=d_v=128,H^I=4,d^I=16\)：</p>
+<div class="formula left">\[\begin{aligned}
+C_{\rm dense}&=4096^2\times256=4,294,967,296,\\
+C_{\rm idx}&=4096^2\times4\times16=1,073,741,824,\\
+C_{\rm main}&=4096\times128\times256=134,217,728,\\
+C_{\rm DSA}&=1,207,959,552\ \mathrm{MAC}.
+\end{aligned}\]<small>此例总主体 MAC 为 dense 的 \(28.125\%\)，其中 indexer 占 dense 的 25%，主项占 3.125%。它不是实测延迟，也没有计入离散选择和不规则访存。</small></div>
+<p>这个例子很值得记住：即使主 attention 已经变得很便宜，indexer 仍可能 dominate。把 \(n\) 再翻倍，indexer 约四倍，固定 \(k\) 的主项约两倍，最终二次项会再次成为瓶颈。因此“DSA 是线性注意力”是错误分类；它更准确地是<strong>带轻量全局路由的稀疏 attention</strong>。</p>
+<div class="warn"><span class="tag">KV cache 不自动减少</span>为了计算未来查询与所有历史候选的 indexer 分数，系统仍需访问各位置的索引键表示；主 attention 又可能需要被任意选中的 KV。TopK 减少的是当前查询进入主项的条目数，不会自动删除未选 KV。若要压缩、驱逐、 offload 或只保存某些表示，需要额外机制与另一份显存账本。</div>
+<h3>TopK、gather 与低精度为什么不在这份 MAC 账本里</h3>
+<p>上面的公式只数点积和值加权。真实系统还要为每个查询找出第 \(k\) 大的分数、收集不连续位置的 KV，并把结果写回。直接完整排序会引入额外比较成本，选择算法也至少要扫描候选；不规则 gather 则可能造成显存访问效率下降。因而两份 MAC 相同的实现，墙钟时间仍可能差异很大。评估 DSA 时应分别报告 indexer 时间、TopK 时间、主 attention 时间与 KV 读取量。</p>
+<p>FP8 能降低 indexer 的乘加与数据搬运成本，却不会改变 \(n^2\) 个配对这一组合结构。低精度还可能让非常接近的索引分数发生次序变化，所以诊断时要同时看分数间隔与候选集合稳定性。幻灯片说“可以用 FP8”支持的是实现可行性，不保证任意量化设置都不影响召回。</p>
+<h3>与门控递归／Hybrid 的对象级区别</h3>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>路线</th><th>历史怎样表示</th><th>主计算发生在哪里</th><th>主要失效方式</th></tr></thead>
+<tbody>
+<tr><td>门控递归</td><td>固定矩阵状态，历史外积被衰减与改写</td><td>状态更新和 query 读出</td><td>多个历史关联被压缩混合，难以恢复逐项精确检索。</td></tr>
+<tr><td>Hybrid</td><td>大部分层用状态，少量层保留完整可见 KV</td><td>递归层加少量 full attention</td><td>full 层仍贡献二次成本，比例过低时检索能力可能不足。</td></tr>
+<tr><td>DSA</td><td>保留可选择的历史表示，当前查询只取子集</td><td>全候选轻量打分加子集主 attention</td><td>indexer 漏选直接改变当前查询可访问的信息集合。</td></tr>
+</tbody></table></div>
+
+<h2 id="sec-example">完整手算：三个候选的 indexer、TopK、子集 softmax 与漏选后果</h2>
+<p>固定一个查询位置 \(t\)，设 \(H^I=2,d^I=2\)，两个 indexer query 为 \(q_{t,1}^I=(1,0)^\top\)、\(q_{t,2}^I=(0,1)^\top\)，头权重为 \(w_{t,1}^I=1,w_{t,2}^I=0.5\)。三个可见候选的 indexer key 分别为</p>
+<div class="formula">\[k_1^I=\begin{bmatrix}2\\1\end{bmatrix},\qquad k_2^I=\begin{bmatrix}1\\4\end{bmatrix},\qquad k_3^I=\begin{bmatrix}0\\2\end{bmatrix}.\]</div>
+<h3>第一步：逐头点积、ReLU、加权求和</h3>
+<div class="formula left">\[\begin{aligned}
+I_{t,1}&=1\cdot\operatorname{ReLU}(2)+0.5\cdot\operatorname{ReLU}(1)=2.5,\\
+I_{t,2}&=1\cdot\operatorname{ReLU}(1)+0.5\cdot\operatorname{ReLU}(4)=3,\\
+I_{t,3}&=1\cdot\operatorname{ReLU}(0)+0.5\cdot\operatorname{ReLU}(2)=1.
+\end{aligned}\]</div>
+<p>取 \(k=2\)，所以 \(\mathcal T_t=\{2,1\}\)。候选 3 被排除。注意，这个结论只使用 indexer 分数；接下来主 attention 的 logits 是另一套数值。</p>
+<h3>第二步：在候选 1、2 内做主 softmax</h3>
+<p>设主 attention 的值为 \(v_1=(1,0)^\top,v_2=(0,1)^\top,v_3=(10,0)^\top\)，主 logits 为 \(a_{t,1}=0,a_{t,2}=0,a_{t,3}=\ln9\)。稀疏路径只看到候选 1、2：</p>
+<div class="formula">\[\alpha_{t,1}=\alpha_{t,2}=\frac{e^0}{e^0+e^0}=\frac12,\qquad u_t^{\rm sparse}=\frac12v_1+\frac12v_2=\begin{bmatrix}0.5\\0.5\end{bmatrix}.\]</div>
+<h3>第三步：反事实 dense 对照暴露不可恢复的漏选</h3>
+<p>如果同一主 attention 能看见全部三个候选，则 \(e^{a_{t,3}}=e^{\ln9}=9\)，权重分别为 \(1/11,1/11,9/11\)，输出为</p>
+<div class="formula">\[u_t^{\rm dense}=\frac{v_1+v_2+9v_3}{11}=\frac{1}{11}\begin{bmatrix}91\\1\end{bmatrix}\approx\begin{bmatrix}8.2727\\0.0909\end{bmatrix}.\]</div>
+<p>候选 3 的主 logit 明明最高，稀疏路径却完全得不到 \(v_3\)。此时调主 softmax 温度、对选中项重新缩放或提高主 attention 精度都无效，因为 \(v_3\) 根本没进入计算图。能修复的是选择环节：增大 \(k\)、改善 indexer 表示与训练、调整候选策略，或退回 dense 检查。</p>
+<div class="insight"><span class="tag">“不可恢复”要精确到作用域</span>对上述当前查询、当前层、当前一次 TopK，漏选不可由后续主 softmax 恢复；这不等于该 token 在整个序列后续所有查询和所有层中永久消失。诊断时应记录每个查询的候选集合，而不是只看全局 cache 是否仍存在。</div>
+<h3>怎样把“漏选”变成可测量的诊断指标</h3>
+<p>仅看最终 loss 很难区分主模型能力不足与 indexer 召回不足。教学诊断可以先在小样本上运行 dense attention，定义真正重要的候选集合 \(\mathcal G_t\)，再比较 TopK 集合 \(\mathcal T_t\)。一种指标是集合召回率 \(R_t=|\mathcal T_t\cap\mathcal G_t|/|\mathcal G_t|\)；另一种是 dense 主注意力质量覆盖率，即选中候选在 dense softmax 中的概率质量之和。前者便于检查关键位置是否出现，后者更贴近被删去的输出贡献。</p>
+<p>在上例中，若只把候选 3 定义为关键集合，则 \(\mathcal G_t=\{3\}\)、\(\mathcal T_t=\{1,2\}\)，所以 \(R_t=0\)；其 dense 主注意力权重为 \(9/11\)，被覆盖率损失也就是 \(9/11\)。这两个数字比“输出看起来不对”更能定位问题。需要注意，dense 最高注意力项不一定总是语义上唯一正确的真值，因此实际评估还应结合任务标签、人工证据或强制候选反事实实验。</p>
+<p>训练诊断也要区分两个误差源：indexer 排名错误会让正确候选进不了集合；主模型不适应稀疏上下文，则可能在候选正确时仍输出异常。强制提供 dense 关键候选可以隔离前者，随机替换非关键候选可以测试鲁棒性。幻灯片没有给出具体 indexer 训练损失或梯度估计细节，本页只把这些作为评估方法，不虚构其实现配方。</p>
+
+<h2 id="sec-training">Post-hoc 训练与 warmup／full：选择器也需要学习</h2>
+<p>第 12 页指出，DSA 可以在 dense short-context pretraining 之后做 post-hoc 适配。这意味着不必一切从头预训练，却不意味着把一个未经训练的 indexer 插上去就能可靠选择。第 13 页表注进一步区分两种训练方式：</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>阶段／变体</th><th>训练对象</th><th>机制解释</th><th>阅读结果时的注意事项</th></tr></thead>
+<tbody>
+<tr><td>Dense base</td><td>已有 GLM-4.7-Flash base</td><td>提供原始模型与 dense 对照。</td><td>base 行不是 DSA warmup，也不是 GLM5。</td></tr>
+<tr><td>Warmup-only</td><td>只训练 indexer，冻结 base model</td><td>让选择器先适应原模型表示，尽量不惊动主模型。</td><td>选择质量受冻结表示与训练量限制；不能把 warmup 当完整联合适配。</td></tr>
+<tr><td>Full DSA</td><td>联合训练 indexer 与 base model；表注写明训练 150B tokens</td><td>主模型与选择器共同适应稀疏访问，能修复单纯 warmup 的不匹配。</td><td>150B 是 full 变体表注信息，不应擅自分摊给 warmup。</td></tr>
+</tbody></table></div>
+<p>下表逐项转录第 13 页 RULER benchmark 的六列结果，便于同时看长上下文趋势和短上下文变化：</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>GLM-4.7-Flash 变体</th><th>4K</th><th>8K</th><th>16K</th><th>32K</th><th>64K</th><th>128K</th></tr></thead>
+<tbody>
+<tr><td>Base</td><td>97.44</td><td>96.72</td><td>95.83</td><td>92.96</td><td>85.34</td><td>79.21</td></tr>
+<tr><td>DSA warmup-only</td><td>97.51</td><td>96.54</td><td>95.40</td><td>90.09</td><td>84.05</td><td>71.35</td></tr>
+<tr><td>Full DSA</td><td>96.77</td><td>96.25</td><td>96.69</td><td>93.45</td><td>87.06</td><td>78.86</td></tr>
+</tbody></table></div>
+<p>在 64K，warmup 比 base 低 \(85.34-84.05=1.29\)，full 比 base 高 \(87.06-85.34=1.72\)，比 warmup 高 \(3.01\)。在 128K，warmup 比 base 低 \(7.86\)；full 在该列为 \(78.86\)，比 warmup 高 \(78.86-71.35=7.51\)，但仍比 base 的 \(79.21\) 低 \(0.35\)。这组对照支持“联合训练显著修复 warmup 的长上下文损失”，却不支持“full 在所有长度都严格超过 base”。</p>
+<div class="correction"><span class="tag">模型名必须原样区分</span>第 13 页大标题包含 DeepSeek v3.2 与 GLM5；表格标题明确写 GLM-4.7-Flash with DSA。上述 64K／128K 数字只属于表格中的 GLM-4.7-Flash 变体，不能写成“GLM5 的 RULER 成绩”，也不能把标题和表名拼接成一个新模型。</div>
+
+<h2 id="sec-steps">静态算法步进表：从 token 表示到稀疏输出</h2>
+<p>本页不添加未定义的交互实验类型。用下面的步进表逐步检查实现，尤其适合定位“形状正确但候选错误”或“TopK 后仍读取全量 KV”的问题。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>步骤</th><th>输入与操作</th><th>输出／形状</th><th>必须检查的条件</th></tr></thead>
+<tbody>
+<tr><td>1. 建立索引查询</td><td>由 \(h_t\) 生成 \(H^I\) 个 \(q_{t,j}^I\) 和权重 \(w_{t,j}^I\)</td><td>查询向量各为 \(d^I\) 维，权重为标量</td><td>它们属于 indexer，不是主 attention 的投影。</td></tr>
+<tr><td>2. 准备候选</td><td>由每个可见 \(h_s\) 生成 \(k_s^I\)，保留主 KV 的可索引句柄</td><td>候选键各为 \(d^I\) 维</td><td>因果查询先排除 \(s&gt;t\)；历史表示仍须可访问。</td></tr>
+<tr><td>3. 计算索引分数</td><td>逐头点积、ReLU、按 \(w_{t,j}^I\) 求和</td><td>每个可见 \((t,s)\) 一个 \(I_{t,s}\)</td><td>不能只看一个头；不能漏掉查询相关权重。</td></tr>
+<tr><td>4. TopK</td><td>按 \(I_{t,s}\) 排序或选择前 \(k\) 项，形成 \(\mathcal T_t\)</td><td>至多 \(k\) 个候选索引</td><td>先 mask 再 TopK；不足 \(k\) 项时不能越界或补未来 token。</td></tr>
+<tr><td>5. 聚合主 KV</td><td>按 \(\mathcal T_t\) gather 对应的 \(c_s\)</td><td>\(k\) 条主键值候选</td><td>索引映射必须对齐；未选条目不进入当前主项。</td></tr>
+<tr><td>6. 子集主 attention</td><td>计算主 logits，仅在 \(\mathcal T_t\) 内 softmax 并加权 value</td><td>当前查询输出 \(u_t\)</td><td>分母不含未选项；indexer 分数不直接充当主概率。</td></tr>
+<tr><td>7. 训练与诊断</td><td>warmup 只训 indexer，full 联合训练；记录漏选与候选召回</td><td>可学习的稀疏路径</td><td>离散 TopK 的选择误差不能靠主 softmax 自动修正。</td></tr>
+</tbody></table></div>
+
+<h2 id="sec-pitfalls">易错点与论文／证据边界</h2>
+<div class="warn"><span class="tag">把 lightweight 等同于 linear</span>indexer 的每次打分便宜，是因为 \(H^Id^I\) 小且可低精度实现；它仍对大量 \((t,s)\) 配对打分，总量保留二次项。只有主 attention 子集项在固定 \(k\) 下呈 \(nk\)。</div>
+<div class="warn"><span class="tag">把 TopK 当成 KV cache eviction</span>未选只是当前查询不读取，不等于从缓存删除。若实现真的删除，未来查询将无法重新选择这些 token，那是更激进的内存策略，需要单独评估。</div>
+<div class="warn"><span class="tag">把 post-hoc 当成 training-free</span> warmup-only 已明确训练 indexer，full 还联合训练 base。稀疏选择的质量依赖训练；未经适配的随机或弱 indexer 可能系统性地漏掉关键证据。</div>
+<div class="paper-card"><h3>幻灯片、表格与导师推导的分界</h3><div class="paper-meta"><span class="org">CS336 Lecture 4</span> · PDF p.12–13 · DSA 机制与 RULER 证据</div><div class="tldr">公式和表注是本页直接证据；MAC 成本、召回风险与数值例是据此展开的教学推导。第 13 页其他模型对比与成本曲线没有被改写为统一的精确加速比。</div><p>本页没有引入幻灯片之外的 DSA 超参数、训练数据配比或系统实现承诺。表中没有误差条，且不同上下文列可能对应不同难度，因此应比较明确列内差异，不把小数点后的每个差值外推为普适排名。标题 GLM5、DeepSeek v3.2 与表格 GLM-4.7-Flash 始终分开。</p></div>
+
+<h2 id="sec-recap">逻辑串联：从全量轻量打分到不可恢复的离散选择</h2>
+<div class="formula left">dense attention 的主相似度与值加权访问全部候选<br>　→ DSA 增加一个低维、少头、可低精度的 lightning indexer<br>　→ 每个查询仍对全部可见候选计算索引分数<br>　→ TopK 只保留少量位置，主 attention 在子集 KV 上重新 softmax<br>　→ 主项降为 nk，但 indexer 保留带小系数的 n² 项<br>　→ 当前查询少读 KV，不代表全历史 KV 自动从显存消失<br>　→ 主 logit 很高的 token 若被 indexer 漏选，当前主项无法恢复<br>　→ post-hoc warmup 先训练 indexer，full 联合训练主模型与选择器<br>　→ RULER 表显示 full 明显修复 warmup 的长上下文损失，但并非每列都超过 base<br>　→ DSA 的核心权衡：以可学习的离散召回，换主 attention 的计算与读取</div>
+<p>至此，注意力替代的三条路线已经清楚：线性／门控递归把历史压入状态，Hybrid 保留部分 full 层，DSA 则保留原始候选但稀疏选择。下一模块转入 MoE，问题从“每个查询看多少历史”变成“每个 token 激活多少参数”。</p>
+
+<h2 id="sec-quiz">分层自测</h2>
+<div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+<div class="quiz">
+<details><summary>1. 概念辨析：为什么说 DSA 既不是纯线性注意力，也不等同于删除 KV cache？</summary><div class="answer"><span class="tag">参考答案与推理</span>DSA 的 indexer 仍为所有查询—候选配对打分，含 \(n^2H^Id^I\) 项，所以不是纯线性；只有固定 \(k\) 时主子集项为 \(nk\)。TopK 是本次查询的读取选择，未选项未来仍可被其他查询选中，因此系统通常仍需保留可索引的历史表示与主 KV。真正的 cache eviction 会改变未来可见集合，是另一项机制。</div></details>
+<details><summary>2. 机制推导：写出 indexer 分数与子集 softmax，解释为什么 indexer 分数不能直接当作主 attention 权重。</summary><div class="answer"><span class="tag">参考答案与推理</span>\(I_{t,s}=\sum_jw_{t,j}^I\operatorname{ReLU}((q_{t,j}^I)^\top k_s^I)\) 只用于产生 \(\mathcal T_t=\operatorname{TopK}(I_{t,:})\)。主输出使用独立 logits：\(\alpha_{t,s}=\exp(a_{t,s})/\sum_{r\in\mathcal T_t}\exp(a_{t,r})\)，再加权 \(v_s\)。indexer 分数不保证已归一化，也不等于主相似度；把它直接当概率会混淆训练目标与表示空间。</div></details>
+<details><summary>3. 定量计算：取 \(n=2048,k=64,d_k=d_v=128,H^I=2,d^I=16\)，按本页上界公式求 DSA 与 dense 主体 MAC。</summary><div class="answer"><span class="tag">参考答案与推理</span>indexer 为 \(2048^2\times2\times16=134,217,728\) MAC；主项为 \(2048\times64\times256=33,554,432\) MAC；总计 \(167,772,160\) MAC。dense 为 \(2048^2\times256=1,073,741,824\) MAC。比例为 \(15.625\%\)，其中 indexer 已占 dense 的 12.5%。这些数字不含 TopK、投影与 gather，也不是延迟。</div></details>
+<details><summary>4. 设计权衡：warmup-only 与 full DSA 各适合什么目的？128K 表格为何不能被概括为“DSA 全面优于 base”？</summary><div class="answer"><span class="tag">参考答案与推理</span>warmup 冻结 base、只训练 indexer，适合低成本让选择器适配既有表示；full 联合训练二者，让主模型适应稀疏访问，成本更高但修复能力更强。128K 上 base 为 79.21、warmup 为 71.35、full 为 78.86：full 比 warmup 高 7.51，却仍比 base 低 0.35。故证据支持 full 修复大部分 warmup 损失，不支持所有变体、所有长度全面优于 base。</div></details>
+<details><summary>5. 错误诊断：某关键 token 的主 logit 很高但输出完全忽略它，增大主 softmax 温度无效果。应怎样确认漏选并设计修复实验？</summary><div class="answer"><span class="tag">参考答案与推理</span>先检查该 token 是否进入当前查询的 \(\mathcal T_t\)，记录 indexer 各头分数、总分数、TopK 阈值与 gather 索引；再用强制把该 token 加入候选或 dense attention 做反事实对照。若输出恢复，病因在选择而非主 softmax。修复可比较增大 \(k\)、训练或重校准 indexer、改进候选策略；同时记录成本与候选召回，不能只调温度，因为未选项不在 softmax 分母中。</div></details>
+</div>
+<div class="completion"><span>能独立答对五道题，再标记完成；重点复核 TopK 分母、n²+nk 账本和 128K 三行差异。</span><button class="button small" type="button" data-complete="03" aria-pressed="false">标记本模块为已完成</button></div>
+<nav class="nav-footer" aria-label="模块前后导航"><a href="module_02.html"><span class="dir">← 上一页 · PDF p.6–11</span>门控递归与混合架构</a><a class="next" href="module_04.html"><span class="dir">下一页 · PDF p.14–25</span>MoE：容量与计算解耦 →</a></nav>
+</div></main><button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body></html>

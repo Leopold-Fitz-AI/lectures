@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CS336 Lecture 4 模块 04：从数据流、矩阵形状与完整算例理解 MoE 的总参数、激活参数、FLOPs、显存和墙钟时间。">
+<title>模块 04 · MoE：容量与计算解耦 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css"><link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航">
+  <button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button>
+  <div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div>
+  <div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div>
+  <nav></nav>
+  <div class="foot">Stanford CS336<br>Lecture 4 · Attention Alternatives and MoE<br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div>
+</aside>
+<main id="main-content"><div class="content">
+<div class="kicker">MODULE 04 · PDF p.14–25 · MOE 的机制与五本账</div>
+<h1>MoE：容量与计算解耦，不等于成本消失</h1>
+<p class="lede">Mixture of Experts（MoE）把一个大的前馈网络换成多个专家和一个选择器。每个 token 只经过少数专家，因此<strong>模型保存的容量</strong>可以与<strong>单个 token 使用的容量</strong>分开。但“稀疏激活”只回答哪些权重参与了一次计算，并不自动回答训练是否更快、显存是否够、跨卡是否划算。本模块从两矩阵 FFN 出发，把总参数、激活参数、FLOPs、显存和墙钟时间分成五本账，再用受控实验校准结论的边界。</p>
+<div class="note"><span class="tag">本模块核心问题</span>学完后，你应能独立回答：一个 token 怎样从隐藏状态走到专家输出？两矩阵专家的参数和 FLOPs 如何含 router 与 shared experts 计算？为什么增加 routed experts 时“专家主体 FLOPs 不变”却有严格的成立条件？为什么激活参数小不等于权重显存小？p.22 的 Dense／Hash／Switch 受控表到底支持什么结论，又不能支持什么结论？</div>
+<div class="page-toc"><div class="toc-title">本页内容</div><ol>
+<li><a href="#sec-map">原始材料逐页地图</a></li>
+<li><a href="#sec-five">总参数到墙钟时间的五口径</a></li>
+<li><a href="#sec-flow">Token 路由数据流与张量形状</a></li>
+<li><a href="#sec-budget">两矩阵专家的完整数值算例</a></li>
+<li><a href="#sec-evidence">p.16–23 的实验与证据边界</a></li>
+<li><a href="#sec-cost">p.24：基础设施与训练代价</a></li>
+<li><a href="#sec-arch">p.25：FFN-MoE 与注意力专家</a></li>
+<li><a href="#sec-lab">交互实验：MoE 预算</a></li>
+<li><a href="#sec-pitfalls">易错点与诊断清单</a></li>
+<li><a href="#sec-recap">逻辑串联</a></li>
+<li><a href="#sec-quiz">五道分层自测</a></li>
+</ol></div>
+
+<h2 id="sec-map">原始材料逐页地图</h2>
+<p>本模块覆盖 <a class="chip" href="assets/lecture_04.pdf#page=14">PDF p.14</a> 至 <a class="chip" href="assets/lecture_04.pdf#page=25">PDF p.25</a>。其中多页是论文图表或模型结果截图；下表区分“幻灯片直接陈述”“图中展示的关系”和“本页导师推导”，不把截图包装成跨模型、跨规模的因果定律。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>页码</th><th>原始材料</th><th>本页怎样使用</th></tr></thead>
+<tbody>
+<tr><td><a href="assets/lecture_04.pdf#page=14">p.14</a></td><td>MoE 标题页，出现“GPT4 (?)”。</td><td>问号就是证据状态：只能作为未确认传闻，不能据此断言 GPT-4 的架构、专家数或参数量。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=15">p.15</a></td><td>用多个大 FFN 加 selector 替换一个大 FFN；增加专家数可以不影响 FLOPs。</td><td>还原 token 数据流，并给这句话补上固定 \(K\)、专家形状和是否计 router 的前提。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=16">p.16</a></td><td>Switch 图展示“same FLOP, more param does better”。</td><td>读作该实验设置中的计算—容量关系，不推广成任何 MoE 都优于 dense。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=17">p.17</a></td><td>OLMoE 的训练、验证和下游曲线，以及 Switch 的训练时间比较。</td><td>讨论墙钟收益需要哪些条件；图不是硬件无关的速度承诺。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=18">p.18</a></td><td>多个开放模型的 MMLU 与 activated parameters 散点。</td><td>它比较的是不同模型快照，不能隔离 MoE 这一项因素的因果贡献。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=19">p.19</a></td><td>MoE encoder 的设备放置与 All-to-All 示意。</td><td>说明专家可分布到设备上，同时埋下通信和同步成本。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=20">p.20</a></td><td>若干开放或 API 模型的性能、价格对比。</td><td>只作为讲义编制时的结果陈列；模型代际、模态、价格和评测条件并不统一。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=21">p.21</a></td><td>Qwen 等较小规模 MoE 的指标与总／激活参数表。</td><td>观察“总参数与激活参数并列报告”的必要性，不自行补算未披露配置。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=22">p.22</a></td><td>Dense、Hash Layer、Switch 的受控比较。</td><td>完整复录五项规定数字，用它学习“控制变量能排除什么、不能排除什么”。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=23">p.23</a></td><td>DeepSeek-V3 与多模型的 benchmark 柱状图。</td><td>只保留“近期 MoE 结果有竞争力”的背景，不抄读不可靠的小数字，也不作架构归因。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=24">p.24</a></td><td>基础设施复杂、多节点优势、目标启发式且可能不稳定。</td><td>把 FLOPs 账之外的通信、负载、稳定性和优化成本补回来。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=25">p.25</a></td><td>典型做法是替换 MLP；较少见的是对 attention heads 做 MoE。</td><td>明确本页公式的作用域是 FFN-MoE，而非整个 Transformer 都稀疏化。</td></tr>
+</tbody></table></div>
+
+<h2 id="sec-five">总参数到墙钟时间：必须分开的五口径</h2>
+<p>“这个 MoE 多大、多快、多省”不是一个问题。设每层有 \(N\) 个 routed experts、\(N_s\) 个 shared experts，每个 token 选择 \(K\) 个 routed experts；shared experts 始终参与。先只看一个两矩阵 FFN 专家：隐藏维为 \(d\)，中间维为 \(d_{ff}\)，忽略 bias、归一化和激活函数自身的成本。</p>
+<div class="formula">\[
+P_e=2dd_{ff},\qquad P_{router}=dN,
+\qquad P_{total}=(N+N_s)P_e+P_{router}
+\]<small>这里只计算 MoE 子层。若描述整模型，还要加 embedding、attention、norm 等公共参数 \(P_{other}\)。</small></div>
+<div class="formula">\[
+P_{active}=(K+N_s)P_e+P_{router},\qquad
+F_{token}=4(K+N_s)dd_{ff}+2dN
+\]<small>激活参数按“一个 token 的前向会用到哪些权重”计数；FLOPs 按一次矩阵乘 \(A_{m\times n}B_{n\times p}\) 约 \(2mnp\) 计，且仅指前向。</small></div>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>口径</th><th>回答的问题</th><th>随 \(N\) 增加而 \(K,d,d_{ff}\) 固定时</th><th>最常见的误读</th></tr></thead>
+<tbody>
+<tr><td><strong>总参数</strong></td><td>模型一共保存多少容量？</td><td>routed 权重线性增加，router 也线性增加。</td><td>把总参数当成每个 token 都执行的参数。</td></tr>
+<tr><td><strong>激活参数</strong></td><td>一个 token 的前向触及多少权重？</td><td>专家主体不变，但 router 的 \(dN\) 项仍增加。</td><td>把 active params 当成显存驻留量或训练总参数。</td></tr>
+<tr><td><strong>FLOPs</strong></td><td>定义好的前向／反向矩阵运算有多少？</td><td>选中专家主体不变；router 的 \(2dN\) 前向项增加。</td><td>忽略反向、router、共享专家，或把 MAC 与 FLOP 混用。</td></tr>
+<tr><td><strong>显存</strong></td><td>权重、梯度、优化器、激活与缓冲区能否放下？</td><td>全局 routed 权重通常增加；每卡增量取决于分片和复制。</td><td>用 \(P_{active}\times\) 字节数替代真实显存预算。</td></tr>
+<tr><td><strong>墙钟时间</strong></td><td>一步或一次请求实际等多久？</td><td>不能由 \(N\) 单独决定；通信、负载和 kernel 可能改变方向。</td><td>把“理论 FLOPs 相同”翻译成“实测同速”。</td></tr>
+</tbody></table></div>
+<p>若只计算权重本身、每个元素占 \(b\) 字节，并且所有专家都驻留在同一地址空间，理想权重下界是 \(bP_{total}\)。专家并行时，每卡只需保存分配给自己的专家及其复制副本，却还要保存公共层、路由状态和通信缓冲。训练时的梯度与优化器状态通常针对<strong>所有可训练参数</strong>维护，而不是只针对某个 token 激活的专家维护。</p>
+<div class="formula">\[
+T_{step}\approx T_{dense}+T_{dispatch}+T_{expert}+T_{combine}+T_{sync}
+\]<small>这是墙钟时间的拆解，不是可由 FLOPs 推出的等式。各项可能重叠，最慢设备、通信拓扑、批大小与负载偏斜都会改变实测结果。</small></div>
+<div class="insight"><span class="tag">一句话校准</span>“增加专家不增加 FLOPs”的准确版本是：<strong>固定每 token 的选择数和专家形状时，增加 routed expert 的数量，不增加被选中专家的两矩阵主体 FLOPs；router、存储、通信与墙钟时间仍需另算。</strong></div>
+
+<h2 id="sec-flow">Token 路由数据流与张量形状</h2>
+<p>设当前 MoE 层收到 \(T\) 个 token 的隐藏状态 \(X\in\mathbb{R}^{T\times d}\)。router 用 \(W_g\in\mathbb{R}^{d\times N}\) 产生每个 token 对每个 routed expert 的分数。先用统一的 \(g_{t,e}\) 表示门控权重；它究竟在 Top-K 前还是后归一化，是下一模块的核心问题，本模块不提前混用定义。</p>
+<div class="formula">\[
+Z=XW_g\in\mathbb{R}^{T\times N},\qquad
+\mathcal S_t=\operatorname{TopK}(Z_t,K),\qquad
+E_e(x)=\phi(xW_{1,e})W_{2,e}
+\]<small>\(W_{1,e}\in\mathbb{R}^{d\times d_{ff}}\)，\(W_{2,e}\in\mathbb{R}^{d_{ff}\times d}\)。每个专家输出仍回到 \(d\) 维，才能接入残差流。</small></div>
+<div class="formula">\[
+y_t=\sum_{e\in\mathcal S_t}g_{t,e}E_e(x_t)+\sum_{s=1}^{N_s}E^{shared}_s(x_t)
+\in\mathbb{R}^{d}
+\]<small>为突出账本，这里把 shared 分支的系数写为 1；具体实现可有各自门控或缩放约定，应以模型定义为准。</small></div>
+<ol>
+<li><strong>打分：</strong>每个 token 独立得到 \(N\) 个 router logits，形状从 \([T,d]\) 变为 \([T,N]\)。</li>
+<li><strong>选择：</strong>每行保留至多 \(K\) 个 routed experts，形成稀疏分配；shared experts 不参与竞争，始终执行。</li>
+<li><strong>Dispatch：</strong>按专家把 token 分组。数学上仍是同一个 \(x_t\)，系统上可能跨设备复制或传输激活。</li>
+<li><strong>专家计算：</strong>每个被选 token 经过 \(d\to d_{ff}\to d\) 的两个矩阵；一个专家可处理多个 token，因此可组成批量矩阵乘。</li>
+<li><strong>Combine：</strong>把选中专家输出按 \(g_{t,e}\) 加权，加上 shared 输出，恢复 \([T,d]\)。MoE 本身不让 token 之间交换内容，序列混合仍由 attention 等子层负责。</li>
+</ol>
+<figure class="diagram">
+<svg viewBox="0 0 820 330" role="img" aria-labelledby="moe-flow-title moe-flow-desc">
+<title id="moe-flow-title">MoE token 路由数据流</title><desc id="moe-flow-desc">T 乘 d 的隐藏状态经过 router 得到 T 乘 N 的分数，每个 token 选择 K 个 routed experts，同时经过始终开启的 shared expert，最后加权合并回 T 乘 d。</desc>
+<defs><marker id="m04-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#526c60"/></marker></defs>
+<rect x="22" y="118" width="130" height="72" rx="9" fill="#f7f4ec" stroke="#526c60"/>
+<text x="87" y="148" text-anchor="middle" font-size="16" fill="#26362f">隐藏状态 X</text><text x="87" y="172" text-anchor="middle" font-size="14" fill="#526c60">[T, d]</text>
+<rect x="205" y="28" width="150" height="66" rx="9" fill="#eef3ef" stroke="#526c60"/>
+<text x="280" y="56" text-anchor="middle" font-size="16" fill="#26362f">Router XWg</text><text x="280" y="79" text-anchor="middle" font-size="14" fill="#526c60">[T, N] → Top-K</text>
+<rect x="205" y="222" width="150" height="66" rx="9" fill="#f6f0e3" stroke="#8b7444"/>
+<text x="280" y="250" text-anchor="middle" font-size="16" fill="#26362f">Shared experts</text><text x="280" y="273" text-anchor="middle" font-size="14" fill="#8b7444">始终开启 Ns 个</text>
+<rect x="425" y="28" width="170" height="66" rx="9" fill="#eef3ef" stroke="#526c60"/>
+<text x="510" y="55" text-anchor="middle" font-size="16" fill="#26362f">Dispatch + 专家 FFN</text><text x="510" y="79" text-anchor="middle" font-size="14" fill="#526c60">每 token 执行 K 个</text>
+<rect x="425" y="222" width="170" height="66" rx="9" fill="#f6f0e3" stroke="#8b7444"/>
+<text x="510" y="255" text-anchor="middle" font-size="16" fill="#26362f">公共知识分支</text>
+<rect x="665" y="118" width="132" height="72" rx="9" fill="#f7f4ec" stroke="#526c60"/>
+<text x="731" y="148" text-anchor="middle" font-size="16" fill="#26362f">Combine 输出</text><text x="731" y="172" text-anchor="middle" font-size="14" fill="#526c60">[T, d]</text>
+<line x1="152" y1="142" x2="205" y2="70" stroke="#526c60" stroke-width="2" marker-end="url(#m04-arrow)"/>
+<line x1="152" y1="166" x2="205" y2="246" stroke="#8b7444" stroke-width="2" marker-end="url(#m04-arrow)"/>
+<line x1="355" y1="61" x2="425" y2="61" stroke="#526c60" stroke-width="2" marker-end="url(#m04-arrow)"/>
+<line x1="355" y1="255" x2="425" y2="255" stroke="#8b7444" stroke-width="2" marker-end="url(#m04-arrow)"/>
+<line x1="595" y1="70" x2="665" y2="142" stroke="#526c60" stroke-width="2" marker-end="url(#m04-arrow)"/>
+<line x1="595" y1="246" x2="665" y2="166" stroke="#8b7444" stroke-width="2" marker-end="url(#m04-arrow)"/>
+<text x="410" y="315" text-anchor="middle" font-size="13" fill="#526c60">选择发生在专家计算前；合并发生在各专家输出之后</text>
+</svg>
+<figcaption>导师绘制的机制图，不对应某一篇论文的具体拓扑。它只固定数据流与形状，不暗示 dispatch 必须跨卡，也不预设某一种门控归一化方式。</figcaption>
+</figure>
+
+<h2 id="sec-budget">两矩阵专家：完整数值算例</h2>
+<p>取一个刻意很小、能手算的 MoE 子层：\(d=4\)、\(d_{ff}=8\)、\(N=8\)、\(K=2\)、\(N_s=1\)。每个 routed 和 shared 专家都有同样的两矩阵形状。router 有 \(W_g\in\mathbb{R}^{4\times8}\)。下面所有数值都只是该子层的前向理论账，不含 backbone、bias、非线性和输出合并。</p>
+<h3>第一步：单专家与 router</h3>
+<div class="formula left">\[
+P_e=2dd_{ff}=2\times4\times8=64,\qquad
+P_{router}=dN=4\times8=32
+\]
+\[
+F_e=\underbrace{2dd_{ff}}_{xW_1}+\underbrace{2d_{ff}d}_{hW_2}=64+64=128,\qquad
+F_{router}=2dN=64
+\]</div>
+<h3>第二步：总参数、激活参数与前向 FLOPs</h3>
+<div class="formula left">\[
+P_{total}=(8+1)\times64+32=576+32=\boxed{608}
+\]
+\[
+P_{active}=(2+1)\times64+32=192+32=\boxed{224}
+\]
+\[
+F_{token}=(2+1)\times128+64=384+64=\boxed{448}
+\]</div>
+<p>若一个权重元素占 2 字节，全部子层权重的理想存储为 \(608\times2=1216\) 字节。若 2,000 个 token 都按同一配置前向，理论总量为 \(448\times2000=896{,}000\) FLOPs。这里的 \(224\) 个激活参数对应一个 token 的计算路径，绝不意味着只需保存 224 个参数；其余专家会被别的 token 使用，并且训练状态仍可能覆盖全部 608 个参数。</p>
+<h3>第三步：只把 routed experts 从 8 个增加到 16 个</h3>
+<p>保持 \(K=2\)、\(N_s=1\)、\(d=4\)、\(d_{ff}=8\) 不变。router 变为 \(4\times16\)，所以严格总账会改变；不变的是被选专家的主体计算 \(3\times128=384\)。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>量</th><th>\(N=8\)</th><th>\(N=16\)</th><th>变化解释</th></tr></thead>
+<tbody>
+<tr><td>总参数</td><td>608</td><td>\(17\times64+64=1152\)</td><td>多 8 个 routed experts，router 也多 32 个参数。</td></tr>
+<tr><td>单 token 激活参数</td><td>224</td><td>\(3\times64+64=256\)</td><td>专家路径不变，新增 32 来自更大的 router。</td></tr>
+<tr><td>专家主体 FLOPs</td><td>384</td><td>384</td><td>\(K+N_s\) 与专家形状均未变。</td></tr>
+<tr><td>Router FLOPs</td><td>64</td><td>\(2\times4\times16=128\)</td><td>每个 token 要对更多专家打分。</td></tr>
+<tr><td>合计前向 FLOPs</td><td>448</td><td>512</td><td>不能再说完整模型的 FLOPs 严格不变。</td></tr>
+<tr><td>2 字节理想权重存储</td><td>1216 B</td><td>2304 B</td><td>尚未计梯度、优化器、激活与通信缓冲。</td></tr>
+<tr><td>墙钟时间</td><td>未知</td><td>未知</td><td>需要设备、实现、批量、负载和拓扑才能测量。</td></tr>
+</tbody></table></div>
+<div class="warn"><span class="tag">Dense 对照也要同口径</span>一个同形状 dense FFN 有 64 个参数、128 次前向 FLOPs，且没有 router。上面的 MoE 每 token 执行两个 routed 加一个 shared expert，所以它的 448 FLOPs 本就不等于 dense 的 128。若要做“同 FLOPs”比较，必须调整 \(K\)、\(N_s\)、\(d_{ff}\) 或其他层配置，不能只在图上把两个名字对齐。</div>
+
+<h2 id="sec-evidence">p.16–23：实验趋势怎样读，受控表支持到哪一步</h2>
+<p>p.16 的 Switch 图把负对数困惑度与稀疏参数、训练步数联系起来，支持“在该研究配置中，相近计算下增加稀疏容量可以改善表现”的叙述。p.17 展示 OLMoE 与 dense 的训练和验证曲线以及时间比较，p.18 和 p.20–21 陈列不同模型的结果，p.23 展示 DeepSeek-V3 的 benchmark 快照。它们共同说明 MoE 值得研究，却不能单独证明“稀疏结构是所有差异的唯一原因”：数据、训练 token、深度、宽度、后训练、评测与系统实现往往同时变化。</p>
+<div class="paper-card" id="paper-switch">
+<h3>Switch Transformer（Fedus et al., 2022）</h3>
+<div class="paper-meta"><span class="org">讲义锚点</span> · <a href="assets/lecture_04.pdf#page=15">p.15</a>、<a href="assets/lecture_04.pdf#page=16">p.16</a>、<a href="assets/lecture_04.pdf#page=19">p.19</a>、<a href="assets/lecture_04.pdf#page=24">p.24</a></div>
+<div class="tldr">用一个可扩展的稀疏 FFN 配方展示条件计算的潜力，也同时暴露了路由、负载、设备与稳定性不再是附属问题，而是方法的一部分。</div>
+<h4>背景</h4><p>Dense FFN 中，参数容量与每个 token 的计算紧密绑定。MoE 希望增加可选择的功能模块，同时让每个输入只执行少数模块。</p>
+<h4>方法</h4><p>以大 FFN 的稀疏专家替代为骨架，通过 selector 将 token 分配给专家；Switch 的代表性设置是每 token 选择一个专家。设备放置图进一步说明专家可以分布到多设备，token 则需要 dispatch 与 combine。</p>
+<h4>结果</h4><p>讲义 p.16 用其实验图说明相同 FLOP 口径下更多稀疏参数可带来更好表现；这里保留实验语境，不把图中趋势外推为无限增加专家都有效。</p>
+<h4>局限</h4><p>p.24 紧接着给出反面账本：基础设施复杂、优势与多节点条件相关，训练目标带启发式且可能不稳定。理论稀疏性并不自动转化为单卡收益。</p>
+<h4>传承</h4><p>后续 MoE 研究持续围绕 Top-K 路由、负载均衡、专家并行与稳定性展开。本模块的五口径账，就是阅读这些后续工作的基本语言。</p>
+</div>
+<h3>p.22 的受控比较：先核对控制变量，再读 loss</h3>
+<p>这是本组页面里最适合讨论因果证据的一张表。Dense、Hash Layer、Switch 三列的<strong>激活参数、每 2K tokens 的 FLOPs、训练 tokens</strong>一致；Hash 与 Switch 的总参数均为 2.0B，Dense 为 0.2B。原表数字如下，未把其他评测项混入这里的核心比较。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>指标</th><th>Dense</th><th>Hash Layer</th><th>Switch</th></tr></thead>
+<tbody>
+<tr><td>Total Params</td><td>0.2B</td><td>2.0B</td><td>2.0B</td></tr>
+<tr><td>Activated Params</td><td>0.2B</td><td>0.2B</td><td>0.2B</td></tr>
+<tr><td>FLOPs per 2K Tokens</td><td>2.9T</td><td>2.9T</td><td>2.9T</td></tr>
+<tr><td>Training Tokens</td><td>100B</td><td>100B</td><td>100B</td></tr>
+<tr><td>Pile Loss</td><td><strong>2.060</strong></td><td><strong>1.932</strong></td><td><strong>1.881</strong></td></tr>
+</tbody></table></div>
+<p>由此可以精确复述：在这个受控设置中，Hash 相比 Dense 的 loss 低 \(2.060-1.932=0.128\)，Switch 相比 Hash 再低 \(1.932-1.881=0.051\)，相比 Dense 共低 \(0.179\)。Hash 是一个有学习路由之外的容量基线，因此“总参数更多”与“路由方式更好”不能被粗合成一句话：Dense→Hash 的对比与 Hash→Switch 的对比回答的问题并不完全相同。</p>
+<div class="paper-card" id="paper-deepseek-moe">
+<h3>DeepSeekMoE（Dai et al., 2024）</h3>
+<div class="paper-meta"><span class="org">讲义锚点</span> · <a href="assets/lecture_04.pdf#page=22">p.22</a> 受控实验；细粒度与共享专家将在下一模块继续</div>
+<div class="tldr">这张受控表的价值不是“又赢了一次 benchmark”，而是把总容量、激活容量、FLOPs 和训练 token 明确摆在同一账本上，并保留 Hash 作为稀疏但非学习路由的参照。</div>
+<h4>背景</h4><p>若只展示一个 MoE 与一个不同配置的 dense 模型，很难判断收益来自容量、路由还是其他训练差异。受控消融需要尽量固定计算与数据条件。</p>
+<h4>方法</h4><p>比较 Dense、Hash Layer 与 Switch：三者均为 0.2B 激活参数、每 2K tokens 2.9T FLOPs、训练 100B tokens；后两者把总参数扩到 2.0B。</p>
+<h4>结果</h4><p>Pile loss 依次为 2.060、1.932、1.881。在该实验内，稀疏容量基线优于 dense，学习式 Switch 路由又优于 Hash。</p>
+<h4>局限</h4><p>这三列仍不是普适缩放定律：没有给出所有规模、数据分布、训练时长和硬件上的保证，也不能从单一 loss 数字推断每项下游能力或墙钟优势。</p>
+<h4>传承</h4><p>它示范了 MoE 论文应怎样报告 active／total 与计算口径，也为下一模块的 fine-grained experts、shared experts 消融建立比较习惯。</p>
+</div>
+<div class="warn"><span class="tag">关于 GPT4 (?)</span>本站只保留“讲义标题页出现了带问号的 GPT4 标记，反映公开传闻或猜测”这一事实。它不确认 GPT-4 是否采用 MoE，更不支持任何具体专家数量、总参数、激活参数或成本数字。不要把问号在转述中删掉。</div>
+
+<h2 id="sec-cost">p.24：为什么 FLOPs 优势可能没有变成普及优势</h2>
+<h3>基础设施不是免费背景</h3>
+<p>Dense FFN 对整批 token 做规则的稠密矩阵乘；MoE 先按路由结果分组，再执行形状可能不均衡的专家矩阵，最后按原 token 顺序合并。跨设备时，dispatch 与 combine 需要数据移动。若某些专家收到过多 token，最慢专家会拖住同步点；若为了整齐而 padding，又会执行额外无效槽位。这些成本在 \(4(K+N_s)dd_{ff}\) 中完全不可见。</p>
+<p>因此，“并行到很多设备”既可能是扩展优势，也可能是入门门槛。设备多时可以放下更多专家并扩大专家并行，但跨节点带宽、通信重叠、批量大小和负载均衡决定能否兑现。单节点、小批量或路由严重偏斜时，理论 active FLOPs 很低也可能不够快。</p>
+<h3>训练目标与稳定性也是成本</h3>
+<p>Router 需要学习如何把 token 分给专家，但硬选择不可微，负载不均又会损害系统效率。后续模块会依次讨论 REINFORCE、随机扰动、辅助均衡损失、router 精度和 z-loss。这里先记住：这些机制不是可有可无的工程补丁，而是在离散选择、优化稳定性和硬件利用率之间做折中。一个配置若只在理想数学前向里成立，却不能稳定训练或有效批处理，就不是完整可用的 MoE。</p>
+<div class="insight"><span class="tag">读“更快”图时的六个追问</span>基线是否同 active FLOPs？总参数是否一致？训练 tokens 是否一致？硬件与批量是否一致？负载与通信是否计入？曲线报告的是训练吞吐、达到指定 loss 的时间，还是最终质量？缺少这些信息时，只能说“图中该设置更快”，不能说“MoE 天然更快”。</div>
+
+<h2 id="sec-arch">p.25：典型是 FFN-MoE，不要悄悄扩大作用域</h2>
+<p>讲义指出，典型 MoE 替换 Transformer 的 MLP／FFN 子层；对 attention heads 做专家化相对少见，并列出 ModuleFormer、JetMoE 作为相关方向。这个区分直接影响账本：本页的 \(2dd_{ff}\)、\(4dd_{ff}\) 公式只描述两矩阵 FFN 专家，不描述 Q/K/V/O 投影、注意力分数或 KV cache。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>设计</th><th>被稀疏化的对象</th><th>仍然稠密或共享的部分</th><th>阅读配置时的检查</th></tr></thead>
+<tbody>
+<tr><td><strong>FFN-MoE（典型）</strong></td><td>每个 token 的 FFN 计算，按专家选择执行。</td><td>Attention、embedding、norm 等通常仍是公共 backbone。</td><td>多少层被替换？每层 \(N,K,N_s,d_{ff}\) 是什么？</td></tr>
+<tr><td><strong>Attention／head 专家（较少见）</strong></td><td>注意力头或相关投影、计算路径。</td><td>取决于具体架构，不能套用 FFN 专家公式。</td><td>专家粒度、序列状态、KV cache 和路由作用域如何定义？</td></tr>
+</tbody></table></div>
+<p>即使只替换 FFN，“每层都替换”与“隔层替换”也会让整模型总参数和 FLOPs 差很多。严谨报告应说明 MoE 层数、每层专家数、每 token 选择数、shared 配置以及其余 dense 层；只写“总参数若干、激活参数若干”虽然有用，却不足以复现模型。</p>
+
+<h2 id="sec-lab">交互实验：亲手改变五本账的输入</h2>
+<p>下面实验沿用本页两矩阵公式，默认 \(d=4,d_{ff}=8,N=8,K=2,N_s=0\)。建议先加入一个 shared expert，复现上面的 608／224／448；再把 \(N\) 从 8 改为 16，观察哪些项不变、哪些项变化。实验不会输出墙钟时间，因为硬件与通信条件并未输入。</p>
+<div class="lab" data-lab="moe-budget"></div>
+<div class="note"><span class="tag">实验读数边界</span>实验的 Total／Active params 都是 MoE 子层口径，FLOPs 是前向矩阵乘口径；shared 已计入。实际系统中 \(K\) 不会超过 \(N\)，实验也会据此截断。不要用 Active params 推测权重显存，更不要把 FLOPs 读数当成延迟。</div>
+
+<h2 id="sec-pitfalls">易错点与诊断清单</h2>
+<div class="warn"><span class="tag">易错 1 · 把 Total 当 Active</span>2.0B 总参数、0.2B 激活参数不是矛盾：前者描述可保存容量，后者描述单 token 路径。反向传播和优化器状态也不能简单乘 0.1 来估算。</div>
+<div class="warn"><span class="tag">易错 2 · 把 MAC 当 FLOP</span>本页采用乘加合计 2 FLOPs，因此一个 \(d\times d_{ff}\) 矩阵对单向量前向是 \(2dd_{ff}\) FLOPs，两矩阵专家是 \(4dd_{ff}\)。若另一资料用 MAC，数值会差约 2 倍；比较前先统一口径。</div>
+<div class="warn"><span class="tag">易错 3 · 漏掉 router 与 shared</span>“专家主体不随 \(N\) 增长”不包含 \(2dN\) 的 router 前向项；“每 token 选 \(K\) 个”通常也不表示总共只执行 \(K\) 个，因为 shared experts 始终开启。</div>
+<div class="warn"><span class="tag">易错 4 · 把图当普适因果</span>p.16–23 同时含受控消融、跨模型散点、训练曲线和 benchmark 快照。只有明确控制变量的对比才能较强地隔离因素；即使 p.22，也只能在其规模和训练设置内作结论。</div>
+<div class="warn"><span class="tag">易错 5 · 把并行当免费</span>专家可放到不同设备，不等于 token 无成本到达设备。All-to-All、负载偏斜、padding、同步和小批量利用率都可能吞掉稀疏计算收益。</div>
+
+<h2 id="sec-recap">逻辑串联：从“多几个 FFN”到完整成本观</h2>
+<div class="formula formula-tree">
+一个大 FFN → 多个 FFN + selector［容量结构］<br>
+&nbsp;&nbsp;└─ 每 token 只选 K 个 routed，shared 始终开启［稀疏路径］<br>
+&nbsp;&nbsp;&nbsp;&nbsp;└─ Total 统计全部专家；Active 只统计当前路径［两本参数账］<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 两矩阵专家 \(P_e=2dd_{ff}\)，\(F_e=4dd_{ff}\)［矩阵账］<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 固定 K 和专家形状，N 增加不改变专家主体 FLOPs<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 但 router、总权重、训练状态、通信仍会增长<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 显存 ≠ Active；墙钟 ≠ FLOPs［系统边界］<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ p.22 在受控设置内支持稀疏容量与学习路由的价值<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ p.24 解释未普及代价；p.25 限定典型作用域为 FFN
+<small>下一模块进入结构内部：谁选择谁、Softmax 在 Top-K 前还是后、专家为什么要细化，以及 shared experts 的收益为何依赖实验条件。</small>
+</div>
+
+<h2 id="sec-quiz">五道分层自测</h2>
+<div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+<div class="quiz">
+<details><summary>1. 概念辨析：总参数、激活参数和权重显存之间是什么关系？为什么“0.2B active”不能推出“只需存放 0.2B 权重”？</summary><div class="answer"><span class="tag">参考答案与推理</span>总参数统计模型全部可训练权重；激活参数统计某个 token 前向路径触及的权重；显存则统计实际驻留的权重、梯度、优化器状态、激活和缓冲区。不同 token 会激活不同专家，所以系统通常仍需保存全部 routed experts。训练时所有参数还可能有梯度与优化器状态。专家分片能降低每卡权重占用，但引入分布与复制规则，仍不能用单 token active 参数替代显存账。</div></details>
+<details><summary>2. 机制推导：写出两矩阵 MoE 子层含 router 和 shared experts 的 \(P_{total}\)、\(P_{active}\) 与前向 \(F_{token}\)，并说明各符号。</summary><div class="answer"><span class="tag">参考答案与推理</span>设 \(N\) 个 routed、\(N_s\) 个 shared、每 token 选 \(K\) 个 routed，专家为 \(d\to d_{ff}\to d\)。则 \(P_e=2dd_{ff}\)，\(P_{router}=dN\)，所以 \(P_{total}=(N+N_s)2dd_{ff}+dN\)，\(P_{active}=(K+N_s)2dd_{ff}+dN\)。前向每个专家两个矩阵合计 \(4dd_{ff}\)，router 为 \(2dN\)，故 \(F_{token}=4(K+N_s)dd_{ff}+2dN\)。这些公式忽略 bias、非线性、合并与通信，且只指 MoE 子层。</div></details>
+<details><summary>3. 定量计算：沿用 \(d=4,d_{ff}=8,N=8,K=2,N_s=1\)，复算三项账本；若只把 \(N\) 翻倍，专家主体 FLOPs 和总 FLOPs 各怎样变？</summary><div class="answer"><span class="tag">参考答案与推理</span>\(P_e=64\)，router 参数为 32，因此 \(P_{total}=9\times64+32=608\)，\(P_{active}=3\times64+32=224\)。单专家 FLOPs 为 \(4\times4\times8=128\)，router 为 \(2\times4\times8=64\)，合计 \(3\times128+64=448\)。当 \(N=16\) 时，选中专家主体仍是 \(3\times128=384\)，但 router 变为 128，总 FLOPs 变为 512；总参数变为 \(17\times64+64=1152\)，active 参数变为 256。</div></details>
+<details><summary>4. 证据分析：p.22 的三列各自控制了什么？能否据此说“Switch 在所有规模都比 Hash 快且好”？</summary><div class="answer"><span class="tag">参考答案与推理</span>三列均为 0.2B activated params、每 2K tokens 2.9T FLOPs、100B training tokens；Hash 与 Switch 均为 2.0B total，Dense 为 0.2B。Pile loss 为 2.060、1.932、1.881，因此在该设置中 Hash 优于 Dense，Switch 又优于 Hash。不能外推到所有规模，更不能推出“更快”：表给的是理论 FLOPs 与 loss，不是墙钟时间；硬件、通信、负载和实现未在该结论中被隔离。</div></details>
+<details><summary>5. 错误诊断：某报告称“专家数扩大四倍，active 参数不变，所以显存和训练时间也不变”。请至少找出四个逻辑缺口。</summary><div class="answer"><span class="tag">参考答案与推理</span>第一，active 是否连 router 一起计算？若 \(N\) 增大，router 参数与 FLOPs 通常增大。第二，总专家权重及其梯度、优化器状态会增长，显存不可能据此断言不变。第三，dispatch／combine 的通信量和设备映射可能改变。第四，负载均衡、padding、最慢专家与批量利用率会改变墙钟时间。第五，若 shared、\(K\) 或 \(d_{ff}\) 同时改变，专家主体 active 也未必不变。第六，训练时间还取决于收敛所需步数，而非只看单步。</div></details>
+</div>
+<div class="completion"><span>能独立复算五本账并说明 p.22 的证据边界，再标记完成。</span><button class="button small" type="button" data-complete="04" aria-pressed="false">标记本模块为已完成</button></div>
+<nav class="nav-footer" aria-label="模块前后导航"><a href="module_03.html"><span class="dir">上一模块 · PDF p.12–13</span>DeepSeek 稀疏注意力</a><a class="next" href="module_05.html"><span class="dir">下一模块 · PDF p.26–35</span>路由机制与专家结构 →</a></nav>
+</div></main>
+<button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body></html>

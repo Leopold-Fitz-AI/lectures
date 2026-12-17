@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CS336 Lecture 4 模块 02：RetNet 衰减、Mamba-2 教学抽象、Gated DeltaNet delta rule、归一化 key、低成本状态更新与混合架构二次项。">
+<title>模块 02 · 门控递归与混合架构 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css"><link rel="icon" href="assets/favicon.svg" type="image/svg+xml"><script src="math.js"></script><script defer src="vendor/tex-svg.js"></script><script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航"><button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button><div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div><div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div><nav></nav><div class="foot">Stanford CS336<br>Lecture 4 · Attention Alternatives and MoE<br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div></aside>
+<main id="main-content"><div class="content">
+<div class="kicker">MODULE 02 · PDF p.6–11 · 门控递归与混合架构</div>
+<h1>门控递归与混合架构：固定状态如何学会遗忘与改写</h1>
+<p class="lede">上一模块的线性状态只会累加，历史写入后无法选择性地保留、衰减或纠正。本模块沿 <a href="assets/lecture_04.pdf#page=5">PDF p.5</a> 末尾的 \(\gamma\) 伏笔，依次走过 RetNet 的衰减骨架、<a href="assets/lecture_04.pdf#page=7">p.7</a> 的 Mamba-2 教学抽象与 <a href="assets/lecture_04.pdf#page=9">p.9</a> 的 Gated DeltaNet。核心不是背三条更新式，而是把它们统一为“旧状态保留多少、当前 key 方向预测什么、误差怎样写回”，再用 MiniMax、Nemotron、Qwen 的混合案例说明：保留少量 full attention，仍会保留二次项。</p>
+<div class="note"><span class="tag">本模块核心问题</span>你需要能独立回答：常数与逐位置 \(\gamma\) 如何形成连乘权重？Mamba-2 的教学式增加了什么？Gated DeltaNet 为什么能展开成 delta rule，精确覆盖为何要求归一化 key？为什么 \(\beta_t=0\) 仍不等于状态不变？怎样计算而不显式构造 \(d_k\times d_k\) 矩阵？Hybrid 为什么只降低二次项系数而不消灭它？</div>
+<div class="page-toc"><div class="toc-title">本页内容</div><ol>
+<li><a href="#sec-map">原始材料逐页地图</a></li>
+<li><a href="#sec-retnet">RetNet 衰减与 gamma 连乘</a></li>
+<li><a href="#sec-mamba">Mamba-2 的教学抽象</a></li>
+<li><a href="#sec-gdn">Gated DeltaNet 展开为 delta rule</a></li>
+<li><a href="#sec-efficient">避免显式 \(d_k^2\) 的高效计算</a></li>
+<li><a href="#sec-hybrid">MiniMax、Nemotron、Qwen 与 Hybrid 账本</a></li>
+<li><a href="#sec-example">Gated DeltaNet 完整数值例</a></li>
+<li><a href="#sec-lab">Hybrid 成本交互实验</a></li>
+<li><a href="#sec-pitfalls">易错点与证据边界</a></li>
+<li><a href="#sec-recap">逻辑串联</a></li>
+<li><a href="#sec-quiz">五类分层自测</a></li>
+</ol></div>
+
+<h2 id="sec-map">原始材料逐页地图</h2>
+<p>第 6–11 页不是六个孤立模型名，而是“递归更新逐步增加可控性，再用混合层补回精确注意力”的一条路线。公式页可以严格推导；架构图和性能图只按幻灯片文字作定性解读，不把不同模型的结果拼成同一受控实验。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>原始页</th><th>页面证据</th><th>在本模块中的角色</th><th>证据边界</th></tr></thead>
+<tbody>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=6">PDF p.6</a></td><td>MiniMax M1 与 minimax-text-01 使用 7-to-1 hybrid：7 个 linear、1 个 full；页面称表现总体较强并展示随上下文线性 scaling。</td><td>给出混合架构的具体层比例与成本动机。</td><td>不搬用图中单项分数为跨模型定律，也不把“线性 scaling”误读为含 full 层后整体严格线性。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=7">PDF p.7</a></td><td>在 \(S_{t-1}\) 前加入 \(\gamma_t=f(x_t)\)，读出增加 \(v_t^\top D\)，并指出仍具有 duality。</td><td>作为 Mamba-2 的教学抽象，推 gamma 连乘与门控意义。</td><td>不是 Mamba-2 论文的完整架构、离散化或 chunk 算法说明。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=8">PDF p.8</a></td><td>Nemotron 3 的 Mamba attention hybrid，文字写“3-1 ish”，并称与相似模型相比性能相当或更好。</td><td>说明门控递归与少量 attention 的组合不止一种实例。</td><td>“ish”不能改写成精确统一比例；图中吞吐和准确度属于其展示条件。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=9">PDF p.9</a></td><td>Gated DeltaNet 更新式、\(\beta_t=0\) 的 no-input gate，以及沿当前 key 方向擦除的说明。</td><td>展开 delta rule、归一化条件、gamma 与 beta 的独立作用。</td><td>“沿 key 擦除”不是清空整个状态；页面未给的参数化细节不自行补写。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=10">PDF p.10</a></td><td>标题为 Qwen 3.5 / Qwen Next，文字称最新 Qwen 使用 3-1 GDN／Attention hybrid，并有良好推理特性。</td><td>把 GDN 更新与真实混合架构路线连接起来。</td><td>只保留幻灯片所示的定性性能与 decode throughput 趋势，不编造精确收益。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=11">PDF p.11</a></td><td>Hybrid performance：比较不同 linear:full 比例，文字明确说受控 ablation 不多，但有证据显示较小混合比例下 loss 较低。</td><td>总结“少量 full 层可能很有价值”，同时推平均成本。</td><td>不是“比例越小越好”的普适结论，更不是删除全部 full 层的证据。</td></tr>
+</tbody></table></div>
+
+<h2 id="sec-retnet">RetNet 衰减骨架：旧外积不是消失，而是被 gamma 连乘加权</h2>
+<p>从上一模块的 \(S_t=S_{t-1}+k_tv_t^\top\) 出发，给旧状态乘一个衰减系数，就得到幻灯片指向的 RetNet 骨架：</p>
+<div class="formula">\[S_t=\gamma S_{t-1}+k_tv_t^\top,\qquad y_t^\top=q_t^\top S_t.\]<small>这里先取标量常数 \(\gamma\) 以看清位置衰减；完整 RetNet 还包含具体多头、归一化与实现设计，本页只分析这张幻灯片需要的更新骨架。</small></div>
+<p>反复代入旧状态，得到</p>
+<div class="formula">\[S_t=\gamma^tS_0+\sum_{s=1}^{t}\gamma^{t-s}k_sv_s^\top,\qquad y_t^\top=\sum_{s=1}^{t}\gamma^{t-s}(q_t^\top k_s)v_s^\top+\gamma^tq_t^\top S_0.\]<small>若 \(S_0=0\)，位置 \(s\) 的写入到位置 \(t\) 已相隔 \(t-s\) 步，因此权重是 \(\gamma^{t-s}\)，当前写入权重为 1。</small></div>
+<p>当 \(0<\gamma<1\) 时，越旧的写入指数衰减越多；当 \(\gamma=1\) 时退回纯线性注意力。它仍保持固定状态大小，但相似度多了依赖相对距离的权重。注意：衰减的是<strong>写入对状态的贡献</strong>，不是把某个原始 KV token 从缓存里删掉；不同写入仍混在同一矩阵中。</p>
+<h3>逐位置 gamma：权重来自区间连乘</h3>
+<p>Mamba-2 教学式把常数改成 \(\gamma_t=f(x_t)\)。定义从写入位置 \(s\) 到读出位置 \(t\) 的累积保留率</p>
+<div class="formula">\[\Gamma_{s\rightarrow t}=\prod_{r=s+1}^{t}\gamma_r,\qquad \Gamma_{t\rightarrow t}=1,\qquad S_t=\left(\prod_{r=1}^{t}\gamma_r\right)S_0+\sum_{s=1}^{t}\Gamma_{s\rightarrow t}k_sv_s^\top.\]<small>\(\gamma_s\) 作用于从 \(S_{s-1}\) 到 \(S_s\) 的旧状态，不作用于刚写入的 \(k_sv_s^\top\)；所以连乘从下标 \(s+1\) 开始。</small></div>
+<p>例如 \(\gamma_2=0.5,\gamma_3=0.25\)，在 \(t=3\) 读出时，位置 1 的权重是 \(\gamma_2\gamma_3=0.125\)，位置 2 是 \(\gamma_3=0.25\)，位置 3 是 1。把权重写成“\(\gamma_{t-s}\)”或把 \(\gamma_s\) 也乘进当前写入，都是下标错误。</p>
+<p>若教学设定保证 \(0<\gamma_r\le1\)，可令 \(a_r=\log\gamma_r\)、\(A_t=\sum_{r=1}^{t}a_r\)，则 \(\Gamma_{s\rightarrow t}=\exp(A_t-A_s)\)。前缀和可并行预计算，避免反复做长连乘，也便于在 log 域控制数值范围。若 \(\gamma_r=0\) 或允许负值，这套对数写法需要额外处理；幻灯片只给 \(f(x_t)\)，并未在此处规定完整参数化。</p>
+
+<h2 id="sec-mamba">Mamba-2 教学抽象：输入相关保持门与直达支路</h2>
+<p>第 7 页用最小改动说明 Mamba-2 的机械核心：</p>
+<div class="formula">\[S_t=\gamma_tS_{t-1}+k_tv_t^\top,\qquad y_t^\top=q_t^\top S_t+v_t^\top D,\qquad \gamma_t=f(x_t).\]<small>\(S_t\in\mathbb R^{d_k\times d_v}\)；按此写法 \(D\in\mathbb R^{d_v\times d_v}\)，实际常可用对角或更简形式降低开销。本页不把教学式冒充论文全部细节。</small></div>
+<p>与 RetNet 骨架相比，\(\gamma_t\) 由当前输入决定：某些位置可以保留旧状态，另一些位置可以快速遗忘。与纯线性更新相比，这种门控让“记多久”成为序列内容的函数，而不是固定的距离先验。第二项 \(v_t^\top D\) 是当前 value 到输出的直达路径，不必先经过 key 外积与 query 读出。</p>
+<p>把 \(S_t\) 展开后，读出仍可写成对历史 value 的加权和：</p>
+<div class="formula">\[y_t^\top=\sum_{s=1}^{t}\Gamma_{s\rightarrow t}(q_t^\top k_s)v_s^\top+v_t^\top D\quad(S_0=0).\]<small>这显示 duality 的来源：并行视角先得到各位置门控和累积权重，递归视角只保存状态。真正高效并行训练仍需合适的 scan／chunk 实现。</small></div>
+<div class="insight"><span class="tag">门控为什么有用</span>固定大小的状态不可避免地混合历史。输入相关衰减至少让模型能决定哪些阶段应清空、哪些阶段应延续，减少“所有写入永久以相同权重累积”的僵化。但 gamma 只做整体缩放，不能单独选择某个 key 方向进行纠错；这正是 Gated DeltaNet 下一步增加的自由度。</div>
+
+<h2 id="sec-gdn">Gated DeltaNet：从擦除矩阵展开为“预测误差写回”</h2>
+<p>第 9 页的教学更新为</p>
+<div class="formula">\[S_t=\gamma_t(I-\beta_tk_tk_t^\top)S_{t-1}+\beta_tk_tv_t^\top,\qquad y_t^\top=q_t^\top S_t.\]<small>\(I\in\mathbb R^{d_k\times d_k}\)，\(\beta_t\) 为标量门，\(k_tk_t^\top\) 是秩一矩阵。这里沿用幻灯片的纯读出，不额外添加 Mamba-2 式 \(D\) 支路。</small></div>
+<p>直接把括号展开，并将含 \(k_t\) 的两项合并：</p>
+<div class="formula">\[\begin{aligned}
+S_t&=\gamma_tS_{t-1}-\gamma_t\beta_tk_tk_t^\top S_{t-1}+\beta_tk_tv_t^\top\\
+&=\gamma_tS_{t-1}+\beta_tk_t\underbrace{\left(v_t^\top-\gamma_tk_t^\top S_{t-1}\right)}_{e_t^\top}.
+\end{aligned}\]<small>\(\widehat v_t^\top=k_t^\top S_{t-1}\) 是旧状态对当前 key 的预测；衰减后的预测为 \(\gamma_t\widehat v_t^\top\)，\(e_t^\top\) 是目标 value 与该预测之差。</small></div>
+<p>于是更新不再只是“加一个外积”，而是：先整体衰减旧状态，再计算当前 key 下的预测误差，最后把误差沿 \(k_t\) 方向写回。若预测已正确，误差为零，不做额外写入；若预测偏离，修正量由 \(\beta_t\) 控制。这就是它被称为 delta rule 的原因。</p>
+<h3>为什么归一化 key 是精确覆盖的关键条件</h3>
+<p>从当前 key 方向读取新状态：</p>
+<div class="formula">\[k_t^\top S_t=\gamma_t(1-\beta_t\|k_t\|_2^2)\widehat v_t^\top+\beta_t\|k_t\|_2^2v_t^\top.\]<small>当 \(\|k_t\|_2=1\) 时，右式成为 \(\gamma_t(1-\beta_t)\widehat v_t^\top+\beta_tv_t^\top\)。若再有 \(\beta_t=1\)，当前 key 方向的读出恰好是 \(v_t^\top\)。</small></div>
+<p>若 key 未归一化，即使 \(\gamma_t=\beta_t=1\)，读出也是 \((1-\|k_t\|^2)\widehat v_t^\top+\|k_t\|^2v_t^\top\)，一般不严格等于目标 value。归一化不是可有可无的数值美化，而是把秩一擦除矩阵变成沿单位 key 方向的投影式更新、使“减去旧预测再加新目标”精确成立的条件。</p>
+<p>同时，\(I-\beta_tk_tk_t^\top\) 只直接作用于当前 key 方向。对与 \(k_t\) 正交的方向，\(k_tk_t^\top\) 不产生作用；它们只会被整体 \(\gamma_t\) 缩放。因此“选择性擦除”不等于“清空状态”，也不等于只保留最新 token。</p>
+<div class="correction"><span class="tag">beta = 0 仍可能 gamma 衰减</span>代入 \(\beta_t=0\) 得 \(S_t=\gamma_tS_{t-1}\)。它关闭的是当前 key 的擦除与新 value 写入，不是自动关闭遗忘。只有同时 \(\gamma_t=1\)，才有严格的 \(S_t=S_{t-1}\)。若 \(\gamma_t=0.5,\beta_t=0\)，旧状态仍减半。</div>
+<h3>把四种更新放在同一张状态机对照表中</h3>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>更新骨架</th><th>旧状态怎样变化</th><th>当前信息怎样进入</th><th>最容易误判的边界</th></tr></thead>
+<tbody>
+<tr><td>纯线性</td><td>原样保留并累加</td><td>写入 \(k_tv_t^\top\)</td><td>没有遗忘与定向纠错，历史贡献持续混合。</td></tr>
+<tr><td>RetNet 骨架</td><td>整体乘固定 gamma</td><td>当前外积以权重 1 写入</td><td>衰减是贡献权重变化，不是还原或删除某个 KV。</td></tr>
+<tr><td>Mamba-2 教学抽象</td><td>整体乘输入相关 \(\gamma_t\)</td><td>外积写入，另有 value 直达读出</td><td>并行权重可用 gamma 连乘，但递归依赖并未凭空消失。</td></tr>
+<tr><td>Gated DeltaNet</td><td>先 gamma 缩放，再在当前 key 方向修正</td><td>由 beta 控制预测误差外积写回</td><td>不能只写 gamma 连乘；key 相关转移的顺序也重要。</td></tr>
+</tbody></table></div>
+<p>特别看 \(\gamma_t=1\) 的 Gated DeltaNet：更新退化为 \(S_t=S_{t-1}+\beta_tk_t(v_t^\top-k_t^\top S_{t-1})\)。此时没有整体遗忘，只在当前 key 方向做纠错；若再有单位 key 与 \(\beta_t=1\)，就是精确关联覆盖。这个特例最适合检查推导，而一般情形还要记住旧预测也会先乘 gamma。</p>
+<h3>从状态轨迹诊断门控，而不是只看最终 loss</h3>
+<ul>
+<li><strong>历史过快消失</strong>：检查许多位置的 gamma 是否接近零。即使 beta 很小，整体状态仍可能每步大幅缩小。</li>
+<li><strong>新关联写不进去</strong>：检查 beta 是否接近零、key 是否归一化，以及误差是否被错误地用未衰减预测计算。</li>
+<li><strong>旧关联反复串扰</strong>：检查当前 key 是否与多个历史 key 共用方向。秩一更新只能直接处理当前方向，不能保证分开所有相似 key。</li>
+<li><strong>并行与串行结果不一致</strong>：先核对 gamma 连乘下标，再核对 GDN 转移矩阵的先后顺序；这两类下标错误常在长序列才明显。</li>
+</ul>
+
+<h2 id="sec-efficient">高效计算：永远不要显式构造 \(d_k\times d_k\) 擦除矩阵</h2>
+<p>如果机械地先形成 \(A_t=\gamma_t(I-\beta_tk_tk_t^\top)\)，需要 \(d_k^2\) 个元素，再做 \(A_tS_{t-1}\) 还会引入昂贵的矩阵—矩阵乘。正确做法是利用秩一结构，先算旧预测，再写回误差：</p>
+<div class="formula left">\[\begin{aligned}
+\widehat v_t^\top&=k_t^\top S_{t-1} &&\in\mathbb R^{1\times d_v},\\
+e_t^\top&=v_t^\top-\gamma_t\widehat v_t^\top &&\in\mathbb R^{1\times d_v},\\
+S_t&=\gamma_tS_{t-1}+\beta_tk_te_t^\top &&\in\mathbb R^{d_k\times d_v},\\
+y_t^\top&=q_t^\top S_t &&\in\mathbb R^{1\times d_v}.
+\end{aligned}\]<small>核心运算是矩阵—向量读出、状态缩放与一个外积，均为 \(O(d_kd_v)\) 级别；存储只需旧／新状态与若干向量，不需 \(A_t\)。</small></div>
+<p>这也揭示实现顺序的重要性：\((k_tk_t^\top)S_{t-1}\) 若先算 \(k_tk_t^\top\)，就落入 \(d_k^2\) 陷阱；改算 \(k_t(k_t^\top S_{t-1})\)，同样的数学对象只需 \(O(d_kd_v)\)。代码中的括号位置就是显存与运行时间。</p>
+<p>对 Mamba-2 教学式，跨位置权重只需标量 gamma 连乘。对 Gated DeltaNet 则不能只看 gamma：相邻状态间还夹着 key 相关的秩一转移 \(A_t\)。从位置 \(s\) 到 \(t\) 的总效应涉及有序转移矩阵乘积，而这些矩阵通常不交换顺序。因此，不能把 Mamba-2 的 \(\prod\gamma\) 公式原样套到 GDN；高效并行需要更细致的分块与结合方式。</p>
+
+<h2 id="sec-hybrid">从 MiniMax、Nemotron、Qwen 到 Hybrid：为什么保留二次项</h2>
+<p>第 6、8、10 页展示了同一路线的三个实例。MiniMax M1／minimax-text-01 明确写为 <strong>7 linear : 1 full</strong>；Nemotron 3 写为 Mamba attention hybrid，约 <strong>3:1</strong>；Qwen 页写为 <strong>3:1 GDN : Attention</strong>。这些比例描述层周期，不是注意力头、token 或参数量的比例。幻灯片对三者分别给出总体表现强、与相似模型相当或更好、合理性能与良好推理特性的定性评价。</p>
+<p>混合的动机很直接：线性／递归层承担大部分序列处理，少量 full attention 层保留任意查询对任意可见 KV 的精确两两匹配。固定状态擅长压缩与传播，full 层擅长不被固定状态瓶颈强制合并的检索；二者不是互相否定，而是分工。</p>
+<div class="formula">\[C_{\rm avg}=\frac{rC_{\rm rec}+C_{\rm full}}{r+1},\qquad C_{\rm rec}\approx2nd_kd_v,\qquad C_{\rm full}\approx n^2(d_k+d_v).\]<small>每个周期含 \(r\) 个 recurrent／linear 层和 1 个 full 层。这里只沿用模块 01 的主体矩阵乘账本，投影、MLP、门控与实现常数另计。</small></div>
+<p>若 \(d_k=d_v=d\)，则 \(C_{\rm rec}=2nd^2\)、\(C_{\rm full}=2n^2d\)。固定 \(r\) 时，平均成本仍是</p>
+<div class="formula">\[C_{\rm avg}=\Theta\!\left(\frac{r}{r+1}nd^2+\frac{1}{r+1}n^2d\right)=\Theta(n^2).\]<small>Hybrid 降低二次项的系数为约 \(1/(r+1)\)，并未删除二次项；当 \(n\) 足够大，full 层重新主导。</small></div>
+<p>代入 \(r=7,n=4096,d=128\)：单 recurrent 层 \(C_{\rm rec}=134,217,728\) MAC，单 full 层 \(C_{\rm full}=4,294,967,296\) MAC，故</p>
+<div class="formula">\[C_{\rm avg}=\frac{7\times134,217,728+4,294,967,296}{8}=654,311,424\ \mathrm{MAC}.\]<small>平均每层约为全 full 的 \(39/256\approx15.23\%\)。full 层数量占 \(1/8=12.5\%\)，加上七个 recurrent 层后，总成本占比略高于 12.5%。</small></div>
+<p>第 11 页的价值在于质量一侧：不同 linear:full 比例的实验图提示，少量 full 层可能已经带来明显收益，幻灯片也明确承认受控 ablation 不多。因此合理结论是“Hybrid 值得认真评估”，而不是“7:1 或 3:1 在所有规模都最优”。</p>
+
+<h2 id="sec-example">完整数值例：定向写入、精确覆盖与 beta = 0 后的衰减</h2>
+<p>取 \(d_k=d_v=2,S_0=0\)。两个 key 都单位化：\(k_1=(1,0)^\top,k_2=(0,1)^\top\)。令 \(v_1=(2,1)^\top,v_2=(1,4)^\top\)，并按 Gated DeltaNet 更新。以下所有输出用行向量表示。</p>
+<h3>第一步：单位 key 加 beta = 1，精确写入</h3>
+<p>取 \(\gamma_1=1,\beta_1=1\)。旧预测 \(k_1^\top S_0=(0,0)\)，误差 \(e_1^\top=v_1^\top=(2,1)\)，所以</p>
+<div class="formula">\[S_1=S_0+k_1e_1^\top=\begin{bmatrix}2&1\\0&0\end{bmatrix},\qquad k_1^\top S_1=\begin{bmatrix}2&1\end{bmatrix}=v_1^\top.\]</div>
+<h3>第二步：沿另一个正交 key 写入，旧 key 方向仍受 gamma 影响</h3>
+<p>取 \(\gamma_2=0.5,\beta_2=1\)。先读旧预测 \(\widehat v_2^\top=k_2^\top S_1=(0,0)\)，所以 \(e_2^\top=(1,4)-0.5(0,0)=(1,4)\)。</p>
+<div class="formula">\[S_2=0.5S_1+k_2e_2^\top=\begin{bmatrix}1&0.5\\0&0\end{bmatrix}+\begin{bmatrix}0&0\\1&4\end{bmatrix}=\begin{bmatrix}1&0.5\\1&4\end{bmatrix}.\]</div>
+<p>用原始擦除式复核：\(I-k_2k_2^\top=\operatorname{diag}(1,0)\)，它保留 \(S_1\) 的第一行、清除第二行；乘 \(0.5\) 后再加 \(k_2v_2^\top\)，得到同一矩阵。若 \(q_2=(1,1)^\top\)，则 \(y_2^\top=q_2^\top S_2=(2,4.5)\)。</p>
+<figure class="diagram">
+<svg viewBox="0 0 960 360" role="img" aria-labelledby="m2-svg-title m2-svg-desc">
+<title id="m2-svg-title">Gated DeltaNet 的预测误差写回流程</title><desc id="m2-svg-desc">旧状态先经 gamma 缩放，当前 key 从旧状态读取预测，目标 value 与衰减后预测相减得到误差，再由 beta 控制外积写回，最后由 query 读出。</desc>
+<defs><marker id="m2-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#52616b"/></marker></defs>
+<rect x="35" y="65" width="150" height="70" rx="10" fill="#edf3f5" stroke="#829aa5"/><text x="110" y="95" text-anchor="middle" font-size="17" font-weight="700" fill="#273b44">旧状态</text><text x="110" y="119" text-anchor="middle" font-size="13" fill="#52616b">保存历史外积</text>
+<rect x="250" y="30" width="175" height="62" rx="10" fill="#f7f1e7" stroke="#b49a6f"/><text x="337" y="57" text-anchor="middle" font-size="16" fill="#4a3d29">整体保留门</text><text x="337" y="79" text-anchor="middle" font-size="13" fill="#746448">控制旧状态衰减</text>
+<rect x="250" y="135" width="175" height="70" rx="10" fill="#edf3f5" stroke="#829aa5"/><text x="337" y="163" text-anchor="middle" font-size="16" fill="#273b44">当前 key 读取预测</text><text x="337" y="187" text-anchor="middle" font-size="13" fill="#52616b">得到旧关联的 value</text>
+<rect x="505" y="135" width="175" height="70" rx="10" fill="#f4edf7" stroke="#a28aad"/><text x="592" y="163" text-anchor="middle" font-size="16" fill="#463550">目标减预测</text><text x="592" y="187" text-anchor="middle" font-size="13" fill="#715d79">形成待写回误差</text>
+<rect x="755" y="65" width="170" height="70" rx="10" fill="#f7f1e7" stroke="#b49a6f"/><text x="840" y="94" text-anchor="middle" font-size="16" fill="#4a3d29">beta 控制写回</text><text x="840" y="118" text-anchor="middle" font-size="13" fill="#746448">只沿当前 key 修正</text>
+<rect x="505" y="265" width="175" height="58" rx="10" fill="#eaf2ec" stroke="#7e9d88"/><text x="592" y="300" text-anchor="middle" font-size="16" fill="#2d4935">query 读出新状态</text>
+<line x1="185" y1="90" x2="250" y2="65" stroke="#52616b" stroke-width="2" marker-end="url(#m2-arrow)"/><line x1="185" y1="115" x2="250" y2="160" stroke="#52616b" stroke-width="2" marker-end="url(#m2-arrow)"/>
+<line x1="425" y1="170" x2="505" y2="170" stroke="#52616b" stroke-width="2" marker-end="url(#m2-arrow)"/><line x1="680" y1="155" x2="755" y2="115" stroke="#52616b" stroke-width="2" marker-end="url(#m2-arrow)"/>
+<path d="M425 60 C650 20 720 35 770 65" fill="none" stroke="#b49a6f" stroke-width="2" marker-end="url(#m2-arrow)"/><line x1="840" y1="135" x2="680" y2="280" stroke="#52616b" stroke-width="2" marker-end="url(#m2-arrow)"/>
+<text x="110" y="205" text-anchor="middle" font-size="14" fill="#52616b">当前 value 提供修正目标</text><path d="M190 200 C350 245 450 235 525 205" fill="none" stroke="#a28aad" stroke-width="2" marker-end="url(#m2-arrow)"/>
+</svg>
+<figcaption>把原式看成“预测—比较—写回”，就能解释归一化 key、beta 和 gamma 的分工。图中没有构造完整擦除矩阵；预测与误差都通过低秩运算获得。</figcaption>
+</figure>
+<h3>第三步：beta = 0 并不是 no-op</h3>
+<p>取 \(\gamma_3=0.5,\beta_3=0\)，无论当前 \(k_3,v_3\) 是什么，都没有新写入或定向擦除：</p>
+<div class="formula">\[S_3=0.5S_2=\begin{bmatrix}0.5&0.25\\0.5&2\end{bmatrix}.\]</div>
+<p>若 \(q_3=(1,0)^\top\)，正确输出为 \(y_3^\top=(0.5,0.25)\)。若错误地把 \(\beta_3=0\) 理解为状态完全不变，就会得到 \(q_3^\top S_2=(1,0.5)\)，恰好大两倍。只有 \(\gamma_3=1\) 时，第三步才是真正冻结。</p>
+
+<h2 id="sec-lab">交互实验：Hybrid 的二次项去了哪里？</h2>
+<p>实验固定一个周期为 \(r\) 个 linear 层加 1 个 full 层。先以 \(r=7,n=4096,d=128\) 复现上文的 \(654,311,424\) 平均 MAC，再保持 \(r\) 不变持续增大 \(n\)。你会看到平均成本仍由 full 层的二次增长主导。</p>
+<div class="lab" data-lab="hybrid-cost"></div>
+<div class="note"><span class="tag">读图时必须区分</span>full 层占比是层数比例；“平均／全 Full”是成本比例；两者不相等，因为 recurrent 层并非零成本。把 \(r\) 调大只会继续压低二次项系数，只要 \(r\) 有限且 full 层仍存在，渐近阶数不变。</div>
+
+<h2 id="sec-pitfalls">易错点与论文／证据边界</h2>
+<div class="warn"><span class="tag">把教学抽象当成完整模型</span>第 7 页明确说更多论证应阅读 Mamba-2 论文。本页只解释输入相关门控、状态与读出，不声称覆盖 SSM 离散化、卷积、归一化、chunked SSD 或具体超参数。同样，RetNet 骨架公式不等于复现完整 RetNet。</div>
+<div class="warn"><span class="tag">把 gamma 与 beta 合成一个门</span>gamma 缩放整个旧状态，beta 控制当前 key 方向的擦除与误差写入。beta 为 0 时 gamma 仍可遗忘；gamma 为 1 时 beta 仍能改写当前关联。诊断状态异常必须分别检查两者。</div>
+<div class="warn"><span class="tag">把 delta rule 的连乘简化过头</span>标量 gamma 的区间连乘适用于 RetNet／Mamba-2 教学式；GDN 还有 key 相关转移矩阵，不能只用 \(\prod\gamma\) 表示全部历史权重。也不能为了并行先交换这些矩阵的顺序。</div>
+<div class="paper-card"><h3>架构图与实验图能支持什么</h3><div class="paper-meta"><span class="org">CS336 Lecture 4</span> · PDF p.6、8、10、11 · 只作定性架构证据</div><div class="tldr">MiniMax 7:1、Nemotron“3-1 ish”、Qwen 3:1 是幻灯片给出的架构描述；性能图支持“这些路线具有竞争力与良好推理特性”的课堂判断，不支持脱离模型规模、数据与系统条件的统一排名。</div><p>本页所有 MAC 数值均为明确假设下的理论复算，不是上述模型的实测 FLOPs 或延迟。第 11 页还提醒受控消融有限，所以不能把某一个比例当成 universally optimal。Hybrid 保留二次项是代数事实；某个系统在目标长度上是否仍很快，则取决于层比例、状态维度、kernel、KV cache 与硬件。</p></div>
+
+<h2 id="sec-recap">逻辑串联：衰减、纠错与补回精确检索</h2>
+<div class="formula left">纯线性状态持续累加，无法控制保留期<br>　→ RetNet 骨架给旧状态乘 gamma，历史权重变成距离衰减<br>　→ Mamba-2 教学抽象让 gamma 依赖当前输入，并加入当前 value 直达支路<br>　→ 逐位置 gamma 通过区间连乘进入并行读出，仍保持固定状态<br>　→ 整体衰减仍不能选择某个 key 纠错<br>　→ Gated DeltaNet 加入秩一擦除与 beta 写入门<br>　→ 展开后成为“旧状态衰减 + 当前 key 的预测误差外积写回”<br>　→ 单位 key 使 beta = 1 时当前方向精确覆盖；低秩结合避免显式大矩阵<br>　→ 固定状态仍可能损失精确检索，Hybrid 插入少量 full attention<br>　→ 质量上有望补回远程检索，成本上则必然保留二次项</div>
+<p>下一模块的 DSA 走另一条路：不把所有历史压进固定矩阵，而是用轻量 indexer 选出少量原始 KV，再对这些候选运行主 attention。你将看到“保留精确项”与“减少主项计算”可以共存，但漏选会成为不可恢复的错误。</p>
+
+<h2 id="sec-quiz">分层自测</h2>
+<div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+<div class="quiz">
+<details><summary>1. 概念辨析：RetNet 骨架、Mamba-2 教学抽象和 Gated DeltaNet 分别给纯线性状态增加了什么能力？</summary><div class="answer"><span class="tag">参考答案与推理</span>RetNet 骨架用 gamma 给旧状态衰减，使历史贡献随距离加权；Mamba-2 教学式让 gamma 由当前输入决定，并增加 value 的直达读出，保持期可随内容变化；Gated DeltaNet 再用 beta 与秩一擦除实现当前 key 方向的预测误差写回。三者都维护固定形状状态，但“整体遗忘”“输入相关遗忘”“定向纠错”是不同自由度，不能互相替代。</div></details>
+<details><summary>2. 机制推导：从 Gated DeltaNet 原式推出 delta rule，并说明单位 key 与 beta = 1 为什么能精确覆盖当前方向的 value。</summary><div class="answer"><span class="tag">参考答案与推理</span>展开并合并含 key 的项：\(S_t=\gamma_tS_{t-1}+\beta_tk_t(v_t^\top-\gamma_tk_t^\top S_{t-1})\)，括号即目标与衰减后旧预测之差。左乘 \(k_t^\top\) 得 \(\gamma_t(1-\beta_t\|k_t\|^2)\widehat v_t^\top+\beta_t\|k_t\|^2v_t^\top\)。若 \(\|k_t\|=1,\beta_t=1\)，结果就是 \(v_t^\top\)。不正交的其他旧方向不会被这项完全清除，但仍受 gamma 缩放。</div></details>
+<details><summary>3. 定量计算：若 \(S=\begin{bmatrix}2&amp;0\\1&amp;3\end{bmatrix}\)、\(k=(0,1)^\top\)、\(v=(4,2)^\top\)、\(\gamma=0.5,\beta=1\)，用低秩步骤求新状态。</summary><div class="answer"><span class="tag">参考答案与推理</span>旧预测 \(\widehat v^\top=k^\top S=(1,3)\)，衰减后预测为 \((0.5,1.5)\)，误差 \(e^\top=(4,2)-(0.5,1.5)=(3.5,0.5)\)。于是 \(S'=\gamma S+ke^\top=\begin{bmatrix}1&amp;0\\0.5&amp;1.5\end{bmatrix}+\begin{bmatrix}0&amp;0\\3.5&amp;0.5\end{bmatrix}=\begin{bmatrix}1&amp;0\\4&amp;2\end{bmatrix}\)。单位 key 下第二行正好变成目标 \(v^\top\)，第一行仅被 gamma 减半。</div></details>
+<details><summary>4. 设计权衡：为什么 7:1 Hybrid 在长序列上仍可能遇到二次瓶颈？增加 full 层与增大 recurrent 状态各自交换了什么？</summary><div class="answer"><span class="tag">参考答案与推理</span>平均每层含 \(C_{\rm full}/8\)，full 项仍正比于 \(n^2\)，所以固定比例只减小系数。增加 full 层通常增强精确远程检索，却提高二次项系数与 KV 需求；增大 recurrent 状态提高固定记忆的容量，却使每层状态存储、外积更新和读出约按 \(d_kd_v\) 增长。选择应由目标上下文、检索任务、显存和实测 kernel 共同决定，而非只看渐近符号。</div></details>
+<details><summary>5. 错误诊断：实现先构造 \(I-\beta kk^\top\) 导致显存暴涨；另一处把 beta = 0 当完全不更新，输出又持续衰减。分别如何修？</summary><div class="answer"><span class="tag">参考答案与推理</span>第一处改为 \(\widehat v^\top=k^\top S\)、\(e^\top=v^\top-\gamma\widehat v^\top\)、\(S'=\gamma S+\beta ke^\top\)，避免 \(d_k^2\) 矩阵与大矩阵乘法。第二处检查公式：beta = 0 时 \(S'=\gamma S\)，只有 gamma 同时为 1 才不变。若希望 no-input 时冻结，应让相应 gamma 也取 1；若希望继续遗忘，则当前行为正确，问题在测试预期。</div></details>
+</div>
+<div class="completion"><span>能独立答对五道题，再标记完成；重点复核 gamma 下标、单位 key 推导与 Hybrid 二次项。</span><button class="button small" type="button" data-complete="02" aria-pressed="false">标记本模块为已完成</button></div>
+<nav class="nav-footer" aria-label="模块前后导航"><a href="module_01.html"><span class="dir">← 上一页 · PDF p.1–5</span>线性注意力与因果状态</a><a class="next" href="module_03.html"><span class="dir">下一页 · PDF p.12–13</span>DeepSeek 稀疏注意力 →</a></nav>
+</div></main><button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body></html>

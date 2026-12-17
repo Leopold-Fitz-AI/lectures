@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Multi-Token Prediction 的顺序因果链、损失与投机解码，以及 CS336 Lecture 4 注意力替代、MoE、MLA、128K 多卡设计的综合复盘。">
+<title>模块 12 · MTP 与全讲综合复盘 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航">
+  <button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button>
+  <div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div>
+  <div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div>
+  <nav></nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 4<br><a href="index.html">← 返回本讲总览</a><br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div>
+</aside>
+<main id="main-content"><div class="content">
+<div class="kicker">MODULE 12 · PDF p.59–60 · MTP &amp; LECTURE SYNTHESIS</div>
+<h1>MTP 与全讲综合：把表示、路由、缓存和系统连成一张图</h1>
+<p class="lede">最后一个模块先澄清一个极易读错的数字：DeepSeek-V3 的 \(D=1\) 不是退化为普通下一 token 训练，而是在主模型预测 \(t_{i+1}\) 之外，再用一个轻量顺序模块额外预测 \(t_{i+2}\)。训练后，这个模块可以丢弃，也可以成为投机解码的 draft，但主模型始终负责验证。随后我们把全讲收束成可用于新架构的分析框架：历史怎样表示、检索是否完整、专家怎样选择、约束在哪一层施加、每 token 缓存多少、通信是否吞掉理论收益。</p>
+<div class="note"><span class="tag">本模块核心问题</span>① 顺序 MTP 的输入、目标与共享参数是什么，\(D=1\) 为什么仍多一个预测？② MTP 损失怎样跨深度平均，推理为何不是“免费多吐 token”？③ 注意力替代方案在精确检索、计算和状态上怎样统一比较？④ MoE 从 Top-K 到 All-to-All、稳定性与微调怎样形成一条链？⑤ 面对 128K 多卡任务，怎样写出一个不混淆理论账与实测的设计？</div>
+<div class="page-toc"><div class="toc-title">本页内容</div><ol>
+<li><a href="#sec-map">原始材料逐页地图</a></li>
+<li><a href="#sec-mtp">MTP 模块与顺序因果链</a></li>
+<li><a href="#sec-loss">损失算例与投机解码</a></li>
+<li><a href="#sec-papers">重要论文卡片</a></li>
+<li><a href="#sec-attention">注意力替代方案统一比较</a></li>
+<li><a href="#sec-moe">MoE 全链复盘</a></li>
+<li><a href="#sec-errata">全讲勘误与澄清索引</a></li>
+<li><a href="#sec-workshop">128K 多卡设计工作坊</a></li>
+<li><a href="#sec-web">20 步知识织网与后续学习</a></li>
+<li><a href="#sec-recap">全讲逻辑串联</a></li>
+<li><a href="#sec-quiz">分层自测</a></li>
+</ol></div>
+
+<h2 id="sec-map">原始材料逐页地图：两页如何收束六十页</h2>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>原始页</th><th>页面内容</th><th>本模块展开的层次</th></tr></thead>
+<tbody>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=59">PDF p.59</a></td><td>MTP 用小型轻量模型预测多步；图中并置 DeepSeek-V3 与 EAGLE；文字注明“只做领先一个 token 的 MTP”，并提示看论文消融。</td><td>“一个”指 \(D=1\) 个<strong>额外</strong>预测深度。主模型仍做 \(t_{i+1}\)，MTP1 做 \(t_{i+2}\)。顺序模块保持因果链，与独立并行多输出头不同；推理可丢弃或复用为 draft。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=60">PDF p.60</a></td><td>MoE summary：利用稀疏性，并非所有输入都需要完整模型；离散路由难，但 Top-K 启发式有效；已有许多经验证据支持 MoE 的成本效益。</td><td>三句话分别对应条件计算、可训练路由、系统兑现。它们是经验总结，不是“MoE 永远更快”或“Top-K 是最优可微算法”的定理；最终仍需把质量、计算、显存、通信、稳定性联合验收。</td></tr>
+</tbody></table></div>
+<p>讲座以 MoE 总结收尾，但完整的 DeepSeek 联合设计还包含前面两条线：注意力替代方案改变历史状态的计算或检索方式，MLA 压缩逐 token 的 KV 表示，MTP 改变训练监督密度并可能影响解码调度。三者不能被一个“稀疏激活参数”指标覆盖。</p>
+
+<h2 id="sec-mtp">MTP 模块与顺序因果链：\(D=1\) 到底多预测了什么</h2>
+<p>普通因果语言模型在位置 \(i\) 读取到 \(t_{\leq i}\)，输出下一 token \(t_{i+1}\) 的分布。DeepSeek-V3 在此基础上设置 \(D\) 个顺序 MTP 模块，预测 \(D\) 个额外未来 token。第 \(k\) 个模块包含一个 Transformer block、一个投影矩阵，并与主模型共享 embedding layer 和 output head；“轻量”不表示它只是一个无参数的翻版输出头。</p>
+<div class="formula left">\[h_i^{\prime k}=M_k\left[\RMSNorm(h_i^{k-1});\RMSNorm(\operatorname{Emb}(t_{i+k}))\right],\qquad M_k\in\mathbb R^{d\times2d}\]\[h_{1:T-k}^{k}=\operatorname{TRM}_k(h_{1:T-k}^{\prime k}),\qquad P_{i+k+1}^{k}=\operatorname{OutHead}(h_i^k)\]<small>\([\cdot;\cdot]\) 是拼接，所以投影输入为 \(2d\) 维、输出回到 \(d\) 维。\(k=1\) 时 \(h_i^0\) 是主模型表示；Emb 与 OutHead 和主模型共享，TRM 与投影是 MTP 模块自己的参数。</small></div>
+<p>取 \(D=1\)，主模型给出 \(P(t_{i+1}\mid t_{\leq i})\)，MTP1 把主模型在位置 \(i\) 的表示与<strong>已知的下一 token embedding</strong> \(\operatorname{Emb}(t_{i+1})\) 合并，再预测 \(P(t_{i+2}\mid t_{\leq i+1})\)。训练使用教师强制，\(t_{i+1}\) 来自序列真值；它没有提前读取目标 \(t_{i+2}\)，所以不是标签泄漏。它也不是把 \(t_{i+1}\) 再预测一遍。</p>
+<figure class="diagram">
+<svg viewBox="0 0 940 430" role="img" aria-labelledby="m12-title m12-desc">
+<title id="m12-title">D 等于 1 时的 MTP 顺序预测</title><desc id="m12-desc">主模型从位置 i 预测 i 加 1；MTP 模块把主模型表示和真实的 i 加 1 token 嵌入合并，通过轻量 Transformer 和共享输出头额外预测 i 加 2。</desc>
+<defs><marker id="m12-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#557568"/></marker></defs>
+<rect x="30" y="150" width="150" height="70" rx="12" fill="#f5f1e8" stroke="#948a79"/><text x="105" y="180" text-anchor="middle" font-size="20" fill="#293b34">主模型表示 hᵢ⁰</text><text x="105" y="205" text-anchor="middle" font-size="15" fill="#5f665f">已知 t≤ᵢ</text>
+<rect x="260" y="35" width="190" height="68" rx="10" fill="#e6f0eb" stroke="#557568"/><text x="355" y="63" text-anchor="middle" font-size="19" fill="#294d40">共享 OutHead</text><text x="355" y="88" text-anchor="middle" font-size="17" fill="#294d40">主预测 tᵢ₊₁</text>
+<rect x="255" y="155" width="145" height="60" rx="10" fill="#fff2d9" stroke="#aa7c32"/><text x="327" y="190" text-anchor="middle" font-size="18" fill="#725421">共享 Emb(tᵢ₊₁)</text>
+<rect x="480" y="145" width="180" height="90" rx="12" fill="#eee9f5" stroke="#77618c"/><text x="570" y="176" text-anchor="middle" font-size="18" fill="#4d3c60">拼接 + M₁</text><text x="570" y="205" text-anchor="middle" font-size="18" fill="#4d3c60">轻量 TRM₁ → hᵢ¹</text>
+<rect x="740" y="145" width="165" height="90" rx="12" fill="#e6f0eb" stroke="#557568" stroke-width="2"/><text x="822" y="176" text-anchor="middle" font-size="18" fill="#294d40">共享 OutHead</text><text x="822" y="207" text-anchor="middle" font-size="20" font-weight="700" fill="#294d40">额外预测 tᵢ₊₂</text>
+<path d="M180 165 C220 150 220 90 252 75" fill="none" stroke="#557568" stroke-width="3" marker-end="url(#m12-arrow)"/><path d="M180 190 L247 190" stroke="#557568" stroke-width="3" marker-end="url(#m12-arrow)"/><path d="M400 190 L472 190" stroke="#aa7c32" stroke-width="3" marker-end="url(#m12-arrow)"/><path d="M660 190 L732 190" stroke="#557568" stroke-width="3" marker-end="url(#m12-arrow)"/>
+<rect x="235" y="300" width="490" height="75" rx="10" fill="#f5f1e8" stroke="#a99e89"/><text x="480" y="330" text-anchor="middle" font-size="18" fill="#293b34">D=1：主模型 1 个预测 + MTP 1 个额外预测</text><text x="480" y="357" text-anchor="middle" font-size="16" fill="#655e54">训练时下一 token 来自真值；推理 draft 时必须使用实际生成链</text>
+</svg>
+<figcaption>图中最关键的不是“多一个头”，而是顺序依赖：MTP1 在 \(t_{i+1}\) 之后预测 \(t_{i+2}\)。若增加 \(D\)，第 2 个模块继续使用前一深度表示与 \(\operatorname{Emb}(t_{i+2})\) 预测 \(t_{i+3}\)，从而保持各深度的完整因果链。</figcaption></figure>
+<p>这种设计与“同一个表示上并排放 \(D\) 个独立输出头”不同。并行头都直接从主表示外推不同距离，而顺序 MTP 显式消费下一 token 的表示和前一深度输出。该差别也解释了它与 EAGLE 的关联：两者都重视沿生成链预测特征，但 DeepSeek-V3 报告把 MTP 的首要目的放在训练表现，投机解码是可复用的推理用途。</p>
+
+<h2 id="sec-loss">损失算例与投机解码：多监督不等于无条件加速</h2>
+<h3>跨深度先平均，再乘 \(\lambda\)</h3>
+<p>第 \(k\) 个深度对相应未来 token 计算交叉熵 \(L_{\mathrm{MTP}}^k\)。总 MTP 目标为：</p>
+<div class="formula">\[L_{\mathrm{MTP}}=\frac{\lambda}{D}\sum_{k=1}^{D}L_{\mathrm{MTP}}^k,\qquad L=L_{\mathrm{next-token}}+L_{\mathrm{MTP}}+\cdots\]<small>平均使 \(D\) 增大时不会因为简单求和而让 MTP 项自动扩大 \(D\) 倍；\(\lambda\) 控制相对主语言建模目标的权重。各深度的监督位置不同，不是同一标签的重复损失。</small></div>
+<p><strong>算例 A：</strong>取 \(D=1\)，某批主模型交叉熵为 0.4，MTP1 为 1.0，\(\lambda=0.3\)。只考虑这两项，则 \(L_{\mathrm{MTP}}=0.3\times1.0=0.3\)，总目标 \(L=0.4+0.3=0.7\)。若改为 \(D=2\)，两个深度损失分别为 1.0、1.4，仍取 \(\lambda=0.3\)，则：</p>
+<div class="formula">\[L_{\mathrm{MTP}}=\frac{0.3}{2}(1.0+1.4)=0.36,\qquad L=0.4+0.36=0.76\]<small>若不除以 \(D\)，第二例 MTP 项会是 0.72。这里的数值是演示损失组合的教学算例，不是论文训练曲线。</small></div>
+<h3>推理路径一：直接丢弃 MTP</h3>
+<p>MTP 的主要目的可以是改善主模型训练。推理时主模型本身已能独立逐步生成，因此可以完全移除 MTP 模块，恢复普通 next-token 解码。共享 embedding／output head 仍由主模型保留，“丢弃模块”不是把主模型的词表和输出层也删掉。此路径没有 draft 开销，也没有投机收益。</p>
+<h3>推理路径二：MTP 做 draft，主模型做 verify</h3>
+<p>复用时，轻量模块先提出一个或若干候选 token，主模型再验证这些候选并决定接受、修正或拒绝后续部分。最终输出权在主模型，不是 draft 直接多写几个 token 就结束。训练和推理的输入也要区分：训练可教师强制地读取真实 \(t_{i+1}\)，推理 draft 则只能使用当时已经生成或接受的 token，不能偷看未来真值。</p>
+<p>收益取决于接受率、draft 成本、验证批量成本、拒绝后的回滚与调度开销。用一个明确标注的<strong>理想化几何接受模型</strong>看量级：每轮提出 \(\gamma\) 个 draft，假设每个位置独立以概率 \(a\) 被接受，验证还会给出一个修正或额外 token，则每轮期望推进 token 数为：</p>
+<div class="formula">\[G=\sum_{j=0}^{\gamma}a^j=\frac{1-a^{\gamma+1}}{1-a},\qquad S_{\mathrm{ideal}}=\frac{G\,C_{\mathrm{base}}}{C_{\mathrm{verify}}(\gamma)+\gamma C_{\mathrm{draft}}+C_{\mathrm{overhead}}}\]<small>真实接受事件并不独立，验证也不一定与单次主模型前向同价；因此 \(S_{\mathrm{ideal}}\) 只是分析框架，不是实测加速公式。</small></div>
+<p><strong>算例 B：</strong>取 \(\gamma=4,a=0.8\)，则 \(G=1+0.8+0.64+0.512+0.4096=3.3616\)。若再人为设 \(C_{\mathrm{base}}=1,C_{\mathrm{verify}}=1.2,C_{\mathrm{draft}}=0.05,C_{\mathrm{overhead}}=0.1\)，理想化比值为 \(3.3616/(1.2+4\times0.05+0.1)=3.3616/1.5\approx2.2411\)。若接受率降为 \(a=0.5\)，同式 \(G=1.9375\)，理想比值变为约 1.2917；若 draft 或调度成本上升，还可能不划算。全过程只是假设代入，不能当作 DeepSeek-V3 的实测速度。</p>
+
+<h2 id="sec-papers">重要论文卡片：MTP 与投机解码不要混为一谈</h2>
+<div class="paper-card"><h3>Better &amp; Faster Large Language Models via Multi-token Prediction</h3>
+<div class="paper-meta"><span class="org">FAIR 等</span> · Fabian Gloeckle 等 · 2024 · <a href="https://arxiv.org/abs/2404.19737">arXiv:2404.19737</a></div>
+<div class="tldr">多 token 训练目标的重要前身：在每个位置要求模型预测多个未来 token，以增加监督信号，并探讨其对训练与推理的价值。</div>
+<h4>核心方法与传承</h4><p>其典型结构从共享 trunk 的表示用多个独立输出头并行预测额外 token。DeepSeek-V3 借用“多未来监督”的方向，却改成顺序 MTP 模块，逐深度消费下一 token embedding 和前一深度表示，以保持完整因果链。理解“目标相似、结构不同”，比把两者都缩写成 MTP 更重要。</p></div>
+<div class="paper-card"><h3>EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty</h3>
+<div class="paper-meta"><span class="org">EAGLE 作者团队</span> · Yuhui Li 等 · 2024 · <a href="https://arxiv.org/abs/2401.15077">arXiv:2401.15077</a></div>
+<div class="tldr">讲座 p.59 的对照：在特征层面沿自回归链做轻量预测，以服务投机采样；它帮助理解 DeepSeek 顺序 MTP 的因果链动机，但首要目标不同。</div>
+<h4>核心问题与边界</h4><p>投机方法关注的不是训练时多算一项损失就结束，而是 draft 的分布与特征不确定性、接受率、验证成本能否共同降低延迟。DeepSeek-V3 报告明确指出其 MTP 主要用于改善训练，EAGLE 主要用于投机解码。引用二者时应比较机制与目的，不能把 EAGLE 的实测加速移植给 V3。</p></div>
+<div class="paper-card"><h3>DeepSeek-V3 Technical Report</h3>
+<div class="paper-meta"><span class="org">DeepSeek-AI</span> · 2024 · <a href="https://arxiv.org/abs/2412.19437">arXiv:2412.19437</a></div>
+<div class="tldr">给出本页使用的顺序 MTP 公式、共享参数、\(D\) 深度平均损失与两种推理路径，并把 MoE、MLA、MTP 放入同一架构。</div>
+<h4>核心贡献与证据边界</h4><p>V3 使用 \(D=1\) 个额外 MTP 深度，因此目标位置是 \(t_{i+2}\)。报告称 MTP 有助于模型表现，并可复用做投机解码；论文消融才是其质量收益的证据来源。本页不虚构接受率或吞吐，理想化算例只用于说明“接受率提高”和“每轮成本降低”为何同样关键。</p></div>
+
+<h2 id="sec-attention">注意力替代方案统一比较：先问历史如何表示，再谈线性增长</h2>
+<p>下表把注意力核心计算、递归状态、稀疏选择和缓存压缩放在同一坐标系。渐近式只比较注意力交互主干，省略投影、归一化、常数、kernel 和硬件；“精确检索”一栏指<strong>计算路径是否保留对任意历史 token 的内容寻址可能</strong>, 不是对训练后任务准确率作保证。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>方案</th><th>历史表示与读取</th><th>序列主干成本</th><th>解码历史状态</th><th>任意旧 token 的直接内容检索</th><th>主要代价／误区</th></tr></thead>
+<tbody>
+<tr><td>Dense softmax attention</td><td>显式保存各位置 K／V；当前 Q 对全部前缀求分数</td><td>核心约 \(\Theta(n^2(d_k+d_v))\)</td><td>随 \(t\) 增长的 KV cache；单步读取随 \(t\) 增长</td><td>有完整候选集合，但模型仍可能检索失败</td><td>预填充二次项、缓存与带宽；softmax 不能直接换括号成线性形式</td></tr>
+<tr><td>Linear attention</td><td>把历史汇总为 \(S_t=\sum k_jv_j^\top\) 等固定形状状态</td><td>合适结合律／扫描下约 \(O(nd_kd_v)\)</td><td>固定矩阵状态，与 \(t\) 无关</td><td>不保留逐 token 显式集合；任意精确回取不受保证</td><td>因果版必须只累计前缀；有限状态会混合信息，kernel 形式影响质量</td></tr>
+<tr><td>RetNet／Mamba-2 类门控递归</td><td>对旧状态施加遗忘，再写入当前外积</td><td>可用并行／分块／递归对偶实现，不能只看一种展开</td><td>固定门控状态</td><td>仍以压缩状态读取，非完整逐 token 检索</td><td>遗忘改善表达但也可能主动丢弃稀有旧信息；“并行形有二次项”不等于所有实现都二次</td></tr>
+<tr><td>Gated DeltaNet</td><td>在当前 key 方向选择性擦除旧预测，再写入新 value</td><td>递归／分块状态更新，状态大小不随历史长度增长</td><td>固定可改写状态</td><td>可定向改写，仍非任意地址的数据库</td><td>delta rule 不是普通加门控；擦除方向、\(\beta,\gamma\) 与数值稳定性都要分析</td></tr>
+<tr><td>Hybrid（recurrent／linear＋full）</td><td>多数层压缩历史，少数 full 层保留全局两两交互</td><td>只要含 full 层，平均成本仍有 \(\Theta(n^2)\) 项，只是系数下降</td><td>递归状态＋full 层 KV cache</td><td>full 层提供全局寻址通道，但不保证一次命中</td><td>不能宣称整体严格线性；full 层比例、位置和训练配方影响质量</td></tr>
+<tr><td>DSA／Top-K sparse attention</td><td>Indexer 为当前 Query 选择少量历史位置，再做注意力</td><td>主注意力随选中数下降，但 indexer／选择成本必须另算，不能默认已消失</td><td>通常仍需可索引的历史表示；是否压缩缓存取决于实现</td><td>只对候选集合保留直接检索，漏选 needle 就无法靠后续主注意力挽回</td><td>Top-K 离散选择、后验适配、索引开销与召回率都是核心，不是免费稀疏化</td></tr>
+<tr><td>MLA（正交的表示压缩）</td><td>K／V 联合 latent＋解耦 RoPE Key，内容仍可全局两两注意力</td><td>本身不删除 dense attention 的二次交互</td><td>每 token 元素从 \(2n_hd_hL\) 降为 \((d_c+d_r)L\)</td><td>保留全局内容候选，但仍需评估实际检索质量</td><td>省缓存不等于线性注意力；完整缓存不能漏掉 \(k^R\)</td></tr>
+</tbody></table></div>
+<div class="insight"><span class="tag">统一判据</span>“复杂度为线性”只回答一个增长问题。若任务要求从 128K 中精确取回一个随机事实，还要问：旧 token 是否仍有独立可寻址表示？Indexer 的召回是否覆盖它？递归状态是否把它覆盖或遗忘？full 层是否在足够深的层级重新混合信息？这些质量约束可能反过来决定你可接受的计算与缓存预算。</div>
+
+<h2 id="sec-moe">MoE 全链复盘：从一个稀疏 FFN 到多卡训练系统</h2>
+<div class="route-strip" aria-label="MoE 全链">
+<div class="route-node"><strong>结构</strong>FFN → experts</div><div class="route-node"><strong>选择</strong>Top-K／shared</div><div class="route-node"><strong>训练</strong>梯度与均衡</div><div class="route-node"><strong>容量</strong>padding／drop</div><div class="route-node"><strong>系统</strong>All-to-All</div><div class="route-node"><strong>落地</strong>稳定性与微调</div>
+</div>
+<h3>第一链：容量、激活与计算必须分账</h3>
+<p>把稠密 FFN 换成 \(N_r\) 个 routed 与 \(N_s\) 个 shared experts，每 token 选 \(K_r\) 个 routed。若每个专家参数为 \(P_e\)，仅专家主体的总量约 \((N_r+N_s)P_e\)，激活量约 \((K_r+N_s)P_e\)。固定 \(K_r\) 与专家形状时，增加 \(N_r\) 不增加被选专家主体 FLOPs，却会增加总权重、router 宽度、部署与通信压力。整模型还要加注意力、embedding 和其他稠密部分。</p>
+<p>细粒度把专家切小并增加组合数，shared 始终开启以承接通用变换。三代 DeepSeek 是这条链的具体实例：V1／V2 都 2 shared＋6 routed＝8 路径，V3 是 1 shared＋8 routed＝9 路径。总／激活参数比从不等于速度比。</p>
+<h3>第二链：离散选择与可微学习不是一回事</h3>
+<p>Top-K 的 indicator 与硬计数不可微，但选中后的连续 gate 可以传播梯度。REINFORCE 能直接处理离散策略，却有方差与复杂度；noisy Top-K、multiplicative jitter 用随机扰动提高鲁棒性；Switch 式 \(f_iP_i\) 辅助损失用硬分配 \(f\) 定位频率，用可微 \(P\) 回传压力。full-softmax 后 mask 与 Top-K 后归一化即使选中同一集合，门控分母和梯度也不同。</p>
+<p>V3 再变化一次：sigmoid 得 \(s\)，\(s+b\) 只决定选择，原始 \(s\) 在选中集合上归一化成门控。按批负载调整 bias 是主要均衡策略，仍有极小 sequence-wise loss。把“选择分数”和“输出权重”分离，是理解 aux-loss-free 的关键。</p>
+<h3>第三链：均衡、容量与通信要逐层验收</h3>
+<div class="table-scroll"><table class="kv"><thead><tr><th>层</th><th>要回答的问题</th><th>典型机制</th><th>未被自动解决的问题</th></tr></thead><tbody>
+<tr><td>专家</td><td>是否路由塌缩、部分专家欠训练？</td><td>expert-level loss、bias 反馈、噪声</td><td>设备总负载和接收热点仍可能不均</td></tr>
+<tr><td>设备／节点</td><td>每 token 触及多少目的地，设备计算是否均衡？</td><td>V2 \(D=8,M=3\)；V3 node \(M=4\)；device loss</td><td>目的地有上限不等于接收量相等</td></tr>
+<tr><td>通信</td><td>dispatch／combine 是否热点、能否与计算重叠？</td><td>communication loss、拓扑感知路由、融合 kernel</td><td>理论 FLOPs 减少不保证通信被隐藏</td></tr>
+<tr><td>容量</td><td>超容量时 padding、overflow 还是 drop？</td><td>capacity factor、低 affinity dropping、保护序列</td><td>丢分配改变训练；批级耦合可能影响不同请求</td></tr>
+<tr><td>数值与微调</td><td>router 是否稳定，小数据微调是否过拟合？</td><td>router FP32、z-loss、数据与冻结策略、upcycling</td><td>没有一种策略跨数据规模和模型都最优</td></tr>
+</tbody></table></div>
+<p>V2 的训练时可丢与评估时不丢、V3 的训练与推理不丢，说明容量策略必须标注代际和阶段。专家并行中的 dispatch 把 token 表示送到目标设备，combine 把结果送回并加权；这两次通信与 dense attention 的 K／V 读取、序列并行的 K／V 交换是不同账，不能用“模型是 MoE”解释所有多卡流量。</p>
+
+<h2 id="sec-errata">全讲勘误与澄清索引：把幻灯片简写还原成可执行定义</h2>
+<p>下表区分“明确笔误”和“需要补充语境”。有些页面不是错，而是口头压缩后容易被跨版本、跨阶段引用；把所有条目都当硬错误同样不严谨。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>位置</th><th>原页面简写／潜在误读</th><th>本站统一口径</th><th>性质</th></tr></thead>
+<tbody>
+<tr><td><a href="assets/lecture_04.pdf#page=5">p.5</a></td><td>“训练用 parallel, quadratic form，推理用 serial linear form”</td><td>它描述一种对偶用法，不表示线性注意力所有训练实现都必须二次。因果状态只能累计前缀；分块扫描可改变实际成本。</td><td>实现语境</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=29">p.29</a></td><td>Top-K 列表中的 DeepSeek (7)</td><td>不能拿来覆盖 V1 16B 的 6 routed。DeepSeekMoE 小规模配置有 7 routed 的语境，版本必须写清。</td><td>版本语境</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=31">p.31</a></td><td>把 V3 简写为 TopK 后 softmax</td><td>V3 精确定义是 sigmoid affinity，bias 只选择，再对选中的原始 \(s\) 归一化；不能笼统当普通 softmax router。</td><td>机制补全</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=35">p.35</a></td><td>表格的 active、shared、fine-grained ratio 被混读</td><td>routed／active／shared 分列理解；粒度比必须说明参照 FFN。p.35 的配置与 p.54–56 联合看，斜杠数字绝不是自动的 Top-K。</td><td>口径提醒</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=42">p.42</a></td><td>“auxiliary loss free balancing”，页下又注明并非完全无 aux loss</td><td>主要依靠动态 bias，仍保留极小 sequence-wise auxiliary loss。</td><td>术语限定</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=54">p.54</a></td><td>V1 16B；64/4</td><td>约 16.4B total／2.8B active；64 routed、单专家约 \(1/4\) 标准 FFN、6 routed active＋2 shared。</td><td>数字与粒度</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=55">p.55</a></td><td>V2 的 160/10</td><td>明确部分是 160 routed、6 active、2 shared；斜杠后的 10 在本讲参照不清，不据此声称 Top-10。</td><td>保留歧义</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=56">p.56</a></td><td>“V2 (671B–37 active)”；“258 experts”</td><td>应为 V3 671B／37B；256 routed＋1 shared，8 routed active，共 9 路径。</td><td><strong>明确笔误</strong></td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=58">p.58</a></td><td>“KV caching 只存 \(c_t^{KV}\)”</td><td>是无位置分支的核心简化；解耦 RoPE 后完整缓存为 \(c_t^{KV}\)＋共享 \(k_t^R\)。Q latent 不属于历史 KV。</td><td>缓存补全</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=59">p.59</a></td><td>“only do MTP with one token ahead”</td><td>\(D=1\) 是一个额外深度：主模型 \(t_{i+1}\)，MTP1 额外 \(t_{i+2}\)，不是普通单 token 目标。</td><td>索引澄清</td></tr>
+</tbody></table></div>
+
+<h2 id="sec-workshop">128K 多卡设计工作坊：精确检索、计算、通信与缓存一起过关</h2>
+<p><strong>任务设定：</strong>单个序列可达 \(n=131{,}072\)，需要精确检索早期稀有事实，使用多卡训练与推理。下面不是推荐一个脱离预算的“万能模型”，而是演示怎样写设计决策。所有数字是理论核心账，不是实测延迟。</p>
+<h3>第一步：先写质量约束，再选效率机制</h3>
+<p>纯固定状态 linear／recurrent 层不保留逐 token 显式地址，无法单凭渐近速度保证任意 needle 可回取；DSA 又可能因 indexer 漏选而丢失目标。一个稳健起点是<strong>Hybrid＋周期性 full attention 层</strong>，让 full 层提供全局内容寻址通道，并用 MLA 降低 full 层缓存；DSA 可在独立召回评估通过后替换部分 full 层，而不是默认无风险。若质量验收显示 full 层仍检索失败，应调整训练、层位置或检索机制，而不是继续只压 FLOPs。</p>
+<h3>第二步：计算账同时列 dense、recurrent 与混合系数</h3>
+<p>128K 下 \(n^2=17{,}179{,}869{,}184\)。以本讲 V3 对照形状 \(n_h=128,d_k=d_v=128\) 为例，忽略对角低阶项，dense 因果注意力的分数与 value 加权主干约为：</p>
+<div class="formula left">\[C_{\mathrm{dense,causal}}\approx\frac12n^2n_h(d_k+d_v)=\frac12\times131{,}072^2\times128\times256=\boxed{2.8147497671\times10^{14}\ \mathrm{MAC/layer}}\]<small>仅为注意力核心，不含 Q／K／V／O 投影、softmax、MLP 和通信。非因果上界约为其两倍；FlashAttention 避免物化完整分数矩阵，但不删除这些主要乘法。</small></div>
+<p>恒等映射 linear attention 的教学主干 \(2nd_kd_vn_h\) 则为 \(2\times131{,}072\times128\times128\times128=549{,}755{,}813{,}888\) MAC/layer，约为上述 dense 因果主干的 \(1/512\)。这不是说 linear 模型会快 512 倍或质量相同： kernel、状态归一化、门控、并行实现和检索能力均未计入。Hybrid 若有 \(r\) 个 recurrent 层配 1 个 full 层，平均成本是 \((rC_{\mathrm{rec}}+C_{\mathrm{full}})/(r+1)\)，仍保留二次项，只是系数约按 full 层占比下降。</p>
+<h3>第三步：缓存账决定能否放下批量，但不替你选检索质量</h3>
+<p>沿用模块 11 的 BF16 核心张量账，128K 单序列 MHA 为 \(3.8125\ \mathrm{MiB/token}\times131{,}072=488\ \mathrm{GiB}\)，MLA 为 \(68.625\ \mathrm{KiB/token}\times131{,}072=8.578125\ \mathrm{GiB}\)。批量 \(B\) 再乘 \(B\)。这还不含权重、临时激活、元数据与 allocator 开销；多卡也不会自动把缓存无缝均分，是否复制、如何分片及读取通信取决于 attention 并行实现。</p>
+<p>因此 MLA 对容量规划非常有吸引力，却不改变 full attention 的二次预填充主干；linear 层减少状态，却可能牺牲精确检索；Hybrid 的意义正在于把不同层分配到不同瓶颈，而不是寻找一个在所有指标都最优的名词。</p>
+<h3>第四步：通信账按张量和拓扑写，不能只写“多卡可并行”</h3>
+<p>若采用序列／上下文并行，full attention 的 K／V 交换或汇聚随分片策略变化；若采用专家并行，MoE dispatch／combine 是另一组 All-to-All。对一个微批的 \(T\) 个 token、隐藏维 \(d\)、每元素 \(b\) 字节，若同一目标设备的专家发送能去重，dispatch 激活载荷可按 \(O(TMdb)\) 估，combine 同量级；若逐专家独立发送，则更接近 \(O(TKdb)\)。实际还要加元数据、梯度、拓扑距离和拥塞，且 \(M\) 是设备还是节点必须写清。</p>
+<p>V2 风格 \(M=3\) 把每 token 限制到 3 台设备，但接收热点仍需 communication balance；V3 风格 \(M=4\) 限节点，在单节点内不能直接套用为“最多 4 卡”。优化顺序应是：测路由目的地分布与每卡接收量，检查负载与 capacity，再决定限制、并行和重叠。单纯增加专家数或卡数可能放大流量。</p>
+<h3>第五步：给出一个可审查的设计记录</h3>
+<ol>
+<li><strong>质量基线：</strong>用多位置、多 needle、干扰上下文测试精确检索，记录 indexer 召回与最终回答，不只报平均 loss。</li>
+<li><strong>候选结构：</strong>以 recurrent／linear＋少量 full 层为起点；full 层采用 MLA；DSA 只有在召回和端到端质量达标后进入候选。</li>
+<li><strong>MoE 预算：</strong>先根据总权重分片能力选 \(N_r\)，再根据每 token FLOPs 与通信选 \(K_r,N_s\)，不要反过来用总／激活比承诺速度。</li>
+<li><strong>路由与容量：</strong>分别监控专家、设备、节点负载；明确 bias／aux loss、capacity、训练与评估 dropping；router 用合适精度并监测异常。</li>
+<li><strong>并行验收：</strong>把 K／V 并行流量与专家 All-to-All 分开 profiling，分别测 prefill 与 decode；理论 MAC、核心缓存和实测墙钟时间三表并列。</li>
+<li><strong>回退条件：</strong>若精确检索不达标，增加 full 层或改进索引训练；若通信占主导，减少目的地、改善布局与重叠；若缓存占主导，再评估 MLA、量化或更小批量。</li>
+</ol>
+
+<h2 id="sec-web">20 步知识织网与后续学习：不看书也能重建本讲</h2>
+<p>下面不是再背 20 个名词，而是 20 个可执行检查。每一步都应能写出公式、图或反例；答不出时回到括号中的模块。</p>
+<div class="table-scroll"><table class="kv"><thead><tr><th>步</th><th>自测动作</th><th>合格证据</th></tr></thead><tbody>
+<tr><td>1</td><td>写出 \((QK^\top)V=Q(K^\top V)\) 的两种成本。</td><td>说明恒等映射前提，并给出 \(n^2(d_k+d_v)\) 与 \(2nd_kd_v\)。（M1）</td></tr>
+<tr><td>2</td><td>解释 softmax 为何不能直接换括号。</td><td>指出逐行归一化依赖整行分数，而非单纯矩阵乘法。（M1）</td></tr>
+<tr><td>3</td><td>构造因果前缀 \(S_t\)。</td><td>只累计 \(j\leq t\)，并说明完整 \(K^\top V\) 会泄漏未来。（M1）</td></tr>
+<tr><td>4</td><td>从 linear state 推到 RetNet／Mamba-2。</td><td>写出 \(\gamma_tS_{t-1}\) 的遗忘及并行／递归对偶边界。（M2）</td></tr>
+<tr><td>5</td><td>展开 Gated DeltaNet 的 delta rule。</td><td>解释在当前 key 方向“新 value 减旧预测”的定向改写。（M2）</td></tr>
+<tr><td>6</td><td>计算 Hybrid 平均成本。</td><td>承认 full 层留下二次项，只降低其系数。（M2）</td></tr>
+<tr><td>7</td><td>审查 DSA 的总成本与检索风险。</td><td>同时列 indexer、Top-K、主注意力和漏选 needle。（M3）</td></tr>
+<tr><td>8</td><td>为任意 MoE 写五本账。</td><td>Total、Active、FLOPs、显存、墙钟时间分列，不互相替代。（M4）</td></tr>
+<tr><td>9</td><td>比较 token choice 与 expert choice。</td><td>说明谁选谁、每 token／每专家约束及负载差异。（M5）</td></tr>
+<tr><td>10</td><td>对同一 logits 算两种 Softmax 顺序。</td><td>即使集合相同，也算出门控分母、权重和梯度差别。（M5）</td></tr>
+<tr><td>11</td><td>解释细粒度与 shared 的不同目的。</td><td>一个增加组合灵活性，一个承接通用变换；不把 shared 算进 Top-K。（M5）</td></tr>
+<tr><td>12</td><td>诊断离散路由训练。</td><td>区分硬选择不可微与 gate 可微，比较 REINFORCE、噪声和辅助损失。（M6）</td></tr>
+<tr><td>13</td><td>对 \(f_iP_i\) 说明梯度路径。</td><td>\(f\) 是硬计数，\(P\) 是可微平均；能解释频率越高压力越大。（M7）</td></tr>
+<tr><td>14</td><td>画出 dispatch→expert→combine。</td><td>写出 All-to-All、目的地数、接收热点、padding／drop 的关系。（M8）</td></tr>
+<tr><td>15</td><td>处理稳定性、微调和 upcycling。</td><td>知道 router FP32／z-loss、数据规模与 dense 初始化各有适用边界。（M9）</td></tr>
+<tr><td>16</td><td>默写三代 DeepSeek 配置。</td><td>V1 2＋64 选 6；V2 2＋160 选 6；V3 1＋256 选 8，并算 shared 后路径数。（M10）</td></tr>
+<tr><td>17</td><td>复算 V3 sigmoid＋bias。</td><td>\(s+b\) 只选择，原始 \(s\) 选中归一化；仍记得极小 seq loss。（M10）</td></tr>
+<tr><td>18</td><td>推导 MLA 吸收与 RoPE 障碍。</td><td>写出 \(q^\top W^{UK}c\) 和 \(q^\top R_t^\top R_jW^{UK}c\)，说明位置对依赖。（M11）</td></tr>
+<tr><td>19</td><td>独立计算完整 KV cache。</td><td>缓存 \(c^{KV}+k^R\)，复算 35,136 元素、68.625 KiB 与 56.8889×。（M11）</td></tr>
+<tr><td>20</td><td>把 MTP、MoE、注意力放进一个设计。</td><td>说清 \(D=1\) 预测 \(t_{i+2}\)，并同时给质量、计算、通信、缓存和验证指标。（M12）</td></tr>
+</tbody></table></div>
+<h3>与后续学习衔接：四个最小但完整的练习</h3>
+<ol>
+<li><strong>表示练习：</strong>实现一个小维 linear attention 的并行形与因果扫描形，用随机小矩阵检查输出一致，并故意使用完整 \(K^\top V\) 观察未来泄漏。随后加入门控和 delta 更新，记录状态如何变化。</li>
+<li><strong>路由练习：</strong>写 4 专家 Top-2 教学实现，分别做 full-softmax-mask、Top-K-softmax、sigmoid＋bias；打印选择集合、门控和负载，再模拟 capacity 溢出与通信目的地。</li>
+<li><strong>缓存练习：</strong>为单头 MLA 写单元测试，验证无 RoPE 时展开 Key 与吸收 Query 的分数一致；加入相对旋转后展示固定吸收失败，再实现 \(c^{KV}+k^R\) 两分支缓存。</li>
+<li><strong>解码练习：</strong>让一个小主模型与轻量 draft 生成候选，逐 token 记录接受位置、每轮推进数和 draft／verify 成本。不要只测接受率；把调度开销纳入后再判断是否加速。</li>
+</ol>
+<p>进一步阅读应按问题而不是按模型品牌组织：序列状态与 test-time computation、稀疏检索的召回保证、专家并行与网络拓扑、低秩注意力的数值实现、投机解码的无偏验证。遇到新论文时，复用本页 20 步清单，通常能迅速定位它真正改动的是哪一环。</p>
+
+<h2 id="sec-recap">全讲逻辑串联：效率不是单轴优化，而是约束下的联合设计</h2>
+<div class="formula left">长上下文问题：dense 两两交互与 KV 历史随 n 增长<br>├─ 改写计算：linear／gated recurrent／delta state → 固定状态，但精确回取不自动保证<br>├─ 保留全局通道：Hybrid／DSA → 二次项系数或主注意力候选下降，但索引与质量要验收<br>└─ 改写表示：MLA → cᴷⱽ＋kᴿ 压缩缓存，RoPE 通过解耦保留，二次交互未必改变<br><br>大模型容量问题：dense FFN 把参数与每 token 计算绑定<br>├─ 稀疏扩容：Top-K routed＋shared → Total 与 Active 解耦<br>├─ 学会路由：连续 gate、噪声、辅助损失、V3 选择 bias<br>└─ 系统兑现：capacity、dropping、All-to-All、拓扑限制、FP32 router、微调策略<br><br>训练与解码目标：next-token → 顺序 MTP 额外未来监督<br>└─ 推理可丢弃；若做 draft，主模型验证，收益由接受率与全成本决定<br><br>最终原则：公式形状 → 完整算例 → 质量边界 → 通信与显存 → 实测条件<small> p.60 的三句话可以由此扩展：稀疏提供可能，Top-K 提供可用启发式，经验结果支持成本效益；但只有联合设计与测量，才能把可能变成真实系统收益。</small></div>
+<p>如果只保留一句话，应是：<strong>先明确你优化的是哪一个资源，再检查另一个资源是否成为新瓶颈，最后确认质量约束仍成立。</strong>线性状态可能把瓶颈从计算移到检索能力，MoE 可能把它移到通信和权重存储，MLA 可能把它移到 kernel 与位置分支，MTP 可能把它移到 draft 接受率与验证调度。能指出这次“瓶颈迁移”，才算真正理解架构。</p>
+
+<h2 id="sec-quiz">分层自测</h2>
+<div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+<div class="quiz">
+<details><summary>1. 概念辨析：为什么 \(D=1\) 的 DeepSeek MTP 仍不是普通 next-token 训练？训练与推理时 \(t_{i+1}\) 的来源有何不同？</summary><div class="answer"><span class="tag">参考答案与推理</span>主模型本来就在位置 \(i\) 预测 \(t_{i+1}\)。\(D=1\) 表示还有一个顺序 MTP 深度：它把主表示 \(h_i^0\) 与 \(\operatorname{Emb}(t_{i+1})\) 归一化、拼接并投影，经轻量 TRM 后用共享 OutHead 额外预测 \(t_{i+2}\)。训练采用教师强制，\(t_{i+1}\) 来自真值，目标 \(t_{i+2}\) 尚未作为输入，所以不构成标签泄漏。推理做 draft 时没有未来真值，只能消费已生成或已接受的 token；候选最后由主模型验证。</div></details>
+<details><summary>2. 定量计算：主损失 0.4、两个 MTP 深度损失 1.0／1.4、\(\lambda=0.3\) 时总目标是多少？为什么投机解码不能只报 draft 接受率？</summary><div class="answer"><span class="tag">参考答案与推理</span>\(D=2\) 时 \(L_{\mathrm{MTP}}=(0.3/2)(1.0+1.4)=0.36\)，只考虑这两项的总目标为 \(0.4+0.36=0.76\)。平均避免深度数直接放大 MTP 权重。投机解码的实际收益还取决于 draft 每次前向成本、一次验证多个候选的成本、拒绝位置、回滚与 kernel 调度；即使接受率高，很贵的 draft／verify 也可能无收益。理想化 \(G=\sum_{j=0}^{\gamma}a^j\) 也只估计每轮推进长度，不是端到端延迟。</div></details>
+<details><summary>3. 综合推导：为什么“linear attention 线性增长、MLA 缓存减少 98.242%、MoE 总／激活比 18.1”三句话都不足以推出端到端加速？</summary><div class="answer"><span class="tag">参考答案与推理</span>linear 的渐近式省略 kernel、门控与实现，并以压缩状态换掉逐 token 检索路径，质量和常数都需另测。MLA 的 98.242% 是特定 V3 形状下 61 层 BF16 核心缓存元素减少，不是总显存或延迟；dense 二次交互仍在。MoE 的 18.1 是 671/37 的参数比，专家主体 FLOPs、router、总权重读取、All-to-All、capacity 与硬件都不由该比值决定。端到端加速必须在质量约束下，对同一批量、序列、精度和硬件分别测 prefill、decode 与通信。</div></details>
+<details><summary>4. 设计权衡：为 128K 精确检索任务选择纯 recurrent、纯 DSA、Hybrid＋full／MLA 之一，并给出通信与缓存验收计划。</summary><div class="answer"><span class="tag">参考答案与推理</span>一个可辩护的起点是 Hybrid＋周期 full 层，并在 full 层用 MLA：full 层保留全局内容寻址通道，recurrent 层降低部分计算，MLA 控制 full 层每 token 缓存。纯 recurrent 不保证任意旧 token 精确回取，纯 DSA 可能因 indexer 漏选失败，二者都需额外质量证据。验收要测多位置 needle、indexer 召回和最终答案；计算上列 full 层二次项系数，缓存上按 \(Bnd_c'Lb\) 等实际结构估，通信上把序列并行 K／V 流量与 MoE dispatch／combine 分开测。若检索不达标，优先修质量而非继续压成本；若通信占主导，再调目的地、布局和重叠。</div></details>
+<details><summary>5. 错误诊断：一份复习笔记写“V3 是 V2 671B、258 个 routed、Top-8 加 bias 后归一化门控，完全无辅助损失；MLA 只缓存 latent；MTP D=1 就是普通单 token；MoE 已被证明总是更快”。请给出勘误版。</summary><div class="answer"><span class="tag">参考答案与推理</span>应为 DeepSeek-V3 671B total／37B active，256 routed＋1 shared，选 8 routed，共 9 路径。选择用 \(s+b\)，门控用原始 sigmoid \(s\) 在选中集合归一化；主要均衡靠 bias，但仍有极小 sequence-wise loss。MLA 解耦 RoPE 后缓存 \(c^{KV}+k^R\)，Q latent 不入历史缓存。MTP \(D=1\) 在主预测 \(t_{i+1}\) 外额外预测 \(t_{i+2}\)。最后，p.60 说的是有许多经验证据支持 MoE 成本效益，不是普遍定理；真实收益必须考虑检索质量、参数与 FLOPs 口径、缓存、通信、实现和硬件。</div></details>
+</div>
+<div class="completion"><span>能独立走完 20 步清单，并对 128K 设计给出质量与系统双重证据，再标记完成。</span><button class="button small" type="button" data-complete="12" aria-pressed="false">标记本模块为已完成</button></div>
+<nav class="nav-footer" aria-label="模块前后导航"><a href="module_11.html"><span class="dir">上一页 · PDF p.57–58</span>MLA 与 RoPE 解耦</a><a class="next" href="index.html#mastery"><span class="dir">下一页 · 回到总览</span>查看全讲掌握标准 →</a></nav>
+</div></main><button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body></html>

@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CS336 Lecture 4 模块 08：专家并行、dispatch/combine all-to-all、roofline、MegaBlocks、LatentMoE、capacity 与批级随机性。">
+<title>模块 08 · 专家并行与通信 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航">
+  <button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button>
+  <div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div>
+  <div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div>
+  <nav></nav>
+  <div class="foot">Stanford CS336<br>Lecture 4 · Attention Alternatives and MoE<br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div>
+</aside>
+<main id="main-content"><div class="content">
+  <div class="kicker">MODULE 08 · PDF p.44–47 · MoE 系统与工程</div>
+  <h1>专家并行与通信：稀疏 FLOPs 不等于稀疏成本</h1>
+  <p class="lede">MoE 把专家权重放到不同设备上，让一个 token 只唤醒少数专家；代价是这个 token 的隐藏状态必须找到对应专家，再把结果送回原位置。于是，路由不再只是模型结构，还决定了网络流量、矩阵形状、padding、丢弃和输出是否受同批其他请求影响。本模块沿着一次前向传播追踪数据：先分清 EP、DP 与张量／流水线并行，再计算 dispatch／combine 的字节，用 roofline 式下界比较计算与通信，最后复算 dropless、低维通信和 capacity 的真实含义。</p>
+
+  <div class="note"><span class="tag">本模块核心问题</span>学完后你应能回答：专家并行与数据并行、常见模型并行究竟切分什么？为什么 dispatch 和 combine 都是 all-to-all？\(2TKdb\) 从哪两次通信而来？MegaBlocks 的 dropless 为什么不等于绝对零 padding？LatentMoE 如何把通信维数从 \(d\) 降到 \(r\)？容量溢出时丢掉的是什么，以及为什么别人的请求可能改变你的输出？</div>
+
+  <div class="page-toc"><div class="toc-title">本页内容</div><ol>
+    <li><a href="#sec-map">原始材料逐页地图</a></li>
+    <li><a href="#sec-parallel">EP 与 DP／MP 的切分对象</a></li>
+    <li><a href="#sec-network">Dispatch、combine 与 roofline 账本</a></li>
+    <li><a href="#sec-kernels">MegaBlocks 与 LatentMoE</a></li>
+    <li><a href="#sec-capacity">Capacity：drop 与 pad 的完整算例</a></li>
+    <li><a href="#sec-stochastic">Token dropping 与批级随机性</a></li>
+    <li><a href="#sec-lab">交互实验：改变 capacity factor</a></li>
+    <li><a href="#sec-pitfalls">易错点与证据边界</a></li>
+    <li><a href="#sec-recap">逻辑串联</a></li>
+    <li><a href="#sec-quiz">五道分层自测</a></li>
+  </ol></div>
+
+  <h2 id="sec-map">原始材料逐页地图</h2>
+  <p>这四页从“专家可以放卡上”迅速推进到“稀疏模型的输出甚至会受 batch 组成影响”。本页补充的所有公式都是明确假设下的理论账本，不是讲义未提供的硬件实测。</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>原始页</th><th>核心材料</th><th>本页展开</th><th>不应过度推出</th></tr></thead>
+    <tbody>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=44">PDF p.44</a></td><td>每个 FFN 可放在一台设备上，MoE 因此支持新的并行方式。</td><td>区分专家分片、数据分片、张量切分和流水线 stage。</td><td>“能放下”不等于通信免费，也不保证线性加速。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=45">PDF p.45</a></td><td>路由带来系统复杂性；MegaBlocks 使用更聪明的稀疏矩阵乘。</td><td>还原 dispatch／combine，解释 block-sparse dropless 与块内对齐。</td><td>dropless 不等于完全没有 padding、临时显存或负载问题。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=46">PDF p.46</a></td><td>Nemotron 3 的新思路：down-project 激活以减少通信。</td><td>以 latent 维数 \(r\) 推导 \(2TKrb\)，与 \(2TKdb\) 做完整字节对照。</td><td>只减少指定激活通信，不自动减少专家权重、梯度或所有元数据。</td></tr>
+      <tr><td><a class="chip" href="assets/lecture_04.pdf#page=47">PDF p.47</a></td><td>batch-level token dropping 使其他 query 可能影响你的 token。</td><td>区分“MoE 分支贡献丢失”与“整个 token 从残差流消失”。</td><td>随机性不必来自随机数；固定全批后，规则可以完全确定。</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="sec-parallel">EP、DP 与 MP：切分对象不同，通信图就不同</h2>
+  <p><strong>专家并行（Expert Parallelism，EP）</strong>把不同专家放到不同设备。非专家部分可以复制，也可以再叠加其他并行策略。对当前 MoE 层，每台设备只拥有专家集合 \(\mathcal E_d\) 的权重；但源设备上的 token 可能选择任何远端专家，因此权重不移动，激活必须移动。若一个 token 选择 \(K\) 个专家，它可能产生 \(K\) 份跨设备 assignment。</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>并行方式</th><th>设备间怎样分工</th><th>典型通信</th><th>与 MoE 路由的关系</th></tr></thead>
+    <tbody>
+      <tr><td><strong>DP · 数据并行</strong></td><td>各设备保留模型副本，处理不同数据分片。</td><td>训练时常对梯度做 all-reduce／分片归约。</td><td>通信主要由参数同步决定，不因某 token 选谁而改变目的地。</td></tr>
+      <tr><td><strong>TP · 张量并行</strong></td><td>把同一层的矩阵按行或列切开，多卡共同完成一次矩阵乘。</td><td>层内 all-reduce、all-gather 或 reduce-scatter，视切法而定。</td><td>切的是矩阵维度，不是“每个专家一整块”；可用于专家内部。</td></tr>
+      <tr><td><strong>PP · 流水线并行</strong></td><td>不同设备持有不同层或 stage，微批次依次流过。</td><td>相邻 stage 传递激活与梯度，并有流水线调度。</td><td>边界主要由层顺序决定，而非每个 token 的专家选择。</td></tr>
+      <tr><td><strong>EP · 专家并行</strong></td><td>不同设备持有不同专家，token 按 router 结果访问。</td><td>MoE 层中的 dispatch／combine all-to-all。</td><td>目的地、消息量和热点都直接受路由与 batch 组成影响。</td></tr>
+    </tbody>
+  </table></div>
+  <p>从广义定义看，EP 也可被视为一种模型并行；本页说“EP 与 MP 的区别”时，是为了把它与课程里常见的 TP／PP 对照，而不是宣称分类互斥。实际系统常把 DP、TP、PP、EP 组合起来。判断一段通信属于哪类，不要看名称，要看<strong>哪一份张量被切、谁必须和谁交换数据</strong>。</p>
+  <div class="insight"><span class="tag">为什么 EP 特别适合 MoE</span>稠密 FFN 的每个 token 都使用同一组权重，把权重拆到不同设备意味着每个 token 都要经过同一切分计算。MoE 本来只激活少数专家，于是“专家权重按设备驻留、token 按需要移动”成为自然方案。不过，这仅把计算稀疏性变成跨设备可行性，并没有消灭路由造成的数据交换。</div>
+
+  <h2 id="sec-network">Dispatch／combine all-to-all：一次前向的两段路</h2>
+  <p>设源设备有 \(T\) 个 token，隐藏状态 \(h_t\in\mathbb R^d\)，每 token 选择 \(K\) 个 routed experts，总 assignment 数 \(A=TK\)。忽略共享专家与实现优化，一次 MoE 前向可写成：</p>
+  <ol>
+    <li><strong>Route：</strong>router 产生 \((t,e)\) 对及门控权重，确定每个 assignment 的目的设备。</li>
+    <li><strong>Dispatch：</strong>把 \(h_t\) 和必要索引信息发给专家 \(e\) 所在设备。不同源设备可能向不同目的设备发送消息，所以是 all-to-all，而不是单个广播。</li>
+    <li><strong>Expert compute：</strong>目的设备按专家聚合同类 token，批量执行 \(E_e(h_t)\)。</li>
+    <li><strong>Combine：</strong>把专家输出送回原 token 所在设备，按原位置与门控权重归并 \(K\) 路结果，再接后续残差路径。</li>
+  </ol>
+  <svg viewBox="0 0 1000 390" role="img" aria-labelledby="m8-svg-title m8-svg-desc" style="display:block;width:100%;height:auto;margin:20px 0;background:#fafaf8;border:1px solid #dedbd3;border-radius:12px">
+    <title id="m8-svg-title">专家并行中的 dispatch、专家计算与 combine</title>
+    <desc id="m8-svg-desc">两台源设备上的 token 经路由跨设备发送到三台专家设备，计算后再返回原 token 位置并按门控权重合并。</desc>
+    <defs><marker id="m8-arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#52708a"/></marker></defs>
+    <g font-family="system-ui,-apple-system,sans-serif" font-size="16" fill="#263442">
+      <text x="132" y="37" text-anchor="middle" font-weight="600">源设备：token 与路由</text>
+      <rect x="42" y="62" width="180" height="100" rx="12" fill="#e8eef3" stroke="#8ca2b4"/><text x="132" y="94" text-anchor="middle">源设备 0</text><text x="132" y="121" text-anchor="middle">t₁→E₁，t₂→E₃</text><text x="132" y="145" text-anchor="middle">保留原位置索引</text>
+      <rect x="42" y="230" width="180" height="100" rx="12" fill="#e8eef3" stroke="#8ca2b4"/><text x="132" y="262" text-anchor="middle">源设备 1</text><text x="132" y="289" text-anchor="middle">t₃→E₂，t₄→E₁</text><text x="132" y="313" text-anchor="middle">保留原位置索引</text>
+      <text x="500" y="37" text-anchor="middle" font-weight="600">EP 设备：专家驻留</text>
+      <rect x="395" y="58" width="210" height="70" rx="12" fill="#e7f1eb" stroke="#75a084"/><text x="500" y="88" text-anchor="middle">设备 0 · 专家 E₁</text><text x="500" y="113" text-anchor="middle">批量处理 t₁、t₄</text>
+      <rect x="395" y="160" width="210" height="70" rx="12" fill="#e7f1eb" stroke="#75a084"/><text x="500" y="190" text-anchor="middle">设备 1 · 专家 E₂</text><text x="500" y="215" text-anchor="middle">批量处理 t₃</text>
+      <rect x="395" y="262" width="210" height="70" rx="12" fill="#e7f1eb" stroke="#75a084"/><text x="500" y="292" text-anchor="middle">设备 2 · 专家 E₃</text><text x="500" y="317" text-anchor="middle">批量处理 t₂</text>
+      <text x="816" y="37" text-anchor="middle" font-weight="600">返回原序列位置</text>
+      <rect x="738" y="125" width="190" height="140" rx="12" fill="#eee9f5" stroke="#9a88b2"/><text x="833" y="162" text-anchor="middle">Combine</text><text x="833" y="194" text-anchor="middle">按 (token, expert) 归位</text><text x="833" y="222" text-anchor="middle">加权求和 K 路输出</text><text x="833" y="250" text-anchor="middle">残差路径仍在</text>
+      <path d="M222 105 C310 105 310 92 395 92" fill="none" stroke="#52708a" stroke-width="2" marker-end="url(#m8-arrow)"/>
+      <path d="M222 130 C318 145 306 286 395 296" fill="none" stroke="#52708a" stroke-width="2" marker-end="url(#m8-arrow)"/>
+      <path d="M222 268 C312 260 310 205 395 195" fill="none" stroke="#52708a" stroke-width="2" marker-end="url(#m8-arrow)"/>
+      <path d="M222 296 C310 280 300 116 395 102" fill="none" stroke="#52708a" stroke-width="2" marker-end="url(#m8-arrow)"/>
+      <path d="M605 93 C680 93 675 158 738 169" fill="none" stroke="#75a084" stroke-width="2" marker-end="url(#m8-arrow)"/>
+      <path d="M605 195 L738 195" fill="none" stroke="#75a084" stroke-width="2" marker-end="url(#m8-arrow)"/>
+      <path d="M605 297 C680 297 675 236 738 222" fill="none" stroke="#75a084" stroke-width="2" marker-end="url(#m8-arrow)"/>
+      <text x="302" y="72" fill="#52708a">Dispatch · all-to-all</text><text x="651" y="296" fill="#4e8060">Combine · all-to-all</text>
+      <text x="500" y="371" text-anchor="middle" font-size="14" fill="#687680">目的地由路由决定；图中每个箭头代表一类消息，不是网络带宽实测。</text>
+    </g>
+  </svg>
+  <p>若每个元素占 \(b\) 字节，并且每个 assignment 独立传送一份 \(d\) 维激活，则前向的理想化通信字节为</p>
+  <div class="formula">\[\boxed{B_{\mathrm{dispatch}}=Adb=TKdb},\qquad
+  \boxed{B_{\mathrm{combine}}=Adb=TKdb},\qquad
+  \boxed{B_{\mathrm{fwd}}=2TKdb}.\]</div>
+  <p>反向还要传播专家输入与输出的梯度，并计算本地专家权重梯度；具体通信次数和归并位置依实现而变，不能简单把“前向乘二”当普适定律。上式还未计路由索引、消息头、对齐、集合通信启动延迟和负载不均。若同层两矩阵专家为 \(W^{(1)}_e\in\mathbb R^{d_{ff}\times d}\)、\(W^{(2)}_e\in\mathbb R^{d\times d_{ff}}\)，忽略激活函数，其前向计算约为</p>
+  <div class="formula">\[F\approx A(2dd_{ff}+2d_{ff}d)=4TKdd_{ff}\ \text{FLOPs}.\]</div>
+  <h3>Roofline 式简化：先算时间下界，不假装预测真实延迟</h3>
+  <p>令有效计算能力为 \(C_{\mathrm{eff}}\)（FLOP/s），有效通信带宽为 \(W_{\mathrm{eff}}\)（byte/s）。若计算与通信完全重叠，可用最大项做乐观下界；完全不重叠时则相加：</p>
+  <div class="formula">\[\tau_{\mathrm{overlap}}\gtrsim\max\!\left(\frac{F}{C_{\mathrm{eff}}},\frac{B_{\mathrm{fwd}}}{W_{\mathrm{eff}}}\right),\qquad
+  \tau_{\mathrm{serial}}\gtrsim\frac{F}{C_{\mathrm{eff}}}+\frac{B_{\mathrm{fwd}}}{W_{\mathrm{eff}}}.\]</div>
+  <p>在上述理想化账本中，算术强度为</p>
+  <div class="formula">\[\mathrm{AI}=\frac{F}{B_{\mathrm{fwd}}}=\frac{4TKdd_{ff}}{2TKdb}=\frac{2d_{ff}}{b}\quad\text{FLOP/byte}.\]</div>
+  <p>当 \(\mathrm{AI}\) 低于机器的有效拐点 \(C_{\mathrm{eff}}/W_{\mathrm{eff}}\) 时，这个简化模型更偏通信受限。它揭示了一个重要方向：降低 \(b\)、降低通信维数或减少不必要复制都可提高有效强度。但真实 kernel 还受小矩阵效率、块大小、拓扑、延迟、同步与负载倾斜影响，所以这里只做<strong>下界与方向判断</strong>，不报告“实测加速”。</p>
+  <p>这个账本还保留了三个便于检查的假设。第一，\(A=TK\) 把每个 token 的每个 routed 选择都算作一份完整激活；若实现合并重复目的、在专家侧先归并，或共享专家始终本地计算，实际字节要按新数据流重写。第二，\(W_{\mathrm{eff}}\) 是有效带宽，不是设备宣传页上的峰值；消息太小、跨节点拓扑和集合通信启动都可能降低它。第三，所有专家被写成同一个 \(d_{ff}\)，实际异构专家或严重负载倾斜会改变计算项。尤其在同步训练中，一步常受最慢设备制约，总 FLOPs 除以设备数并不能描述热点设备的尾部时间。roofline 的价值是迫使我们写明这些假设，而不是给出一个看似精确却无法复现的延迟。</p>
+
+  <h2 id="sec-kernels">两种系统改良：让矩阵不丢 token，让激活先降维</h2>
+  <div class="paper-card">
+    <h3>MegaBlocks：block-sparse dropless，不是“绝对无 padding”</h3>
+    <div class="paper-meta">高效稀疏 MoE 训练 · <a href="assets/lecture_04.pdf#page=45">讲义 PDF p.45</a></div>
+    <div class="tldr">传统固定 capacity 会把每专家输入整理成统一长度，短专家补零、长专家溢出；MegaBlocks 用变长专家负载对应的 block-sparse 矩阵乘，走 dropless 路线。</div>
+    <p>假设专家收到 \(n_e\) 个 token。dropless 的目标是不因超过统一 \(C\) 而丢弃这些 assignment，并避免把每个专家都机械补到同一个最大长度。但计算内核仍以 block 为单位组织，\(n_e\) 不一定恰好是块大小的整数倍，因此可能需要<strong>块内对齐或尾块 padding</strong>。所以正确结论是“没有因固定专家容量而 drop token，并减少规则化密集 padding”，不是“内存中没有任何一个补零元素”。</p>
+    <p>此外，不丢 assignment 不等于负载已经均衡：某专家仍可能收到远多于其他专家的 token，只是系统选择处理它，而不是在容量边界截断。块稀疏计算、调度、临时存储和通信依然要付费。</p>
+  </div>
+  <div class="paper-card">
+    <h3>LatentMoE／Nemotron 3：down-project 后通信，再 up-project</h3>
+    <div class="paper-meta">架构与并行协同设计 · <a href="assets/lecture_04.pdf#page=46">讲义 PDF p.46</a></div>
+    <div class="tldr">不直接传送 \(d\) 维隐藏状态，而先通过 \(W_{\mathrm{down}}\in\mathbb R^{r\times d}\) 得到 \(r\) 维 latent，dispatch／combine 传 \(r\) 维，再用 \(W_{\mathrm{up}}\in\mathbb R^{d\times r}\) 回到模型宽度，其中 \(r&lt;d\)。</div>
+    <div class="formula">\[z_t=W_{\mathrm{down}}h_t\in\mathbb R^r,\qquad B_{\mathrm{latent,fwd}}=2TKrb,\qquad
+    \frac{B_{\mathrm{latent,fwd}}}{B_{\mathrm{fwd}}}=\frac{r}{d}.\]</div>
+    <p><strong>完整字节例：</strong>取玩具配置 \(T=4,K=2,d=16,r=4,b=2\) 字节。总 assignment 为 \(A=TK=8\)。原始 dispatch 为 \(8\times16\times2=256\) 字节，combine 也为 \(256\) 字节，所以前向总计</p>
+    <div class="formula">\[B_{\mathrm{fwd}}=2TKdb=2\times4\times2\times16\times2=\boxed{512\ \text{字节}}.\]</div>
+    <p>latent 方案每次只传 \(r=4\) 维：dispatch 为 \(8\times4\times2=64\) 字节，combine 也为 \(64\) 字节，总计 \(2TKrb=128\) 字节。相对原始方案少传 \(512-128=384\) 字节，即减少 \(384/512=75\%\)，剩余比例正是 \(r/d=4/16=25\%\)。</p>
+    <p>这笔账只覆盖所述前向激活通信。down／up projection 自身有参数和 FLOPs，路由元数据、专家计算、反向传播与实现对齐也未计入；投影还可能影响模型质量。因此“通信字节降为 \(r/d\)”不能直接改写成“端到端速度提高 \(d/r\) 倍”。</p>
+  </div>
+
+  <h2 id="sec-capacity">Capacity：T=8、E=4、K=1 的 drop／pad 全程复算</h2>
+  <p>固定容量方案为每个专家预留 \(C\) 个槽位。本页采用</p>
+  <div class="formula">\[C=\left\lceil\frac{\gamma TK}{E}\right\rceil,\]</div>
+  <p>其中 \(E\) 是专家数，\(\gamma\) 是 capacity factor。不同框架可能把 \(K\)、设备数或并行组大小吸收到容量定义中，使用代码时必须查本地约定。由于最外层有向上取整，\(\gamma\) 的微小变化不一定改变 \(C\)；比较配置时应先比较整数槽位，再讨论比例变化。取 \(T=8,E=4,K=1,\gamma=1\)，则</p>
+  <div class="formula">\[C=\left\lceil1\times\frac{8\times1}{4}\right\rceil=2.\]</div>
+  <p>实际负载为 \([n_1,n_2,n_3,n_4]=[3,2,1,2]\)。每专家保留 \(\min(n_e,C)\)，溢出丢弃 \(\max(n_e-C,0)\)，保留后不足容量的槽位补 \(C-\min(n_e,C)\)：</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>专家</th><th>原始负载 \(n_e\)</th><th>容量 \(C\)</th><th>保留</th><th>Drop</th><th>Padding</th></tr></thead>
+    <tbody>
+      <tr><td>E1</td><td>3</td><td>2</td><td>2</td><td>1</td><td>0</td></tr>
+      <tr><td>E2</td><td>2</td><td>2</td><td>2</td><td>0</td><td>0</td></tr>
+      <tr><td>E3</td><td>1</td><td>2</td><td>1</td><td>0</td><td>1</td></tr>
+      <tr><td>E4</td><td>2</td><td>2</td><td>2</td><td>0</td><td>0</td></tr>
+      <tr><td><strong>合计</strong></td><td><strong>8</strong></td><td><strong>总槽位 8</strong></td><td><strong>7</strong></td><td><strong>1</strong></td><td><strong>1</strong></td></tr>
+    </tbody>
+  </table></div>
+  <p>两条守恒关系可用来查错：原始 assignment 满足 \(7+1=8\)，即“保留加丢弃”；预留学段满足 \(7+1=8=EC\)，即“保留加 padding”。这个例子很典型：<strong>同一时刻既有 token dropping，也有 padding</strong>，因为热点专家溢出而冷门专家填不满。</p>
+  <p>改变 \(\gamma\) 可见两难，而不是找到永远最优的常数：</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>\(\gamma\)</th><th>\(C=\lceil\gamma TK/E\rceil\)</th><th>保留</th><th>Drop</th><th>总槽位</th><th>Padding</th><th>解释</th></tr></thead>
+    <tbody>
+      <tr><td>.5</td><td>1</td><td>\([1,1,1,1]\)</td><td>4</td><td>4</td><td>0</td><td>槽位少，但大量 assignment 溢出</td></tr>
+      <tr><td>1</td><td>2</td><td>\([2,2,1,2]\)</td><td>1</td><td>8</td><td>1</td><td>热点丢弃与冷门补零并存</td></tr>
+      <tr><td>1.5</td><td>3</td><td>\([3,2,1,2]\)</td><td>0</td><td>12</td><td>4</td><td>不再丢弃，但空槽增加</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="sec-stochastic">Token dropping 到底丢了什么？为什么同输入会变？</h2>
+  <p>在常见残差结构中，可把 Top-1 简化写成</p>
+  <div class="formula">\[y_t=h_t+\operatorname{MoE}(h_t),\qquad
+  \operatorname{MoE}(h_t)=\begin{cases}g_tE_e(h_t),&\text{assignment 被保留},\\0,&\text{assignment 因容量溢出被丢弃}.\end{cases}\]</div>
+  <p>因此，token dropping 通常意味着<strong>这次 MoE 分支贡献被置零或省略</strong>，残差中的 \(h_t\) 仍继续向后传播；不是把该 token 从序列里物理删除，也不是把它的全部表示清零。Top-K 中还可能只丢掉部分专家 assignment，其余被保留的专家仍贡献输出。具体处理以框架为准，但“MoE 分支丢失而残差仍在”比“token 没了”准确得多。</p>
+  <p><a href="assets/lecture_04.pdf#page=47">PDF p.47</a> 强调的额外随机性来自 batch 级耦合。固定 \(\gamma\) 时，\(C\) 可能相同，但每个专家收到多少 token、哪些 assignment 排在容量边界之前，取决于整个 batch。你的请求若单独到来，某专家负载可能未溢出；若与许多同样选择该专家的请求拼批，你的 assignment 就可能被丢弃。于是相同权重、相同单条输入，仅因同批其他 query 不同而得到不同输出。</p>
+  <div class="note"><span class="tag">非 batch-invariant 不等于不可复现</span>给定完整 batch、路由参数、排序与 tie-breaking、随机种子和实现，结果可以完全确定。这里的“随机性”是对单请求视角而言：输出不只由该请求决定。它不必来自显式随机采样，也不能简单归咎于浮点求和顺序。</div>
+
+  <h2 id="sec-lab">交互实验：只改变 \(\gamma\)，观察 drop 与 pad</h2>
+  <p>实验固定 \(T=8,E=4,K=1\) 和负载 \([3,2,1,2]\)。从 \(\gamma=.5\) 缓慢增大到 2，先心算 \(C\)，再看保留数、丢弃数和 padding。特别观察 \(\gamma=1\) 时为什么 drop 与 pad 同时为 1；再对照 MegaBlocks，说明“去掉固定容量截断”与“去掉所有块内补零”不是同一命题。</p>
+  <div class="lab" data-lab="capacity"></div>
+  <div class="note"><span class="tag">实验口径</span>面板采用本页 \(C=\lceil\gamma TK/E\rceil\) 的通用教学定义，并以 MoE 分支置零解释 Top-1 溢出。它不是任何特定框架的容量配置器，也不测量计算时间或网络带宽。</div>
+
+  <h2 id="sec-pitfalls">易错点与证据边界</h2>
+  <div class="warn"><span class="tag">1 · EP 就是 DP 的另一种叫法</span>DP 复制模型并切数据，EP 驻留不同专家并按 token 路由移动激活。二者可组合，通信集合与依赖条件不同。</div>
+  <div class="warn"><span class="tag">2 · 只算 dispatch，忘记 combine</span>在本页每 assignment 独立发送并返回的简化模型中，两次各为 \(TKdb\)，前向才得到 \(2TKdb\)。只写一次会漏掉一半。</div>
+  <div class="warn"><span class="tag">3 · 用 roofline 下界冒充实测</span>\(\max(F/C,B/W)\) 忽略了大量系统因素，还是理想重叠下的乐观估计。它能解释瓶颈方向，不能生成讲义未给的加速倍数。</div>
+  <div class="warn"><span class="tag">4 · dropless 翻译为零 padding</span>MegaBlocks 避免固定 capacity 导致的丢弃，并以块稀疏减少规则化padding；尾块和块内对齐仍可能补零。</div>
+  <div class="warn"><span class="tag">5 · LatentMoE 把所有成本都乘 \(r/d\)</span>比例只落在所建模的 dispatch／combine 激活字节上。投影计算、参数、反向通信、元数据和质量影响需要另算。</div>
+  <div class="warn"><span class="tag">6 · 被 drop 的 token 连残差也消失</span>常见实现丢失的是 MoE 分支贡献，原始残差表示仍保留。Top-K 还可能只损失部分专家输出。</div>
+  <div class="warn"><span class="tag">7 · 把 batch 组成影响等同于每次随机抽路由</span>即使 router 完全确定，容量竞争也足以让单请求输出随同批请求变化；给定全批和实现后，结果仍可确定。</div>
+
+  <h2 id="sec-recap">逻辑串联：从专家放置到输出可变性</h2>
+  <p>MoE 让专家数增长而每 token 激活数保持较小，EP 则把这些独立专家分布到设备上。由此产生一条不可避免的数据路径：router 决定目的地，dispatch 把隐藏状态送过去，专家完成计算，combine 把结果送回原位置并归并。按每 assignment 一份激活的简化口径，前向通信是 \(2TKdb\)；再与专家 FLOPs 放进 roofline 式时间下界，就能看到“稀疏计算”仍可能被通信与同步支配。</p>
+  <p>系统优化沿两条线推进。MegaBlocks 改变变长专家输入的矩阵组织，用 block-sparse 做 dropless，但不承诺绝对零 padding；LatentMoE 改变被传送张量的形状，以 \(r&lt;d\) 把对应字节压到 \(r/d\)，但增加投影与质量权衡。固定 capacity 则暴露另一种取舍：槽位太小会 drop，太大会 pad，而且二者可在同批共存。溢出通常只抹去 MoE 分支贡献，残差仍在；然而容量竞争把不同请求耦合起来，使单请求输出依赖 batch composition。下一模块转向另一条“稀疏不等于简单”的证据：router 精度、训练稳定性、微调和 upcycling。</p>
+
+  <h2 id="sec-quiz">分层自测：先独立作答，再展开详细答案</h2>
+  <div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+  <div class="quiz">
+    <details><summary>1. 概念辨析：EP 与 DP、TP、PP 的根本区别是什么？为什么实际系统又常把它们组合？</summary><div class="answer"><span class="tag">参考答案与推理</span>DP 切数据并复制参数，TP 切同层矩阵，PP 切层或 stage，EP 切专家集合。EP 的目的地由每 token 路由决定，因而需要 dispatch／combine；DP 主要是参数同步，TP 是层内集合通信，PP 是 stage 间激活传递。它们并非互斥：专家可跨设备做 EP，单个很大的专家内部可再做 TP，不同层可做 PP，非专家部分或多份并行组可再做 DP。判断依据是被切分张量与通信图，而不是只看“都用了多卡”。</div></details>
+    <details><summary>2. 机制推导：从 \(A=TK\) 推出前向通信 \(2TKdb\)，并推出本页简化算术强度。</summary><div class="answer"><span class="tag">参考答案与推理</span>每个 assignment 的隐藏状态有 \(d\) 个元素，每元素 \(b\) 字节，dispatch 为 \(Adb=TKdb\)；专家输出按同形状返回，combine 也为 \(TKdb\)，所以总字节 \(B=2TKdb\)。两矩阵专家每 assignment 约 \(4dd_{ff}\) FLOPs，总计 \(F=4TKdd_{ff}\)。故 \(F/B=(4TKdd_{ff})/(2TKdb)=2d_{ff}/b\)。这些结论依赖每 assignment 独立传送、同形状返回和忽略其他开销的假设，不能直接当实测带宽。</div></details>
+    <details><summary>3. 定量计算：在 \(T=4,K=2,d=16,r=4,b=2\) 下，LatentMoE 省了多少前向激活通信字节？</summary><div class="answer"><span class="tag">参考答案与推理</span>\(A=TK=8\)。原始 dispatch 为 \(8\times16\times2=256\) 字节，combine 同为 256，总计 \(B=512\) 字节。latent dispatch 为 \(8\times4\times2=64\) 字节，combine 同为 64，总计 \(B_r=128\) 字节。节省 \(512-128=384\) 字节，减少 \(384/512=75\%\)，保留 \(r/d=25\%\)。这还不是端到端加速比，因为投影、计算、反向和其他通信未计。</div></details>
+    <details><summary>4. 容量计算与设计：对负载 \([3,2,1,2]\)，为什么 \(\gamma=1\) 同时有 1 个 drop 和 1 个 pad？被 drop 后残差如何？</summary><div class="answer"><span class="tag">参考答案与推理</span>\(C=\lceil1\times8\times1/4\rceil=2\)。保留为 \([2,2,1,2]\)，所以 E1 溢出 1 个，E3 少 1 个槽位，其他专家刚好；总保留 7，drop \(8-7=1\)，pad \(EC-7=8-7=1\)。热点和冷门同时存在，使丢弃与补零并存。常见 Top-1 残差结构中，被丢弃 assignment 的 MoE 分支按零贡献处理，但 \(h_t\) 仍通过残差继续传播，并非整个 token 被删除。</div></details>
+    <details><summary>5. 错误诊断：某服务在权重与单条输入完全相同时仍因 batch 不同而输出不同；另一同学说“用了 dropless，就绝不可能有 padding”。如何解释？</summary><div class="answer"><span class="tag">参考答案与推理</span>第一现象可由 batch-level capacity 竞争解释：其他 query 改变专家负载和容量边界，使该输入的 assignment 被保留或丢弃；这不要求 router 随机，也不意味着全批不可复现。第二句话混淆了 token 保留与计算块对齐。dropless 表示不因固定专家容量而丢弃 assignment，block-sparse 仍可能为尾块或块内对齐补零，也仍要处理负载不均。诊断时应分别检查容量日志、批组成、稀疏块形状和内核实现。</div></details>
+  </div>
+
+  <div class="completion"><span>能独立写两次 all-to-all 字节、复算 capacity，并准确解释 dropless 与残差，再标记完成。</span><button class="button small" type="button" data-complete="08" aria-pressed="false">标记本模块为已完成</button></div>
+  <nav class="nav-footer" aria-label="模块前后导航">
+    <a href="module_07.html"><span class="dir">上一页 · PDF p.40–43</span>← 负载均衡与 V3 Bias</a>
+    <a class="next" href="module_09.html"><span class="dir">下一页 · PDF p.48–53</span>稳定性、微调与 Upcycling →</a>
+  </nav>
+</div></main>
+<button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body>
+</html>

@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CS336 Lecture 4 模块 01：从注意力长上下文成本、矩阵结合律与 MAC/FLOP 账本，推到因果线性注意力的前缀状态、训练推理解码对偶及信息边界。">
+<title>模块 01 · 线性注意力与因果状态 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css"><link rel="icon" href="assets/favicon.svg" type="image/svg+xml"><script src="math.js"></script><script defer src="vendor/tex-svg.js"></script><script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航"><button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button><div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div><div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div><nav></nav><div class="foot">Stanford CS336<br>Lecture 4 · Attention Alternatives and MoE<br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div></aside>
+<main id="main-content"><div class="content">
+<div class="kicker">MODULE 01 · PDF p.1–5 · 线性注意力与因果状态</div>
+<h1>线性注意力与因果状态：一次换括号，换掉了什么？</h1>
+<p class="lede">长上下文把注意力中“每个查询看望多少历史”变成核心成本问题。本模块从 <a href="assets/lecture_04.pdf#page=4">PDF p.4</a> 的矩阵结合律出发，把 \(Q,K,V\) 的两种乘法顺序算到 MAC 与 FLOP，再处理幻灯片一句话带过的关键障碍：softmax 不能换括号，非因果恒等式也不能越过因果掩码。最后用一个可逐项核对的三 token 算例，把 \(S_t\) 看成严格定义的前缀状态，而不是“免费的无限记忆”。</p>
+<div class="note"><span class="tag">本模块核心问题</span>学完后，你应能独立回答：局部／全局／稀疏注意力与 FlashAttention 式系统工程分别改变了什么？两种加括号的成本交点在哪里？为什么标准 softmax 与因果掩码都阻止直接套用非因果恒等式？并行训练式和串行解码式为何给出同一结果？固定大小的 \(S_t\) 对该模型为何足够，对无损保存 KV 又为何不够？</div>
+<div class="page-toc"><div class="toc-title">本页内容</div><ol>
+<li><a href="#sec-map">原始材料逐页地图</a></li>
+<li><a href="#sec-cost">长上下文成本与基本工具箱</a></li>
+<li><a href="#sec-parentheses">两种加括号与统一成本口径</a></li>
+<li><a href="#sec-causal">softmax、因果掩码与前缀状态</a></li>
+<li><a href="#sec-duality">训练／推理解码对偶与状态边界</a></li>
+<li><a href="#sec-example">三 token 完整手算</a></li>
+<li><a href="#sec-lab">交互成本实验</a></li>
+<li><a href="#sec-pitfalls">易错点与证据边界</a></li>
+<li><a href="#sec-recap">逻辑串联</a></li>
+<li><a href="#sec-quiz">五类分层自测</a></li>
+</ol></div>
+
+<h2 id="sec-map">原始材料逐页地图</h2>
+<p>第 1–5 页形成一条很短的论证链：先确认长上下文成本值得优化，再区分常规工具与结构性改写，随后给出线性注意力的代数核心，最后把同一对象写成递归。页面中的性能图只承担动机作用，真正的普遍结论来自可以复算的矩阵恒等式。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>原始页</th><th>页面内容</th><th>本模块怎样使用</th><th>不能据此推出什么</th></tr></thead>
+<tbody>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=1">PDF p.1</a></td><td>讲座标题：Attention Alternatives and Mixtures of Experts。</td><td>界定前半讲的问题是注意力替代，而非 MoE。</td><td>标题页没有架构公式或实验结论。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=2">PDF p.2</a></td><td>上下文窗口增长的汇总图，以及 attention／feed-forward 随序列长度变化的成本示意。</td><td>说明长上下文使序列两两交互成为需要控制的成本。</td><td>外部汇总图不是同一硬件、同一模型上的受控基准；不读取精确加速比。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=3">PDF p.3</a></td><td>“basic toolkit”：Transformer、strided／fixed sparse 示意，组合 local + global attention，以及系统优化速度图。</td><td>区分访问模式优化与保持数学对象的 kernel／IO 优化。</td><td>不能把某张 A100 速度图当成所有模型、批量与序列长度的定律。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=4">PDF p.4</a></td><td>定义 \(Q,K,V\)，写出 \(\rho(QK^\top)V\)，在 \(\rho\) 为恒等映射时交换乘法顺序，并列出成本变化。</td><td>推导 MAC／FLOP、理论交点、矩阵形状与中间存储。</td><td>该恒等式不覆盖标准 softmax，也没有自动解决因果性。</td></tr>
+<tr><td><a class="chip" href="assets/lecture_04.pdf#page=5">PDF p.5</a></td><td>纯线性注意力的 \(S_t\) 更新与读出；并行训练、串行推理的 duality；末注提到给旧状态乘 \(\gamma\) 可得 RetNet。</td><td>把全局和改写为因果前缀和，明确训练和逐 token 解码的两套执行图。</td><td>“线性时间”不表示顺序训练也同样并行，也不表示状态无损等价于 KV。</td></tr>
+</tbody></table></div>
+
+<h2 id="sec-cost">长上下文成本与基本工具箱：先分清四本账</h2>
+<p>标准注意力对每一层构造查询、键和值。先忽略投影、归一化与 softmax 内部实现，序列相关的主体是一个 \(n\times n\) 的查询—键关系。上下文从 \(n\) 增到 \(2n\)，两两关系从 \(n^2\) 增到 \(4n^2\)；这就是“上下文只翻倍，注意力主体可能变四倍”的来源。还要同时看四本账：<strong>算术量</strong>、<strong>中间激活显存</strong>、<strong>解码时 KV cache</strong>、<strong>实际墙钟时间</strong>。它们相关，却不是同一个指标。</p>
+<p>训练或预填充常同时处理整段序列，\(QK^\top\) 的规模直接暴露为 \(n^2\)；自回归解码每步只新增一个查询，却要读取不断增长的历史 KV。于是“训练吞吐快”和“长上下文解码省显存”可能要求不同的优化。第 2 页提供的正是问题动机，而不是一份可跨系统搬运的 benchmark。</p>
+<h3>local、global、sparse：改变允许访问的集合</h3>
+<p>局部注意力只让每个位置访问附近窗口，全局注意力允许所有相关位置互相访问，稀疏注意力则按固定模式或选择机制保留一部分边。第 3 页的 strided 与 fixed 图提醒我们：“稀疏”不是单一算法，而是对注意力矩阵中哪些位置非零的设计。local + global 的组合试图用局部边覆盖邻近结构，再用少量全局边传递远距离信息。</p>
+<p>这类方法通常直接减少参与注意力计算的配对数，也会改变模型能看见的图结构。窗口内无法表示的关系，必须靠跨层传播、全局 token 或其他路径补偿。因此，比较质量时不能只问非零元素少了多少，还要问关键路径是否仍连通。</p>
+<h3>Systems engineering：不改变理想数学，也能改变实测成本</h3>
+<p>FlashAttention 式优化关注的是怎样分块、融合与调度，减少巨大分数矩阵的显式物化和显存往返。其目标是高效计算同一个注意力结果，而非把全局注意力换成本地注意力。反之，把全局注意力改成局部窗口，即使使用普通 kernel，也已经改变了模型函数。前者主要属于实现层，后者属于计算图与归纳偏置层。</p>
+<div class="insight"><span class="tag">判断一个新方法的入口</span>先问“理想、无限精度下的输出函数变了吗”。若没变，主要是系统工程；若允许访问的键集合或相似度函数变了，就是算法改变。两者可以叠加，但不能用同一种“加速”话术掩盖质量与兼容性的不同风险。</div>
+
+<h2 id="sec-parentheses">两种加括号：恒等式、形状与 MAC／FLOP 口径</h2>
+<p>令 \(Q\in\mathbb R^{n\times d_k}\)、\(K\in\mathbb R^{n\times d_k}\)、\(V\in\mathbb R^{n\times d_v}\)，输出 \(Y\in\mathbb R^{n\times d_v}\)。幻灯片写 \(\operatorname{Attn}(Q,K,V)=\rho(QK^\top)V\)。当 \(\rho\) 是恒等映射时，矩阵乘法结合律给出</p>
+<div class="formula">\[(QK^\top)V=Q(K^\top V).\]<small>左右数学结果完全相同；这里尚未加入 softmax、缩放、掩码或任何核特征映射。</small></div>
+<p>左边先形成 \(L=QK^\top\in\mathbb R^{n\times n}\)，再算 \(LV\)。右边先形成压缩状态 \(M=K^\top V\in\mathbb R^{d_k\times d_v}\)，再算 \(QM\)。把一次标量乘法加一次标量加法记作 <strong>1 MAC</strong>，把乘、加各记一次则记作 <strong>2 FLOPs</strong>。不同论文可能把 MAC 也叫作一次乘加运算，所以报告“快几倍”前必须统一口径。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>执行顺序</th><th>第一个矩阵乘</th><th>第二个矩阵乘</th><th>总 MAC</th><th>总 FLOPs（乘加各一次）</th><th>主要中间矩阵</th></tr></thead>
+<tbody>
+<tr><td>\((QK^\top)V\)</td><td>\(n^2d_k\) MAC</td><td>\(n^2d_v\) MAC</td><td>\(n^2(d_k+d_v)\)</td><td>\(2n^2(d_k+d_v)\)</td><td>\(n\times n\) 分数矩阵</td></tr>
+<tr><td>\(Q(K^\top V)\)</td><td>\(nd_kd_v\) MAC</td><td>\(nd_kd_v\) MAC</td><td>\(2nd_kd_v\)</td><td>\(4nd_kd_v\)</td><td>\(d_k\times d_v\) 状态矩阵</td></tr>
+</tbody></table></div>
+<p>令两种顺序的 MAC 相等，得到理论交点</p>
+<div class="formula">\[n_*=\frac{2d_kd_v}{d_k+d_v}.\]<small>只比较上表中的两次矩阵乘法，不含 \(Q,K,V,O\) 投影、softmax、mask、数据搬运、kernel 启动和并行效率。</small></div>
+<p>例如 \(n=4096,d_k=d_v=128\)：dense 顺序为 \(4096^2\times256=4,294,967,296\) MAC，即 \(8,589,934,592\) FLOPs；右结合顺序为 \(2\times4096\times128^2=134,217,728\) MAC，即 \(268,435,456\) FLOPs。后者在这份窄账本中是前者的 \(1/32\)，理论交点为 \(n_*=128\)。这不是“实测必然快 32 倍”：在短序列、维度较小或并行度不足时，常数项完全可能反转体验。</p>
+<div class="note"><span class="tag">形状先于复杂度</span>看到 \(K^\top V\)，立即确认它是 \(d_k\times d_v\)，不是 \(n\times n\)。看到 \(Q(K^\top V)\)，确认输出仍是 \(n\times d_v\)。只要形状写对，MAC 账本就是三个维度的乘法，而不是靠背结论。</div>
+
+<h2 id="sec-causal">softmax 不能直接换括号，完整 \(K^\top V\) 也不能穿过因果掩码</h2>
+<h3>障碍一：softmax 是逐行归一化的非线性算子</h3>
+<p>标准 scaled dot-product attention 使用 \(\operatorname{softmax}_{\rm row}(QK^\top/\sqrt{d_k})\)。每一行的分母依赖该查询与所有候选键的指数分数。于是</p>
+<div class="formula">\[\operatorname{softmax}_{\rm row}(QK^\top)V\;\ne\;Q\,G(K,V)\]<small>不存在仅由上述结合律得到的通用 \(G(K,V)\)。指数作用于每个 \(q_t^\top k_s\)，并非先把所有 \(k_sv_s^\top\) 相加就等价。</small></div>
+<p>即使暂时去掉分母，\(\exp(q_t^\top k_s)\) 一般也不能被原维度中的单个 \(q_t^\top k_s\) 所替代。核方法会引入特征映射 \(\phi\)，用 \(\phi(q_t)^\top\phi(k_s)\) 近似或表示相似度，并另外维护归一化状态；那已经是新的模型或近似，而不是对标准 softmax 的“免费重排”。第 4 页特意限定“when \(\rho\) is the identity”，正是为了避免这个越界。</p>
+<h3>障碍二：因果掩码位于两次乘法之间</h3>
+<p>令 \(L=QK^\top\)，因果掩码 \(M_{ts}=\mathbf1[s\le t]\)。因果线性注意力是 \(Y=(L\odot M)V\)，其中 \(\odot\) 为逐元素乘法。掩码先删除未来边，再与 \(V\) 相乘；不能把它拿掉后直接套用右结合：</p>
+<div class="formula">\[(QK^\top\odot M)V\;\ne\;Q(K^\top V)\quad\text{一般而言}.\]<small>右侧的 \(K^\top V=\sum_{s=1}^{n}k_sv_s^\top\) 汇总整段序列，包含位置 \(t\) 之后的信息。</small></div>
+<p>解决方法不是放弃结合律，而是为每个位置使用<strong>不同的前缀右因子</strong>。将 \(q_t,k_t\in\mathbb R^{d_k}\)、\(v_t\in\mathbb R^{d_v}\) 视为列向量，定义</p>
+<div class="formula">\[S_0=0,\qquad S_t=S_{t-1}+k_tv_t^\top=\sum_{s=1}^{t}k_sv_s^\top,\qquad y_t^\top=q_t^\top S_t.\]<small>\(S_t\in\mathbb R^{d_k\times d_v}\)，\(y_t^\top\in\mathbb R^{1\times d_v}\)。若坚持把输出写成列向量，则 \(y_t=S_t^\top q_t\)，两者只是转置约定。</small></div>
+<p>展开读出即可逐项恢复 masked attention：</p>
+<div class="formula">\[y_t^\top=q_t^\top\sum_{s=1}^{t}k_sv_s^\top=\sum_{s=1}^{t}(q_t^\top k_s)v_s^\top.\]<small>这里 \(q_t^\top k_s\) 是标量相似度，\(v_s^\top\) 是对应的值向量；求和上界 \(t\) 就是因果性的实现。</small></div>
+
+<h2 id="sec-duality">训练／推理解码对偶，以及固定状态的真实边界</h2>
+<p>同一个 \(S_t\) 有两种观察方式。训练时，序列已经完整给出，可以并行计算 \(QK^\top\)，施加因果掩码后乘 \(V\)，获得所有位置的输出；解码时，每来一个 token，就执行一次秩一更新 \(k_tv_t^\top\)，再用当前 \(q_t\) 读出。前者有利于 GPU 并行，后者避免为每个新查询重新遍历全部历史。这就是第 5 页所谓 duality，而不是“同一种 kernel 在两种场景都最优”。</p>
+<figure class="diagram">
+<svg viewBox="0 0 960 350" role="img" aria-labelledby="m1-svg-title m1-svg-desc">
+<title id="m1-svg-title">线性注意力并行形式与递归形式的关系</title><desc id="m1-svg-desc">左侧为训练时构造并掩码查询键关系，右侧为解码时逐步更新固定大小状态，两条路径在纯线性因果条件下给出相同输出。</desc>
+<defs><marker id="m1-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#52616b"/></marker></defs>
+<rect x="20" y="20" width="430" height="300" rx="14" fill="#f4f7f8" stroke="#b9c8ce"/><rect x="510" y="20" width="430" height="300" rx="14" fill="#f8f5ef" stroke="#d5c7aa"/>
+<text x="235" y="55" text-anchor="middle" font-size="20" font-weight="700" fill="#23333b">并行视角：整段训练</text><text x="725" y="55" text-anchor="middle" font-size="20" font-weight="700" fill="#43392a">递归视角：逐步解码</text>
+<rect x="55" y="85" width="110" height="55" rx="8" fill="#ffffff" stroke="#78909c"/><text x="110" y="118" text-anchor="middle" font-size="16" fill="#23333b">查询与键</text>
+<rect x="285" y="85" width="125" height="55" rx="8" fill="#ffffff" stroke="#78909c"/><text x="347" y="118" text-anchor="middle" font-size="16" fill="#23333b">值序列</text>
+<rect x="95" y="175" width="280" height="62" rx="8" fill="#dfecef" stroke="#6f929e"/><text x="235" y="201" text-anchor="middle" font-size="16" fill="#23333b">逐对相似度，再限制只看前缀</text><text x="235" y="224" text-anchor="middle" font-size="13" fill="#52616b">中间关系随序列长度扩张</text>
+<line x1="130" y1="140" x2="185" y2="175" stroke="#52616b" stroke-width="2" marker-end="url(#m1-arrow)"/><line x1="345" y1="140" x2="290" y2="175" stroke="#52616b" stroke-width="2" marker-end="url(#m1-arrow)"/>
+<text x="235" y="280" text-anchor="middle" font-size="15" fill="#23333b">所有位置可并行求出</text>
+<rect x="545" y="85" width="120" height="55" rx="8" fill="#ffffff" stroke="#a68d62"/><text x="605" y="118" text-anchor="middle" font-size="16" fill="#43392a">当前 token</text>
+<rect x="775" y="85" width="120" height="55" rx="8" fill="#ffffff" stroke="#a68d62"/><text x="835" y="118" text-anchor="middle" font-size="16" fill="#43392a">历史状态</text>
+<rect x="610" y="175" width="230" height="62" rx="8" fill="#eee4d2" stroke="#a68d62"/><text x="725" y="201" text-anchor="middle" font-size="16" fill="#43392a">写入当前外积，再由查询读出</text><text x="725" y="224" text-anchor="middle" font-size="13" fill="#746448">状态尺寸不随历史长度增长</text>
+<line x1="605" y1="140" x2="665" y2="175" stroke="#746448" stroke-width="2" marker-end="url(#m1-arrow)"/><line x1="835" y1="140" x2="785" y2="175" stroke="#746448" stroke-width="2" marker-end="url(#m1-arrow)"/>
+<path d="M845 175 C910 175 910 90 855 90" fill="none" stroke="#a68d62" stroke-width="2" marker-end="url(#m1-arrow)"/><text x="725" y="280" text-anchor="middle" font-size="15" fill="#43392a">每步只依赖上一步状态与当前输入</text>
+</svg>
+<figcaption>图中两条路径的等价有严格前提：纯线性、同一组 \(Q,K,V\)、相同因果边界。若加入 softmax、位置相关门控或选择性擦除，就要重新写出对应递推，不能沿用一张“总是等价”的图。</figcaption>
+</figure>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>场景</th><th>执行方式</th><th>序列主体成本</th><th>主要代价与优势</th></tr></thead>
+<tbody>
+<tr><td>并行训练／预填充</td><td>显式 masked 矩阵，或分块前缀算法</td><td>朴素 masked 矩阵仍有二次项；优化实现可分块</td><td>并行度高，但不能把“训练用并行式”误读为自动线性。</td></tr>
+<tr><td>串行逐 token 解码</td><td>更新并读取 \(S_t\)</td><td>每步约 \(2d_kd_v\) MAC，整段 \(2nd_kd_v\) MAC</td><td>状态固定、无需逐步读取全部 KV；时间维更新本身有顺序依赖。</td></tr>
+<tr><td>朴素 dense 解码</td><td>新查询访问已有 \(t\) 个 KV</td><td>第 \(t\) 步约 \(t(d_k+d_v)\) MAC</td><td>保留逐 token 精确相似度，但计算与 KV 读取随历史增长。</td></tr>
+</tbody></table></div>
+<h3>因果并行式为什么仍不是自动线性训练</h3>
+<p>若只计算位置 \(t\) 可见的 \(t\) 个键，朴素因果 dense 主体共有 \(\sum_{t=1}^{n}t=n(n+1)/2\) 个配对，而不是非因果的 \(n^2\)。但二分之一只改变常数，不改变二次阶数；不少实现还会先形成完整 \(n\times n\) 分数再 mask，浪费掉另一半。递归式虽把每个新位置的写入与读出压到状态维度，却必须按时间顺序得到 \(S_{t-1}\) 后才能得到 \(S_t\)。因此真正的工程选择通常是分块：块内利用矩阵乘并行，块间传递前缀状态，以额外状态读写换取更好的硬件利用率。</p>
+<p>同理，\(d_k\times d_v\) 状态只是“不随 \(n\) 增长”，并非在任何长度都比 \(n\times n\) 分数矩阵小。短序列时状态反而可能更大；长序列时固定状态才显现显存优势。评估时必须同时报告序列长度、头数、状态维度和批量，单说“常数显存”容易掩盖这些乘子。</p>
+<p><strong>固定状态并非无损 KV。</strong>对当前这组纯线性读写规则，\(S_t\) 是继续计算未来输出的充分统计量；但这不意味着能从中还原每个 \(k_s,v_s\)。当 \(n>d_kd_v\) 时，仅按实数维数计数，原始 KV 的标量数 \(n(d_k+d_v)\) 已超过状态的 \(d_kd_v\)，一般不可能无损装下。更直观地说，不同历史可能产生同一个加权和状态；状态适合后续线性查询，却不支持重新执行任意 softmax、按内容精确检索或恢复原 token。</p>
+
+<h2 id="sec-example">完整手算：三 token 的因果状态、未来泄漏与逐项对照</h2>
+<p>取 \(d_k=d_v=2\)，列向量如下：</p>
+<div class="formula left">\[\begin{aligned}
+k_1&=\begin{bmatrix}1\\0\end{bmatrix},&v_1&=\begin{bmatrix}1\\2\end{bmatrix},&q_1&=\begin{bmatrix}1\\1\end{bmatrix},\\
+k_2&=\begin{bmatrix}0\\1\end{bmatrix},&v_2&=\begin{bmatrix}3\\1\end{bmatrix},&q_2&=\begin{bmatrix}1\\1\end{bmatrix},\\
+k_3&=\begin{bmatrix}1\\1\end{bmatrix},&v_3&=\begin{bmatrix}1\\0\end{bmatrix},&q_3&=\begin{bmatrix}1\\2\end{bmatrix}.
+\end{aligned}\]<small>不使用 softmax，所有输出以下按行向量写出，便于与 \(q_t^\top S_t\) 对齐。</small></div>
+<h3>第一步：写入 \(k_1v_1^\top\)</h3>
+<div class="formula">\[S_1=0+\begin{bmatrix}1\\0\end{bmatrix}\begin{bmatrix}1&2\end{bmatrix}=\begin{bmatrix}1&2\\0&0\end{bmatrix},\qquad y_1^\top=\begin{bmatrix}1&1\end{bmatrix}S_1=\begin{bmatrix}1&2\end{bmatrix}.\]</div>
+<p>直接计算也只有一个可见键：\(q_1^\top k_1=1\)，所以输出是 \(1\cdot v_1^\top=(1,2)\)。</p>
+<h3>第二步：前缀累加，而不是读取第三 token</h3>
+<div class="formula">\[S_2=S_1+\begin{bmatrix}0\\1\end{bmatrix}\begin{bmatrix}3&1\end{bmatrix}=\begin{bmatrix}1&2\\3&1\end{bmatrix},\qquad y_2^\top=\begin{bmatrix}1&1\end{bmatrix}S_2=\begin{bmatrix}4&3\end{bmatrix}.\]</div>
+<p>直接计算的两个标量分数为 \(q_2^\top k_1=1\)、\(q_2^\top k_2=1\)，故 \(1(1,2)+1(3,1)=(4,3)\)。</p>
+<h3>第三步：读出与三个标量权重完全一致</h3>
+<div class="formula">\[S_3=S_2+\begin{bmatrix}1\\1\end{bmatrix}\begin{bmatrix}1&0\end{bmatrix}=\begin{bmatrix}2&2\\4&1\end{bmatrix},\qquad y_3^\top=\begin{bmatrix}1&2\end{bmatrix}S_3=\begin{bmatrix}10&4\end{bmatrix}.\]</div>
+<p>直接路径中 \(q_3^\top k_1=1\)、\(q_3^\top k_2=2\)、\(q_3^\top k_3=3\)，所以 \(1(1,2)+2(3,1)+3(1,0)=(10,4)\)。两种加括号在每个位置都逐项一致。</p>
+<div class="correction"><span class="tag">反例：在位置 2 使用完整 \(S_3\)</span>若误用非因果恒等式，则 \(q_2^\top S_3=(1,1)S_3=(6,3)\)，而非正确答案 \((4,3)\)。多出的 \((2,0)\) 正好来自未来键 \(q_2^\top k_3=2\) 乘未来值 \(v_3^\top=(1,0)\)。这不是数值误差，而是可定位的未来信息泄漏。</div>
+<p>这个例子还解释了为什么 \(S_t\) 不能被理解为一个普通的 value 向量：它把 key 维与 value 维交叉保存，当前 query 决定取哪些 key 方向的线性组合。所谓“线性注意力记住历史”，更准确的说法是记住一组外积的加权和。</p>
+
+<h2 id="sec-lab">交互实验：改变序列长度与状态宽度</h2>
+<p>下面实验直接采用本页的 MAC 公式。先把 \(d_k,d_v\) 固定，移动 \(n\) 观察二次曲线与线性曲线；再固定 \(n\)，增大状态维度。特别注意理论交点并不等于实测 break-even，也不包括 softmax 或因果并行式的额外成本。</p>
+<div class="lab" data-lab="attention-cost"></div>
+<div class="note"><span class="tag">建议实验顺序</span>先复现 \(n=4096,d_k=d_v=128\) 的 \(4,294,967,296\) 与 \(134,217,728\) MAC；再把 \(n\) 调到 128，观察两者相等；最后让 \(d_v\) 远大于 \(d_k\)，用交点公式解释结果，而不是只读柱状图。</div>
+
+<h2 id="sec-pitfalls">易错点与论文／证据边界</h2>
+<div class="warn"><span class="tag">把“线性”当成无条件结论</span>右结合为 \(O(nd_kd_v)\) 是算术量级，不等于所有训练都快，也不等于总网络只有这一项。投影、MLP、归一化、特征映射、状态读写和 kernel 效率仍在；当 \(n\) 不大于维度交点时，右结合甚至可能有更多主体 MAC。</div>
+<div class="warn"><span class="tag">把 softmax 消去得太轻松</span>本页恒等式只在 \(\rho=I\) 时原样成立。标准 softmax 的指数和逐行分母不能被一句“结合律”消除。若采用核化线性注意力，必须另行说明特征映射、归一化状态和近似误差。</div>
+<div class="warn"><span class="tag">把并行式与递归式混成一种性能承诺</span>并行式便于训练，却保留二次中间关系；递归式解码便宜，却有顺序依赖。第 5 页的 duality 首先是输出等价与执行视角对偶，不是“既完全并行又全程线性”的免费午餐。</div>
+<div class="paper-card"><h3>原始材料能支持到哪里</h3><div class="paper-meta"><span class="org">CS336 Lecture 4</span> · PDF p.4–5 · 公式证据与导师推导分开阅读</div><div class="tldr">幻灯片给出恒等映射下的矩阵重排、递归形式和对偶观察；本页的 MAC／FLOP 双口径、理论交点、因果反例与信息边界是围绕这些公式的教学展开。</div><p>第 4 页还指向 Shen et al. 2018、Katharopoulos 2020 的核版本及 fast weight programmers 等联系，但本模块没有从这些名字反推未展示的实现细节。第 5 页末尾只说“给 \(S_{t-1}\) 加权 \(\gamma\) 得到 RetNet”，具体衰减与门控留到下一模块。第 2–3 页的图用于说明趋势与工具分类，不能替代同条件实验。</p></div>
+
+<h2 id="sec-recap">逻辑串联：从成本问题到因果状态</h2>
+<div class="formula left">上下文变长，逐查询—逐键关系成为压力来源<br>　→ local／global／sparse 改访问集合；系统工程改实现与数据搬运<br>　→ 想获得更结构性的收益，先令 \(\rho=I\)，利用矩阵结合律<br>　→ 左结合产生大关系矩阵；右结合产生小型键值状态<br>　→ softmax 非线性使标准形式不能直接照搬<br>　→ 因果掩码又禁止所有位置共享完整 \(K^\top V\)<br>　→ 为每个位置建立前缀状态 \(S_t\)，并行式与递归式于是对齐<br>　→ 得到固定状态与线性解码账本，同时失去无损逐 token KV 表示</div>
+<p>这条链最重要的不是“线性注意力更快”，而是<strong>每一次降低成本都对应一个明确前提</strong>。知道前提，才能在下一页理解为什么 RetNet、Mamba-2 与 Gated DeltaNet 要重新加入衰减、门控和状态擦除：它们是在固定状态内部重新争取表达能力。</p>
+
+<h2 id="sec-quiz">分层自测</h2>
+<div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+<div class="quiz">
+<details><summary>1. 概念辨析：local + global attention 与 FlashAttention 式系统工程都能控制长上下文成本，它们的输出函数与风险有何根本差别？</summary><div class="answer"><span class="tag">参考答案与推理</span>local + global 改变查询可访问的键集合，理想数学函数也随之改变，风险是远程依赖可能丢失或需跨层传播；系统工程主要通过分块、融合和减少 IO 来高效实现目标注意力，原则上保持输出函数。二者可组合，但评估时前者必须同时看质量与连通性，后者重点看数值、显存和实际吞吐，不能只用同一个“稀疏／加速”标签。</div></details>
+<details><summary>2. 机制推导：从矩阵形状推出两种顺序的 MAC 与 FLOPs，并求一般 \(d_k,d_v\) 下的交点。</summary><div class="answer"><span class="tag">参考答案与推理</span>\(QK^\top\) 为 \(n^2d_k\) MAC，随后乘 \(V\) 为 \(n^2d_v\) MAC，总计 \(n^2(d_k+d_v)\)；\(K^\top V\) 与随后的 \(QM\) 各为 \(nd_kd_v\) MAC，总计 \(2nd_kd_v\)。乘加各计一次时全部乘 2。令 MAC 相等得 \(n_*=2d_kd_v/(d_k+d_v)\)。当 \(d_k=d_v=d\) 时交点为 \(d\)。该结论不含投影、IO 与 kernel 常数。</div></details>
+<details><summary>3. 定量计算：若位置 \(t\) 的可见键为 \(k_1=(1,0)^\top,k_2=(0,1)^\top\)，值为 \(v_1=(1,2)^\top,v_2=(3,1)^\top\)，查询为 \(q=(1,2)^\top\)，用状态和直接求和分别求输出。</summary><div class="answer"><span class="tag">参考答案与推理</span>\(S=k_1v_1^\top+k_2v_2^\top=\begin{bmatrix}1&amp;2\\3&amp;1\end{bmatrix}\)，故 \(q^\top S=(1,2)S=(7,4)\)。直接分数为 \(q^\top k_1=1,q^\top k_2=2\)，输出 \(1(1,2)+2(3,1)=(7,4)\)。两路相同是因为这里没有 softmax，且状态恰好只含当前可见前缀。</div></details>
+<details><summary>4. 设计权衡：固定 \(d_k\times d_v\) 状态为何既可以说“足够”，又不能说“无损”？何时你仍可能保留 full attention？</summary><div class="answer"><span class="tag">参考答案与推理</span>对既定纯线性递推，未来只需旧状态与当前输入即可继续计算，所以它是该计算的充分状态；但多个历史可产生同一外积和，不能恢复单个 KV，也不能重新执行任意非线性注意力。精确检索、远程少数关键 token、需要原始 KV 重算的任务仍可能受益于 full attention。Hybrid 正是用部分二次层保留这类能力，而非承认线性层毫无价值。</div></details>
+<details><summary>5. 错误诊断：同学把 \((QK^\top\odot M)V\) 改成 \(Q(K^\top V)\)，测试发现输出偏大且短句答案受后续文本影响。请定位并修复；若再加上 softmax，修复是否足够？</summary><div class="answer"><span class="tag">参考答案与推理</span>完整 \(K^\top V\) 包含未来外积，掩码被移除后发生未来泄漏。应使用位置相关前缀 \(S_t=\sum_{s\le t}k_sv_s^\top\)，并计算 \(q_t^\top S_t\)，或保留显式掩码形式。加入标准 softmax 后仍不够：其指数与逐行归一化阻止简单右结合，需使用原 softmax 算法，或明确采用带特征映射与归一化状态的核化线性注意力，并重新评估近似。</div></details>
+</div>
+<div class="completion"><span>能独立答对五道题，再标记完成；尤其要能手推交点、前缀状态和未来泄漏反例。</span><button class="button small" type="button" data-complete="01" aria-pressed="false">标记本模块为已完成</button></div>
+<nav class="nav-footer" aria-label="模块前后导航"><a href="index.html"><span class="dir">上一页</span>总览与学习路线</a><a class="next" href="module_02.html"><span class="dir">下一页 · PDF p.6–11</span>门控递归与混合架构 →</a></nav>
+</div></main><button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body></html>

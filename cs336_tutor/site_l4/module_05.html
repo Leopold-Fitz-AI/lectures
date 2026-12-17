@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CS336 Lecture 4 模块 05：路由三轴、Token 与 Expert Choice、Top-K 门控数值例、细粒度和共享专家。">
+<title>模块 05 · 路由机制与专家结构 · CS336 L4 深度讲义</title>
+<link rel="stylesheet" href="style.css"><link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到正文</a>
+<button class="button menu-button" type="button" aria-label="打开课程导航" aria-expanded="false">☰</button>
+<button class="nav-backdrop" type="button" aria-label="关闭课程导航"></button>
+<aside class="sidebar" aria-label="课程导航">
+  <button class="button small nav-close" type="button" aria-label="关闭课程导航">关闭</button>
+  <div class="brand"><a href="index.html">CS336 · L4</a><span>注意力替代与 MoE 深度讲义</span></div>
+  <div class="sidebar-progress"><div class="progress-label"><span>学习进度</span><strong data-progress-count>0 / 12</strong></div><div class="progress-track"><div class="progress-fill"></div></div><a class="continue-link" href="module_01.html">继续学习</a></div>
+  <nav></nav>
+  <div class="foot">Stanford CS336<br>Lecture 4 · Attention Alternatives and MoE<br><a href="assets/lecture_04.pdf">原始 PDF · 60 页</a></div>
+</aside>
+<main id="main-content"><div class="content">
+<div class="kicker">MODULE 05 · PDF p.26–35 · 路由函数与专家结构</div>
+<h1>路由机制与专家结构：选谁、选多少、怎样加权</h1>
+<p class="lede">MoE 的名字只说明“有多个专家”，并没有规定路由由谁发起、专家应该多大、门控分数怎样归一化。本模块沿讲义的三条轴——routing function、expert sizes、training objectives——把设计空间展开：Token Choice、Expert Choice 与全局优化施加不同约束；full-softmax-mask、Top-K-softmax 与 sigmoid affinity 产生不同门控和梯度；fine-grained 与 shared experts 则在公共知识、专门化和组合灵活性之间重新分配容量。</p>
+<div class="note"><span class="tag">本模块核心问题</span>学完后，你应能回答：三类路由各有哪些约束，Expert Choice 为什么可能破坏因果作用域？为什么 softmax 不改变排名，却会改变门控与梯度？对 \(z=[2,1,0,-1]\)、\(K=2\) 能否手算三种门控？怎样同步调整 \(N,K,d_{ff}\) 保持专家主体参数和 FLOPs？DeepSeek 与 OLMoE 对 shared experts 的消融为什么不构成逻辑矛盾？</div>
+<div class="page-toc"><div class="toc-title">本页内容</div><ol>
+<li><a href="#sec-map">原始材料逐页地图</a></li>
+<li><a href="#sec-axes">设计空间的三条轴</a></li>
+<li><a href="#sec-choice">Token／Expert Choice 与全局路由</a></li>
+<li><a href="#sec-gates">Top-K 前后：门控与梯度数值例</a></li>
+<li><a href="#sec-fine">Fine-grained experts 与组合数</a></li>
+<li><a href="#sec-shared">Shared experts、消融与真实配置</a></li>
+<li><a href="#sec-lab">交互实验：门控与 V3 Bias</a></li>
+<li><a href="#sec-pitfalls">易错点与证据边界</a></li>
+<li><a href="#sec-recap">逻辑串联</a></li>
+<li><a href="#sec-quiz">五道分层自测</a></li>
+</ol></div>
+
+<h2 id="sec-map">原始材料逐页地图</h2>
+<p>本模块覆盖 <a class="chip" href="assets/lecture_04.pdf#page=26">PDF p.26</a> 至 <a class="chip" href="assets/lecture_04.pdf#page=35">PDF p.35</a>。p.27–34 的示意图与消融图用于辨认机制和实验趋势；p.35 是可直接核对的文字表。图中无法可靠支持的小数不转录，页面中的门控小数全部来自下面明确列出的数学计算。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>页码</th><th>内容</th><th>需要带走的问题</th></tr></thead>
+<tbody>
+<tr><td><a href="assets/lecture_04.pdf#page=26">p.26</a></td><td>MoE 的变化轴：routing function、expert sizes、training objectives。</td><td>架构比较不能只报“几个专家”，还要说明路由与目标。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=27">p.27</a></td><td>Token chooses expert、Expert chooses token、global routing via optimization。</td><td>谁拥有选择权，约束就落在谁身上。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=28">p.28</a></td><td>主流为 token-choice Top-K；给出 TC 与 EC 的消融图。</td><td>曲线是特定实验的比较，不证明 EC 在所有设置更好或更差。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=29">p.29</a></td><td>Top-K 的常见配置，以及 Hashing 基线。</td><td>学习式内容路由与固定分配应区分，Hash 不是“无效果的随机兜底”。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=30">p.30</a></td><td>早期 RL 路由、matching／linear assignment；Clark ’22。</td><td>离散策略与全局匹配是不同优化视角，年份应记为 2022。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=31">p.31</a></td><td>Top-K gating 细节，比较不同模型的 softmax 位置。</td><td>Top-K 的索引、权重分母和可微路径是三件事。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=32">p.32</a></td><td>更多、更小的 routed experts，加少数始终开启的 shared experts。</td><td>细化增加组合粒度；共享分支承担公共变换。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=33">p.33</a></td><td>DeepSeekMoE 消融：细粒度与 shared isolation 均有帮助。</td><td>比较时总参数和激活参数保持一致，但结论仍属于该实验。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=34">p.34</a></td><td>OLMoE：fine-grained 有收益，未观察到 shared 收益。</td><td>不同实证结果可以共存，不能把 shared 当普适必胜组件。</td></tr>
+<tr><td><a href="assets/lecture_04.pdf#page=35">p.35</a></td><td>近期模型的 Routed／Active／Shared／Fine-grained ratio 配置表。</td><td>真实设计的专家数、激活数和共享数差异很大，没有单一默认配方。</td></tr>
+</tbody></table></div>
+
+<h2 id="sec-axes">设计空间的三条轴：不要把它们揉成一个“MoE 类型”</h2>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>轴</th><th>具体决策</th><th>直接影响</th><th>本讲后续连接</th></tr></thead>
+<tbody>
+<tr><td><strong>Routing function</strong></td><td>Token／Expert Choice、Top-K、Hash、matching、全局优化；softmax／sigmoid 与归一化位置。</td><td>选择集合、每 token 计算、专家负载、门控权重、梯度路径与因果作用域。</td><td>本模块；离散可微性见模块 06。</td></tr>
+<tr><td><strong>Expert sizes</strong></td><td>\(N,K,N_s,d_{ff}\)，是否细化专家，shared 是否常驻。</td><td>总／激活参数、专家主体 FLOPs、组合数量、公共知识与专门化。</td><td>本模块；DeepSeek 代际配置见模块 10。</td></tr>
+<tr><td><strong>Training objectives</strong></td><td>语言建模损失之外的负载均衡、稳定性目标或其他训练信号。</td><td>路由是否均衡、优化是否稳定、目标是否改变主任务的梯度。</td><td>模块 06 先讲训练难题，模块 07 专讲均衡。</td></tr>
+</tbody></table></div>
+<p>三条轴相互耦合。例如，把专家中间维减半并增加专家数，会改变 router 输出宽度；把 Token Choice 改为 Expert Choice，会改变负载约束，进而改变均衡目标的必要性；增加 shared experts，则会在固定 active budget 下挤压 routed 分支的组合数。因此“这个模型是 Top-2 MoE”只是一项局部描述，远不足以复原计算图。</p>
+<div class="insight"><span class="tag">读配置的三问法</span>先问<strong>选择约束是什么</strong>，再问<strong>专家预算怎样划分</strong>，最后问<strong>训练用什么信号让路由可用</strong>。若一篇报告只回答第二问，你仍无法判断它的速度、梯度和稳定性。</div>
+
+<h2 id="sec-choice">Token／Expert Choice 与全局路由：约束决定行为</h2>
+<p>用二值矩阵 \(A\in\{0,1\}^{T\times N}\) 表示分配，\(a_{t,e}=1\) 表示 token \(t\) 使用专家 \(e\)，\(s_{t,e}\) 是相应分数。不同路由的本质差别，首先体现在对行和列的约束，而不是示意图箭头朝向。</p>
+<h3>Token Choice：每个 token 选专家</h3>
+<div class="formula">\[
+\mathcal S_t=\operatorname{TopK}_{e}(s_{t,e},K),\qquad
+\sum_{e=1}^{N}a_{t,e}=K
+\]<small>等式描述无丢弃的理想分配。若再设专家 capacity，溢出 token 可能被丢弃或走其他处理，实际每 token 的有效分配数可小于 \(K\)。</small></div>
+<p>它保证的是<strong>每个 token 的 routed 分支计算量</strong>，并不保证每个专家收到相同数量的 token。可另加 \(\sum_t a_{t,e}\le C\) 作为容量约束，但这会引入溢出决策。对因果语言模型，token-choice Top-K 只比较同一 token 的 \(N\) 个专家分数；只要 \(x_t\) 本身满足因果性，选择无需查看未来 token 的路由分数。</p>
+<h3>Expert Choice：每个专家选 token</h3>
+<div class="formula">\[
+\mathcal T_e=\operatorname{TopC}_{t}(s_{t,e}),\qquad
+\sum_{t=1}^{T}a_{t,e}=C
+\]<small>每个专家的 token 数被固定或封顶，但 \(\sum_e a_{t,e}\) 可以随 token 改变：一个 token 可能被多个专家选中，也可能一个都没有。</small></div>
+<p>EC 把负载约束直接放在专家一侧，有利于控制每个专家的批量，却牺牲了 Token Choice 的“每 token 固定 \(K\)”性质。尤其要注意<strong>因果作用域</strong>：若第 \(t\) 个位置的分配由“在整个序列中选出分数最高的 \(C\) 个 token”决定，那么未来位置 \(u>t\) 的分数可能把位置 \(t\) 挤出专家，当前输出就通过路由间接依赖未来。即使注意力本身是 causal mask，这种全局选择仍可能泄漏未来并造成训练—自回归推理不一致。</p>
+<div class="warn"><span class="tag">EC 并非天然非因果，全序列 EC 才有此风险</span>要用于因果生成，必须明确选择集合与可见范围，并保证训练和推理规则一致，例如限制在允许的前缀或其他不引入未来的作用域。跨 batch 的全局选择虽不一定是时间上的未来泄漏，也会让不同请求的计算互相耦合。只画一个 Top-C 公式而不写作用域，因果性尚未被证明。</div>
+<h3>Global routing／matching：把分配写成组合优化</h3>
+<div class="formula">\[
+\max_{A\in\{0,1\}^{T\times N}}\sum_{t,e}a_{t,e}s_{t,e}
+\quad\text{s.t.}\quad
+\sum_e a_{t,e}=K,\qquad \sum_t a_{t,e}=C
+\]<small>这是一个示意性双向约束形式；不同论文会改变容量、覆盖和目标。线性分配可同时考虑所有 token–expert 配对，而不是逐 token 贪心。</small></div>
+<p>全局方法更容易表达负载约束，却带来求解成本、可微性和作用域问题。若在整个序列上求解，同样要检查未来信息；若在每个训练 batch 上求解，还要检查 batch 组成是否改变单个样本的路由。p.30 将 matching 与 Clark 等（2022）联系起来，并将 RL 路由追溯到早期工作；RL 的具体梯度留到下一模块。</p>
+<figure class="diagram">
+<svg viewBox="0 0 840 330" role="img" aria-labelledby="routing-choice-title routing-choice-desc">
+<title id="routing-choice-title">三种路由约束示意</title><desc id="routing-choice-desc">Token Choice 固定每个 token 的专家数，Expert Choice 固定每个专家的 token 数，全局路由通过整体优化同时处理分配约束。</desc>
+<defs><marker id="m05-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 Z" fill="#526c60"/></marker></defs>
+<text x="140" y="32" text-anchor="middle" font-size="18" fill="#26362f">Token Choice</text>
+<text x="420" y="32" text-anchor="middle" font-size="18" fill="#26362f">Expert Choice</text>
+<text x="700" y="32" text-anchor="middle" font-size="18" fill="#26362f">Global / Matching</text>
+<g font-size="14" fill="#26362f">
+<rect x="28" y="65" width="55" height="34" rx="5" fill="#f7f4ec" stroke="#526c60"/><text x="55" y="87" text-anchor="middle">t1</text>
+<rect x="28" y="120" width="55" height="34" rx="5" fill="#f7f4ec" stroke="#526c60"/><text x="55" y="142" text-anchor="middle">t2</text>
+<rect x="28" y="175" width="55" height="34" rx="5" fill="#f7f4ec" stroke="#526c60"/><text x="55" y="197" text-anchor="middle">t3</text>
+<rect x="198" y="65" width="55" height="34" rx="5" fill="#eef3ef" stroke="#526c60"/><text x="225" y="87" text-anchor="middle">E1</text>
+<rect x="198" y="120" width="55" height="34" rx="5" fill="#eef3ef" stroke="#526c60"/><text x="225" y="142" text-anchor="middle">E2</text>
+<rect x="198" y="175" width="55" height="34" rx="5" fill="#eef3ef" stroke="#526c60"/><text x="225" y="197" text-anchor="middle">E3</text>
+<rect x="308" y="65" width="55" height="34" rx="5" fill="#f7f4ec" stroke="#526c60"/><text x="335" y="87" text-anchor="middle">t1</text>
+<rect x="308" y="120" width="55" height="34" rx="5" fill="#f7f4ec" stroke="#526c60"/><text x="335" y="142" text-anchor="middle">t2</text>
+<rect x="308" y="175" width="55" height="34" rx="5" fill="#f7f4ec" stroke="#526c60"/><text x="335" y="197" text-anchor="middle">t3</text>
+<rect x="478" y="65" width="55" height="34" rx="5" fill="#eef3ef" stroke="#526c60"/><text x="505" y="87" text-anchor="middle">E1</text>
+<rect x="478" y="120" width="55" height="34" rx="5" fill="#eef3ef" stroke="#526c60"/><text x="505" y="142" text-anchor="middle">E2</text>
+<rect x="478" y="175" width="55" height="34" rx="5" fill="#eef3ef" stroke="#526c60"/><text x="505" y="197" text-anchor="middle">E3</text>
+<rect x="610" y="88" width="180" height="102" rx="9" fill="#f6f0e3" stroke="#8b7444"/>
+<text x="700" y="119" text-anchor="middle">最大化总分配分数</text><text x="700" y="145" text-anchor="middle">同时检查行／列约束</text><text x="700" y="171" text-anchor="middle">与可见作用域</text>
+</g>
+<g stroke="#526c60" stroke-width="2" fill="none" marker-end="url(#m05-arrow)">
+<line x1="83" y1="82" x2="198" y2="82"/><line x1="83" y1="137" x2="198" y2="137"/><line x1="83" y1="192" x2="198" y2="192"/>
+<line x1="478" y1="82" x2="363" y2="82"/><line x1="478" y1="137" x2="363" y2="137"/><line x1="478" y1="137" x2="363" y2="192"/>
+</g>
+<g font-size="13" fill="#526c60">
+<text x="140" y="247" text-anchor="middle">约束每行：每 token 为 K</text><text x="140" y="272" text-anchor="middle">专家列负载仍需另管</text>
+<text x="420" y="247" text-anchor="middle">约束每列：每专家为 C</text><text x="420" y="272" text-anchor="middle">token 可被 0／1／多个专家选</text>
+<text x="700" y="247" text-anchor="middle">不是逐行独立贪心</text><text x="700" y="272" text-anchor="middle">全局可见性必须明确</text>
+</g>
+</svg>
+<figcaption>导师绘制的约束示意图，只展示方向与自由度，不对应 p.28 消融的数值结果。实际 Top-K／Top-C 可选择多个连接，此处为了可读性简化连线。</figcaption>
+</figure>
+<h3>Top-K 与 Hash：学习路由之外必须有基线</h3>
+<p>Top-K 根据当前表示产生内容相关分配，router 可以学习；Hash 则用固定规则把输入映射到专家，不需要学习 router 打分。Hash 的确定性和简单性不代表负载天然均匀，也不代表内容适配；是否均衡取决于哈希规则与数据分布。p.22 已显示 Hash 是有竞争力的稀疏容量基线，因此评估学习路由时，应问它是否在同 active、同 FLOPs、同训练数据下超过 Hash，而不是只超过 dense。</p>
+
+<h2 id="sec-gates">Top-K 前后：选择相同，门控和梯度可以完全不同</h2>
+<p>设四个专家的 logits 为 \(z=[2,1,0,-1]\)，\(K=2\)。无额外 bias 时，Top-K 集合都是 \(\mathcal S=\{E_1,E_2\}\)。但“怎样把分数变成输出权重”至少有三种不同定义。</p>
+<h3>方案一：full softmax → mask，不重归一化</h3>
+<div class="formula">\[
+p_i=\frac{e^{z_i}}{\sum_{j=1}^{N}e^{z_j}},\qquad
+ g_i=\begin{cases}p_i,&i\in\mathcal S,\\0,&i\notin\mathcal S.\end{cases}
+\]<small>先对全部 \(N\) 个专家归一化，再丢掉未选分支；选中的 \(K\) 个权重之和小于 1，不再除以其和。</small></div>
+<h3>方案二：Top-K → softmax</h3>
+<div class="formula">\[
+q_i=\frac{e^{z_i}}{\sum_{j\in\mathcal S}e^{z_j}}\ (i\in\mathcal S),
+\qquad q_i=0\ (i\notin\mathcal S)
+\]<small>只在选中的 \(K\) 个专家之间归一化，因此选中门控权重之和为 1。</small></div>
+<h3>方案三：V3 sigmoid affinity，bias 只参与选择</h3>
+<div class="formula">\[
+a_i=\sigma(z_i),\qquad
+\mathcal S_b=\operatorname{TopK}(\{a_j+b_j\}_{j=1}^{N},K),\qquad
+ g_i=\frac{a_i}{\sum_{j\in\mathcal S_b}a_j}\ (i\in\mathcal S_b)
+\]<small>未选专家门控为 0。这里 \(b_j\) 改变选择分数 \(a_j+b_j\)，最终输出权重仍由原始 affinity \(a_j\) 归一化；bias 的均衡更新将在模块 07 展开。</small></div>
+<h3>完整数值代入</h3>
+<div class="formula left">\[
+\sum_j e^{z_j}=e^2+e^1+e^0+e^{-1}
+=7.389056+2.718282+1+0.367879=11.475217
+\]
+\[
+p=[0.643914,\ 0.236883,\ 0.087144,\ 0.032059]
+\]
+\[
+\sigma(z)=[0.880797,\ 0.731059,\ 0.500000,\ 0.268941]
+\]</div>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>方案</th><th>选择</th><th>非零输出门控</th><th>权重和</th><th>归一化分母</th></tr></thead>
+<tbody>
+<tr><td>Full softmax → mask</td><td>\(E_1,E_2\)</td><td>\([0.643914,0.236883]\)</td><td>0.880797</td><td>全部四项，11.475217</td></tr>
+<tr><td>Top-K → softmax</td><td>\(E_1,E_2\)</td><td>\([0.731059,0.268941]\)</td><td>1.000000</td><td>\(e^2+e^1=10.107338\)</td></tr>
+<tr><td>Sigmoid affinity，bias 全 0</td><td>\(E_1,E_2\)</td><td>\([0.546449,0.453551]\)</td><td>1.000000</td><td>\(0.880797+0.731059=1.611856\)</td></tr>
+</tbody></table></div>
+<p>若只给第三个专家加 \(b_3=0.25\)，V3 选择分数变为 \([0.880797,0.731059,0.750000,0.268941]\)，于是选中 \(E_1,E_3\)，而不是 \(E_1,E_2\)。输出仍用原始 \(a\)：\(g_1=0.880797/(0.880797+0.5)=0.637890\)，\(g_3=0.362110\)。这一个例子同时说明：<strong>bias 可以改集合，却不直接作为加 bias 后的分数进入输出门控。</strong></p>
+<h3>Softmax 不改变排名，却不等于“顺序无所谓”</h3>
+<p>因为指数函数严格递增，且 full softmax 对所有专家使用同一个正分母，所以 \(z_i>z_j\iff p_i>p_j\)；sigmoid 也严格递增。因此无 bias 时，softmax 或 sigmoid 不会改变 Top-K 的索引。真正变化的是：</p>
+<ul>
+<li><strong>门控尺度：</strong>full-mask 的权重和为 0.880797，Top-K-softmax 为 1，二者对专家输出的整体缩放不同。</li>
+<li><strong>相对权重：</strong>同一对专家在 softmax 与 sigmoid 下的比值不同，输出加权和不同。</li>
+<li><strong>梯度耦合：</strong>固定选择集合后，full softmax 的 \(p_i\) 仍通过全分母依赖所有 \(N\) 个 logits；Top-K-softmax 只通过选中集合的分母耦合这 \(K\) 个 logits。未选 logits 对前者的选中门控仍可有梯度，对后者则没有这种分母路径。</li>
+</ul>
+<div class="note"><span class="tag">硬选择本身仍未被软化</span>以上梯度讨论都把 \(\mathcal S\) 暂时固定。Top-K 的索引何时跨越边界仍是离散事件，标准 mask 不给选择决策提供有用的普通梯度；模块 06 会专门处理这一点。</div>
+
+<h2 id="sec-fine">Fine-grained experts：主体预算不变，组合方式变多</h2>
+<p>Fine-grained 的核心不是简单“把 \(N\) 调大”，而是同时把专家切小、把每 token 的选择数调多。设每个 routed expert 被细分为 \(m\) 份：</p>
+<div class="formula">\[
+N'=mN,\qquad K'=mK,\qquad d'_{ff}=\frac{d_{ff}}{m}
+\]<small>假设隐藏维 \(d\) 不变、仍使用两矩阵专家，并先只比较 routed 专家主体，不含 router 与 shared。</small></div>
+<div class="formula">\[
+N'\cdot 2d d'_{ff}=mN\cdot2d\frac{d_{ff}}m=N\cdot2dd_{ff}
+\]
+\[
+K'\cdot4d d'_{ff}=mK\cdot4d\frac{d_{ff}}m=K\cdot4dd_{ff}
+\]<small>因此 routed 专家主体的总参数和每 token 前向 FLOPs 都保持不变。</small></div>
+<p>但可选组合从 \(\binom{N}{K}\) 变为 \(\binom{mN}{mK}\)。这允许 token 以更小粒度组合多个功能块。组合数是表达能力的一种组合视角，不等于所有组合都会被学到，也不保证训练收益；router 的分数学习、优化与负载约束仍决定哪些组合真正出现。</p>
+<h3>完整算例：\(N=4,K=2,d=8,d_{ff}=16,m=2\)</h3>
+<div class="formula left">\[
+N'=8,\qquad K'=4,\qquad d'_{ff}=8
+\]
+\[
+\text{原主体参数}=4\times(2\times8\times16)=1024,
+\qquad\text{新主体参数}=8\times(2\times8\times8)=1024
+\]
+\[
+\text{原主体 FLOPs}=2\times(4\times8\times16)=1024,
+\qquad\text{新主体 FLOPs}=4\times(4\times8\times8)=1024
+\]
+\[
+\binom42=6\quad\longrightarrow\quad\binom84=70
+\]</div>
+<p>若把 router 也纳入严格总账，原 router 参数为 \(dN=32\)，新 router 为 \(dN'=64\)；原总参数 1056，新总参数 1088。原 router 前向 FLOPs 为 \(2dN=64\)，新为 \(2dN'=128\)；总前向从 \(1024+64=1088\) 变为 \(1024+128=1152\)。所以“保持参数／FLOPs”必须注明是<strong>专家主体口径</strong>，不能掩盖 router 随 \(N\) 变宽。</p>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>项目</th><th>原配置</th><th>细化配置</th><th>是否保持</th></tr></thead>
+<tbody>
+<tr><td>Routed 数与选择数</td><td>\(N=4,K=2\)</td><td>\(N'=8,K'=4\)</td><td>数量均乘 2</td></tr>
+<tr><td>单专家中间维</td><td>16</td><td>8</td><td>除以 2</td></tr>
+<tr><td>专家主体总参数</td><td>1024</td><td>1024</td><td>保持</td></tr>
+<tr><td>专家主体前向 FLOPs</td><td>1024</td><td>1024</td><td>保持</td></tr>
+<tr><td>理论路由组合数</td><td>6</td><td>70</td><td>增加，不是等价比值保证</td></tr>
+<tr><td>含 router 总参数／FLOPs</td><td>1056／1088</td><td>1088／1152</td><td>不保持</td></tr>
+</tbody></table></div>
+
+<h2 id="sec-shared">Shared experts：公共知识与组合灵活性的权衡</h2>
+<p>Shared experts 不参与每 token 的稀疏竞争，而是始终执行。一个直观分工是：公共、频繁出现的变换由 shared 分支学习，routed experts 则把容量用于更有输入针对性的变换。这样可以减少每个 routed expert 都重复学习公共知识的压力。但 shared 不是免费加项：若固定每 token 的总 active budget，增加 shared 往往会占用本可用于 routed 选择的计算，降低组合灵活性；若保持 routed 选择不变而增加 shared，则总参数、active 参数与 FLOPs 都会增加。</p>
+<div class="formula">\[
+y_t=\underbrace{\sum_{e\in\mathcal S_t}g_{t,e}E_e(x_t)}_{\text{稀疏组合，}\lvert\mathcal S_t\rvert=K}
++\underbrace{\sum_{s=1}^{N_s}E_s^{shared}(x_t)}_{\text{所有 token 共享}}
+\]<small>权衡的关键不是“shared 有没有用”这句空话，而是固定什么预算、从 routed 分支拿走什么，以及公共知识是否确实成为瓶颈。</small></div>
+<div class="paper-card" id="paper-deepseek-ablation">
+<h3>DeepSeekMoE 的细粒度与共享专家消融（Dai et al., 2024）</h3>
+<div class="paper-meta"><span class="org">讲义锚点</span> · <a href="assets/lecture_04.pdf#page=32">p.32</a>–<a href="assets/lecture_04.pdf#page=33">p.33</a></div>
+<div class="tldr">在图注声明的相同总参数和激活参数条件下，依次加入 shared expert isolation 与更细的专家切分，观察整体表现改善。</div>
+<h4>背景</h4><p>传统粗粒度专家可能既要学公共模式，又要学专门模式，而且单 token 只能选择少数较大的功能块。</p>
+<h4>方法</h4><p>图中配置从“0 shared + 16 选 2”开始，随后加入 1 个 shared 并调整为 15 选 1，再以 1 shared 搭配 31 选 3、63 选 7 的更细粒度 routed experts。它同时改变专家粒度与选择粒度，而不是只增加参数。</p>
+<h4>结果</h4><p>讲义概括为更多专家与 shared experts 总体上有帮助；图注明确各比较模型具有相同总参数和激活参数。本页不转录归一化柱状图的小数。</p>
+<h4>局限</h4><p>结果属于该数据、训练与预算分配。消融支持此配置中的设计选择，不证明任意加入 shared 都改善，也不证明改善只由某一个机制解释。</p>
+<h4>传承</h4><p>细粒度 routed experts 加 shared experts 成为后续 DeepSeek／Qwen 等配置的重要设计词汇，也促使其他开放模型用独立消融检验，而不是直接照抄。</p>
+</div>
+<div class="paper-card" id="paper-olmoe-ablation">
+<h3>OLMoE 的独立消融</h3>
+<div class="paper-meta"><span class="org">讲义锚点</span> · <a href="assets/lecture_04.pdf#page=34">p.34</a>；训练效率背景见 <a href="assets/lecture_04.pdf#page=17">p.17</a></div>
+<div class="tldr">同样检验专家结构，讲义对其结果的概括是：fine-grained experts 有收益，而 shared experts 未显示收益。</div>
+<h4>背景</h4><p>一个架构组件在某一配方有效，不意味着它在另一训练设置中仍然有效；开放复现需要把设计选择分别放入自己的预算与训练曲线中检验。</p>
+<h4>方法</h4><p>p.34 一组曲线比较 routed-only 与“routed + 1 shared”，另一组比较不同专家数量的细粒度配置，并同时展示训练损失、验证损失和下游表现。</p>
+<h4>结果</h4><p>讲义明确概括为“Gains from fine-grained experts, none from shared experts”。这里保留这一限定，不把“none”扩写成所有指标都严格相等。</p>
+<h4>局限</h4><p>“未观察到收益”不是证明 shared 永远无效；曲线也不能自动说明差异究竟来自哪一个实现或超参数因素。</p>
+<h4>传承</h4><p>它与 DeepSeek 的结果共同塑造更成熟的结论：fine-grained 是值得优先检验的方向，shared 的收益具有条件性，需要在自己的 active budget 与训练配方中验证。</p>
+</div>
+<h3>两份消融为什么不矛盾</h3>
+<p>它们不是在同一个全受控宇宙中给出相反逻辑命题，而是不同实验条件下的条件结论。可能的差异包括 shared 占用 active budget 的方式、routed 专家数与粒度、训练数据和优化配置；讲义截图本身不足以把差异归因到其中某一项。因此不能编造“某数据更适合 shared”作为既定原因。能同时成立、且证据允许的结论是：<strong>DeepSeek 在其设置中观察到 shared 收益，OLMoE 在其设置中未观察到；两者都不足以建立普适因果。</strong></p>
+<h3>p.35：真实配置并不服从单一模板</h3>
+<div class="table-scroll"><table class="kv">
+<thead><tr><th>Model</th><th>Routed</th><th>Active</th><th>Shared</th><th>Fine-grained ratio</th></tr></thead>
+<tbody>
+<tr><td>GShard</td><td>2048</td><td>2</td><td>0</td><td>—</td></tr>
+<tr><td>Switch Transformer</td><td>64</td><td>1</td><td>0</td><td>—</td></tr>
+<tr><td>ST-MoE</td><td>64</td><td>2</td><td>0</td><td>—</td></tr>
+<tr><td>Mixtral</td><td>8</td><td>2</td><td>0</td><td>—</td></tr>
+<tr><td>DBRX</td><td>16</td><td>4</td><td>0</td><td>—</td></tr>
+<tr><td>Grok</td><td>8</td><td>2</td><td>0</td><td>—</td></tr>
+<tr><td>DeepSeek V1</td><td>64</td><td>6</td><td>2</td><td>1/4</td></tr>
+<tr><td>Qwen 1.5</td><td>60</td><td>4</td><td>4</td><td>1/8</td></tr>
+<tr><td>DeepSeek V3</td><td>256</td><td>8</td><td>1</td><td>1/14</td></tr>
+<tr><td>OLMoE</td><td>64</td><td>8</td><td>0</td><td>1/8</td></tr>
+<tr><td>MiniMax</td><td>32</td><td>2</td><td>0</td><td>~1/4</td></tr>
+<tr><td>Llama 4 (Maverick)</td><td>128</td><td>1</td><td>1</td><td>1/2</td></tr>
+</tbody></table></div>
+<p>此表按 p.35 照录，空缺的 fine-grained ratio 用破折号表示“原表未给”，不是数值 0。Active 与 Shared 也是原表的不同列，本站不擅自把 Active 改成“含 shared 的总激活数”。比较模型时，应回到各自定义确认口径，而不能仅凭表头自行统一。</p>
+
+<h2 id="sec-lab">交互实验：选择集合、门控权重与 Bias 两条通道</h2>
+<p>实验固定 \(z=[2,1,z_3,-1]\)，默认 \(z_3=0,K=2,b_3=0.25\)，正好复现上面的 V3 改选例子。先把 \(b_3\) 调为 0，核对三种方案都选择 \(E_1,E_2\) 但门控不同；再恢复 0.25，观察 V3 选为 \(E_1,E_3\)，而 full／Top-K-softmax 的索引仍只看 logits。</p>
+<div class="lab" data-lab="routing"></div>
+<div class="note"><span class="tag">实验时要分开的三列</span>“选中专家”是离散索引，“门控权重”是输出加权，“选择分数”是 V3 中 affinity 加 bias。把任何两列混为一谈，都会误读 V3；只看索引相同，也不能推断两种 softmax 的输出或梯度相同。</div>
+
+<h2 id="sec-pitfalls">易错点与证据边界</h2>
+<div class="warn"><span class="tag">易错 1 · Expert Choice 也保证每 token 固定 K</span>错误。EC 固定的是每个专家的 token 数，单个 token 可能被 0、1 或多个专家选择。若还有额外覆盖规则，必须另行写出，不能从 Top-C 自动推出。</div>
+<div class="warn"><span class="tag">易错 2 · Causal attention 足以保证 EC 因果</span>错误。即使 \(x_t\) 不看未来，若路由在整个序列上比较 token 分数，未来仍能改变当前分配。要检查算法的作用域，而不只检查 attention mask。</div>
+<div class="warn"><span class="tag">易错 3 · Softmax 单调，所以放哪里都一样</span>单调只保证无 bias 排名不变。full-mask 不重归一化会留下小于 1 的权重和，Top-K-softmax 会重归一化；分母不同还导致梯度耦合不同。</div>
+<div class="warn"><span class="tag">易错 4 · 细化后完整模型 FLOPs 严格不变</span>\(N'=mN,K'=mK,d'_{ff}=d_{ff}/m\) 保持的是两矩阵 routed 主体。router 输出从 \(N\) 变为 \(mN\)，其参数和 FLOPs 增长；shared 与其他 backbone 也要另算。</div>
+<div class="warn"><span class="tag">易错 5 · DeepSeek 与 OLMoE 必有一方“错了”</span>两份消融在不同设置中给出不同条件结果，不构成逻辑矛盾。正确做法是核对预算、配置与训练条件，而不是把其中一个结果上升为 shared 的普遍真理。</div>
+
+<h2 id="sec-recap">逻辑串联：从分配矩阵到专家组合</h2>
+<div class="formula formula-tree">
+路由函数／专家大小／训练目标［三条设计轴］<br>
+&nbsp;&nbsp;└─ 分配矩阵 A：Token Choice 管行，Expert Choice 管列，Global 同时优化<br>
+&nbsp;&nbsp;&nbsp;&nbsp;└─ EC／Global 若跨全序列选择 → 当前路由可能依赖未来<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ Top-K 给内容自适应；Hash 提供固定而有力的稀疏基线<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ Softmax 单调 → 无 bias 时索引不变<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 但 full-mask／Top-K-softmax 的分母、门控、梯度不同<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ V3：affinity + bias 负责选择，原 affinity 负责输出门控<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ \(N,K\) 乘 m、\(d_{ff}\) 除 m → 主体预算不变，组合增多<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ Shared 学公共知识，但会占用 active budget<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ DeepSeek 有收益、OLMoE 未观察到 → 条件性实证，而非矛盾
+<small>下一模块回答被暂时搁置的问题：Top-K 硬选择的普通梯度几乎处处为零，那么 router 到底怎样训练，随机扰动又能解决什么？</small>
+</div>
+
+<h2 id="sec-quiz">五道分层自测</h2>
+<div class="quiz-actions"><button class="button small" type="button" data-quiz-expand>展开全部答案</button><button class="button small" type="button" data-quiz-collapse>收起全部答案</button></div>
+<div class="quiz">
+<details><summary>1. 概念辨析：Token Choice 与 Expert Choice 各保证什么？为什么 EC 需要额外检查因果作用域？</summary><div class="answer"><span class="tag">参考答案与推理</span>Token Choice 在无丢弃时保证每 token 选择 \(K\) 个专家，即 \(\sum_e a_{t,e}=K\)，但不保证专家负载；EC 保证每专家选择 \(C\) 个 token，即 \(\sum_t a_{t,e}=C\)，但 token 的专家数可变。若 EC 在全序列做 Top-C，未来 token 的分数可能改变当前 token 是否被选，形成绕过 causal attention 的未来依赖。EC 本身并非必然非因果，关键是选择范围必须在训练和自回归推理中一致且不引入未来。</div></details>
+<details><summary>2. 机制推导：对 \(z=[2,1,0,-1]\)、\(K=2\)，写出 full-softmax-mask 与 Top-K-softmax 的门控，并解释梯度差异。</summary><div class="answer"><span class="tag">参考答案与推理</span>Full softmax 的分母为 11.475217，得到 \(p=[0.643914,0.236883,0.087144,0.032059]\)，选 \(E_1,E_2\) 后不重新归一化，门控为 \([0.643914,0.236883]\)，和为 0.880797。Top-K-softmax 的分母为 \(e^2+e^1=10.107338\)，门控为 \([0.731059,0.268941]\)，和为 1。固定选择后，前者选中门控仍通过全分母依赖所有 logits；后者只通过选中集合的分母耦合。两者硬 Top-K 索引本身都仍不可微。</div></details>
+<details><summary>3. 定量计算：令 \(N=4,K=2,d=8,d_{ff}=16\)，按 \(m=2\) 细化。计算新配置、专家主体参数／FLOPs、组合数，并指出 router 的变化。</summary><div class="answer"><span class="tag">参考答案与推理</span>新配置为 \(N'=8,K'=4,d'_{ff}=8\)。原、新专家主体参数均为 \(4\times2\times8\times16=8\times2\times8\times8=1024\)；主体前向 FLOPs 均为 \(2\times4\times8\times16=4\times4\times8\times8=1024\)。组合数由 \(\binom42=6\) 变为 \(\binom84=70\)。Router 参数由 \(dN=32\) 增至 \(dN'=64\)，前向由 64 增至 128 FLOPs，因此含 router 的总账并不严格不变。</div></details>
+<details><summary>4. 设计权衡：V3 中为什么 bias 可以改变选择却不应直接混入输出 affinity？shared experts 又为什么会减少组合灵活性？</summary><div class="answer"><span class="tag">参考答案与推理</span>V3 写法把职责分开：用 \(a_i+b_i\) 做 Top-K，让 bias 调整哪些专家被使用；输出仍用原始 \(a_i\) 在选中集合上归一化，使负载调整不必直接改写语言建模分支的门控语义。若把加 bias 分数直接作为输出，选择控制和输出加权就耦合。Shared experts 始终开启，在固定总 active budget 下会占用 routed 可激活名额或计算，减少可稀疏组合的部分；若保持 routed 不变，则必须接受额外参数与 FLOPs。</div></details>
+<details><summary>5. 错误诊断：某同学说“DeepSeek 证明 shared 有用，OLMoE 没测出来，所以直接照抄 DeepSeek 即可”。这句话有哪些证据问题？</summary><div class="answer"><span class="tag">参考答案与推理</span>DeepSeek 只在其同总参数、同激活参数的特定消融中观察到 shared 收益，并未证明普适因果；OLMoE 的独立实验未观察到 shared 收益，说明结论对设置敏感，而不是简单“没测出来”。直接照抄会忽略 active budget 如何分配、专家粒度、数据和训练配方等差异。合理做法是把 shared 当作待检验组件，在自己的预算下与 routed-only 基线比较，并同时报告质量、计算和系统成本。</div></details>
+</div>
+<div class="completion"><span>能手算三种门控、写出两类路由约束并解释两份消融的共存，再标记完成。</span><button class="button small" type="button" data-complete="05" aria-pressed="false">标记本模块为已完成</button></div>
+<nav class="nav-footer" aria-label="模块前后导航"><a href="module_04.html"><span class="dir">上一模块 · PDF p.14–25</span>MoE：容量与计算解耦</a><a class="next" href="module_06.html"><span class="dir">下一模块 · PDF p.36–39</span>离散路由如何训练 →</a></nav>
+</div></main>
+<button class="back-top" type="button" aria-label="返回顶部">↑</button>
+</body></html>

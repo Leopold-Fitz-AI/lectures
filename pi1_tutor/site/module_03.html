@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · MoT 总架构与从零视觉底座 · π₁ 深度论文讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">π₁ · Tutor</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 范式转向与历史脉络</div>
+    <a href="module_01.html">1 · 为什么需要动作原生预训练</a>
+    <a href="module_02.html">2 · 具身基础模型的四条技术谱系</a>
+    <div class="nav-group">第二部分 · π₁ 统一架构深拆</div>
+    <a href="module_03.html" class="active">3 · MoT 总架构与从零视觉底座</a>
+    <a href="module_04.html">4 · 动作与视频联合生成专家</a>
+    <a href="module_05.html">5 · 预训练中的强化学习与价值专家</a>
+    <a href="module_06.html">6 · 多层级具身推理与实时异步系统</a>
+    <div class="nav-group">第三部分 · 评测科学与真机实验</div>
+    <a href="module_07.html">7 · 物理任务视野（Horizon）评测科学</a>
+    <a href="module_08.html">8 · 六大复杂长程任务与自主纠错</a>
+    <a href="module_09.html">9 · 零样本跨本体迁移剖析</a>
+    <div class="nav-group">第四部分 · 表征验证、消融与未来</div>
+    <a href="module_10.html">10 · 动作原生 VLM 与冻结 ViT 探针</a>
+    <a href="module_11.html">11 · 控制变量消融与未披露项审计</a>
+    <a href="module_12.html">12 · 全局综览与通往多小时自主</a>
+  </nav>
+  <div class="foot">
+    Physical Intelligence · π₁<br>
+    Action-Native Pre-training · Dec 2026<br>
+    <a href="https://www.pi.website/blog/pi1" target="_blank" rel="noopener">官方博客 π₁ ↗</a> ·
+    <a href="https://www.pi.website/download/pi1.pdf" target="_blank" rel="noopener">论文 PDF ↗</a>
+  </div>
+</aside>
+
+<main>
+<div class="content">
+
+  <div class="kicker">MODULE 3 · 第二部分 · π₁ 统一架构深拆</div>
+  <h1>MoT 总架构与从零视觉底座：Eq.(1)、知识隔离、ViT-g/16 与滑动视觉记忆</h1>
+  <p class="lede">前两模块厘清了事后微调现成 VLM 为何会撞上物理自主天花板。从本模块起，我们撕开 \(\pi_1\) 的技术栈，直抵论文核心架构（<code>§3</code>、<code>Eq.(1)</code>、<code>Fig. 3</code>、<code>§3.1–3.2</code>）。核心张力十分尖锐：<strong>如何让同一个 8B 基础模型，同时保持通用语义推理不退化、连续灵巧控制亚毫米精准、分布式 RL 价值估计不拖垮主干，并在数十分钟任务中维持恒定 \(O(1)\) 视觉内存开销？</strong> \(\pi_1\) 打下的四块地基是：纯文本 8B Qwen3 起点与统一接口 <code>Eq.(1)</code>、三塔权重分离的 MoT、双轨梯度防火墙 <code>Knowledge Insulation</code>、从零五目标训练的 <code>ViT-g/16 + NaViT</code>，以及 1 Hz 六帧滚动视觉记忆。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-eq1">统一多模态接口 Eq.(1) 与纯文本 8B Qwen3 的起点抉择</a></li>
+      <li><a href="#sec-mot">Mixture-of-Transformers（MoT）三塔拓扑：共享上下文与权重解耦</a></li>
+      <li><a href="#sec-ki">知识隔离（Knowledge Insulation）：梯度防火墙与双通道动作监督</a></li>
+      <li><a href="#sec-vit">从零训练的视觉底座：ViT-g/16、NaViT 打包与五类监督目标</a></li>
+      <li><a href="#sec-memory">短程视觉记忆：1 Hz 滑动窗口注意力与 O(1) 滚动 KV Cache 推导</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-eq1">1 · 统一多模态接口 Eq.(1) 与纯文本 8B Qwen3 的起点抉择</h2>
+
+  <p>传统 VLA 最省事的路线是“拿现成开源 VLM 挂动作头再微调”。但 <code>pi1.pdf §5.5</code> 与官方博客的控制变量消融给出了惊人落差：把 \(\pi_1\) 主干换成同参数量的 <code>Qwen3-VL base</code>（原封不动保留视频联合训练、RL 优势条件化与多层级推理，并严格对齐机器人训练样本数）后：</p>
+  <ul>
+    <li><strong>短程子任务</strong>：任务进度从 <strong>83%</strong> 跌至 <strong>73%</strong>（−10 pts），吞吐量从 <strong>49.9 次/小时</strong> 跌至 <strong>36.4 次/小时</strong>（−27.1%）；</li>
+    <li><strong>更长程任务</strong>：误差复合放大——进度从 <strong>79%</strong> 跌至 <strong>59%</strong>（−20 pts），吞吐量从 <strong>9.8</strong> 暴跌至 <strong>3.4 次/小时</strong>（近 <strong>2.9×</strong> 差距）；博客 50% 物理任务视野直接缩短 <strong>−5 分 20 秒</strong>（6m53s → 1m33s）。</li>
+  </ul>
+
+  <p>根因在于<strong>不可逆的信息瓶颈压缩</strong>：互联网图文预训练只奖励粗粒度语义标签（“桌上有一把钢锯”），对夹爪 2 mm 缝隙、腕部接触形变、3D 表面法向与碰撞前兆毫无激励。视觉-语言空间一旦被纯语义锁死，靠规模小几个数量级的机器人微调很难重新“掰”回动作原生几何。</p>
+
+  <p>因此，\(\pi_1\) 拒绝从现成 VLM 出发，而是以<strong>纯文本 8B Qwen3 LLM（<code>[107]</code>，无任何既有视觉预训练）</strong>初始化语言主干，搭配完全从零训练的视觉编码器，在单次联合预训练中熔炼互联网数据、人类第一视角视频与机器人交互数据。全篇唯一编号公式 <code>Eq.(1)</code> 刻画了这套统一多模态接口：</p>
+
+  <div class="formula">
+    \[(l', a', I') = \pi\bigl((l, s, I)_{1:N}\bigr) \tag{1}\]
+    <small>输入 \((l, s, I)_{1:N}\) 为长度 \(N\) 的交错多模态序列（语言 \(l\)、本体状态 \(s\)、视觉 \(I\)）；输出为具身推理语言 \(l'\)、连续动作块 \(a' \in \R^{T \times d}\) 以及仅在训练期建模的未来视频 \(I'\)。</small>
+  </div>
+
+  <p>白板精读的第一条纪律，是把 <code>Eq.(1)</code> 的每个符号拆解到物理含义、张量形态与训练/推理边界：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>符号</th><th>物理含义</th><th>张量/序列形态与空间约定</th><th>训练 vs. 推理状态</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>\(l\)</td>
+          <td>任务指令、上一步 <code>&lt;plan&gt;</code>/<code>&lt;memory&gt;</code>、质量/速度/纠错元数据（★★★★★）、优势分位数 \(q\)（<code>p90</code>）</td>
+          <td>离散词表 token 序列，映射入 8B VLM 隐空间</td>
+          <td>训练与推理常驻；滑动窗口中<strong>全程持久可见</strong></td>
+        </tr>
+        <tr>
+          <td>\(s\)</td>
+          <td>机器人本体感受状态（关节角、夹爪开合度、底座/末端位姿）</td>
+          <td>连续低维向量序列，与视觉、语言交错排布</td>
+          <td>训练与推理常驻；提供当前运动学参考帧</td>
+        </tr>
+        <tr>
+          <td>\(I\)</td>
+          <td>多视角观测（当前帧 + 5 帧 1 Hz 历史，~5 s）；博客 <code>π ARM</code> 含 4 路相机：<code>Base 0</code>、<code>Base 1 (rear)</code>、<code>Left/Right wrist</code></td>
+          <td>可变长宽比与分辨率原图，经 <code>ViT-g/16 + NaViT</code> 编码</td>
+          <td>训练与推理常驻；推理期滚动 KV Cache 驱逐</td>
+        </tr>
+        <tr>
+          <td>\(l'\)</td>
+          <td>多层级具身推理：任务级 <code>&lt;think&gt;/&lt;plan&gt;/&lt;memory&gt;/&lt;subtask&gt;</code> 与动作级 <code>&lt;think&gt;</code>（含 0–1000 归一化坐标）</td>
+          <td>自回归离散语言流，由 8B VLM 主干以交叉熵预测（见模块 6）</td>
+          <td>训练与推理常驻；部署期按 1–2 s / ~250 ms 异步伺服</td>
+        </tr>
+        <tr>
+          <td>\(a'\)</td>
+          <td>连续动作块，统一兼容<strong>关节空间</strong>与<strong>相对末端执行器空间</strong></td>
+          <td>\(a' \in \R^{T \times d}\)（<strong>注：原文未披露具体块长 \(T\) 或控制频率 Hz</strong>）</td>
+          <td>训练期双轨监督（VLM 离散 token + 专家流匹配）；推理期仅专家输出</td>
+        </tr>
+        <tr>
+          <td>\(I'\)</td>
+          <td>未来视频演化预测，在冻结 Wan 视频 VAE 潜空间中记作 \(v_{\text{future}}\)（<code>Fig. 3</code> 为 \(z_{t+1}, z_{t+2}\)）</td>
+          <td>冻结视频 VAE 编码的连续时空潜变量（博客示意 +1 s、+4 s）</td>
+          <td><strong>仅限训练期（training only）</strong>；推理期裁剪为零开销（见模块 4）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>两个设计细节尤为关键：第一，输入写成<strong>交错序列 \((l, s, I)_{1:N}\)</strong>，使纯文本、通用图文 VLM、人类第一视角视频与多轮真机控制共享完全一致的序列接口，无需切换拓扑。第二，动作块 \(a' \in \R^{T \times d}\) 同时覆盖<strong>关节空间</strong>（适合已知本体高精度冗余协同，避开 IK 奇异点）与<strong>相对末端空间</strong>（在笛卡尔空间具备跨本体不变性，直接支撑模块 9 在 8 种仿真新本体与 2 种真机新本体上的零样本迁移）。</p>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 为何用纯文本 8B Qwen3 而非“从零训语言模型”？</span>
+    纯文本 8B Qwen3 已在万亿级代码与文本上沉淀出成熟的符号规划与长程指令解析能力，且<strong>从未对视觉特征做出偏 web 语义的压缩承诺</strong>。以此为起点，等于“零成本继承语言推理，同时保住视觉-动作对齐通道 100% 的可塑性”。
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3 · Eq.(1) · p.4</span> <span class="chip">pi1.pdf §5.5 · Fig. 17 · p.18</span> <span class="chip">Ref [107] · p.27</span> <a class="chip blog" href="https://www.pi.website/blog/pi1#-an-architecture-for-general-long-horizon-control" target="_blank" rel="noopener">Blog · 核心架构 ↗</a> <a class="chip blog" href="https://www.pi.website/blog/pi1#pi1-ablations" target="_blank" rel="noopener">Blog · 消融实验 ↗</a></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-mot">2 · Mixture-of-Transformers（MoT）三塔拓扑：共享上下文与权重解耦</h2>
+
+  <p>有了统一接口后，立刻面临架构抉择：完全模块化分离（高层 VLM 只吐一句短文本给低层策略）会制造<strong>信息窄瓶</strong>，丢掉深层注意力里已解析的 3D 空间与遮挡线索；而单塔稠密共享全部权重又会引爆双重灾难：（1）<strong>模态梯度冲突</strong>——离散 Zipf 语言（交叉熵）、高频连续流匹配速度场（MSE）与非平稳自举 TD 价值三股梯度硬挤在同一套 FFN 与投影矩阵里，彼此拉扯；（2）<strong>推理延迟失配</strong>——若每次流匹配 ODE 去噪步都重跑 8B 稠密主干，高频闭环实时性将彻底崩盘。</p>
+
+  <p>\(\pi_1\) 选用 <strong>Mixture-of-Transformers（MoT，<code>[108]</code>）三塔权重分离架构</strong>（对照 <code>pi1.pdf Fig. 3</code> 与博客 <code>π ARM</code> 图）：三座并行 Transformer 塔各自持有<strong>完全独立的非注意力参数</strong>（\(W_Q, W_K, W_V, W_O, \RMSNorm, \FFN\)），但共享同一层深的跨塔多头注意力以读取 8B VLM 主干的 KV Cache：</p>
+  <ol>
+    <li><strong>左塔 · 8B 动作原生 VLM 主干</strong>：读取 <code>ViT</code> 视觉流、指令、<code>&lt;plan&gt;/&lt;memory&gt;</code>、质量/速度元数据（<code>★★★★★</code> / <code>★★★★☆</code>）与优势条件 <code>p90</code>；输出任务级推理、动作级推理及训练期辅助<strong>离散动作 token</strong>（<code>Fig. 3</code> 示意 <code>34, 142</code>）。</li>
+    <li><strong>中塔 · 动作与视频联合生成专家</strong>：从零训练，读取带噪动作与训练期冻结 Wan <code>VAE</code> 未来视频潜变量，检索 VLM KV Cache，经条件流匹配输出连续动作块（<code>-1.7, 3.14</code>）与训练期未来视频潜变量 \(z_{t+1}, z_{t+2}\)（见模块 4）。</li>
+    <li><strong>右塔 · 价值专家</strong>：从零训练，挂接同一 VLM KV Cache（估计 \(Q\) 时同步读取动作），以分布式 TD 联合学习 \(V^{\pi_{\text{ref}}}, Q^{\pi_{\text{ref}}}\) 并在线计算优势分位数 \(q \in [0,1]\)（见模块 5）。</li>
+  </ol>
+
+  <div class="note">
+    <span class="tag">严谨边界 · 原文未披露项声明</span>
+    <code>pi1.pdf §3</code> 仅披露 VLM 主干初始化自 <strong>8B 纯文本 Qwen3</strong>，<strong>未披露</strong>生成专家与价值专家的具体参数量、隐藏宽度或层数缩放比例。分析 MoT 复杂度时须严格保持符号化。
+  </div>
+
+  <p>基于 Liang et al. <code>[108]</code> 的标准 MoT 形式化，记塔索引 \(m \in \{\VLM, \text{gen}, \text{val}\}\)，第 \(\ell\) 层中每个 token \(i\) 仅过所属塔 \(m(i)\) 的独立归一化与投影，再在共享注意力头维度 \(d_{\text{head}}\) 上拼接交互：</p>
+
+  <div class="formula">
+    \[\tilde{\mathbf{h}}_i^{(\ell)} = \RMSNorm^{(m(i), \ell)}\!\bigl(\mathbf{h}_i^{(\ell)}\bigr), \qquad
+    (\mathbf{q}_i^{(\ell)}, \mathbf{k}_i^{(\ell)}, \mathbf{v}_i^{(\ell)}) = \bigl(W_Q^{(m(i),\ell)}, W_K^{(m(i),\ell)}, W_V^{(m(i),\ell)}\bigr)\tilde{\mathbf{h}}_i^{(\ell)}\]
+    \[\mathbf{z}_{\text{gen}}^{(\ell)} = \Attn\!\Bigl(Q_{\text{gen}}^{(\ell)},\; \bigl[\StopGrad(K_{\VLM}^{(\ell)});\, K_{\text{gen}}^{(\ell)}\bigr],\; \bigl[\StopGrad(V_{\VLM}^{(\ell)});\, V_{\text{gen}}^{(\ell)}\bigr],\; M_{\text{asym}}\Bigr)\]
+    <small>标准 MoT <code>[108]</code> 展开：注意力全层耦合、投影与 FFN 彻底分治。推理期 8B VLM 只需 prefill 一次缓存 \((K_{\VLM}, V_{\VLM})\)，生成专家在多步流匹配 ODE 迭代中反复复用该 KV Cache，一举化解高层语义理解与低层高频伺服的延迟矛盾。</small>
+  </div>
+
+  <figure class="diagram-card" id="fig-m03-mot">
+    <svg viewBox="0 0 800 462" width="800" height="462" xmlns="http://www.w3.org/2000/svg"
+         font-family="-apple-system, PingFang SC, Helvetica Neue, sans-serif"
+         role="img" aria-label="图 3.1 π₁ Mixture-of-Transformers 三塔架构与 Knowledge Insulation 梯度流全景图">
+      <defs>
+        <marker id="m03-arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+        </marker>
+        <marker id="m03-arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="m03-arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+      </defs>
+
+      <rect x="0" y="0" width="800" height="462" rx="10" fill="#faf8f3"/>
+      <text x="400" y="26" text-anchor="middle" font-size="14.5" font-weight="700" fill="#2a251d">
+        图 3.1 · π₁ Mixture-of-Transformers（MoT）三塔架构与 Knowledge Insulation 梯度屏障
+      </text>
+
+      <!-- 顶部输出区 -->
+      <rect x="24" y="44" width="166" height="68" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="107" y="61" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f5a4c">任务级推理 (1–2 s)</text>
+      <g font-family="ui-monospace, SF Mono, Menlo, monospace" font-size="10">
+        <text x="107" y="77" text-anchor="middle" fill="#2a251d">&lt;think&gt; 场景核验/纠偏</text>
+        <text x="107" y="92" text-anchor="middle" fill="#2a251d">&lt;plan&gt; &lt;memory&gt; 更新</text>
+        <text x="107" y="106" text-anchor="middle" fill="#78705d">&lt;subtask&gt; 下一步子目标</text>
+      </g>
+
+      <rect x="200" y="44" width="142" height="68" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="271" y="61" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f5a4c">动作级推理 (~250 ms)</text>
+      <text x="271" y="79" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10" fill="#2a251d">&lt;think&gt; 接触与手部轨迹</text>
+      <text x="271" y="96" text-anchor="middle" font-size="10" fill="#78705d">含 2D 坐标点 (x, y)</text>
+
+      <rect x="352" y="44" width="96" height="68" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3" stroke-dasharray="4 2"/>
+      <text x="400" y="61" text-anchor="middle" font-size="11" font-weight="700" fill="#1f5a4c">离散动作 Token</text>
+      <text x="400" y="76" text-anchor="middle" font-size="10" fill="#78705d">仅训练期监督</text>
+      <rect x="364" y="84" width="32" height="20" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="380" y="98" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">34</text>
+      <rect x="404" y="84" width="34" height="20" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="421" y="98" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">142</text>
+
+      <rect x="466" y="44" width="102" height="68" rx="8" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="517" y="61" text-anchor="middle" font-size="11" font-weight="700" fill="#7d5f19">连续动作块 a'</text>
+      <text x="517" y="76" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10" fill="#78705d">ℝ^(T×d) 流匹配</text>
+      <rect x="475" y="84" width="40" height="20" rx="6" fill="#ffffff" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="495" y="98" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10" font-weight="700" fill="#7d5f19">-1.7</text>
+      <rect x="520" y="84" width="40" height="20" rx="6" fill="#ffffff" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="540" y="98" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10" font-weight="700" fill="#7d5f19">3.14</text>
+
+      <rect x="576" y="44" width="112" height="68" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="1.3" stroke-dasharray="4 2"/>
+      <text x="632" y="61" text-anchor="middle" font-size="11" font-weight="700" fill="#605690">未来视频潜变量</text>
+      <text x="632" y="76" text-anchor="middle" font-size="10" fill="#78705d">仅训练期 (推理=0)</text>
+      <rect x="587" y="84" width="40" height="20" rx="6" fill="#ffffff" stroke="#605690" stroke-width="1"/>
+      <text x="607" y="98" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10" font-weight="700" fill="#605690">z<tspan dy="2.5" font-size="8.5">t+1</tspan></text>
+      <rect x="635" y="84" width="42" height="20" rx="6" fill="#ffffff" stroke="#605690" stroke-width="1"/>
+      <text x="656" y="98" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10" font-weight="700" fill="#605690">z<tspan dy="2.5" font-size="8.5">t+2</tspan></text>
+
+      <rect x="702" y="44" width="76" height="68" rx="8" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="740" y="61" text-anchor="middle" font-size="11" font-weight="700" fill="#7d5f19">分布价值</text>
+      <text x="740" y="76" text-anchor="middle" font-size="10" fill="#78705d">TD 学习</text>
+      <circle cx="724" cy="94" r="10.5" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.1"/>
+      <text x="724" y="98" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10.5" font-weight="700" fill="#7d5f19">V</text>
+      <circle cx="756" cy="94" r="10.5" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.1"/>
+      <text x="756" y="98" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10.5" font-weight="700" fill="#7d5f19">Q</text>
+
+      <!-- 中央三塔 MoT 主体 -->
+      <rect x="24" y="144" width="424" height="148" rx="10" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="236" y="167" text-anchor="middle" font-size="13" font-weight="700" fill="#1f5a4c">
+        塔 1 · 动作原生多模态 VLM 主干（8B，Qwen3 纯文本初始化）
+      </text>
+      <text x="236" y="186" text-anchor="middle" font-size="10.4" fill="#4c4636">
+        独立权重 W_Q/K/V/O, FFN · 滑动视觉记忆 (6 帧 @ 1 Hz + 持久前缀)
+      </text>
+
+      <rect x="466" y="144" width="222" height="148" rx="10" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.6"/>
+      <text x="577" y="167" text-anchor="middle" font-size="12.5" font-weight="700" fill="#7d5f19">
+        塔 2 · 动作与视频生成专家
+      </text>
+      <text x="577" y="186" text-anchor="middle" font-size="10.2" fill="#4c4636">
+        从零训练 · 条件流匹配 · 共享时间投影
+      </text>
+
+      <rect x="702" y="144" width="76" height="148" rx="10" fill="#f0edf8" stroke="#605690" stroke-width="1.6"/>
+      <text x="740" y="167" text-anchor="middle" font-size="12" font-weight="700" fill="#605690">塔 3</text>
+      <text x="740" y="185" text-anchor="middle" font-size="11" font-weight="700" fill="#605690">价值专家</text>
+
+      <!-- 横跨三塔的共享注意力带 -->
+      <rect x="34" y="201" width="734" height="52" rx="8" fill="#ffffff" stroke="#78705d" stroke-width="1.3"/>
+      <text x="236" y="223" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f5a4c">
+        共享注意力层：产出 VLM KV Cache (K_VLM, V_VLM)
+      </text>
+      <text x="236" y="241" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10.2" fill="#78705d">
+        梯度仅来自 ∇L_lang + ∇L_disc-act（离散动作交叉熵）
+      </text>
+
+      <text x="577" y="223" text-anchor="middle" font-size="10.8" font-weight="700" fill="#7d5f19">
+        非对称掩码：v 关注 a，禁止 a 关注 v
+      </text>
+      <text x="577" y="241" text-anchor="middle" font-size="10" fill="#78705d">单向读取 VLM KV Cache</text>
+
+      <text x="740" y="224" text-anchor="middle" font-size="10.5" font-weight="700" fill="#605690">读取 KV</text>
+      <text x="740" y="241" text-anchor="middle" font-size="10" fill="#78705d">+ 动作</text>
+
+      <!-- 塔底说明（均在各塔安全内边距内） -->
+      <text x="236" y="276" text-anchor="middle" font-size="10.4" fill="#1f5a4c">
+        前向共享 KV Cache · 反向阻断生成/价值专家梯度回传
+      </text>
+      <text x="577" y="276" text-anchor="middle" font-size="10.2" fill="#7d5f19">
+        零初始化每层 RMSNorm 偏置 + mRoPE
+      </text>
+
+      <!-- Knowledge Insulation 防火墙虚线 + 错位放置于塔下空隙的 stopgrad 徽标（零遮挡） -->
+      <line x1="457" y1="138" x2="457" y2="326" stroke="#a1522c" stroke-width="2.5" stroke-dasharray="6 4"/>
+      <rect x="424" y="299" width="66" height="22" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+      <text x="457" y="314" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10.2" font-weight="700" fill="#a1522c">stopgrad</text>
+
+      <line x1="695" y1="138" x2="695" y2="326" stroke="#a1522c" stroke-width="2.2" stroke-dasharray="6 4"/>
+      <rect x="664" y="299" width="62" height="22" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="695" y="314" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10" font-weight="700" fill="#a1522c">stopgrad</text>
+
+      <!-- 前向 KV 读箭头 -->
+      <line x1="432" y1="227" x2="478" y2="227" stroke="#1f5a4c" stroke-width="2" marker-end="url(#m03-arr-green)"/>
+      <line x1="678" y1="227" x2="708" y2="227" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m03-arr-green)"/>
+
+      <!-- 塔 → 顶部输出 箭头 -->
+      <line x1="107" y1="144" x2="107" y2="117" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#m03-arr-green)"/>
+      <line x1="271" y1="144" x2="271" y2="117" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#m03-arr-green)"/>
+      <line x1="400" y1="144" x2="400" y2="117" stroke="#1f5a4c" stroke-width="1.6" stroke-dasharray="3 2" marker-end="url(#m03-arr-green)"/>
+      <line x1="517" y1="144" x2="517" y2="117" stroke="#2a251d" stroke-width="1.6" marker-end="url(#m03-arr-ink)"/>
+      <line x1="632" y1="144" x2="632" y2="117" stroke="#605690" stroke-width="1.6" stroke-dasharray="3 2" marker-end="url(#m03-arr-violet)"/>
+      <line x1="740" y1="144" x2="740" y2="117" stroke="#2a251d" stroke-width="1.6" marker-end="url(#m03-arr-ink)"/>
+
+      <!-- 底部输入区 (y = 344..414) -->
+      <rect x="24" y="344" width="154" height="68" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="101" y="364" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f5a4c">ViT-g/16 + NaViT</text>
+      <text x="101" y="381" text-anchor="middle" font-size="10.5" fill="#2a251d">从零训练 · 5 类目标</text>
+      <text x="101" y="398" text-anchor="middle" font-size="10" fill="#78705d">4 路相机 6 帧 @ 1 Hz</text>
+
+      <rect x="188" y="344" width="136" height="68" rx="8" fill="#ffffff" stroke="#78705d" stroke-width="1.2"/>
+      <text x="256" y="364" text-anchor="middle" font-size="11.5" font-weight="700" fill="#2a251d">指令与运行上下文</text>
+      <text x="256" y="381" text-anchor="middle" font-size="10" fill="#4c4636">Task prompt + 状态 s</text>
+      <text x="256" y="398" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10" fill="#78705d">prev &lt;plan&gt; &lt;memory&gt;</text>
+
+      <rect x="334" y="344" width="114" height="68" rx="8" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="391" y="364" text-anchor="middle" font-size="11" font-weight="700" fill="#7d5f19">元数据与优势条件</text>
+      <text x="391" y="381" text-anchor="middle" font-size="10" fill="#4c4636">质量 5★ · 速度 4★</text>
+      <text x="391" y="398" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10.2" font-weight="700" fill="#7d5f19">q ∈ [0,1] (p90)</text>
+
+      <rect x="466" y="344" width="102" height="68" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="517" y="364" text-anchor="middle" font-size="11" font-weight="700" fill="#7d5f19">动作流噪声</text>
+      <text x="517" y="381" text-anchor="middle" font-family="ui-monospace, SF Mono, monospace" font-size="10" fill="#4c4636">ε_a ~ N(0, I)</text>
+      <text x="517" y="398" text-anchor="middle" font-size="10" fill="#78705d">π₀ β-调度 τ_a</text>
+
+      <rect x="576" y="344" width="112" height="68" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="1.2" stroke-dasharray="4 2"/>
+      <text x="632" y="364" text-anchor="middle" font-size="11" font-weight="700" fill="#605690">冻结 Wan VAE</text>
+      <text x="632" y="381" text-anchor="middle" font-size="10" fill="#4c4636">未来视频 + 强噪 τ_v</text>
+      <text x="632" y="398" text-anchor="middle" font-size="10" fill="#78705d">仅训练期输入</text>
+
+      <rect x="702" y="344" width="76" height="68" rx="8" fill="#f3efe5" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="740" y="366" text-anchor="middle" font-size="10.5" font-weight="700" fill="#605690">在线 RL</text>
+      <text x="740" y="383" text-anchor="middle" font-size="10" fill="#4c4636">与策略同步</text>
+      <text x="740" y="399" text-anchor="middle" font-size="10" fill="#78705d">摊销主干</text>
+
+      <!-- 底部输入 → 中塔 箭头 -->
+      <line x1="101" y1="344" x2="101" y2="296" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#m03-arr-green)"/>
+      <line x1="256" y1="344" x2="256" y2="296" stroke="#2a251d" stroke-width="1.6" marker-end="url(#m03-arr-ink)"/>
+      <line x1="391" y1="344" x2="391" y2="296" stroke="#2a251d" stroke-width="1.6" marker-end="url(#m03-arr-ink)"/>
+      <line x1="517" y1="344" x2="517" y2="296" stroke="#2a251d" stroke-width="1.6" stroke-dasharray="3 2" marker-end="url(#m03-arr-ink)"/>
+      <line x1="632" y1="344" x2="632" y2="296" stroke="#605690" stroke-width="1.6" stroke-dasharray="3 2" marker-end="url(#m03-arr-violet)"/>
+
+      <!-- 图例底栏 -->
+      <rect x="24" y="426" width="754" height="24" rx="6" fill="#f3efe5"/>
+      <text x="400" y="442" text-anchor="middle" font-size="10.6" fill="#4c4636">
+        图例：实线框 = 训练与推理常驻通路 ｜ 虚线框 = 仅训练期辅助监督（推理零开销） ｜ 陶红虚线 stopgrad = Knowledge Insulation 梯度防火墙
+      </text>
+    </svg>
+    <figcaption><strong>图 3.1 · π₁ MoT 三塔总架构与知识隔离梯度流</strong>：对照 <code>pi1.pdf Fig. 3 (p.4)</code> 与官方博客 <code>π ARM</code> 架构图绘制。三塔在相同层深共享 VLM KV Cache，实现“高层语义无损透传、底层权重与梯度严格分治”。</figcaption>
+  </figure>
+
+  <div class="paper-card" id="card-mot">
+    <h3>Mixture-of-Transformers: A Sparse and Scalable Architecture for Multi-Modal Foundation Models</h3>
+    <div class="paper-meta">
+      <span class="org">Meta FAIR / Stanford</span> · Weixin Liang, Lili Yu, Liang Luo, Srinivasan Iyer, Luke Zettlemoyer 等 · 2024 ·
+      <a href="https://arxiv.org/abs/2411.04996" target="_blank" rel="noopener">arXiv:2411.04996</a>
+    </div>
+    <div class="tldr">一句话定位：按模态静态解耦所有非注意力参数（FFN、投影、归一化），仅在全局自注意力层面全模态耦合，以零额外单 token FLOPs 化解多模态梯度冲突。</div>
+
+    <h4>背景与核心方法</h4>
+    <p>早期统一多模态模型（Chameleon、Transfusion）将自回归文本与扩散图像塞进同一个稠密 Transformer，因模态梯度尺度悬殊而收敛缓慢。MoT 按 token 所属模态硬路由至各自独立的 \(W_Q^{(m)}, W_K^{(m)}, W_V^{(m)}, W_O^{(m)}, \FFN^{(m)}\)，唯独 Scaled Dot-Product Attention 跨模态联合执行。原论文显示，在 Chameleon 7B、Transfusion 图像模态及三模态扩展上，MoT 分别仅需稠密基线 <strong>55.8%</strong>、约 <strong>1/3</strong> 与 <strong>37.2%</strong> 的训练 FLOPs 即可匹敌同等损失。</p>
+
+    <h4>影响与传承（与 π₁ 的关系）</h4>
+    <p>\(\pi_1\) 将 MoT 模态分治拓展为具身三塔（8B VLM 理解推理塔、连续流匹配生成塔、分布式 RL 价值塔），并叠加 <code>Knowledge Insulation [30]</code> 单向梯度防火墙与非对称掩码，兼顾跨塔语义融合与实时异步伺服。</p>
+    <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3 · p.5</span> <span class="chip">Ref [108] · p.27</span></div>
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3 · Fig. 3 · p.4–5</span> <span class="chip">Ref [108] · p.27</span> <a class="chip blog" href="https://www.pi.website/blog/pi1#-an-architecture-for-general-long-horizon-control" target="_blank" rel="noopener">Blog · Mixture of Transformers ↗</a></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-ki">3 · 知识隔离（Knowledge Insulation）：梯度防火墙与双通道动作监督</h2>
+
+  <p>既然 MoT 已经将三塔权重彻底分开，<strong>为何 \(\pi_1\) 还必须施加 <code>Knowledge Insulation [30]</code>？</strong>答案在反向传播的链式法则里：生成专家与价值专家虽有独立权重，但在每一层都读取 VLM 产出的 \((K_{\VLM}^{(\ell)}, V_{\VLM}^{(\ell)})\)。若不加阻断，来自从零随机初始化专家的高方差流匹配梯度与非平稳自举 TD 梯度，会顺着 KV Cache 倒灌进 8B VLM 主干，迅速破坏其语言推理与通用多模态几何；反之，若彻底切断一切动作监督，VLM 又会沦为不懂操作接触的纯语义旁观者。</p>
+
+  <p><code>Knowledge Insulation [30]</code> 用“防火墙 + 清洁通道”一举破局（下式为 Driess et al. <code>[30]</code> 标准机制在 \(\pi_1\) <code>Fig. 3</code> 上的数学展开）：</p>
+
+  <div class="formula">
+    \[K_{\VLM}^{(\ell),\,\text{det}} = \StopGrad\!\bigl(K_{\VLM}^{(\ell)}\bigr), \qquad
+    V_{\VLM}^{(\ell),\,\text{det}} = \StopGrad\!\bigl(V_{\VLM}^{(\ell)}\bigr)\]
+    \[\nabla_{\theta_{\VLM}} \Loss_{\text{total}} = \underbrace{\nabla_{\theta_{\VLM}} \Loss_{\text{VLM-lang}}}_{\text{图文/任务与动作级推理}} + \underbrace{\nabla_{\theta_{\VLM}} \Loss_{\text{disc-act}}}_{\text{离散动作 token 交叉熵}} + \underbrace{\mathbf{0}}_{\leftarrow \text{生成专家阻断}} + \underbrace{\mathbf{0}}_{\leftarrow \text{价值专家阻断}}\]
+    <small>前向无损共享全层 VLM KV Cache；反向以 \(\StopGrad\) 令生成与价值专家对 \(\theta_{\VLM}\) 的偏导恒为零。VLM 自身的动作原生表征转由与语言同构的<strong>离散动作交叉熵损失 \(\Loss_{\text{disc-act}}\)</strong>（<code>Fig. 3</code> 示意 <code>34, 142</code>）塑造。</small>
+  </div>
+
+  <p>离散动作 token 与推理文本共享完全相同的优化几何（自回归分类交叉熵），梯度尺度和谐且收敛极快。由此，8B VLM 既在模块 10 的 56 项 VLM 基准上拿到 <strong>76.0%</strong>（超 27B Qwen3.6-27B 整整 <strong>+12.0 分</strong>），又为中右两塔提供了蕴含动作意识的高清 KV Cache。</p>
+
+  <div class="compare-grid">
+    <div class="compare-col warn">
+      <span class="col-tag">反面对照 · 无梯度隔离的端到端反传</span>
+      <h4>专家梯度倒灌 VLM 主干</h4>
+      <ul>
+        <li><strong>动力学震荡</strong>：流匹配早期高噪梯度与非平稳 TD 梯度冲击主干，收敛缓慢。</li>
+        <li><strong>灾难性遗忘</strong>：开放指令跟随与 VLM 空间推理能力受损。</li>
+      </ul>
+    </div>
+    <div class="compare-col">
+      <span class="col-tag">π₁ 方案 · Knowledge Insulation [30]</span>
+      <h4>Stop-Gradient 防火墙 + 离散动作双轨监督</h4>
+      <ul>
+        <li><strong>干净同构更新</strong>：VLM 仅受语言与离散动作交叉熵塑造；专家自由独立优化。</li>
+        <li><strong>推理零包袱</strong>：离散动作仅训练期监督，部署期仅由生成专家高频输出连续动作。</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="note">
+    <span class="tag">易混淆点 · 离散动作词表未披露</span>
+    虽然 <code>pi1.pdf §2</code> 引用了 <code>FAST [28]</code> 作为离散动作分词代表，但 <code>§3</code> 仅说明 VLM 主干训练期预测离散动作 token（<code>Fig. 3</code> 示意 <code>34, 142</code>），<strong>并未披露</strong> \(\pi_1\) 离散词表大小或具体量化算法。
+  </div>
+
+  <div class="paper-card" id="card-ki">
+    <h3>Knowledge Insulating Vision-Language-Action Models: Train Fast, Run Fast, Generalize Better</h3>
+    <div class="paper-meta">
+      <span class="org">Physical Intelligence</span> · Danny Driess, Jost Tobias Springenberg, Brian Ichter, Karl Pertsch, Sergey Levine 等 · NeurIPS 2025 ·
+      <span class="chip">Ref [30] · pi1.pdf p.22</span>
+    </div>
+    <div class="tldr">一句话定位：揭示连续流匹配梯度反传进 VLM 为何拖慢训练并损伤泛化，确立“<code>stopgrad</code> 隔离连续专家 + 主干预测离散动作 token”的标准 VLA 训练配方。</div>
+
+    <h4>核心机制与在 π₁ 中的升级</h4>
+    <p>在 \(\pi_0\) <code>[9]</code> 之后，研究团队发现纯离散分词（FAST <code>[28]</code>）泛化好但自回归慢、有量化误差，而端到端反传连续流匹配头又会破坏 VLM 泛化。论文通过在 KV Cache 接口施加 <code>stop-gradient</code> 隔离连续专家、并在主干侧挂载离散动作交叉熵损失，兼得快收敛、高泛化与高频连续控制。\(\pi_1\) 将该配方进一步推广至三塔 MoT 全家桶——同时隔离连续动作流匹配、未来视频潜变量流匹配与分布式 RL 价值专家的 TD 梯度。</p>
+    <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3, §3.3 · p.5</span> <span class="chip">Ref [30] · p.22</span></div>
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3, §3.3 · Fig. 3 · p.4–5</span> <span class="chip">Refs [28, 30] · p.22</span></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-vit">4 · 从零训练的视觉底座：ViT-g/16、NaViT 打包与五类监督目标</h2>
+
+  <p>把目光下沉到感知入口（<code>pi1.pdf §3.1</code>）：<strong>\(\pi_1\) 摒弃了一切现成 CLIP/SigLIPv2/Qwen-VL 视觉编码器，完全从零训练 <code>ViT-g/16 + NaViT packing</code>。</strong>为什么现成 web-only ViT 在机器人操控上“高度近视”？它存在三大结构性盲区：</p>
+  <ol>
+    <li><strong>对比学习主动丢弃 3D 度量几何与精细接触态</strong>：图文对比旨在把同类语义的不同视角拉近，天然抹平深度、表面法向与毫米级夹爪缝隙；</li>
+    <li><strong>固定正方形缩放与中心裁剪摧毁腕部手眼几何</strong>：宽幅俯视画面被压扁，而<strong>腕部相机里最关键的夹爪指尖恰恰紧贴画面边缘</strong>，中心裁剪等于蒙上机器人双眼；</li>
+    <li><strong>静态语义缺乏可供性与运动因果表征</strong>：特征空间从未被问过“何种视觉变化对应何种机械臂位移”。</li>
+  </ol>
+
+  <h3>4.1 ViT-g/16 主干与 NaViT 原生分辨率打包</h3>
+
+  <p>\(\pi_1\) 采用 <strong>ViT-g/16（<code>[109]</code>）</strong> 搭配 <strong>NaViT 序列打包（<code>[110]</code>）</strong>。NaViT 对任意原生分辨率 \(H_k \times W_k\) 图像按 \(16 \times 16\) 切出原生 patch 网格，将异构多相机画面首尾拼入定长序列，借助<strong>块对角注意力掩码</strong>（屏蔽跨图注意力）、<strong>分解式二维位置编码</strong>与<strong>掩码池化</strong>消除填充浪费与纵横比畸变，完整保留腕部相机边缘接触细节。</p>
+
+  <div class="note">
+    <span class="tag">严谨边界 · ViT-g/16 原论文规格 vs. π₁ 披露范围</span>
+    Zhai et al. (CVPR 2022 <code>[109]</code>) 定义的原始 <code>ViT-g</code>（原论文 Table 1 以 <code>14×14</code> patch 为例）约 1B 参数量级（40 层、隐维 1408、16 头）；\(\pi_1\) 采用 <code>16×16</code> patch 的 <code>ViT-g/16</code> 搭配 <code>NaViT</code> 打包，但 <strong><code>pi1.pdf §3.1</code> 并未公开是否微调层数、宽度或总参数量</strong>，研读时须严格区分原文献规格与 \(\pi_1\) 披露边界。
+  </div>
+
+  <h3>4.2 五类联合监督目标：逐一修补 web-only ViT 的感知盲区</h3>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>监督目标族</th><th>π₁ 原文机制（<code>§3.1</code>）</th><th>修补的 web-only ViT 盲区</th><th>冻结探针实证（<code>Fig. 16</code>，详见模块 10）</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>① 图文对比学习</strong></td>
+          <td>沿用 CoCa <code>[111]</code> 全局图像-文本对比损失（InfoNCE）</td>
+          <td>奠定开放词汇语义底座，防止退化为封闭场景专用特征</td>
+          <td>SSv2 视频 <strong>60</strong>（平 SigLIPv2，超 Qwen3-VL 54）；VQAv2 <strong>61</strong></td>
+        </tr>
+        <tr>
+          <td><strong>② 图像字幕生成</strong></td>
+          <td>沿用 CoCa <code>[111]</code> 自回归细粒度图像描述损失</td>
+          <td>强迫局部 patch 保留物体属性、数量与空间组合关系</td>
+          <td>5/7 通用视觉探针超越 Qwen3-VL ViT</td>
+        </tr>
+        <tr>
+          <td><strong>③ 动作监督</strong></td>
+          <td>联合 <strong>\(\ell_1\) 动作预测损失</strong> + <strong>动作对比目标（<code>[112]</code>）</strong></td>
+          <td>将视觉观测直接对齐到末端位移与夹爪开合因果流形</td>
+          <td>腕部夹爪状态 <strong>95%</strong>（vs. 72%/69%）；动作 \(\ell_1\) 误差 <strong>0.109</strong>（最低，vs. 0.117/0.121）</td>
+        </tr>
+        <tr>
+          <td><strong>④ 物体空间定位</strong></td>
+          <td>将<strong>边界框（bboxes）</strong>与<strong>关键点（keypoints）</strong>作为 caption 目标</td>
+          <td>把显式 2D 坐标感刻入视觉 patch，铺垫 <code>&lt;think&gt;</code> 指向坐标 <code>(x, y)</code></td>
+          <td>可供性 IIT-AFF <strong>71</strong>（vs. 64/27）、UMD <strong>68</strong>（vs. 65/40）；追踪 RoboTAP <strong>66</strong>（vs. Qwen3-VL 52）</td>
+        </tr>
+        <tr>
+          <td><strong>⑤ 稠密预测头</strong></td>
+          <td>任务专用头联合预测<strong>深度、表面法向量、语义分割掩码</strong></td>
+          <td>反制对比学习丢弃 3D 几何的痼疾，精准编码距离与法向</td>
+          <td>NYU Depth v2 <strong>87</strong>（vs. 78/71）；RobbyVLA 深度 <strong>75</strong>（vs. 61/43）；ADE20K <strong>46</strong>（vs. 43/28）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><code>Fig. 16</code> 冻结探针的结果极具说服力：在不微调视觉主干一丁点权重的情况下，\(\pi_1\) ViT 在腕部夹爪状态上以 <strong>95%</strong> 碾压 SigLIPv2（72%）和 Qwen3-VL（69%）整整 23–26 个百分点，在 RobbyVLA 深度和 IIT-AFF 可供性上分别领先 Qwen3-VL <strong>+32 分</strong>和 <strong>+44 分</strong>。现成 VLM 连手腕夹爪是否夹紧都看不准，从零重训动作原生 ViT 绝非炫技，而是物理长程自主的刚需。</p>
+
+  <div class="paper-card" id="card-vit-trilogy">
+    <h3>视觉底座三大柱石：NaViT ([110]) · CoCa ([111]) · Action-Image Contrastive ([112])</h3>
+    <div class="paper-meta">
+      <span class="org">Google Research / UC Berkeley &amp; NVIDIA</span> · Dehghani et al. (2023) · Yu et al. (2022) · Sharma et al. (2026) ·
+      <a href="https://arxiv.org/abs/2307.06304" target="_blank" rel="noopener">arXiv:2307.06304</a> ·
+      <a href="https://arxiv.org/abs/2205.01917" target="_blank" rel="noopener">arXiv:2205.01917</a> ·
+      <a href="https://arxiv.org/abs/2606.17256" target="_blank" rel="noopener">arXiv:2606.17256</a>
+    </div>
+    <div class="tldr">一句话定位：NaViT 解决原生多分辨率几何保真与吞吐，CoCa 统一全局对比与细粒度字幕语义，Action-Image Contrastive 将视觉流形锚定到机器人动作因果。</div>
+
+    <h4>三大组件如何协同并演进至 π₁</h4>
+    <ul>
+      <li><strong>NaViT（<code>[110]</code>）</strong>：<em>Patch n' Pack</em> 消除裁剪失真与 padding 浪费，天然适配广角俯视 + 腕部微距混合相机阵列；</li>
+      <li><strong>CoCa（<code>[111]</code>）</strong>：单次前向联合优化对比损失与字幕生成损失，兼得全局检索与细粒度组合语义；</li>
+      <li><strong>Contrastive Action-Image Pre-training（<code>[112]</code>）</strong>：在嵌入空间拉近对应相似动作转移的视觉观测、推远不同动作观测，与 \(\ell_1\) 数值动作回归互补（前者塑形跨环境不变流形，后者保证线性可解码精度）。</li>
+    </ul>
+    <p>\(\pi_1\) 将三者与边界框/关键点字幕定位、深度/法向/分割稠密头打包进同一轮从零 <code>ViT-g/16</code> 预训练，造就了模块 10 中“通用不掉队、具身全面夺冠”的视觉表征。</p>
+    <div class="steps-line">参考文献：<span class="chip">Refs [110–112] · pi1.pdf p.27</span></div>
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.1 · p.5</span> <span class="chip">pi1.pdf §5.4.2 · Fig. 16 · p.17–18</span> <span class="chip">Refs [109–112] · p.27</span></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-memory">5 · 短程视觉记忆：1 Hz 滑动窗口注意力与 \(O(1)\) 滚动 KV Cache 推导</h2>
+
+  <p>面对长达 20–30 分钟、4 路相机持续输入的真机任务，视觉历史留多长？仅看单帧（马尔可夫假设）无法分辨物体是否在滚动、夹爪是否刚滑脱、或瞬时被手臂遮挡的目标位置；而保留全历史帧会让注意力显存随时间线性 \(O(k)\) 膨胀、累计算力平方级 \(O(k^2)\) 爆炸，迅速击穿显存与实时控制延迟红线。</p>
+
+  <p><code>pi1.pdf §3.2</code> 采用<strong>带持久前缀的滑动窗口视觉记忆（<code>[113, 114]</code>）</strong>：每步仅注意<strong>当前多视角帧 + 此前 5 帧（1 Hz，共 6 帧，~5 s 窗口）</strong>；同时让<strong>任务指令、元数据与优势条件（<code>p90</code>）全程持久可见</strong>。推理期每到一帧新观测，追加新 KV 并驱逐最老视觉帧，令单步计算成本恒定。</p>
+
+  <h3>5.1 可复算的 KV Cache 与 FLOPs 复杂度账本</h3>
+
+  <p>下面套用标准 Transformer 系统模型对 \(\pi_1\) 披露的 <strong>6 帧 @ 1 Hz</strong> 规格做符号推导（<strong>严谨说明</strong>：因论文未公开单帧多视角视觉 token 数 \(M\) 与持久前缀长度 \(P\)，故以通用符号推导并核对无量纲压缩比）。设 VLM 层数 \(L_{\text{layers}}\)、KV 头数 \(n_{\text{kv}}\)、单头维 \(d_{\text{head}}\)、模型隐维 \(d_{\text{model}}\)、存储精度 \(b\) 字节，运行至第 \(k\) 秒：</p>
+
+  <div class="formula">
+    \[\begin{aligned}
+    \text{全历史长度：}\quad L_{\text{full}}(k) &= P + k M = \Theta(k), \qquad
+    \pi_1\text{ 滑窗长度：}\quad L_{\text{win}}(k) = P + \min(k, 6)M \xrightarrow{k \ge 6} P + 6M = O(1) \\
+    \text{Mem}_{\mathrm{KV}}^{\text{win}}(k) &= 2\,L_{\text{layers}}\,n_{\text{kv}}\,d_{\text{head}}\,(P + 6M)\,b = O(1) \\
+    \FLOPs_{\text{attn-step}}^{\text{win}}(k) &= L_{\text{layers}}\,Q_{\text{new}}\cdot 4\,d_{\text{model}}\,(P + 6M) = O(1)
+    \end{aligned}\]
+    <small>\(Q_{\text{new}}\) 为当前步新入队 query 数；因子 2 来自 K 与 V 两份缓存，单 token 注意力序列项为 \(2 L d_{\text{model}}\) MACs = \(4 L d_{\text{model}}\) FLOPs。</small>
+  </div>
+
+  <p>代入真实长程任务量级（如 <code>Fig. 10</code> 中 16 分钟折衣、27 分钟做烤蔬菜）：取 20 分钟（\(K = 1{,}200\) 秒，1 Hz 共 \(1{,}200\) 帧），视觉 KV Cache 压缩比高达 \(\frac{1{,}200 M}{6 M} = \mathbf{200\times}\)，整回合累计视觉注意力帧对数由 \(\frac{1}{2}K^2 \approx 7.2 \times 10^5\) 锐减至 \(6 K = 7.2 \times 10^3\)（<strong>100× 算力削减</strong>），且无论任务延长至半小时还是数小时，单步推理延迟纹丝不动。</p>
+
+  <h3>5.2 为什么必须持久锁定前缀？语义刚需与 Attention Sinks（<code>[113]</code>）</h3>
+
+  <p><code>§3.2</code> 并列引用 <strong>Attention Sinks（Xiao et al., 2024 <code>[113]</code>）</strong> 与 <strong>Sliding Window Attention Training（Fu et al., 2025 <code>[114]</code>）</strong>，背后是三重刚性机制：（1）<strong>语义不失忆</strong>：驱逐前缀会让机器人在第 6 秒后忘掉指令偏好与 <code>p90</code> 优势标签；（2）<strong>数值 Attention Sink 稳定器</strong>：因果 softmax 强制每行权重和为 1，模型天然把序列开头的初始 token 当作泄洪池吸收多余注意力概率质量；强行驱逐开头 token 会引发 softmax 分布崩塌与困惑度爆炸，而持久前缀恰好兼任功能与数值双重 Sink；（3）<strong>训练-推理分布一致（<code>[114]</code>）</strong>：预训练期即按滑动窗口训练，避免部署时硬截断引起的分布漂移。</p>
+
+  <figure class="diagram-card" id="fig-m03-sw">
+    <svg viewBox="0 0 800 370" width="800" height="370" xmlns="http://www.w3.org/2000/svg"
+         font-family="-apple-system, PingFang SC, Helvetica Neue, sans-serif"
+         role="img" aria-label="图 3.2 1 Hz 滑动视觉记忆注意力掩码与 O(1) 滚动 KV Cache 驱逐示意图">
+      <defs>
+        <marker id="m03-sw-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="m03-sw-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+      </defs>
+
+      <rect x="0" y="0" width="800" height="370" rx="10" fill="#faf8f3"/>
+      <text x="400" y="26" text-anchor="middle" font-size="14.5" font-weight="700" fill="#2a251d">
+        图 3.2 · 滑动窗口视觉记忆注意力掩码（左）与 O(1) 滚动 KV Cache 驱逐（右）
+      </text>
+
+      <!-- 左半 panel：注意力掩码矩阵 -->
+      <rect x="20" y="42" width="382" height="312" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="211" y="63" text-anchor="middle" font-size="12" font-weight="700" fill="#2a251d">
+        当前步 t 的视觉注意力掩码（持久前缀 + 6 帧 @ 1 Hz）
+      </text>
+      <text x="239" y="82" text-anchor="middle" font-size="10.5" font-weight="600" fill="#78705d">
+        被注意的 Key / Value（历史 → 当前）
+      </text>
+
+      <text x="108" y="99" text-anchor="middle" font-size="9.8" font-weight="700" fill="#7d5f19">前缀P</text>
+      <g font-family="ui-monospace, SF Mono, monospace" font-size="9.5" text-anchor="middle">
+        <text x="140" y="99" fill="#a49a83">t-7</text>
+        <text x="172" y="99" fill="#a49a83">t-6</text>
+        <text x="204" y="99" fill="#1f5a4c">t-5</text>
+        <text x="236" y="99" fill="#1f5a4c">t-4</text>
+        <text x="268" y="99" fill="#1f5a4c">t-3</text>
+        <text x="300" y="99" fill="#1f5a4c">t-2</text>
+        <text x="332" y="99" fill="#1f5a4c">t-1</text>
+        <text x="364" y="99" font-weight="700" fill="#1f5a4c">t</text>
+      </g>
+
+      <g font-size="10" text-anchor="end">
+        <text x="84" y="122" font-weight="700" fill="#7d5f19">前缀 P</text>
+        <text x="84" y="150" font-family="ui-monospace, SF Mono, monospace" fill="#a49a83">帧 t-6</text>
+        <text x="84" y="178" font-family="ui-monospace, SF Mono, monospace" fill="#4c4636">帧 t-5</text>
+        <text x="84" y="206" font-family="ui-monospace, SF Mono, monospace" fill="#4c4636">帧 t-3</text>
+        <text x="84" y="234" font-family="ui-monospace, SF Mono, monospace" fill="#4c4636">帧 t-1</text>
+        <text x="84" y="262" font-family="ui-monospace, SF Mono, monospace" font-weight="700" fill="#1f5a4c">当前 t</text>
+        <text x="84" y="290" font-weight="700" fill="#605690">推理 l'</text>
+      </g>
+
+      <!-- Row 0 -->
+      <rect x="94" y="106" width="28" height="24" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="108" y="122" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#7d5f19">✓</text>
+      <rect x="126" y="106" width="252" height="24" rx="3" fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.8"/>
+      <text x="252" y="122" text-anchor="middle" font-size="9.5" fill="#a49a83">因果屏蔽 (不可见未来帧)</text>
+
+      <!-- Row 1 -->
+      <rect x="94" y="134" width="28" height="24" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.8" opacity="0.6"/>
+      <rect x="126" y="134" width="60" height="24" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9" stroke-dasharray="3 2"/>
+      <text x="156" y="150" text-anchor="middle" font-size="9.5" fill="#a1522c">已驱逐</text>
+      <rect x="190" y="134" width="188" height="24" rx="3" fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.8"/>
+
+      <!-- Row 2 -->
+      <rect x="94" y="162" width="28" height="24" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="108" y="178" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#7d5f19">✓</text>
+      <rect x="126" y="162" width="60" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.7" opacity="0.45"/>
+      <rect x="190" y="162" width="28" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="204" y="178" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">✓</text>
+      <rect x="222" y="162" width="156" height="24" rx="3" fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.8"/>
+
+      <!-- Row 3 -->
+      <rect x="94" y="190" width="28" height="24" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="108" y="206" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#7d5f19">✓</text>
+      <rect x="126" y="190" width="60" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.7" opacity="0.45"/>
+      <rect x="190" y="190" width="92" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="236" y="206" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">✓  ✓  ✓</text>
+      <rect x="286" y="190" width="92" height="24" rx="3" fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.8"/>
+
+      <!-- Row 4 -->
+      <rect x="94" y="218" width="28" height="24" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="108" y="234" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#7d5f19">✓</text>
+      <rect x="126" y="218" width="28" height="24" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8" stroke-dasharray="2 2"/>
+      <text x="140" y="234" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#a1522c">×</text>
+      <rect x="158" y="218" width="28" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.7" opacity="0.5"/>
+      <rect x="190" y="218" width="156" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="268" y="234" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1f5a4c">✓  ✓  ✓  ✓  ✓</text>
+      <rect x="350" y="218" width="28" height="24" rx="3" fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.8"/>
+
+      <!-- Row 5: 当前帧 t -->
+      <rect x="94" y="246" width="28" height="24" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.6"/>
+      <text x="108" y="262" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#7d5f19">★</text>
+      <rect x="126" y="246" width="60" height="24" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2" stroke-dasharray="3 2"/>
+      <text x="156" y="262" text-anchor="middle" font-size="9.5" font-weight="700" fill="#a1522c">× 屏蔽/驱逐</text>
+      <rect x="190" y="246" width="188" height="24" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="284" y="262" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f5a4c">6 帧活跃滑窗 [t-5s … t]</text>
+
+      <!-- Row 6: 推理 l' -->
+      <rect x="94" y="274" width="28" height="24" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="108" y="290" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#7d5f19">★</text>
+      <rect x="126" y="274" width="60" height="24" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="1" stroke-dasharray="3 2"/>
+      <text x="156" y="290" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#a1522c">×  ×</text>
+      <rect x="190" y="274" width="188" height="24" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="284" y="290" text-anchor="middle" font-size="10.2" font-weight="700" fill="#605690">全见持久前缀 + 6 帧滑窗</text>
+
+      <text x="211" y="318" text-anchor="middle" font-size="10.2" fill="#7d5f19">
+        ★ 前缀 P = Prompt + 元数据 + 优势 p90（兼作 Attention Sink）
+      </text>
+      <text x="211" y="338" text-anchor="middle" font-size="10.2" fill="#78705d">
+        超 5 s 历史交由模块 6 文本 &lt;plan&gt;/&lt;memory&gt; 接力记录
+      </text>
+
+      <!-- 右半 panel：滚动 KV Cache 驱逐 -->
+      <rect x="418" y="42" width="362" height="312" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="599" y="63" text-anchor="middle" font-size="12" font-weight="700" fill="#2a251d">
+        推理期滚动 KV Cache 驱逐（t → t+1 恒定显存）
+      </text>
+
+      <text x="434" y="92" font-size="11" font-weight="700" fill="#2a251d">时刻 t（活跃长度 = P + 6M）：</text>
+      <rect x="434" y="102" width="76" height="34" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="472" y="118" text-anchor="middle" font-size="10" font-weight="700" fill="#7d5f19">持久前缀 P</text>
+      <text x="472" y="131" text-anchor="middle" font-size="9.5" fill="#78705d">永不驱逐</text>
+
+      <g font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">
+        <rect x="518" y="102" width="38" height="34" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+        <text x="537" y="123" font-weight="700" fill="#a1522c">t-5</text>
+        <rect x="560" y="102" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+        <text x="579" y="123" fill="#1f5a4c">t-4</text>
+        <rect x="602" y="102" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+        <text x="621" y="123" fill="#1f5a4c">t-3</text>
+        <rect x="644" y="102" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+        <text x="663" y="123" fill="#1f5a4c">t-2</text>
+        <rect x="686" y="102" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+        <text x="705" y="123" fill="#1f5a4c">t-1</text>
+        <rect x="728" y="102" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+        <text x="747" y="123" font-weight="700" fill="#1f5a4c">t</text>
+      </g>
+
+      <line x1="537" y1="138" x2="537" y2="170" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="3 2" marker-end="url(#m03-sw-warn)"/>
+      <text x="537" y="185" text-anchor="middle" font-size="10" font-weight="700" fill="#a1522c">驱逐最老帧 t-5</text>
+
+      <line x1="747" y1="184" x2="747" y2="210" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m03-sw-arr)"/>
+      <text x="712" y="177" text-anchor="middle" font-size="10" font-weight="700" fill="#1f5a4c">新帧 t+1 追加</text>
+
+      <text x="434" y="206" font-size="11" font-weight="700" fill="#2a251d">时刻 t+1（活跃长度仍为 P + 6M）：</text>
+      <rect x="434" y="216" width="76" height="34" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="472" y="232" text-anchor="middle" font-size="10" font-weight="700" fill="#7d5f19">持久前缀 P</text>
+      <text x="472" y="245" text-anchor="middle" font-size="9.5" fill="#78705d">原地驻留</text>
+
+      <g font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">
+        <rect x="518" y="216" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+        <text x="537" y="237" fill="#1f5a4c">t-4</text>
+        <rect x="560" y="216" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+        <text x="579" y="237" fill="#1f5a4c">t-3</text>
+        <rect x="602" y="216" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+        <text x="621" y="237" fill="#1f5a4c">t-2</text>
+        <rect x="644" y="216" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+        <text x="663" y="237" fill="#1f5a4c">t-1</text>
+        <rect x="686" y="216" width="38" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+        <text x="705" y="237" fill="#1f5a4c">t</text>
+        <rect x="728" y="216" width="38" height="34" rx="5" fill="#1f5a4c" stroke="#1f5a4c" stroke-width="1.4"/>
+        <text x="747" y="237" font-weight="700" fill="#ffffff">t+1</text>
+      </g>
+
+      <rect x="434" y="266" width="332" height="74" rx="7" fill="#f3efe5" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="446" y="286" font-size="10.4" font-weight="700" fill="#a1522c">
+        全历史：KV = O(k)，20 min (1200 s) → 200× 视觉显存
+      </text>
+      <text x="446" y="306" font-size="10.4" font-weight="700" fill="#1f5a4c">
+        π₁ 滑窗：KV = O(1)，单步 FLOPs 恒定，与任务时长无关
+      </text>
+      <text x="446" y="326" font-size="10.2" fill="#4c4636">
+        尺度接力：≤ 5 s 靠视觉滑窗 ｜ &gt; 5 s 靠文本档案 MEM
+      </text>
+    </svg>
+    <figcaption><strong>图 3.2 · 短程视觉记忆的滑动窗口掩码与滚动 KV Cache 驱逐</strong>：对照 <code>pi1.pdf §3.2 (p.5)</code> 与 <code>Refs [113, 114]</code>。左图展示“持久前缀 + 6 帧 1 Hz 滑窗”稀疏可见结构；右图展示推理期驱逐最老帧、追加新帧的 \(O(1)\) 恒定显存机制。</figcaption>
+  </figure>
+
+  <div class="warn">
+    <span class="tag">失效边界 · 5 秒视觉窗口之外怎么办？</span>
+    6 帧 1 Hz 滑窗覆盖 ~5 秒短程物理连续性；若 3 分钟前把酱料放进冰箱并关上门，视觉滑窗早已将其驱逐。正因如此，\(\pi_1\) 借助模块 6 详解的多尺度记忆（MEM 扩展 <code>[82]</code>）实现分工：<strong>短程（~5 s）高带宽动态交给视觉滑窗，长程（数十分钟）视野外状态交给周期性递归更新的文本 <code>&lt;plan&gt;/&lt;memory&gt;</code> 档案</strong>。
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.2 · p.5</span> <span class="chip">Refs [113, 114] · p.27</span></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-recap">全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    核心矛盾：事后微调现成 VLM 存在视觉几何压缩［消融：Qwen3-VL base 长程吞吐暴跌 2.9×，视野缩短 5m20s］<br>
+    &nbsp;&nbsp;└─ 起点破局 Eq.(1)：(l', a', I') = π((l, s, I)₁:N)，从纯文本 8B Qwen3 [107] 出发联合预训练<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 拓扑解耦 → MoT [108] 三塔分离：8B VLM + 生成专家 + 价值专家，共享全层 VLM KV Cache<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 梯度解耦 → Knowledge Insulation [30]：stopgrad 阻断专家梯度回传，VLM 预测离散动作 (34, 142) 塑造表征<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 感知地基 §3.1 → 从零训练 ViT-g/16 [109] + NaViT 打包 [110] + 五类监督（图文对比/字幕 + ℓ₁/动作对比 + 定位 + 稠密几何）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 冻结探针实证 (Fig. 16)：腕部夹爪 95% (vs 72%/69%)、RobbyVLA 深度 75 (vs 61/43)、动作 ℓ₁ 误差 0.109 最低<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;└─ 时序内存 §3.2 → 6 帧 1 Hz 滑动视觉记忆 + 持久前缀 (Prompt/Meta/p90 兼作 Attention Sink [113, 114])<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 滚动 KV 驱逐：20 分钟任务视觉显存压缩 200×，单步算力严格 O(1)
+    <small>左塔（8B VLM + 视觉底座 + 短程记忆）已拆透。下一模块进入中塔——动作与视频联合生成专家：条件流匹配、零延迟非对称掩码、解耦噪声调度与跨本体不变 mRoPE。</small>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-quiz">自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1 · 写出 π₁ 的统一接口 Eq.(1)，逐符号交代 \((l, s, I)\) 与 \((l', a', I')\) 的含义及训练/推理差异；并结合 §5.5 消融数据论证为何从纯文本 8B Qwen3 启动优于微调现成 Qwen3-VL。</summary>
+      <div class="answer"><span class="tag">参考答案</span><code>Eq.(1)</code> 为 \((l', a', I') = \pi((l, s, I)_{1:N})\)。输入为长度 \(N\) 的交错序列：\(l\) 为语言指令/运行上下文/元数据/优势条件，\(s\) 为本体状态，\(I\) 为多视角观测；输出 \(l'\) 为多层级具身推理，\(a' \in \R^{T \times d}\) 为关节或相对末端连续动作块，\(I'\) 为冻结视频 VAE 潜空间未来视频（<strong>仅训练期存在</strong>）。现成 VLM 的视觉-语言空间在纯 web 图文上已被不可逆地语义压缩，丢弃了深度、法向与腕部接触细节；从纯文本 8B Qwen3 启动可保留强语言规划骨架并从零建立动作原生视觉对齐。<code>§5.5 Fig. 17</code> 表明，换用 <code>Qwen3-VL base</code> 使短程进度从 83% 跌至 73%（吞吐 49.9→36.4/hr），更长程进度从 79% 暴跌至 59%（吞吐 9.8→3.4/hr，约 2.9× 差距，博客视野缩短 5m20s）。</div>
+    </details>
+
+    <details>
+      <summary>2 · 既然 MoT 三塔已经实现了非注意力权重分离，为什么 π₁ 仍必须施加 Knowledge Insulation？写出 VLM 主干参数 \(\theta_{\VLM}\) 的梯度分解式，并解释离散动作 token（<code>34, 142</code>）不可省略的原因。</summary>
+      <div class="answer"><span class="tag">参考答案</span>三塔虽分离了 \(W_Q/W_K/W_V/W_O/\FFN/\RMSNorm\)，但生成与价值专家仍跨层读取 \(K_{\VLM}^{(\ell)}, V_{\VLM}^{(\ell)}\)。若无阻断，随机初始化专家的高方差流匹配梯度与非平稳 TD 梯度会经 KV Cache 倒灌进 8B VLM，导致灾难性遗忘与收敛震荡。施加 \(\StopGrad\) 后，主干梯度分解为 \(\nabla_{\theta_{\VLM}} \Loss_{\text{total}} = \nabla_{\theta_{\VLM}} \Loss_{\text{VLM-lang}} + \nabla_{\theta_{\VLM}} \Loss_{\text{disc-act}} + \mathbf{0}_{\leftarrow \text{gen}} + \mathbf{0}_{\leftarrow \text{val}}\)。若省略离散动作预测头，VLM 主干将失去全部动作监督；离散动作采用与语言同构的自回归交叉熵目标，既安全塑造动作原生表征，又保护了通用 VLM 推理能力。</div>
+    </details>
+
+    <details>
+      <summary>3 · 列出 π₁ 从零训练 <code>ViT-g/16 + NaViT</code> 的全部 5 类监督目标，说明 NaViT 打包在多相机机器人场景中的价值，并用 <code>Fig. 16</code> 冻结探针数字佐证其优于 web-only ViT。</summary>
+      <div class="answer"><span class="tag">参考答案</span>五类目标：① 图文对比（CoCa）；② 图像字幕（CoCa）；③ 动作监督（\(\ell_1\) 动作预测 + 动作对比 <code>[112]</code>）；④ 物体空间定位（边界框与关键点作 caption 目标）；⑤ 稠密预测头（深度、表面法向、语义分割）。NaViT 通过原生 patch 打包 + 块对角掩码 + 分解式 2D 位置编码处理可变长宽比，避免正方形缩放引起的 3D 纵横比畸变和中心裁剪切掉腕部边缘夹爪接触区。<code>Fig. 16</code> 冻结探针中，\(\pi_1\) ViT 在腕部夹爪状态达 95%（vs. SigLIPv2 72%、Qwen3-VL 69%）、RobbyVLA 深度 75（vs. 61/43）、NYU Depth v2 87（vs. 78/71）、IIT-AFF 71（vs. 64/27）、动作 \(\ell_1\) 误差 0.109 最低，且 5/7 通用探针胜过 Qwen3-VL。</div>
+    </details>
+
+    <details>
+      <summary>4 · 设持久前缀占 \(P\) tokens，每帧多视角视觉占 \(M\) tokens。推导 π₁ 1 Hz 6 帧滑动窗口下第 \(k\) 秒（\(k \ge 6\)）的 KV Cache 显存与单步注意力 FLOPs，计算 20 分钟任务相对全历史注意力的视觉 KV 压缩比，并解释驱逐前缀的双重灾难。</summary>
+      <div class="answer"><span class="tag">参考答案</span>当 \(k \ge 6\) 时活跃长度恒为 \(P + 6M\)，故 \(\text{Mem}_{\mathrm{KV}} = 2 L_{\text{layers}} n_{\text{kv}} d_{\text{head}} (P + 6M) b = O(1)\)，单步新增 \(Q_{\text{new}}\) query 的注意力 FLOPs 恒为 \(L_{\text{layers}} Q_{\text{new}} \cdot 4 d_{\text{model}} (P + 6M) = O(1)\)。20 分钟 = \(1{,}200\) s，视觉 KV 压缩比为 \(1{,}200 M / (6 M) = 200\times\)。驱逐持久前缀（Prompt + 元数据 + <code>p90</code>）将引发双重灾难：① <strong>语义失忆</strong>，丢失任务指令与 RL 最优性条件；② <strong>Attention Sink 崩塌（<code>[113]</code>）</strong>，因果 softmax 权重和为 1，初始前缀充当泄洪池吸收冗余注意力质量，驱逐后导致注意力分布崩溃。</div>
+    </details>
+
+    <details>
+      <summary>5 · 综合设计题：若机器人需先开右侧抽屉取出蓝色螺丝刀放桌上，去左柜拿零件盒，5 分钟后再确认抽屉是否已关并归位螺丝刀，请剖析 <code>§3.2</code> 滑动视觉记忆的胜任区与失效区，并说明 π₁ 整体架构如何补齐缺口。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>胜任区（≤ 5 s）</strong>：抓取防滑脱、检测抽屉卡滞、双臂交接短暂遮挡恢复与物体滚动方向估计——均落在 6 帧 1 Hz（~5 s）高带宽滑窗内且成本恒为 \(O(1)\)。<strong>失效区（&gt; 5 s）</strong>：5 分钟后抽屉是否关严、螺丝刀初始位置早已滚出 5 秒窗口被驱逐。<strong>π₁ 补齐机制</strong>：通过 <code>§3.5</code> 扩展自 MEM <code>[82]</code> 的长程文本记忆，每 1–2 s 在任务级推理中递归更新结构化 <code>&lt;plan&gt;</code> 子目标清单与 <code>&lt;memory&gt;</code> 物体状态档案，并作为持久文本上下文持续馈入 VLM，形成“短程高频视觉滑窗 + 长程低频文本档案”的多尺度闭环。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_02.html"><span class="dir">← 上一模块</span>模块 2 · 具身基础模型的四条技术谱系</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>模块 4 · 动作与视频联合生成专家</a>
+  </div>
+
+</div>
+</main>
+</body>
+</html>

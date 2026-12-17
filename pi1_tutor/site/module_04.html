@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · 动作与视频联合生成专家 · π₁ 深度论文讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">π₁ · Tutor</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 范式转向与历史脉络</div>
+    <a href="module_01.html">1 · 为什么需要动作原生预训练</a>
+    <a href="module_02.html">2 · 具身基础模型的四条技术谱系</a>
+    <div class="nav-group">第二部分 · π₁ 统一架构深拆</div>
+    <a href="module_03.html">3 · MoT 总架构与从零视觉底座</a>
+    <a href="module_04.html" class="active">4 · 动作与视频联合生成专家</a>
+    <a href="module_05.html">5 · 预训练中的强化学习与价值专家</a>
+    <a href="module_06.html">6 · 多层级具身推理与实时异步系统</a>
+    <div class="nav-group">第三部分 · 评测科学与真机实验</div>
+    <a href="module_07.html">7 · 物理任务视野（Horizon）评测科学</a>
+    <a href="module_08.html">8 · 六大复杂长程任务与自主纠错</a>
+    <a href="module_09.html">9 · 零样本跨本体迁移剖析</a>
+    <div class="nav-group">第四部分 · 表征验证、消融与未来</div>
+    <a href="module_10.html">10 · 动作原生 VLM 与冻结 ViT 探针</a>
+    <a href="module_11.html">11 · 控制变量消融与未披露项审计</a>
+    <a href="module_12.html">12 · 全局综览与通往多小时自主</a>
+  </nav>
+  <div class="foot">
+    Physical Intelligence · π₁<br>
+    Action-Native Pre-training · Dec 2026<br>
+    <a href="https://www.pi.website/blog/pi1" target="_blank" rel="noopener">官方博客 π₁ ↗</a> ·
+    <a href="https://www.pi.website/download/pi1.pdf" target="_blank" rel="noopener">论文 PDF ↗</a>
+  </div>
+</aside>
+
+<main>
+<div class="content">
+
+  <div class="kicker">MODULE 4 · 第二部分 · π₁ 统一架构深拆</div>
+  <h1>动作与视频联合生成专家：条件流匹配、非对称掩码、解耦噪声与 mRoPE</h1>
+  <p class="lede">拆透 8B VLM 底座与从零视觉编码器后，我们进入 MoT 三塔的<strong>中塔——动作与视频联合生成专家（<code>pi1.pdf §3.3</code>）</strong>。本模块把五个严丝合缝的数学机关彻底摊开在白板上：为什么单靠低维动作标签学不出接触与物体动力学？<strong>条件流匹配（CFM）</strong>如何一次性击败 L2 模式平均灾难与离散动作量化上限？<strong>非对称块下三角掩码</strong>如何形式化证明推理期删除视频潜变量仍与完整模型比特级等价（零延迟），却在训练反向传播中源源不断向动作隐状态注入物理动力学梯度？以及为什么必须配套<strong>解耦噪声调度、单共享时间投影 RMSNorm 偏置、共享时间原点 mRoPE 与 Video Self-Flow</strong>才能跑通联合生成。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-why-joint">为什么把连续动作与未来视频塞进同一个生成专家？</a></li>
+      <li><a href="#sec-cfm">条件流匹配（CFM）完整数学推演：连续动作空间与冻结 Wan VAE 潜空间</a></li>
+      <li><a href="#sec-asym">非对称注意力掩码：零推理开销世界模型的形式化证明与反向梯度流</a></li>
+      <li><a href="#sec-noise">解耦噪声调度与单共享时间投影 RMSNorm 条件化</a></li>
+      <li><a href="#sec-mrope">多视角旋转位置编码（mRoPE）：共享时间原点与跨本体不变性证明</a></li>
+      <li><a href="#sec-selfflow">Video Self-Flow 辅助损失与五件套协同闭环</a></li>
+      <li><a href="#sec-pseudocode">端到端算法对比：训练期联合前向 vs. 推理期零开销欧拉采样</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-why-joint">1 · 为什么把连续动作与未来视频塞进同一个生成专家？</h2>
+
+  <p>机器人动作标签本质上是极度稀疏、低维的监督信号：每帧向量 \(a_t \in \R^d\) 只交代“机械臂转了多少度”，却<strong>从未告诉模型外部物理世界发生了什么</strong>——布料如何褶皱滑移、剥线钳合拢时铜芯是否露出、螺丝有没有滚出秤盘、抽屉是否卡滞。反观互联网视频与人类第一视角视频，富含海量稠密物理动力学监督，却缺机器人动作标签；而传统视频扩散世界模型（<code>[37–46]</code>）在真机部署时被迫先扩散生成未来视频，多秒级延迟直接摧毁高频闭环控制。</p>
+
+  <p><code>pi1.pdf §3.3</code> 的解法精准切中要害：<strong>从零训练统一生成专家，在训练期单次前向中联合流匹配连续动作块 \(a \in \R^{T \times d}\) 与冻结 Wan 视频 VAE（<code>[115]</code>）编码的未来视频潜变量 \(v_{\text{future}}\)；推理期则借非对称掩码将视频 token 整块裁剪，实现零延迟开销的纯动作高频伺服。</strong></p>
+
+  <p>先看 <code>pi1.pdf §5.5 Fig. 17</code> 与官方博客 <code>#pi1-ablations</code> 的外科手术式消融证据：变体 <code>No video co-training</code> <strong>保留 VAE 潜变量输入、仅移除训练期的视频预测损失</strong>（严格对齐机器人训练样本数），部署期计算图完全一致，但性能立跌：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>短程子任务评测变体（样本对齐）</th><th>任务进度（PDF / Blog 精确值）</th><th>成功吞吐量（次/小时）</th><th>移除视频损失的代价</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>\(\pi_1\)（完整联合动作+视频生成专家）</strong></td>
+          <td><strong>83%</strong>（<code>83.4 ± 2.2%</code>）</td>
+          <td><strong>49.9</strong>（<code>49.90 ± 5.77</code>）</td>
+          <td>基准（推理零视频开销）</td>
+        </tr>
+        <tr>
+          <td><code>No video co-training</code>（仅删视频损失）</td>
+          <td>76%（<code>76.2 ± 2.7%</code>）</td>
+          <td>44.0（<code>44.00 ± 5.34</code>）</td>
+          <td><strong>进度 −7 pts</strong>（−7.2 pp），<strong>吞吐 −5.9 / hr（−11.8%）</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>这 −7 个百分点进度与 −11.8% 吞吐跌幅甚至超过了移除 RL 优势条件化（−4 pts / −10.2%）——未来视频预测是一份<strong>仅在训练期买单、在部署期永久免费分红的动力学表征塑造器</strong>。</p>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.3 · p.5</span> <span class="chip">pi1.pdf §5.5 · Fig. 17 · p.17–18</span> <a class="chip blog" href="https://www.pi.website/blog/pi1#pi1-ablations" target="_blank" rel="noopener">Blog · Video Co-training 消融 ↗</a></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-cfm">2 · 条件流匹配（CFM）完整数学推演：连续动作空间与冻结 Wan VAE 潜空间</h2>
+
+  <p>先划清学术边界：<strong><code>pi1.pdf §3.3</code> 引用 Lipman et al. <code>[116]</code> 与 \(\pi_0\) <code>[9]</code>，未在正文中展开完整流匹配微积分推导。下面先按标准 CFM 理论完整推演，再对照说明 \(\pi_1\) 在动作与视频潜空间的具体应用。</strong></p>
+
+  <h3>2.1 从连续归一化流到 Conditional Flow Matching（<code>[116]</code>）</h3>
+
+  <p>生成建模旨在用含时向量场 \(u_\tau: [0,1]\times\R^D \to \R^D\) 驱动的常微分方程 \(\frac{d}{d\tau}\psi_\tau(x) = u_\tau(\psi_\tau(x))\)，将高斯先验 \(x_0 \sim p_0 = \Normal(\mathbf{0}, I)\) 搬运到数据分布 \(x_1 \sim q_{\text{data}}\)。直接拟合边缘速度场 \(u_\tau(x)\)（\(\Loss_{\FM}\)）因涉及全体数据的不可解积分而无法计算；Lipman et al. <code>[116]</code>（Theorem 2）证明，改为回归单样本条件路径 \(p_\tau(x \mid x_1)\) 的解析速度场 \(u_\tau(x \mid x_1)\)，其参数梯度与 \(\Loss_{\FM}\) <strong>严格恒等</strong>：</p>
+
+  <div class="formula">
+    \[\begin{aligned}
+    \nabla_\theta \Loss_{\FM}(\theta)
+    &= \nabla_\theta \E_{\tau,\, x \sim p_\tau}\!\left[\|v_\theta(\tau, x)\|_2^2 - 2\langle v_\theta(\tau, x),\, u_\tau(x)\rangle\right] \\
+    &\overset{(\star)}{=} \nabla_\theta \E_{\tau,\, x_1 \sim q,\, x \sim p_\tau(\cdot \mid x_1)}\!\left[\|v_\theta(\tau, x)\|_2^2 - 2\langle v_\theta(\tau, x),\, u_\tau(x \mid x_1)\rangle\right]
+    \;=\; \nabla_\theta \Loss_{\mathrm{CFM}}(\theta)
+    \end{aligned}\]
+    <small>步 \((\star)\) 利用边缘速度场恒等式 \(u_\tau(x)p_\tau(x) = \int u_\tau(x \mid x_1)p_\tau(x \mid x_1)q(x_1)\,dx_1\) 与 Fubini 交换积分次序，且与 \(\theta\) 无关的 \(\|u_\tau\|_2^2\) 偏导为零。</small>
+  </div>
+
+  <p>选取最优传输直线条件路径（Conditional OT linear path），插值轨道与目标速度场简练到极致：</p>
+
+  <div class="formula">
+    \[x_\tau = \tau x_1 + (1 - \tau) x_0, \qquad u_\tau(x_\tau \mid x_0, x_1) = x_1 - x_0\]
+    \[\Loss_{\mathrm{CFM}}(\theta) = \E_{\tau \sim p(\tau),\; x_1 \sim q_{\text{data}},\; x_0 \sim \Normal(\mathbf{0}, I)}\!\left[\bigl\|v_\theta(x_\tau, \tau, \mathbf{c}) - (x_1 - x_0)\bigr\|_2^2\right]\]
+    <small>\(\mathbf{c}\) 为条件上下文（在 \(\pi_1\) 中即 VLM KV Cache）。推理期从 \(x_0 \sim \Normal(\mathbf{0}, I)\) 出发，按 \(K\) 步欧拉积分 \(x_{\tau + \Delta\tau} = x_\tau + \Delta\tau \cdot v_\theta(x_\tau, \tau, \mathbf{c})\)（\(\Delta\tau = 1/K\)，<strong>注：原文未披露 \(K\)</strong>）即可得到干净样本。</small>
+  </div>
+
+  <div class="note">
+    <span class="tag">易混淆点 · \(\tau\) 与 \(1-\tau\) 方向约定严格等价</span>
+    Lipman et al. <code>[116]</code> 令 \(\tau = 0\) 为纯噪声、\(\tau = 1\) 为干净数据（正向欧拉步 \(x \leftarrow x + \Delta\tau \cdot v_\theta\)）；\(\pi_0\) <code>[9]</code> 沿用扩散习惯令 \(\tilde{\tau} = 1\) 为纯噪声、\(\tilde{\tau} = 0\) 为干净数据（插值 \((1-\tilde{\tau})x_{\text{data}} + \tilde{\tau}\boldsymbol{\epsilon}\)，反向欧拉步 \(x \leftarrow x - \Delta\tilde{\tau} \cdot v_\theta\)）。令 \(\tilde{\tau} = 1 - \tau\) 即见两者<strong>严格代数同构</strong>。下文统一以语义无歧义的“高噪声区 / 低噪声区”讨论调度偏斜。
+  </div>
+
+  <h3>2.2 为什么连续灵巧操作必须用 CFM，而非 L2 回归或纯离散分词？</h3>
+
+  <p>在 \(\pi_1\) 中，连续动作块 \(a \in \R^{T \times d}\) <strong>直接在原始连续动作空间做流匹配</strong>（同 \(\pi_{0.5}\) <code>[3]</code>，无 VAE 压缩损失），未来视频潜变量 \(v_{\text{future}}\)（<code>Fig. 3</code> 记为 \(z_{t+1}, z_{t+2}\)）则在<strong>冻结 Wan 视频 VAE（<code>[115]</code>）潜空间</strong>做流匹配，两者在单次前向中联合建模：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>动作建模范式</th><th>在双臂灵巧操作中的瓶颈</th><th>π₁ 中的角色分工</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>L2 均值回归</strong></td>
+          <td><strong>模式平均灾难</strong>：最优解为条件期望 \(\E[a \mid o]\)。面对“左绕/右绕”或“左手先/右手先”双峰选择，均值落入中间障碍区直接碰撞。</td>
+          <td>仅在 ViT 预训练探针中用作轻量 \(\ell_1\) 辅助监督，绝不作主策略输出</td>
+        </tr>
+        <tr>
+          <td><strong>纯离散动作分词</strong></td>
+          <td><strong>亚毫米量化上限与串行延迟</strong>：离散分箱或频域截断在焊线、剥线等精密操控上有精度天花板，逐 token 解码拉长闭环延迟。</td>
+          <td>仅挂在 8B VLM 主干作训练期辅助监督（<code>34, 142</code>），服务 Knowledge Insulation</td>
+        </tr>
+        <tr>
+          <td><strong>条件流匹配（CFM）</strong></td>
+          <td>无模式平均（单次采样落入单一合法模式），直线路径少步欧拉积分即可输出亚毫米平滑连续轨迹，且数学形式天然统一动作与视频潜变量。</td>
+          <td><strong>π₁ 推理期主动作输出引擎</strong> + 训练期联合视频动力学学习</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="paper-card" id="card-cfm">
+    <h3>Flow Matching for Generative Modeling</h3>
+    <div class="paper-meta">
+      <span class="org">Meta AI (FAIR) &amp; Weizmann Institute</span> · Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, Matthew Le · ICLR 2023 ·
+      <a href="https://openreview.net/forum?id=PqvMRDCJT9t" target="_blank" rel="noopener">OpenReview: PqvMRDCJT9t</a>
+    </div>
+    <div class="tldr">一句话定位：通过 Conditional Flow Matching 定理实现无仿真、直线最优传输轨迹的连续分布生成，彻底克服扩散模型弯曲路径多步采样的延迟瓶颈。</div>
+
+    <h4>核心方法与在 π₁ 中的演进</h4>
+    <p>用最优传输直线插值 \(x_\tau = \tau x_1 + (1-\tau)x_0\) 替代随机微分扩散路径，粒子近似匀速直线运动，显著降低欧拉积分截断误差，使少步采样即可逼近高精度连续多峰分布。\(\pi_1\) 将 \(\pi_0/\pi_{0.5}\) 的动作 CFM 进一步扩展为“原始动作空间 + 冻结 Wan VAE 未来视频潜空间”的单前向联合 CFM，收割视频物理动力学先验。</p>
+    <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.3 · p.5</span> <span class="chip">Ref [116] · p.28</span></div>
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3, §3.3 · Fig. 3 · p.4–5</span> <span class="chip">Refs [3, 9, 115, 116] · p.20, 27–28</span></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-asym">3 · 非对称注意力掩码：零推理开销世界模型的形式化证明与反向梯度流</h2>
+
+  <p>把动作块 \(a\) 与未来视频 \(v_{\text{future}}\) 放进同一序列后，若允许双向互看，一旦 \(a\) 在训练中依赖了 \(v_{\text{future}}\)，部署期删掉 \(v_{\text{future}}\) 会引发致命分布偏移，保留则付出多秒级视频生成延迟。<code>pi1.pdf §3.3</code>（呼应 <code>[42, 64, 65, 117]</code>）采用<strong>非对称块下三角注意力掩码</strong>彻底破局：将序列分为 \(\mathcal{C}\)（VLM KV Cache）、\(\mathcal{A}\)（带噪动作块 \(a_{\tau_a}\)）、\(\mathcal{V}\)（带噪未来视频 \(v_{\tau_v}\)），定义加性掩码矩阵 \(M \in \{0, -\infty\}^{3 \times 3}\)：</p>
+
+  <div class="formula">
+    \[M = \begin{array}{c|ccc}
+      \text{Query} \backslash \text{Key} & \mathcal{C}\text{ (VLM KV)} & \mathcal{A}\text{ (动作块 }a\text{)} & \mathcal{V}\text{ (未来视频 }v_{\text{future}}\text{)} \\
+      \hline
+      \mathcal{C}\text{ (VLM)} & 0\text{ (滑窗因果)} & -\infty & -\infty \\
+      \mathcal{A}\text{ (动作块)} & 0\text{ (}\StopGrad\text{)} & 0\text{ (块内双向)} & \mathbf{-\infty}\text{ (严禁依赖!)} \\
+      \mathcal{V}\text{ (未来视频)} & 0\text{ (}\StopGrad\text{)} & \mathbf{0}\text{ (前向读取!)} & 0\text{ (块内双向)}
+    \end{array}\]
+    <small>严格块下三角结构：\(\mathcal{V}\) 读取 \(\mathcal{C}, \mathcal{A}, \mathcal{V}\)；\(\mathcal{A}\) 仅读取 \(\mathcal{C}\)（经 Knowledge Insulation \(\StopGrad\)）与 \(\mathcal{A}\)，<strong>绝不读取 \(\mathcal{V}\)</strong>。</small>
+  </div>
+
+  <h3>3.1 形式化证明：推理期删掉视频 token 比特级等价</h3>
+
+  <p>对生成专家全部层 \(\ell = 0, \dots, L-1\) 做数学归纳：因 \(M_{\mathcal{A}, \mathcal{V}} = -\infty\)，动作块 query 对 \(\mathcal{V}\) 列的 softmax 权重恒为 \(\exp(-\infty) = 0\)，且每层逐 token RMSNorm 与 FFN 均位置独立，故动作隐状态 \(H_{\mathcal{A}}^{(\ell)}\) 满足封闭递推：</p>
+
+  <div class="formula">
+    \[H_{\mathcal{A}}^{(\ell+1)} = \mathcal{F}_{\theta_{\text{gen}}}^{(\ell)}\!\Bigl(H_{\mathcal{A}}^{(\ell)},\; \tau_a,\; \StopGrad\bigl(K_{\mathcal{C}}^{(\ell)}, V_{\mathcal{C}}^{(\ell)}\bigr)\Bigr) \implies \frac{\partial H_{\mathcal{A}}^{(\ell)}}{\partial H_{\mathcal{V}}^{(0)}} \equiv \mathbf{0}, \quad \hat{v}_{\theta_{\text{gen}}}^{(a)}(a_{\tau_a}, \tau_a, \mathcal{C}, \mathcal{V}) \equiv \hat{v}_{\theta_{\text{gen}}}^{(a)}(a_{\tau_a}, \tau_a, \mathcal{C})\]
+    <small>推理期删除全部 \(\mathcal{V}\) token 与冻结 Wan VAE，得到的动作速度场预测与保留视频时<strong>精确数学恒等</strong>（浮点比特级一致），视频推理延迟严格为 <strong>0</strong>。</small>
+  </div>
+
+  <h3>3.2 反向梯度流：既然 \(a\) 不看 \(v_{\text{future}}\)，为何视频损失仍令动作 +7 pts？</h3>
+
+  <p>关键在于矩阵左下角 \(M_{\mathcal{V}, \mathcal{A}} = 0\) 开通了前向因果路径 \(\mathcal{A} \to \mathcal{V}\)，而<strong>反向传播梯度永远逆着前向箭头回流</strong>！写出总损失 \(\Loss_{\text{gen}} = \Loss_a + \Loss_v + \Loss_{\text{self-flow}}\) 对共享权重 \(\theta_{\text{gen}}\) 与动作隐状态 \(H_{\mathcal{A}}^{(\ell)}\) 的精确梯度：</p>
+
+  <div class="formula">
+    \[\begin{aligned}
+    \frac{\partial \Loss_{\text{gen}}}{\partial \theta_{\text{gen}}} &= \frac{\partial \Loss_a}{\partial \theta_{\text{gen}}} + \underbrace{\frac{\partial (\Loss_v + \Loss_{\text{self-flow}})}{\partial \theta_{\text{gen}}}}_{\text{通道 1：共享专家权重内化物理动力学}} \\
+    \frac{\partial \Loss_{\text{gen}}}{\partial H_{\mathcal{A}}^{(\ell)}} &= \frac{\partial \Loss_a}{\partial H_{\mathcal{A}}^{(\ell)}} + \sum_{j = \ell}^{L-1} \underbrace{\frac{\partial (\Loss_v + \Loss_{\text{self-flow}})}{\partial H_{\mathcal{V}}^{(j+1)}} \cdot \frac{\partial H_{\mathcal{V}}^{(j+1)}}{\partial \bigl(K_{\mathcal{A}}^{(j)}, V_{\mathcal{A}}^{(j)}\bigr)} \cdot \frac{\partial \bigl(K_{\mathcal{A}}^{(j)}, V_{\mathcal{A}}^{(j)}\bigr)}{\partial H_{\mathcal{A}}^{(\ell)}}}_{\text{通道 2：经由 } \mathcal{V} \leftarrow \mathcal{A} \text{ 跨块注意力直灌动作隐表征!}} \neq \mathbf{0}
+    \end{aligned}\]
+    <small>物理直觉：前向因果是“动作决定未来世界”（\(\mathcal{A} \to \mathcal{V}\)），反向学习信号则是“未来世界拷问动作表征”（\(\nabla\Loss_v \to H_{\mathcal{A}}\)）。部署期考官 \(\mathcal{V}\) 离场，已被物理动力学锤炼成型的共享权重 \(\theta_{\text{gen}}\) 与动作表征映射完整保留，白赚 +7 pts 进度与 +11.8% 吞吐！</small>
+  </div>
+
+  <figure class="diagram-card" id="fig-m04-asym">
+    <svg viewBox="0 0 800 380" width="800" height="380" xmlns="http://www.w3.org/2000/svg"
+         font-family="-apple-system, PingFang SC, Helvetica Neue, sans-serif"
+         role="img" aria-label="图 4.1 非对称块注意力掩码矩阵对比：训练期梯度回流 vs 推理期零开销裁剪">
+      <defs>
+        <marker id="m04-arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+
+      <rect x="0" y="0" width="800" height="380" rx="10" fill="#faf8f3"/>
+      <text x="400" y="26" text-anchor="middle" font-size="14.5" font-weight="700" fill="#2a251d">
+        图 4.1 · 非对称块注意力掩码矩阵：训练期动力学梯度注入（左）vs. 推理期零开销裁剪（右）
+      </text>
+
+      <!-- 左半：训练模式 -->
+      <rect x="20" y="42" width="398" height="322" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="219" y="64" text-anchor="middle" font-size="12.5" font-weight="700" fill="#2a251d">
+        训练期：3×3 块下三角掩码（联合单次前向）
+      </text>
+      <text x="260" y="82" text-anchor="middle" font-size="10.5" font-weight="600" fill="#78705d">Key / Value 块</text>
+      <g font-size="10.5" font-weight="700" text-anchor="middle">
+        <text x="164" y="99" fill="#1f5a4c">C · VLM KV</text>
+        <text x="260" y="99" fill="#7d5f19">A · 动作块 a</text>
+        <text x="356" y="99" fill="#605690">V · 视频 v_fut</text>
+      </g>
+      <g font-size="10.5" font-weight="700" text-anchor="end">
+        <text x="110" y="136" fill="#1f5a4c">C · VLM</text>
+        <text x="110" y="194" fill="#7d5f19">A · 动作块</text>
+        <text x="110" y="252" fill="#605690">V · 未来视频</text>
+      </g>
+
+      <!-- Row 0 -->
+      <rect x="119" y="107" width="90" height="52" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="164" y="130" text-anchor="middle" font-size="11" font-weight="700" fill="#1f5a4c">✓ 允许</text>
+      <text x="164" y="147" text-anchor="middle" font-size="9.5" fill="#4c4636">滑窗因果</text>
+
+      <rect x="215" y="107" width="90" height="52" rx="6" fill="#f3efe5" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="260" y="137" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#a49a83">−∞ 屏蔽</text>
+
+      <rect x="311" y="107" width="90" height="52" rx="6" fill="#f3efe5" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="356" y="137" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#a49a83">−∞ 屏蔽</text>
+
+      <!-- Row 1 -->
+      <rect x="119" y="165" width="90" height="52" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="164" y="187" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f5a4c">✓ 读 KV</text>
+      <text x="164" y="204" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#a1522c">stopgrad</text>
+
+      <rect x="215" y="165" width="90" height="52" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="260" y="187" text-anchor="middle" font-size="11" font-weight="700" fill="#7d5f19">✓ 块内双向</text>
+      <text x="260" y="204" text-anchor="middle" font-size="9.5" fill="#4c4636">连续动作 a</text>
+
+      <rect x="311" y="165" width="90" height="52" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.7" stroke-dasharray="4 2"/>
+      <text x="356" y="187" text-anchor="middle" font-size="11" font-weight="700" fill="#a1522c">× −∞ 严禁</text>
+      <text x="356" y="204" text-anchor="middle" font-size="9.5" fill="#a1522c">a 不依赖 v</text>
+
+      <!-- Row 2 -->
+      <rect x="119" y="223" width="90" height="52" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="164" y="245" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f5a4c">✓ 读 KV</text>
+      <text x="164" y="262" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#a1522c">stopgrad</text>
+
+      <rect x="215" y="223" width="90" height="52" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.8"/>
+      <text x="260" y="244" text-anchor="middle" font-size="10.5" font-weight="700" fill="#605690">✓ v 关注 a</text>
+      <text x="260" y="261" text-anchor="middle" font-size="9.5" font-weight="700" fill="#605690">反向 ∂L_v/∂H_A</text>
+
+      <rect x="311" y="223" width="90" height="52" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="356" y="245" text-anchor="middle" font-size="11" font-weight="700" fill="#605690">✓ 块内双向</text>
+      <text x="356" y="262" text-anchor="middle" font-size="9.5" fill="#4c4636">Wan VAE 潜变量</text>
+
+      <rect x="34" y="288" width="370" height="62" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+      <text x="219" y="308" text-anchor="middle" font-size="10.8" font-weight="700" fill="#605690">
+        反向梯度如何提升动作策略？（短程 +7 pts 进度）
+      </text>
+      <text x="219" y="326" text-anchor="middle" font-size="10.2" fill="#4c4636">
+        ① 共享专家参数 θ_gen 同时受 L_a + L_v + L_self-flow 塑形
+      </text>
+      <text x="219" y="342" text-anchor="middle" font-size="10.2" fill="#4c4636">
+        ② 经 (V, A) 跨块注意力，L_v 梯度直灌动作隐状态 H_A^(l)
+      </text>
+
+      <!-- 右半：推理模式 -->
+      <rect x="434" y="42" width="346" height="322" rx="9" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="607" y="64" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1f5a4c">
+        推理期：整行整列裁剪 V（比特级等价！）
+      </text>
+      <text x="630" y="82" text-anchor="middle" font-size="10.5" font-weight="600" fill="#78705d">仅保留 2×2 活跃计算子块</text>
+      <g font-size="10.5" text-anchor="middle">
+        <text x="548" y="99" font-weight="700" fill="#1f5a4c">C · VLM KV</text>
+        <text x="638" y="99" font-weight="700" fill="#7d5f19">A · 动作块 a</text>
+        <text x="728" y="99" fill="#a49a83">V (已删)</text>
+      </g>
+      <g font-size="10.5" text-anchor="end">
+        <text x="498" y="136" font-weight="700" fill="#1f5a4c">C</text>
+        <text x="498" y="194" font-weight="700" fill="#7d5f19">A</text>
+        <text x="498" y="252" fill="#a49a83">V</text>
+      </g>
+
+      <rect x="506" y="107" width="84" height="52" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="548" y="130" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f5a4c">Prefill 1 次</text>
+      <text x="548" y="147" text-anchor="middle" font-size="9.5" fill="#4c4636">缓存 KV</text>
+
+      <rect x="596" y="107" width="84" height="52" rx="6" fill="#f3efe5" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="638" y="137" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#a49a83">−∞</text>
+
+      <rect x="506" y="165" width="84" height="52" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="548" y="188" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f5a4c">✓ 复用 KV</text>
+      <text x="548" y="204" text-anchor="middle" font-size="9.5" fill="#4c4636">欧拉迭代</text>
+
+      <rect x="596" y="165" width="84" height="52" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.8"/>
+      <text x="638" y="188" text-anchor="middle" font-size="10.5" font-weight="700" fill="#7d5f19">✓ 仅去噪 a</text>
+      <text x="638" y="204" text-anchor="middle" font-size="9.5" fill="#7d5f19">数学精确等价</text>
+
+      <rect x="686" y="107" width="82" height="110" rx="6" fill="#faf8f3" stroke="#a49a83" stroke-width="1.1" stroke-dasharray="4 3"/>
+      <text x="727" y="158" text-anchor="middle" font-size="10.5" font-weight="700" fill="#a49a83">推理不输入</text>
+      <text x="727" y="176" text-anchor="middle" font-size="9.8" fill="#a49a83">0 显存</text>
+
+      <rect x="506" y="223" width="262" height="52" rx="6" fill="#faf8f3" stroke="#a49a83" stroke-width="1.1" stroke-dasharray="4 3"/>
+      <text x="637" y="245" text-anchor="middle" font-size="10.6" font-weight="700" fill="#a49a83">
+        未来视频潜变量行彻底跳过（0 视频 FLOPs）
+      </text>
+      <text x="637" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.8" fill="#78705d">
+        ∂H_A / ∂H_V ≡ 0  ⇒  v̂(a|C, V) ≡ v̂(a|C)
+      </text>
+
+      <rect x="448" y="288" width="318" height="62" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="607" y="308" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1f5a4c">
+        工程红利：训练期的世界模型，推理期的纯动作策略
+      </text>
+      <text x="607" y="326" text-anchor="middle" font-size="10.2" fill="#4c4636">
+        • 跳过冻结 Wan VAE 编解码与全套视频潜变量注意力
+      </text>
+      <text x="607" y="342" text-anchor="middle" font-size="10.2" fill="#4c4636">
+        • 保障高频异步控制回路的极低延迟响应
+      </text>
+    </svg>
+    <figcaption><strong>图 4.1 · 生成专家的非对称块注意力掩码</strong>：对照 <code>pi1.pdf §3.3 (p.5)</code>。左图呈现训练期 \(3 \times 3\) 块下三角结构与反向物理动力学梯度通道（\(\nabla\Loss_v \to H_{\mathcal{A}}\)）；右图展示推理期整行整列裁剪 \(\mathcal{V}\) 后的精确数学等价性与零视频生成开销。</figcaption>
+  </figure>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.3 · p.5</span> <span class="chip">Refs [30, 42, 64, 65, 117] · p.22–28</span></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-noise">4 · 解耦噪声调度与单共享时间投影 RMSNorm 条件化</h2>
+
+  <p><code>pi1.pdf §3.3</code> 指出，若让动作块 \(a\) 与未来视频 \(v_{\text{future}}\) 共享同一套噪声调度，联合训练会严重退化。根源在于两种模态的<strong>信号冗余度与捷径风险天差地别</strong>：</p>
+  <ul>
+    <li><strong>连续动作块 \(a\) — \(\pi_0\) 的 \(\beta\)-分布噪声调度（<code>[9]</code>）</strong>：低维动作几乎无像素冗余，\(\beta\)-分布采样兼顾高噪声区全局轨迹结构与低噪声区精细操控精度（<strong>严谨说明：\(\pi_1\) 未披露具体 \(\beta\) 分布数值参数</strong>）。</li>
+    <li><strong>未来视频潜变量 \(v_{\text{future}}\) — 重度偏斜向高噪声的调度</strong>：视频潜变量高度时空冗余；若采样落在低噪声（近干净帧）区，带噪输入 \(v_{\tau_v}\) 本身已泄露出未来物体位置，模型会走<strong>“近干净帧局部纹理去噪捷径（refining nearly clean frames）”</strong>，懒得查阅观测上下文 \(\mathcal{C}\) 与动作块 \(a\)，导致跨块动力学梯度 \(\partial\Loss_v/\partial H_{\mathcal{A}}\) 枯竭。将 \(v_{\text{future}}\) 重度偏斜至高噪声端，迫使专家必须从 VLM 上下文与动作 \(a\) 从头合成场景演化，输出高信息量的动力学梯度。</li>
+  </ul>
+
+  <h3>4.1 逐 Token 异构噪声条件化：单共享时间投影 + 零初始化每层 RMSNorm 偏置</h3>
+
+  <p>解耦调度意味着同一序列内 \(\tau_a \neq \tau_v\)。若照搬 DiT 每层独立 AdaLN MLP，\(L\) 层、隐维 \(d_{\text{gen}}\)、\(k\) 组调制向量将耗费 \(O(L \cdot k d_{\text{gen}}^2)\) 参数（在 DiT 中占比 ~27%）。\(\pi_1\) 采纳 <strong>Wan <code>[115]</code> / PixArt-\(\alpha\) <code>[118]</code> 的单共享时间投影 + 零初始化每层偏置</strong>（下式按 <code>[115, 118]</code> 标准 AdaLN-single / ModRMSNorm 展开；原文未披露精确组数 \(k\)）：</p>
+
+  <div class="formula">
+    \[\mathbf{e}(\tau_i) = \mathrm{MLP}_{\text{shared}}\!\bigl(\phi_{\text{sin}}(\tau_i)\bigr) \in \R^{k \cdot d_{\text{gen}}}, \qquad
+    \boldsymbol{\psi}_i^{(\ell)} = \mathbf{e}(\tau_i) + \mathbf{b}^{(\ell)},\quad \mathbf{b}^{(\ell)}\big|_{t=0} = \mathbf{0}\]
+    \[\mathrm{ModRMSNorm}^{(\ell)}(\mathbf{h}_i, \tau_i) = \RMSNorm(\mathbf{h}_i) \odot \bigl(\mathbf{1} + \boldsymbol{\gamma}_i^{(\ell)}\bigr) + \boldsymbol{\beta}_i^{(\ell)}\]
+    <small>总时间投影参数量由 \(O(L k d_{\text{gen}}^2)\) 骤降至 \(O(k d_{\text{gen}}^2 + L k d_{\text{gen}})\)（压缩近 \(L\) 倍）；\(\mathbf{e}(\tau_i)\) 逐 token 计算天然兼容 \(\tau_a \neq \tau_v\)；零初始化偏置 \(\mathbf{b}^{(\ell)}=\mathbf{0}\) 保障第 0 步全层对齐保真。</small>
+  </div>
+
+  <figure class="diagram-card" id="fig-m04-noise">
+    <svg viewBox="0 0 800 370" width="800" height="370" xmlns="http://www.w3.org/2000/svg"
+         font-family="-apple-system, PingFang SC, Helvetica Neue, sans-serif"
+         role="img" aria-label="图 4.2 解耦噪声调度示意图与单共享时间投影 RMSNorm 条件化模块图">
+      <defs>
+        <marker id="m04-n-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+        </marker>
+        <marker id="m04-n-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+        </marker>
+        <marker id="m04-n-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+      </defs>
+
+      <rect x="0" y="0" width="800" height="370" rx="10" fill="#faf8f3"/>
+      <text x="400" y="26" text-anchor="middle" font-size="14.5" font-weight="700" fill="#2a251d">
+        图 4.2 · 模态解耦噪声调度（左，示意）与单共享时间投影 RMSNorm 偏置（右）
+      </text>
+
+      <!-- 左半：解耦噪声调度 -->
+      <rect x="20" y="42" width="376" height="312" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="208" y="63" text-anchor="middle" font-size="12" font-weight="700" fill="#2a251d">
+        解耦噪声采样分布 p(噪声等级)（概念示意图）
+      </text>
+      <text x="208" y="79" text-anchor="middle" font-size="10" fill="#78705d">
+        注：π₁ 论文未披露具体分布参数，曲线示意物理偏斜方向
+      </text>
+
+      <rect x="58" y="96" width="110" height="162" fill="#fbf0e5" opacity="0.68"/>
+      <text x="113" y="112" text-anchor="middle" font-size="9.8" font-weight="700" fill="#a1522c">近干净帧捷径区</text>
+      <text x="113" y="126" text-anchor="middle" font-size="9.2" fill="#a1522c">(视频会偷懒修纹理)</text>
+
+      <rect x="256" y="96" width="118" height="162" fill="#f0edf8" opacity="0.65"/>
+      <text x="315" y="112" text-anchor="middle" font-size="9.8" font-weight="700" fill="#605690">强噪声动力学区</text>
+      <text x="315" y="126" text-anchor="middle" font-size="9.2" fill="#605690">(被迫读上下文+动作)</text>
+
+      <line x1="58" y1="258" x2="378" y2="258" stroke="#2a251d" stroke-width="1.3" marker-end="url(#m04-n-arr)"/>
+      <line x1="58" y1="258" x2="58" y2="94" stroke="#2a251d" stroke-width="1.3" marker-end="url(#m04-n-arr)"/>
+      <text x="58" y="274" text-anchor="middle" font-size="10" fill="#4c4636">0 (干净数据)</text>
+      <text x="218" y="274" text-anchor="middle" font-size="10" fill="#78705d">噪声比例 →</text>
+      <text x="364" y="274" text-anchor="middle" font-size="10" fill="#4c4636">1 (纯噪声)</text>
+      <text x="44" y="176" text-anchor="middle" transform="rotate(-90 44 176)" font-size="10" fill="#78705d">采样密度 p</text>
+
+      <path d="M 60 256 C 95 210, 155 162, 235 152 C 290 146, 335 170, 372 252" fill="none" stroke="#9c7a2a" stroke-width="2.6"/>
+      <path d="M 60 257 C 145 256, 225 246, 275 198 C 312 158, 342 112, 368 142 C 373 155, 375 210, 376 256" fill="none" stroke="#605690" stroke-width="2.6" stroke-dasharray="6 3"/>
+
+      <rect x="34" y="288" width="348" height="54" rx="7" fill="#f3efe5"/>
+      <line x1="48" y1="306" x2="78" y2="306" stroke="#9c7a2a" stroke-width="2.6"/>
+      <text x="86" y="310" font-size="10.5" font-weight="700" fill="#7d5f19">
+        动作块 τ_a：π₀ β-分布调度（兼顾粗规划与精微操作）
+      </text>
+      <line x1="48" y1="328" x2="78" y2="328" stroke="#605690" stroke-width="2.6" stroke-dasharray="6 3"/>
+      <text x="86" y="332" font-size="10.5" font-weight="700" fill="#605690">
+        未来视频 τ_v：重度高噪偏斜（堵死纹理捷径，逼出动力学）
+      </text>
+
+      <!-- 右半：单共享时间投影 + 零初始化偏置 -->
+      <rect x="412" y="42" width="368" height="312" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="596" y="63" text-anchor="middle" font-size="12" font-weight="700" fill="#2a251d">
+        逐 Token 异构时间条件化（PixArt-α / Wan 范式）
+      </text>
+
+      <rect x="434" y="82" width="144" height="36" rx="7" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="506" y="99" text-anchor="middle" font-size="10.8" font-weight="700" fill="#7d5f19">动作 token 噪声 τ_a</text>
+      <text x="506" y="113" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">φ_sin(τ_a)</text>
+
+      <rect x="614" y="82" width="144" height="36" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="686" y="99" text-anchor="middle" font-size="10.8" font-weight="700" fill="#605690">视频 token 噪声 τ_v</text>
+      <text x="686" y="113" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">φ_sin(τ_v) (τ_v ≠ τ_a)</text>
+
+      <line x1="506" y1="118" x2="560" y2="146" stroke="#9c7a2a" stroke-width="1.6" marker-end="url(#m04-n-gold)"/>
+      <line x1="686" y1="118" x2="632" y2="146" stroke="#605690" stroke-width="1.6" marker-end="url(#m04-n-violet)"/>
+
+      <rect x="454" y="148" width="284" height="44" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="596" y="168" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f5a4c">
+        全局唯一共享时间投影 MLP_shared
+      </text>
+      <text x="596" y="184" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#4c4636">
+        输出逐 token 基向量 e(τ_i)（参数量缩减 O(L)×）
+      </text>
+
+      <line x1="530" y1="192" x2="504" y2="222" stroke="#2a251d" stroke-width="1.5" marker-end="url(#m04-n-arr)"/>
+      <line x1="662" y1="192" x2="688" y2="222" stroke="#2a251d" stroke-width="1.5" marker-end="url(#m04-n-arr)"/>
+
+      <rect x="428" y="224" width="156" height="72" rx="8" fill="#faf8f3" stroke="#78705d" stroke-width="1.2"/>
+      <text x="506" y="242" text-anchor="middle" font-size="11" font-weight="700" fill="#2a251d">Layer 1 · ModRMSNorm</text>
+      <rect x="444" y="250" width="124" height="20" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="506" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.8" font-weight="700" fill="#7d5f19">e(τ_i) + b^(1)  [b=0]</text>
+      <text x="506" y="286" text-anchor="middle" font-size="9.6" fill="#78705d">逐层轻量向量偏移</text>
+
+      <text x="596" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="15" font-weight="700" fill="#78705d">…</text>
+
+      <rect x="610" y="224" width="156" height="72" rx="8" fill="#faf8f3" stroke="#78705d" stroke-width="1.2"/>
+      <text x="688" y="242" text-anchor="middle" font-size="11" font-weight="700" fill="#2a251d">Layer L · ModRMSNorm</text>
+      <rect x="626" y="250" width="124" height="20" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="688" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.8" font-weight="700" fill="#7d5f19">e(τ_i) + b^(L)  [b=0]</text>
+      <text x="688" y="286" text-anchor="middle" font-size="9.6" fill="#78705d">每层所有 RMSNorm 适用</text>
+
+      <rect x="428" y="306" width="338" height="36" rx="6" fill="#e9f2ee"/>
+      <text x="597" y="328" text-anchor="middle" font-size="10.3" font-weight="700" fill="#1f5a4c">
+        零初始化 b^(l)=0：第 0 步全层对齐保真，省参数且兼容 τ_a ≠ τ_v
+      </text>
+    </svg>
+    <figcaption><strong>图 4.2 · 解耦噪声调度与逐 token 共享时间投影条件化</strong>：对照 <code>pi1.pdf §3.3 (p.5–6)</code> 与 <code>Refs [9, 115, 118]</code>。左图展示重度高噪偏斜如何阻断近干净视频去噪捷径；右图拆解共享时间投影 + 零初始化逐层 RMSNorm 偏置的参数效率与异构噪声兼容性。</figcaption>
+  </figure>
+
+  <div class="paper-card" id="card-wan-pixart">
+    <h3>Wan Video VAE ([115]) 与 PixArt-\(\alpha\) AdaLN-single ([118])</h3>
+    <div class="paper-meta">
+      <span class="org">Alibaba Wan Team / Huawei Noah's Ark Lab</span> · Team Wan (2025) · Chen et al. (ICLR 2024) ·
+      <a href="https://arxiv.org/abs/2503.20314" target="_blank" rel="noopener">arXiv:2503.20314</a> ·
+      <a href="https://arxiv.org/abs/2310.00426" target="_blank" rel="noopener">ICLR 2024 (PixArt-α)</a>
+    </div>
+    <div class="tldr">一句话定位：Wan 提供高压缩率时空因果视频 VAE 潜空间，PixArt-\(\alpha\) 提供将 DiT 时间条件投影参数压缩一个数量级的 <code>AdaLN-single</code> 范式。</div>
+
+    <h4>核心机制与在 π₁ 中的融合</h4>
+    <p>Wan 视频 VAE（<code>[115]</code>）在 \(\pi_1\) 训练期全程冻结，将多视角未来视频（博客示例涵盖 +1 s、+4 s 的 4 路相机）编码为紧凑时空潜变量 \(v_{\text{future}}\)，避免在像素噪点上浪费容量。PixArt-\(\alpha\)（<code>[118]</code>）发现深层 DiT 每层独立 AdaLN MLP 占去 ~27% 参数且高度冗余，提出入口共享时间映射 + 每层轻量可学习偏移向量；\(\pi_1\) 将其推广至序列内异构噪声（\(\tau_a \neq \tau_v\)）的逐 token RMSNorm 零偏置调制。</p>
+    <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.3 · p.5–6</span> <span class="chip">Refs [115, 118] · p.28</span></div>
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.3 · p.5–6</span> <span class="chip">Refs [9, 115, 118] · p.20, 28</span></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-mrope">5 · 多视角旋转位置编码（mRoPE）：共享时间原点与跨本体不变性证明</h2>
+
+  <p>现在直击一个直接决定“模型换一台机器人还能不能动”的几何细节（<code>pi1.pdf §3.3, p.6</code>，引用 RoFormer <code>[119]</code>）。如果采用传统一维扁平 RoPE 把 4 路相机（各 \(m\) tokens）与长度 \(T\) 的动作块按 \([0, 4m+T-1]\) 顺序编号，一旦把模型零样本部署到相机路数更少的单臂工业臂（如缺少第二只腕部相机的单臂构型，对应模块 9 中 <code>FANUC CRX-30iA</code> 等跨本体平台）或改变动作块长度 \(T \to T'\)，后续所有 token 索引将发生整体平移，相对旋转角 \(\Delta p = p_i - p_j\) 全线错位！</p>
+
+  <p>\(\pi_1\) 改用<strong>锚定于共享时间原点的多视角旋转位置编码（mRoPE）+ 可学习视角嵌入（learned per-view embeddings）</strong>。依据多轴 RoPE <code>[119]</code> 的分块对角旋转矩阵 \(R(\mathbf{p}) = \diag(R_t(p_t), R_y(p_y), R_x(p_x))\)（论文未披露各轴具体频率维数配比）：</p>
+
+  <div class="formula">
+    \[\Bigl\langle R(\mathbf{p}_i)\bigl(\mathbf{q}_i + \mathbf{e}_{\text{view}(i)}\bigr),\; R(\mathbf{p}_j)\bigl(\mathbf{k}_j + \mathbf{e}_{\text{view}(j)}\bigr) \Bigr\rangle
+    = \tilde{\mathbf{q}}_i^\top \, R(\mathbf{p}_j - \mathbf{p}_i) \, \tilde{\mathbf{k}}_j\]
+    \[\mathbf{p}_{\text{obs}}(c, \Delta t, y, x) = (\Delta t, y, x),\qquad
+    \mathbf{p}_{\text{act}}(k) = (\Delta t_k, 0, 0),\qquad
+    \mathbf{p}_{\text{fut}}(c, \Delta t', y, x) = (\Delta t', y, x)\]
+    <small>所有相机视角 \(c\) 与动作块均锚定在<strong>同一当前时间原点 \(p_t = 0\)</strong>（历史观测 \(\Delta t \le 0\)，动作与未来视频 \(\Delta t_k, \Delta t' \gt 0\)），相机身份改由独立可学习视角嵌入 \(\mathbf{e}_{\text{view}(c)}\) 标识。</small>
+  </div>
+
+  <p><strong>不变性立即得证</strong>：由于任意视角 \(c_1\) 的坐标 \((p_t, p_y, p_x)\) 与动作步 \(k\) 的坐标 \((\Delta t_k, 0, 0)\) 均独立于其他视角 \(c_2\) 的存在与否、NaViT 分辨率变化或动作块总长 \(T\)，因此<strong>丢弃任意相机或调整动作块长度时，所有幸存 token 的绝对旋转相位 \(R(\mathbf{p}_i)\) 及两两相对相位差 \(R(\mathbf{p}_j - \mathbf{p}_i)\) 保持 100% 不变</strong>！配合相对末端执行器动作空间，这一几何不变性直接托起了模块 9 的跨本体零样本泛化：8 种未见仿真机器人均值 <strong>70%</strong>（vs. \(\pi_{0.7}\) 5%），2 种未见真机新本体（<code>Dexmate Vega-1P</code> 94%、大型工业单臂 <code>FANUC CRX-30iA</code> 96%）均值高达 <strong>95%</strong>（vs. \(\pi_{0.7}\) 31%）。</p>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.3 · p.6</span> <span class="chip">pi1.pdf §5.3 · Figs. 12–13 · p.14–15</span> <span class="chip">Ref [119] · p.28</span></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-selfflow">6 · Video Self-Flow 辅助损失与五件套协同闭环</h2>
+
+  <p>第 4 节把未来视频推向重度高噪声区，成功堵死了近干净帧去噪捷径，却带来一个经典副作用：<strong>极高噪声下，纯 VAE 潜变量 L2 速度误差对所有通道一视同仁，最优 L2 预测易退化为模糊的低频背景均值，导致高噪隐表征发生物体级语义坍塌。</strong>为此，<code>pi1.pdf §3.3</code> 补上第五块拼图——引入 <strong>Video Self-Flow（<code>[120]</code>）</strong> 作为辅助损失：无需外挂冻结视觉编码器（如 DINOv2），直接在流匹配网络内部构造高噪声学生分支与更清晰自教师视图的自监督表征对齐，强迫高噪视频潜变量维持清晰的物体结构与接触语义（<strong>严谨说明：原文未披露施加层深、EMA 衰减率与损失权重</strong>）。</p>
+
+  <div class="paper-card" id="card-selfflow">
+    <h3>Self-Supervised Flow Matching for Scalable Multi-Modal Synthesis</h3>
+    <div class="paper-meta">
+      <span class="org">Black Forest Labs / MIT</span> · Hila Chefer, Patrick Esser, Dominik Lorenz, Dustin Podell, Antonio Torralba, Robin Rombach 等 · 2026 ·
+      <a href="https://arxiv.org/abs/2603.06507" target="_blank" rel="noopener">arXiv:2603.06507</a>
+    </div>
+    <div class="tldr">一句话定位：利用流匹配自身固有的连续噪声谱系构造“高噪学生对齐低噪自教师”的内生自监督表征对齐，无需外部 DINOv2 即可在多模态视频流中保住清晰语义结构。</div>
+
+    <h4>与 π₁ 的协同关系</h4>
+    <p>在 \(\pi_1\) 中，<strong>重度高噪偏斜调度</strong>堵死视频局部纹理捷径，<strong>Video Self-Flow</strong> 则阻止高噪视频退化为模糊背景均值；两者一推一拉，把高纯度的物体级接触动力学信号源源不断经由“\(\mathcal{V}\) 关注 \(\mathcal{A}\)”的反向梯度（\(\nabla\Loss_v \to H_{\mathcal{A}}\)）送进连续动作专家。</p>
+    <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.3 · p.6</span> <span class="chip">Ref [120] · p.28</span></div>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>§3.3 五大机关</th><th>核心设计</th><th>精准狙击的失效模式</th><th>推理期状态</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>1 · 联合 CFM</strong></td><td>动作原空间 + 冻结 Wan VAE 潜空间单前向流匹配</td><td>击败 L2 模式平均与离散分词量化上限</td><td>仅保留连续动作 \(a\)</td></tr>
+        <tr><td><strong>2 · 非对称掩码</strong></td><td>\(v_{\text{future}}\) 关注 \(a\)，严禁 \(a\) 关注 \(v_{\text{future}}\)</td><td>删视频比特级等价，实现 0 视频推理延迟</td><td>裁剪为 2×2 子块</td></tr>
+        <tr><td><strong>3 · 解耦调度</strong></td><td>动作 \(\pi_0\) \(\beta\)-调度；视频重度高噪偏斜</td><td>堵死近干净视频局部去噪捷径，逼出动力学</td><td>仅动作欧拉积分</td></tr>
+        <tr><td><strong>4 · 共享时间投影</strong></td><td>全局唯一时间 MLP + 零初始化每层 RMSNorm 偏置</td><td>\(O(L)\times\) 省参数并兼容序列内 \(\tau_a \neq \tau_v\)</td><td>仅调制当前 \(\tau_a\)</td></tr>
+        <tr><td><strong>5 · mRoPE + Self-Flow</strong></td><td>共享时间原点 mRoPE + 视角嵌入；视频自监督流对齐</td><td>删相机/改块长相位零漂移；抑制高噪语义坍塌</td><td>mRoPE 常驻；Self-Flow 仅训练</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.3 · p.5–6</span> <span class="chip">Ref [120] · p.28</span></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-pseudocode">7 · 端到端算法对比：训练期联合前向 vs. 推理期零开销欧拉采样</h2>
+
+  <p>下面以两段精简教学伪代码对照训练期与推理期的完整数据流（<strong>严谨说明：损失权重 \(\lambda_v, \lambda_{\text{sf}}\)、块长 \(T\) 与欧拉步数 \(K\) 原文均未披露，以符号占位</strong>）：</p>
+
+  <div class="code-card">
+    <div class="code-header">Algorithm 1 · 生成专家训练步（联合动作 + 未来视频，单次前向，教学示意）</div>
+    <pre class="code-block"><code>def train_generation_expert_step(vlm_kv_cache, a_clean, video_future_frames):
+    # 1. Knowledge Insulation [30]: 阻断专家梯度回流到 8B VLM 主干
+    kv_detached = [(K.detach(), V.detach()) for (K, V) in vlm_kv_cache]
+    with torch.no_grad():
+        v_clean = frozen_wan_vae.encode(video_future_frames)     # 冻结 Wan VAE [115]
+
+    # 2. 解耦噪声采样（τ_a ≠ τ_v）与直线条件路径插值
+    tau_a = sample_pi0_beta_schedule(batch_size)                 # π₀ β-调度
+    tau_v = sample_heavy_noise_skewed_schedule(batch_size)       # 重度高噪偏斜
+    eps_a, eps_v = torch.randn_like(a_clean), torch.randn_like(v_clean)
+    a_noisy = tau_a * a_clean + (1.0 - tau_a) * eps_a
+    v_noisy = tau_v * v_clean + (1.0 - tau_v) * eps_v
+
+    # 3. 共享时间投影 + 共享时间原点 mRoPE + 非对称块下三角掩码（M[A,V] = -inf）
+    e_a, e_v = shared_time_mlp(sin_embed(tau_a)), shared_time_mlp(sin_embed(tau_v))
+    pos_a, pos_v = shared_origin_mrope_coords(a_noisy, v_noisy)
+    u_hat_a, u_hat_v, h_v_mid = gen_expert_forward(
+        a_noisy, v_noisy, kv_detached, e_a, e_v, pos_a, pos_v, mask=ASYMMETRIC_BLOCK_MASK
+    )
+
+    # 4. 动作 CFM + 视频 CFM（梯度经 M[V,A] 直灌 H_A 与 θ_gen）+ Video Self-Flow [120]
+    loss_a = mse_loss(u_hat_a, a_clean - eps_a)
+    loss_v = mse_loss(u_hat_v, v_clean - eps_v)
+    loss_sf = video_self_flow_loss(h_v_mid, v_clean)
+    return loss_a + lambda_v * loss_v + lambda_sf * loss_sf</code></pre>
+  </div>
+
+  <div class="code-card">
+    <div class="code-header">Algorithm 2 · 生成专家推理步（零视频开销纯动作欧拉 ODE 积分，教学示意）</div>
+    <pre class="code-block"><code>@torch.no_grad()
+def infer_action_chunk_euler(vlm_kv_cache, T, d, num_steps_K):
+    # 彻底移除 v_future 与 Wan VAE：由块下三角不变性，动作预测与保留视频比特级等价
+    a = torch.randn(T, d)
+    pos_a = shared_origin_mrope_coords_action_only(T)            # 删相机/改 T 相位零漂移
+    dt = 1.0 / num_steps_K
+    for k in range(num_steps_K):
+        e_a = shared_time_mlp(sin_embed(k * dt))
+        u_hat_a = gen_expert_forward_action_only(a, vlm_kv_cache, e_a, pos_a)
+        a = a + dt * u_hat_a                                     # 欧拉前进一步
+    return a                                                     # 输出 ℝ^(T×d) 连续动作块</code></pre>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 把复杂度留在训练期，把极简留给真机部署</span>
+    对比两段算法即见 \(\pi_1\) 工程哲学之精髓：训练端动用冻结 Wan VAE、解耦双调度、非对称掩码与 Self-Flow 榨干视频物理动力学；推理端所有脚手架干净抽离，只剩复用 VLM KV Cache 的纯动作欧拉循环，毫秒级输出灵巧轨迹。
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.3 · p.5–6</span> <a class="chip blog" href="https://www.pi.website/blog/pi1#-an-architecture-for-general-long-horizon-control" target="_blank" rel="noopener">Blog · 核心架构 ↗</a></div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-recap">全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    核心矛盾：纯动作标签稀疏缺外部物理反馈；传统视频世界模型推理扩散延迟致命［§3.3］<br>
+    &nbsp;&nbsp;└─ 统一生成专家：单前向联合 CFM [116] 建模连续动作块 a ∈ ℝ^(T×d) + 冻结 Wan VAE 未来视频 v_future<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 选 CFM 原因 → 消除 L2 模式平均灾难 + 突破离散分词亚毫米量化上限<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 零延迟机关 → 非对称块下三角掩码（V 关注 A，严禁 A 关注 V）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 推理定理：∂H_A^(l)/∂H_V^(0) ≡ 0 ⇒ 删除 V 比特级等价，0 视频 FLOPs<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 训练红利：L_v 梯度经共享 θ_gen 与“V 关注 A”跨块注意力直灌 H_A［Fig.17：进度 76%→83%，吞吐 44.0→49.9/hr］<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 堵捷径机关 → 解耦调度（动作 π₀ β-调度 [9]；视频重度高噪偏斜防局部纹理偷懒）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 异构调制：单共享时间投影 + 零初始化每层 RMSNorm 偏置 [115, 118]（省参数 O(L)×，兼容 τ_a ≠ τ_v）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 抗语义坍塌 → Video Self-Flow [120] 自监督流对齐，在高噪潜变量中锁住物体语义<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;└─ 跨本体基石 → 共享时间原点 mRoPE [119] + 视角嵌入 ⇒ 删相机/改 T 相位 100% 不变［铺垫模块 9 真机 95% 迁移］
+    <small>左塔与中塔已全部拆透。下一模块进入右塔——模块 5：预训练中的强化学习，剖析连续优势分位数 q ∈ [0,1] 与联合分布式价值专家。</small>
+  </div>
+
+  <!-- ===================================================================== -->
+  <h2 id="sec-quiz">自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1 · 写出生成专家在 \((\mathcal{C}, \mathcal{A}, \mathcal{V})\) 上的 \(3 \times 3\) 非对称块注意力掩码矩阵 \(M\)：用层间归纳法证明推理期删除 \(\mathcal{V}\) 比特级等价，再从反向链式法则证明 \(\Loss_v\) 为何能将短程进度从 76% 推高到 83%。</summary>
+      <div class="answer"><span class="tag">参考答案</span>掩码为块下三角：\(\mathcal{C}\) 只见 \(\mathcal{C}\)；\(\mathcal{A}\) 见 \(\mathcal{C}\)（带 <code>stopgrad</code>）与 \(\mathcal{A}\)，对 \(\mathcal{V}\) 置 \(-\infty\)；\(\mathcal{V}\) 见 \(\mathcal{C}\)（带 <code>stopgrad</code>）、\(\mathcal{A}\) 与 \(\mathcal{V}\)。<strong>前向等价</strong>：因 \(M_{\mathcal{A},\mathcal{V}}=-\infty\) 且 RMSNorm/FFN 逐位置独立，每层递推 \(H_{\mathcal{A}}^{(\ell+1)} = \mathcal{F}_{\theta_{\text{gen}}}^{(\ell)}(H_{\mathcal{A}}^{(\ell)}, \tau_a, K_{\mathcal{C}}^{(\ell)}, V_{\mathcal{C}}^{(\ell)})\) 不含 \(H_{\mathcal{V}}^{(\ell)}\)，归纳得 \(\partial H_{\mathcal{A}}^{(\ell)}/\partial H_{\mathcal{V}}^{(0)} \equiv \mathbf{0}\)，删 \(\mathcal{V}\) 比特级等价且视频 FLOPs 为 0。<strong>反向增益</strong>：因 \(M_{\mathcal{V},\mathcal{A}}=0\)，\(\Loss_v + \Loss_{\text{self-flow}}\) 既直接更新共享专家权重 \(\theta_{\text{gen}}\)，又经跨块注意力向动作隐状态注入非零梯度 \(\partial\Loss_v/\partial H_{\mathcal{A}}^{(\ell)}\)，强迫动作表征编码物理动力学。<code>Fig. 17</code> 实证：仅删视频损失令短程进度由 83% 降至 76%，吞吐由 49.9 降至 44.0/hr。</div>
+    </details>
+
+    <details>
+      <summary>2 · 解释 L2 均方回归在双臂操作中为何遭遇“模式平均灾难”而 CFM 能规避它；并证明 Lipman et al. <code>[116]</code>（\(\tau=0\) 噪声 → \(\tau=1\) 数据）与 \(\pi_0\) <code>[9]</code>（\(\tilde{\tau}=1\) 噪声 → \(\tilde{\tau}=0\) 数据）两种直线流匹配约定严格代数等价。</summary>
+      <div class="answer"><span class="tag">参考答案</span>L2 损失解析最优解为条件均值 \(\E[a \mid o]\)；面对双峰演示（左绕/右绕、左手先/右手先），均值落入低概率障碍区直接撞击。CFM 借 ODE 将单次采样高斯噪声搬运至多峰分布中的某一合法模式，兼具多峰性与亚毫米连续精度。<strong>约定等价证明</strong>：令 \(\tilde{\tau} = 1-\tau\)，则 \(x_\tau = \tau x_1 + (1-\tau)x_0\) 变为 \(x_{\tilde{\tau}} = (1-\tilde{\tau})x_1 + \tilde{\tau}x_0\)，导数 \(\frac{dx}{d\tilde{\tau}} = -\frac{dx}{d\tau} = x_0 - x_1\)，反向欧拉步 \(x_{\tilde{\tau}-\Delta\tilde{\tau}} = x_{\tilde{\tau}} - \Delta\tilde{\tau}(x_0-x_1) = x_\tau + \Delta\tau(x_1-x_0)\) 与正向欧拉步逐点重合，两者严格代数同构。</div>
+    </details>
+
+    <details>
+      <summary>3 · 若未来视频潜变量 \(v_{\text{future}}\) 与动作块共享噪声调度，会出现什么“偷懒捷径”？π₁ 如何通过解耦调度堵死该捷径？由此催生的副作用又如何靠 Video Self-Flow <code>[120]</code> 修补？</summary>
+      <div class="answer"><span class="tag">参考答案</span>视频潜变量高度时空冗余。若大量步数落在低噪声区，带噪输入 \(v_{\tau_v}\) 本身已泄露出未来物体位置与轮廓，模型只需局部修纹理（refining nearly clean frames）即可降 MSE，不再读取上下文 \(\mathcal{C}\) 与动作 \(a\)，令反向动力学梯度（\(\nabla\Loss_v \to H_{\mathcal{A}}\)）枯竭。π₁ 将动作保持为 \(\pi_0\) \(\beta\)-调度、视频改用重度高噪偏斜调度，强迫模型靠上下文与动作推演演化。<strong>伴生副作用</strong>：极高噪声下纯 L2 速度误差易退化为模糊低频背景均值，丢失物体语义结构；<code>Video Self-Flow [120]</code> 通过流网络内部高低噪声双视图的自监督特征对齐，在高噪下牢牢保住物体级语义与接触结构。</div>
+    </details>
+
+    <details>
+      <summary>4 · 对比“每层独立 AdaLN MLP（DiT）”与“全局共享时间投影 + 零初始化每层 RMSNorm 偏置（PixArt-\(\alpha\) / Wan）”的参数量级，并说明后者如何同时解决 \(\tau_a \neq \tau_v\) 异构噪声与冷启动稳定问题。</summary>
+      <div class="answer"><span class="tag">参考答案</span>设 \(L\) 层、隐维 \(d\)、每层调制总维 \(kd\)。每层独立 MLP 耗费 \(O(L k d^2)\) 参数；单共享 MLP + 每层向量偏置 \(\mathbf{b}^{(\ell)}\) 仅需 \(O(k d^2 + L k d)\)，参数量压缩近 \(L\) 倍。共享 MLP 按每个 token 自身噪声步 \(\tau_i\) 独立计算 \(\mathbf{e}(\tau_i)\)，使同一序列内动作（\(\tau_a\)）与视频（\(\tau_v\)）无缝共享同一投影做逐 token 调制；零初始化偏置 \(\mathbf{b}^{(\ell)}=\mathbf{0}\) 保障第 0 步各层调制完全一致保真，消除深层冷启动震荡。</div>
+    </details>
+
+    <details>
+      <summary>5 · 设想将四相机双臂策略零样本迁移到缺失 2 路相机（如仅保留主视角与单腕相机）的单臂工业臂构型，同时将动作块长度从 \(T\) 调整为 \(T'\)。对比传统 1D 扁平 RoPE 与 π₁ 的“共享时间原点 mRoPE + 可学习视角嵌入”，证明后者为何能实现位置相位零漂移。</summary>
+      <div class="answer"><span class="tag">参考答案</span>1D 扁平 RoPE 按拼接顺序编号 \([0, 4m+T-1]\)，删去 2 路相机后剩余视角与动作索引整体平移 \(-2m\)，相对距离 \(\Delta p = p_i - p_j\) 全线错位。π₁ 的 <code>mRoPE</code> 将全部视角观测与动作块锚定在同一当前时间原点 \(p_t = 0\)，各 token 旋转坐标 \(\mathbf{p}=(p_t, p_y, p_x)\) 仅取决于自身时间戳与本视角空间位置，相机身份改由独立可学习视角嵌入 \(\mathbf{e}_{\text{view}(c)}\) 区分。因此删相机或改块长 \(T\) 时，所有幸存 token 的旋转相位 \(R(\mathbf{p}_i)\) 及两两相对相位差 \(R(\mathbf{p}_j - \mathbf{p}_i)\) <strong>严格 100% 不变</strong>，配合相对末端空间支撑了模块 9 真机未见单臂 <code>FANUC CRX-30iA</code> 高达 96% 的零样本迁移表现。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_03.html"><span class="dir">← 上一模块</span>模块 3 · MoT 总架构与从零视觉底座</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>模块 5 · 预训练中的强化学习与价值专家</a>
+  </div>
+
+</div>
+</main>
+</body>
+</html>

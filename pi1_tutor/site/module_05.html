@@ -1,0 +1,867 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · 预训练中的强化学习与价值专家 · π₁ 深度论文讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">π₁ · Tutor</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 范式转向与历史脉络</div>
+    <a href="module_01.html">1 · 为什么需要动作原生预训练</a>
+    <a href="module_02.html">2 · 具身基础模型的四条技术谱系</a>
+    <div class="nav-group">第二部分 · π₁ 统一架构深拆</div>
+    <a href="module_03.html">3 · MoT 总架构与从零视觉底座</a>
+    <a href="module_04.html">4 · 动作与视频联合生成专家</a>
+    <a href="module_05.html" class="active">5 · 预训练中的强化学习与价值专家</a>
+    <a href="module_06.html">6 · 多层级具身推理与实时异步系统</a>
+    <div class="nav-group">第三部分 · 评测科学与真机实验</div>
+    <a href="module_07.html">7 · 物理任务视野（Horizon）评测科学</a>
+    <a href="module_08.html">8 · 六大复杂长程任务与自主纠错</a>
+    <a href="module_09.html">9 · 零样本跨本体迁移剖析</a>
+    <div class="nav-group">第四部分 · 表征验证、消融与未来</div>
+    <a href="module_10.html">10 · 动作原生 VLM 与冻结 ViT 探针</a>
+    <a href="module_11.html">11 · 控制变量消融与未披露项审计</a>
+    <a href="module_12.html">12 · 全局综览与通往多小时自主</a>
+  </nav>
+  <div class="foot">
+    Physical Intelligence · π₁<br>
+    Action-Native Pre-training · Dec 2026<br>
+    <a href="https://www.pi.website/blog/pi1" target="_blank" rel="noopener">官方博客 π₁ ↗</a> ·
+    <a href="https://www.pi.website/download/pi1.pdf" target="_blank" rel="noopener">论文 PDF ↗</a>
+  </div>
+</aside>
+
+<main>
+<div class="content">
+
+  <div class="kicker">MODULE 5 · 第二部分 · π₁ 统一架构深拆</div>
+  <h1>预训练中的强化学习：连续优势分位数 \(q \in [0, 1]\) 与联合分布式价值专家</h1>
+  <p class="lede">前两个模块拆解了 \(\pi_1\) 如何用 8B 动作原生主干看懂世界（模块 3），以及如何通过联合动作–视频条件流匹配生成灵巧连续动作（模块 4）。但一个棘手的统计瓶颈随之浮现：当预训练数据扩大到海量真实遥操作与自主部署回放时，数据分布不可避免地混杂着犹豫、失误、缓慢试探与事后补救——纯行为克隆（Behavior Cloning, BC）只会忠实复现这份<strong>混杂数据的平均行为</strong>。本模块完整推演 \(\pi_1\) 如何将强化学习直接嵌入动作原生预训练：用<strong>连续优势分位数 \(q \in [0, 1]\)</strong> 取代 \(\pi_{0.6}^*\) 的二值优势标签，用挂载于主干 KV Cache 之上的<strong>分布式价值专家</strong>同步学习 \(V^{\pi_{\mathrm{ref}}}\) 与 \(Q^{\pi_{\mathrm{ref}}}\)，在零额外视觉预填充算力代价下实现可操控的策略提取，并在消融中将短程吞吐从 <strong>44.8 提升至 49.9 次/小时</strong>（进度 <strong>79% → 83%</strong>）。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-bc-bottleneck">为什么大规模异构预训练数据下行为克隆（BC）必然遇阻</a></li>
+      <li><a href="#sec-quantile">从离线 RL、二值 RECAP 到连续优势分位数 \(q \in [0, 1]\)</a></li>
+      <li><a href="#sec-distributional-vq">为什么必须用分布式 TD 同时学习 \(V^{\pi_{\mathrm{ref}}}\) 与 \(Q^{\pi_{\mathrm{ref}}}\)</a></li>
+      <li><a href="#sec-value-expert">挂载式 MoT 价值专家、算力摊销与知识隔离</a></li>
+      <li><a href="#sec-papers">奠基脉络深读：\(\pi_{0.6}^*\) / RECAP 与条件化离线 RL 谱系</a></li>
+      <li><a href="#sec-ablation">消融实验解剖：为什么优势条件化对吞吐的提升远大于进度</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-bc-bottleneck">1 · 为什么大规模异构预训练数据下行为克隆（BC）必然遇阻</h2>
+
+  <p>在实验室小规模模仿学习中，研究者往往假设训练集 \(\Data\) 完全由「专家最优轨迹」构成。只要拟合能力足够强（例如用模块 4 的条件流匹配拟合多峰动作分布），极大似然估计似乎就能学到理想策略。然而，一旦把目光转向 \(\pi_1\) 面对的真实工业级预训练规模——混合了来自不同熟练度操作员的遥操作数据、多代旧策略在真机上的自主部署回放（autonomous rollouts）、以及包含滑落、重抓与纠偏的长程轨迹——这个「纯专家数据」前提瞬间坍塌。</p>
+
+  <p>我们先从信息论角度把行为克隆（BC）的数学本质写透。设预训练数据由某种高度异构的混合行为策略 \(\pi_\beta(a \mid s)\) 采集，它实际上是近最优动作、缓慢试探动作、甚至偶发失误动作的混合分布：</p>
+
+  <div class="formula">
+    \[\pi_\beta(a \mid s) = w_{\mathrm{opt}}(s)\,\pi^*(a \mid s) + w_{\mathrm{slow}}(s)\,\pi_{\mathrm{slow}}(a \mid s) + w_{\mathrm{err}}(s)\,\pi_{\mathrm{err}}(a \mid s)\]
+    <small>混合行为策略分解示意图（教学分析框架）：\(w_{\mathrm{opt}} + w_{\mathrm{slow}} + w_{\mathrm{err}} = 1\)，各分量权重随任务难度与历史状态 \(s\) 动态变化。流匹配（FM）与离散动作交叉熵本质上均在逼近这一混合数据分布 \(\pi_\beta\)。</small>
+  </div>
+
+  <p>标准行为克隆最大化对数似然（或在流匹配中最小化速度场回归损失，其全局极小点对应由速度场诱导的边际分布等于数据分布 \(\pi_\beta\)），等价于最小化<strong>前向 KL 散度（Forward KL）</strong>：</p>
+
+  <div class="formula">
+    \[\theta_{\mathrm{BC}} = \argmax_\theta \E_{(s, a) \sim \Data} \bigl[\log \pi_\theta(a \mid s)\bigr] = \argmin_\theta \E_{s \sim d^{\pi_\beta}} \Bigl[\DKL\bigl(\pi_\beta(\cdot \mid s) \,\big\|\, \pi_\theta(\cdot \mid s)\bigr)\Bigr]\]
+    <small>\(d^{\pi_\beta}\) 为行为策略在数据集上诱导的状态访问分布；前向 KL 具有「质量覆盖（mass-covering）」特性——只要 \(\pi_\beta(a \mid s) \gt 0\)，\(\pi_\theta\) 就必须给该动作分配不可忽略的概率密度，否则 \(\log \pi_\theta(a \mid s) \to -\infty\)。</small>
+  </div>
+
+  <p>这条公式立刻揭示了 BC 在异构大数据上的两个致命后果：</p>
+  <ul>
+    <li><strong>表现上限被锁定在「数据均值」而非「数据上界」</strong>：即便数据中存在大量干脆利落、一次抓稳的高效轨迹，只要同状态下还混杂着 30% 犹豫停顿或轻微抓偏的轨迹，BC 策略在测试时就会按 30% 的概率重演犹豫与抓偏。在模块 7 将要剖析的长程复利误差下，每一步多出几个百分点的迟疑或失误，都会在 20 分钟、上百步的任务里被指数级放大。</li>
+    <li><strong>无法直接利用机器人自身的自主试错经验</strong>：当机器人被部署到真实环境中持续采集自主回放（autonomous rollouts）时，大部分回放里既包含成功片段也包含失败片段。如果只用 BC 吸收这些数据，模型只会把自己的坏习惯不断自我强化（self-poisoning）；而如果干脆丢弃所有不完美的轨迹，又会造成更深层的灾难。</li>
+  </ul>
+
+  <p>面对异构低质量数据，VLA 预训练领域曾探索过三条截然不同的技术路线（<code>pi1.pdf §2, p.4</code> 特别提及了 <code>AXIS-Bench [103]</code> 对过滤、加权与条件化三大路线的系统对照）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>处理次优数据的范式</th>
+        <th>核心数学形式</th>
+        <th>优势</th>
+        <th>在大规模多任务预训练中的致命缺陷</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>硬过滤（Filtering）</strong></td>
+        <td>丢弃 \(A(s, a) \le \tau\) 或失败回合的数据，仅对子集做 BC</td>
+        <td>实现最简单，梯度干净</td>
+        <td><strong>浪费覆盖度与纠偏知识</strong>：丢弃失误轨迹后，模型从未在「物体滑落/抓偏」的状态邻域见过如何补救，测试时一旦偏离轨道立即崩盘。</td>
+      </tr>
+      <tr>
+        <td><strong>优势加权回归（Weighting / AWR）</strong></td>
+        <td>\(\Loss_{\AWR} = -\E[\exp(A/\beta)\log \pi_\theta(a\mid s)]\)</td>
+        <td>保留全部数据，无需改动测试期输入接口</td>
+        <td><strong>梯度方差爆炸与跨任务尺度失调</strong>：指数权重对 \(\beta\) 与优势量纲极度敏感；短任务与长任务的 \(A\) 方差相差 1–2 个数量级，导致少数异常值主导整个 batch 梯度。</td>
+      </tr>
+      <tr>
+        <td><strong>质量/优势条件化（Conditioning）</strong><br>（RCP / RECAP / \(\pi_{0.7}\) / <strong>\(\pi_1\)</strong>）</td>
+        <td>拟合条件策略 \(\pi_\theta(a \mid s, c)\)，其中 \(c\) 为回报、元数据或<strong>优势分位数 \(q\)</strong></td>
+        <td><strong>100% 保留全部轨迹训练世界与纠偏表征</strong>；推理期通过选择高条件值 \(c\)（如 <code>p90</code>）定向抽取近最优行为</td>
+        <td>关键挑战在于如何构造<strong>跨任务尺度不变</strong>、<strong>抗环境随机性</strong>、且<strong>无需独立价值大模型算力翻倍</strong>的条件变量 \(c\)——这正是 \(\pi_1\) §3.4 要解决的核心命题。</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 为什么 RL 必须进「预训练」而不是只留在「后训练」</span>
+    读 <code>pi1.pdf §2 (p.3–4)</code> 时要留意一个极关键的范式分野：过去大多数 VLA 的 RL 工作（如 <code>VLA-RL [90]</code>、<code>SimpleVLA-RL [91]</code>、\(\pi_{\mathrm{rl}}\) <code>[92]</code>、隐空间引导 <code>[94–96]</code>）都把 RL 当作「模仿预训练完成之后的在线/离线微调补丁」。但后训练 RL 有个硬伤——它在单一窄任务上刷分很快，却很难改善基础模型对海量异构预训练语料的吸收效率。正如官方博客所言，机器人需要「不是仅仅模仿数据里的行为，而是判断哪些动作对实现子目标最有效」。把优势条件化直接放进动作原生预训练（Action-Native Pre-training），意味着底座从训练第一天起就学会了区分「拙劣动作」与「精湛动作」，同时完整吸收了失败–纠偏轨迹带来的状态覆盖度。
+  </div>
+
+  <div class="steps-line">
+    原文溯源：
+    <span class="chip">pi1.pdf §1 · p.2</span>
+    <span class="chip">§2 RL in pre-training · p.3–4</span>
+    <a class="chip blog" href="https://www.pi.website/blog/pi1#-an-architecture-for-general-long-horizon-control" target="_blank" rel="noopener">Blog · 长程控制架构 ↗</a>
+  </div>
+
+  <h2 id="sec-quantile">2 · 从离线 RL、二值 RECAP 到连续优势分位数 \(q \in [0, 1]\)</h2>
+
+  <p>要真正听懂 \(\pi_1\) 论文 <code>§3.4 (p.6)</code> 那段惜字如金却信息密度极高的描述，我们必须沿着条件化离线 RL 的四代演进链条逐级拆解：<strong>回报条件化（RCP / Decision Transformer）→ 优势条件化扩散（ACD）→ 二值 RECAP（\(\pi_{0.6}^*\)）→ 连续优势分位数（\(\pi_1\)）</strong>。每一代都在修补上一代最痛的数学裂缝。</p>
+
+  <h3>2.1 为什么不能直接条件化在「轨迹总回报 \(R_t\)」上？</h3>
+
+  <p>早期的 Reward-Conditioned Policies（<code>RCP [99]</code>）与 Decision Transformer（<code>DT [100]</code>）提出了一个极富吸引力的思想：把每个时间步的剩余累积回报 \(R_t = \sum_{k=t}^{T} \gamma^{k-t} r_k\) 直接拼进上下文，训练监督策略 \(\pi_\theta(a_t \mid s_t, R_t)\)，推理时传入一个很高的目标回报 \(R^*\)。但在真实物理世界的随机动力学与长程任务中，直接条件化在原始回报 \(R_t\) 上存在两个根本缺陷：</p>
+
+  <ol>
+    <li><strong>事后诸葛亮偏差（Hindsight / Optimism Bias）</strong>：设想机器人在抓一个光滑杯子时动作很鲁莽，10 次里有 9 次打翻，唯独有 1 次碰巧弹进掌心并最终完成了整顿饭（获得高 \(R_t\)）。在监督数据里，这个鲁莽动作绑定了高 \(R_t\)。条件化在实现回报（realized return）上的策略无法分辨「高回报是因为动作好」还是「高回报是因为环境运气好或后续步骤救了场」。</li>
+    <li><strong>跨任务量纲灾难（Cross-Task Scale Mismatch）</strong>：对比 <code>pi1.pdf Fig. 6 (p.8)</code> 中同一评测套件里的两个真实任务——一个是浴室里耗时 <strong>12 秒、仅 1 步</strong>的「关掉收纳盒底层抽屉」，另一个是餐厅里耗时 <strong>21 分钟、共 103 步</strong>的「为两位客人上菜并清理整张餐桌」。无论是采用剩余完成时间（负步数惩罚）还是带折扣的稀疏成功奖励，这两个任务在不同状态下的回报绝对值与方差都能相差 <strong>1 到 2 个数量级</strong>！你根本无法在推理期给一个通用基础模型硬编码一个全局适用的「高回报数值」。</li>
+  </ol>
+
+  <h3>2.2 从优势函数到二值 RECAP（\(\pi_{0.6}^*\)）的局限</h3>
+
+  <p>为消除状态基线与环境随机性的混杂，Advantage-Conditioned Diffusion（<code>ACD [101]</code>）与后续理论工作（<code>Frans et al. [102]</code>）转而使用<strong>优势函数（Advantage）</strong>来衡量「在当前状态 \(s\) 下，采取动作块 \(a\) 相比参考策略 \(\pi_{\mathrm{ref}}\) 的平均水平究竟好出多少」：</p>
+
+  <div class="formula">
+    \[A^{\pi_{\mathrm{ref}}}(s, a) = Q^{\pi_{\mathrm{ref}}}(s, a) - V^{\pi_{\mathrm{ref}}}(s), \qquad \text{其中 } V^{\pi_{\mathrm{ref}}}(s) = \E_{a' \sim \pi_{\mathrm{ref}}(\cdot \mid s)}\bigl[Q^{\pi_{\mathrm{ref}}}(s, a')\bigr]\]
+    <small>标准强化学习优势定义：\(Q^{\pi_{\mathrm{ref}}}(s, a)\) 对后续环境转移与未来策略的随机性取了期望，从而滤掉了「碰巧运气好」的噪声；减去状态基线 \(V^{\pi_{\mathrm{ref}}}(s)\) 则消除了任务阶段远近带来的绝对偏移。</small>
+  </div>
+
+  <p>Physical Intelligence 在前代工作 \(\pi_{0.6}^*\) / RECAP <code>[24]</code> 中，首次把优势条件化大规模落地到通用 VLA 预训练：它用一套独立训练的 VLM 价值函数估计每条片段的优势，再将其<strong>二值化</strong>为一个离散指示器 \(I(s, a) = \mathbb{I}[A(s, a) \gt \tau] \in \{0, 1\}\)（表示「优于阈值」或「次优」），让策略条件化在这个二值标签上。然而，二值指示器在迈向 \(\pi_1\) 这种超宽视野（12 秒到 32 分钟）的通用预训练时暴露出三重硬伤：</p>
+  <ul>
+    <li><strong>阈值 \(\tau\) 依然受任务与状态尺度困扰</strong>：减掉均值 \(V(s)\) 解决了「平移不变性」，却<strong>没有解决「缩放不变性（scale invariance）」</strong>！在关键瓶颈状态（比如把 18 AWG 导线焊到 XT60F 细小引脚上），好动作与差动作的 \(A\) 差距很大（\(\std(A \mid s)\) 很大）；而在平滑移动阶段，不同动作的 \(A\) 几乎挤在一起（\(\std(A \mid s)\) 极小）。固定绝对阈值 \(\tau\) 会把瓶颈状态的大片次优动作误判为 1，或把精细微调阶段的优质动作误判为 0。</li>
+    <li><strong>信息粗暴坍缩</strong>：把连续优劣一刀切成 0/1，令排名前 1% 的大师动作和刚好越过中位线的平庸动作拿到一模一样的标签 <code>1</code>，丧失了在测试期细粒度权衡「激进求优 vs. 稳健贴近数据支撑」的旋钮。</li>
+    <li><strong>推理端缺乏平滑回退到 BC 的连续控制杆</strong>：二值条件难以在一个统一模型内部平滑扫描从「纯行为克隆」到「近最优提取」的连续光谱。</li>
+  </ul>
+
+  <h3>2.3 \(\pi_1\) 的核心跃迁：连续优势分位数 \(q \in [0, 1]\) 的严格数学性质</h3>
+
+  <p><code>pi1.pdf §3.4 (p.6)</code> 给出了优雅的一步到位解法：放弃二值指示器，将优势表示为<strong>连续分位数（continuous quantile）\(q \in [0, 1]\)</strong>，用于刻画「给定当前处境 \(s\)，动作块 \(a\) 相对于其他可行动作究竟有多优」。</p>
+
+  <p>为了彻底讲透其数学威力，我们在标准概率论框架下写下条件优势分位数的定义（注：<code>pi1.pdf §3.4</code> 仅以概念文字给出连续分位数 \(q \in [0, 1]\) 及边界性质，未写出显式闭式公式；以下为基于标准累积分布函数的严谨形式化展开）。固定状态 \(s\)，当参考策略 \(\pi_{\mathrm{ref}}(\cdot \mid s)\) 采样动作 \(a'\) 时，其优势随机变量 \(A^{\pi_{\mathrm{ref}}}(s, a')\) 的条件累积分布函数（CDF）定义为：</p>
+
+  <div class="formula">
+    \[F_{A \mid s}(u) \triangleq \mathbb{P}_{a' \sim \pi_{\mathrm{ref}}(\cdot \mid s)}\!\bigl(A^{\pi_{\mathrm{ref}}}(s, a') \le u\bigr), \qquad U(s, a) \triangleq F_{A \mid s}\!\bigl(A^{\pi_{\mathrm{ref}}}(s, a)\bigr) \in [0, 1]\]
+    <small>\(U(s, a)\) 表示在状态 \(s\) 下，动作块 \(a\) 在参考动作分布中所处的相对排序位置（百分位）。例如 Fig. 3 中展示的 <code>p90</code> 即对应第 90 百分位（优于同一状态下 90% 的参考动作）。</small>
+  </div>
+
+  <p>立刻可以检验两条令工程实现瞬间省心十倍的<strong>黄金数学定理</strong>：</p>
+
+  <ol>
+    <li><strong>\(V(s)\) 消去恒等式（为什么排序等价于比较 \(Q\)）</strong>：由于在固定状态 \(s\) 下，\(V^{\pi_{\mathrm{ref}}}(s)\) 对所有候选动作 \(a'\) 是同一个常数，不等式两边同时加上 \(V^{\pi_{\mathrm{ref}}}(s)\) 保持方向不变：
+      <div class="formula">
+        \[\mathbb{P}_{a' \sim \pi_{\mathrm{ref}}(\cdot \mid s)}\!\bigl(Q^{\pi_{\mathrm{ref}}}(s, a') - V^{\pi_{\mathrm{ref}}}(s) \le Q^{\pi_{\mathrm{ref}}}(s, a) - V^{\pi_{\mathrm{ref}}}(s)\bigr) = \mathbb{P}_{a' \sim \pi_{\mathrm{ref}}(\cdot \mid s)}\!\bigl(Q^{\pi_{\mathrm{ref}}}(s, a') \le Q^{\pi_{\mathrm{ref}}}(s, a)\bigr)\]
+        <small>这说明动作 \(a\) 在状态 \(s\) 下的优势分位数，严格等于它的动作价值 \(Q^{\pi_{\mathrm{ref}}}(s, a)\) 在「该状态下的参考动作价值分布」中所处的分位点！下一节我们将看到，这直接解释了为什么 \(\pi_1\) 必须同时学习 \(V\) 和 \(Q\)。</small>
+      </div>
+    </li>
+    <li><strong>严格单调尺度不变性（Cross-Task Scale Invariance）</strong>：设任务 A 与任务 B 的回报尺度之间存在任意严格单调递增变换 \(g(\cdot)\)（最常见如正仿射缩放 \(R' = \alpha R + \beta\)，其中 \(\alpha \gt 0\)，对应任务步长扩大 100 倍或奖励单位重标定）。则对任意状态与动作均有：
+      <div class="formula">
+        \[\mathbb{P}\!\bigl(g(Q(s, a')) \le g(Q(s, a))\bigr) = \mathbb{P}\!\bigl(Q(s, a') \le Q(s, a)\bigr) = U(s, a)\]
+        <small>无论任务是 12 秒的关抽屉（1 步）还是 21 分钟的摆餐桌（103 步），无论当前处于高方差的焊锡瓶颈还是低方差的平移阶段，分位数 \(U(s, a)\) 始终落在同一个无量纲单位区间 \([0, 1]\) 上，且在连续分布假设下服从完全相同的标准均匀分布 \(\Uniform[0, 1]\)。</small>
+      </div>
+    </li>
+  </ol>
+
+  <figure class="diagram-card" id="fig-m05-quantile">
+    <svg viewBox="0 0 800 370" width="800" height="370" xmlns="http://www.w3.org/2000/svg"
+         role="img" aria-label="图 5.1 条件优势分布与跨任务尺度不变分位数映射">
+      <defs>
+        <marker id="m05-q-arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+        <marker id="m05-q-arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="m05-q-arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="800" height="370" rx="10" fill="#faf8f3"/>
+      <text x="400" y="27" text-anchor="middle" font-family="-apple-system, PingFang SC, Helvetica Neue, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">
+        图 5.1 · 跨任务尺度不变性：原始优势分布 p(A | s) 对比连续分位数映射 q ∈ [0, 1]
+      </text>
+
+      <!-- Left Top Card: Task A (12s) -->
+      <rect x="20" y="44" width="346" height="148" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="34" y="64" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">任务 A · 浴室关抽屉（12 秒 / 1 步，窄方差）</text>
+      <text x="34" y="80" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">原始优势集中于零附近，固定绝对阈值 τ 落入空白尾区</text>
+      <!-- Axis Task A -->
+      <line x1="44" y1="158" x2="346" y2="158" stroke="#78705d" stroke-width="1.2" marker-end="url(#m05-q-arr-ink)"/>
+      <text x="342" y="173" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">A(s, a)</text>
+      <line x1="186" y1="154" x2="186" y2="162" stroke="#78705d" stroke-width="1"/>
+      <text x="186" y="174" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0</text>
+      <!-- Narrow Bell Curve -->
+      <path d="M 118 158 C 142 158, 158 92, 186 92 C 214 92, 230 158, 254 158 Z" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <!-- Shaded top 10% inside narrow bell -->
+      <path d="M 218 134 C 228 148, 238 158, 254 158 L 218 158 Z" fill="#1f5a4c" fill-opacity="0.35"/>
+      <text x="246" y="108" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="600" fill="#1f5a4c">真实前 10%</text>
+      <!-- Fixed threshold tau failing -->
+      <line x1="286" y1="88" x2="286" y2="164" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="4,3"/>
+      <text x="292" y="104" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#a1522c">固定阈值 τ</text>
+      <text x="292" y="118" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">几乎无正样本!</text>
+
+      <!-- Left Bottom Card: Task B (21 min) -->
+      <rect x="20" y="206" width="346" height="148" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="34" y="226" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">任务 B · 餐桌清收（21 分钟 / 103 步，宽多峰）</text>
+      <text x="34" y="242" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">含失误/滑落负尾与大尺度方差，同一 τ 切在腰部</text>
+      <!-- Axis Task B -->
+      <line x1="44" y1="320" x2="346" y2="320" stroke="#78705d" stroke-width="1.2" marker-end="url(#m05-q-arr-ink)"/>
+      <text x="342" y="335" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">A(s, a)</text>
+      <line x1="186" y1="316" x2="186" y2="324" stroke="#78705d" stroke-width="1"/>
+      <text x="186" y="336" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0</text>
+      <!-- Left failure hump -->
+      <path d="M 48 320 C 66 320, 74 282, 96 282 C 118 282, 128 310, 146 312 L 146 320 Z" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="96" y="274" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">失误/重抓模态</text>
+      <!-- Wide main hump -->
+      <path d="M 144 320 L 144 312 C 170 306, 198 256, 238 256 C 278 256, 304 316, 338 320 Z" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <!-- Shaded top 10% in wide hump -->
+      <path d="M 294 294 C 306 308, 320 318, 338 320 L 294 320 Z" fill="#1f5a4c" fill-opacity="0.35"/>
+      <!-- Same fixed threshold tau -->
+      <line x1="286" y1="248" x2="286" y2="326" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="4,3"/>
+      <text x="278" y="254" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#a1522c">同一 τ 过宽</text>
+
+      <!-- Middle Transform Badge & Arrows -->
+      <path d="M 366 126 C 386 126, 386 176, 404 186" fill="none" stroke="#605690" stroke-width="1.8" marker-end="url(#m05-q-arr-violet)"/>
+      <path d="M 366 280 C 386 280, 386 226, 404 214" fill="none" stroke="#605690" stroke-width="1.8" marker-end="url(#m05-q-arr-violet)"/>
+      <rect x="376" y="178" width="66" height="44" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="409" y="197" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#605690">F(A | s)</text>
+      <text x="409" y="213" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#605690">分位变换</text>
+      <line x1="442" y1="200" x2="458" y2="200" stroke="#605690" stroke-width="1.8" marker-end="url(#m05-q-arr-violet)"/>
+
+      <!-- Right Panel: Unified Quantile Axis -->
+      <rect x="462" y="44" width="318" height="310" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="462" y="44" width="318" height="30" rx="8" fill="#e9f2ee"/>
+      <rect x="462" y="64" width="318" height="10" fill="#e9f2ee"/>
+      <text x="621" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">
+        尺度不变分位轴 q ∈ [0, 1]（全任务统一）
+      </text>
+
+      <!-- Uniform bar U[0,1] -->
+      <text x="484" y="91" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">条件密度：任务 A 与任务 B 均映射为 Uniform[0, 1]</text>
+      <rect x="484" y="116" width="234" height="58" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+      <rect x="718" y="116" width="30" height="58" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+      <rect x="748" y="116" width="12" height="58" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="601" y="141" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">次优 / 犹豫 / 失误动作</text>
+      <text x="601" y="159" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">0 ≤ U &lt; 0.90</text>
+      <!-- Callout for p90 and OOD -->
+      <line x1="733" y1="116" x2="733" y2="104" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="726" y="110" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.8" font-weight="700" fill="#1f5a4c">p90 上尾</text>
+      <text x="765" y="110" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="600" fill="#a1522c">OOD</text>
+
+      <!-- Axis ticks -->
+      <line x1="484" y1="174" x2="764" y2="174" stroke="#2a251d" stroke-width="1.4"/>
+      <line x1="484" y1="170" x2="484" y2="180" stroke="#2a251d" stroke-width="1.4"/>
+      <text x="484" y="193" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#2a251d">q=0</text>
+      <line x1="622" y1="171" x2="622" y2="178" stroke="#78705d" stroke-width="1"/>
+      <text x="622" y="193" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0.50</text>
+      <line x1="718" y1="169" x2="718" y2="181" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="718" y="193" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">0.90</text>
+      <line x1="760" y1="170" x2="760" y2="180" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="760" y="193" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#a1522c">1.0</text>
+
+      <!-- Bracket 1: q=0 BC -->
+      <rect x="474" y="206" width="294" height="50" rx="6" fill="#f3efe5" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="486" y="226" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">q = 0 → 退化为标准行为克隆（BC）</text>
+      <text x="486" y="245" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.3" fill="#78705d">接受全分布 U ≥ 0 · 消融实测：44.8 次/时 · 79%</text>
+
+      <!-- Bracket 2: q=0.90 (p90) -->
+      <rect x="474" y="266" width="294" height="54" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="486" y="286" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">q → 1（如 Fig. 3 的 p90）→ 近最优定向提取</text>
+      <text x="486" y="306" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.3" fill="#1f5a4c">聚焦高优势上尾 · 完整 π₁：49.9 次/时 (+11.4%) · 83%</text>
+
+      <text x="621" y="341" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#605690">
+        严格递增变换 R' = αR + β (α &gt; 0) 下分位数排序严格不变
+      </text>
+    </svg>
+    <figcaption><strong>图 5.1 · 原始优势分布与连续分位数映射对比</strong>：左栏展示 <code>pi1.pdf Fig. 6</code> 中跨度悬殊的两个任务（12 秒关抽屉 vs. 21 分钟清收餐桌）的示意性原始优势分布，固定绝对阈值 τ 无法同时适配；右栏展示分位变换将其统一映射到无量纲区间 q ∈ [0, 1]，并在推理期通过调节 q 实现从标准 BC（q = 0）到近最优策略（如 <code>Fig. 3</code> 所示的 <code>p90</code>）的连续可控切换。注：右栏消融数字直接取自 <code>pi1.pdf Fig. 17 (p.18)</code>。</figcaption>
+  </figure>
+
+  <h3>2.4 边界语义深究：为什么 \(q = 0\) 恢复标准 BC，而不是「最差动作」？</h3>
+
+  <div class="note">
+    <span class="tag">易混淆点 · 精准区分「点分位条件化」与「上尾阈值条件化」</span>
+    一个敏锐的博士生读到 <code>pi1.pdf §3.4 (p.6)</code> 原话——<em>"This allows us to extract near-optimal behavior as \(q \to 1\), and standard behavior cloning at \(q = 0\)"</em>，再核对 <code>§5.5 (p.17)</code> 的消融操作——<em>"sets the inference-time advantage quantile to \(q = 0\), mimicking a standard behavior cloning policy without advantage conditioning"</em>，立刻会提出一个尖锐的数学拷问：<br><br>
+    「如果 \(q\) 表示精确的点分位事件 \(\{U(s, a) = q\}\)，那么 \(q = 0\) 难道不该抽取出<strong>最糟糕的 0 百分位失败动作</strong>吗？凭什么 \(q = 0\) 反而恢复了标准行为克隆（BC）？」<br><br>
+    答案藏在<strong>上尾累积阈值条件化（Upper-Tail / Threshold Conditioning）</strong>的数学结构中（注：\(\pi_1\) 论文未披露其内部具体的参数化公式，以下为我们为阐明这两端边界为何自洽而给出的标准概率解释）：若策略在训练时被训练来建模满足「动作排序至少不低于阈值 \(q\)」的条件分布：
+    \[\pi(a \mid s, q) \approx \pi_{\mathrm{ref}}\!\bigl(a \mid s,\, U(s, a) \ge q\bigr) = \frac{\pi_{\mathrm{ref}}(a \mid s)\,\mathbb{I}\bigl[U(s, a) \ge q\bigr]}{1 - q}\]
+    （在训练期对一条实际样本 \((s, a)\) 及其测得的分位值 \(u = U(s, a)\)，可通过随机采样任意满足 \(q \le u\) 的阈值——例如 \(q \sim \Uniform[0, u]\)——作为该样本的合法条件标签！），那么两端极限就会呈现出令人拍案叫绝的数学统一性：
+    <ul>
+      <li><strong>当 \(q = 0\) 时</strong>：条件 \(U(s, a) \ge 0\) 恒成立（概率为 1），分母 \(1 - 0 = 1\)，策略对 \(\pi_{\mathrm{ref}}\) 的所有样本零过滤，<strong>精确退化为标准行为克隆 \(\pi_{\mathrm{ref}}(a \mid s)\)</strong>！这也完美解释了为什么 §5.5 无需重训一个无 RL 版本，只需在推理期把输入 token 设为 \(q = 0\) 就能做控制变量消融。</li>
+      <li><strong>当 \(q = 0.90\)（即 <code>Fig. 3</code> 的 <code>p90</code>）时</strong>：条件收紧为 \(U(s, a) \ge 0.90\)，策略仅从当前状态下排名前 10% 的高质量动作子流形中采样。</li>
+      <li><strong>当 \(q \to 1^-\) 时</strong>：支撑集不断收缩至局部最优动作集 \(\argmax_a Q^{\pi_{\mathrm{ref}}}(s, a)\)，提取近最优行为；而实际部署取 <code>p90</code> 而非字面 <code>p100</code>，正是为了避免在数据支撑极其稀疏的极尾 \(q \to 1\) 处触发分布外（OOD）外推崩塌！</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">
+    原文溯源：
+    <span class="chip">pi1.pdf §3.4 · p.6</span>
+    <span class="chip">Fig. 3 (p90) · p.4</span>
+    <span class="chip">Fig. 6 · p.8</span>
+    <span class="chip">§5.5 · p.17</span>
+    <a class="chip blog" href="https://www.pi.website/blog/pi1#-an-architecture-for-general-long-horizon-control" target="_blank" rel="noopener">Blog · 优势条件化 ↗</a>
+  </div>
+
+  <h2 id="sec-distributional-vq">3 · 为什么必须用分布式 TD 同时学习 \(V^{\pi_{\mathrm{ref}}}\) 与 \(Q^{\pi_{\mathrm{ref}}}\)</h2>
+
+  <p><code>pi1.pdf §3.4 (p.6)</code> 的第二句点出了 \(\pi_1\) 价值学习的全部精髓：<em>"Second, we learn both a value function and a Q-function at the same time, i.e., \(V^{\pi_{\mathrm{ref}}}\) and \(Q^{\pi_{\mathrm{ref}}}\), using a distributional temporal difference (TD)-learning loss; the Q-function is needed to compute quantile values for actions."</em> 这句短短三十多个英文单词，藏着两个必须掰开揉碎的深层数学问题：<strong>① 为什么只学 \(V(s)\) 不够，非要同时学 \(Q(s, a)\)？② 为什么要用「分布式 TD」而不是普通的标量 MSE 回归？</strong></p>
+
+  <h3>3.1 仅学状态价值 \(V(s)\) 的结构性盲区</h3>
+
+  <p>在 \(\pi_{0.6}^*\) <code>[24]</code> 这类经典仅学 \(V(s)\) 的流程中，计算一条历史轨迹中动作 \(a_t\) 的优势通常依赖蒙特卡洛回报或 \(n\)-步自举估计：</p>
+
+  <div class="formula">
+    \[\hat{A}_{\text{traj}}(s_t, a_t) = \sum_{k=0}^{n-1} \gamma^k r_{t+k} + \gamma^n V(s_{t+n}) - V(s_t)\]
+    <small>仅依赖状态价值 \(V\) 的事后轨迹优势估计（标准 \(n\)-步 GAE / TD 残差形式）。</small>
+  </div>
+
+  <p>这套做法在面对 \(\pi_1\) 的「实时在线分位数计算」需求时，会遭遇两道过不去的坎：</p>
+  <ol>
+    <li><strong>未来策略与环境噪声混杂</strong>：在多步块动作或长程任务中，\(s_{t+n}\) 不仅取决于当前动作块 \(a_t\)，还受到转移随机性以及 \(t+1 \dots t+n-1\) 步动作质量的影响。单条轨迹的 \(\hat{A}_{\text{traj}}\) 是一个高方差单样本估计，而非对动作本身真实期望价值 \(Q^{\pi_{\mathrm{ref}}}(s_t, a_t)\) 的无偏刻画。</li>
+    <li><strong>缺少「在状态 \(s\) 评估任意动作 \(a\) 落点」的算子</strong>：回看上一节的 \(V(s)\) 消去恒等式——要计算一个动作块 \(a\) 在状态 \(s\) 下的<strong>条件分位数 \(q(s, a)\)</strong>，你必须同时知道两样东西：（a）在状态 \(s\) 下采取参考策略 \(\pi_{\mathrm{ref}}\) 所诱导的价值<strong>概率分布</strong>（即分布式状态价值 \(Z_V^{\pi_{\mathrm{ref}}}(s)\) 的全分布，其方差与偏度刻画了该状态下「好动作」与「坏动作」的分布形态）；以及（b）当前具体动作块 \(a\) 本身对应的期望价值标量或分布位置 \(Q^{\pi_{\mathrm{ref}}}(s, a)\)。只学 \(V(s)\) 时，网络输入根本不含动作 \(a\)，面对一条训练样本或一个候选动作块，它无从给出干净去噪的动作评估 \(Q^{\pi_{\mathrm{ref}}}(s, a)\)，自然也就无法把该动作精准锚定在状态价值分布的分位点上！</li>
+  </ol>
+
+  <p>当模型<strong>同时学习 \(V^{\pi_{\mathrm{ref}}}\) 与 \(Q^{\pi_{\mathrm{ref}}}\)</strong> 时，两者在数学上形成了严密的「基准分布 vs. 动作估值」互补对：</p>
+  <ul>
+    <li><strong>\(Z_V^{\pi_{\mathrm{ref}}}(s)\)（状态价值分布）</strong>：仅以观测、指令和记忆为条件，刻画在状态 \(s\) 处执行参考策略 \(\pi_{\mathrm{ref}}\) 时未来回报的完整不确定性分布（隐含了动作选择变异与状态转移变异）。</li>
+    <li><strong>\(Z_Q^{\pi_{\mathrm{ref}}}(s, a)\)（动作价值分布）</strong>：在状态上下文之外，额外以当前动作块 \(a\) 为条件（见 <code>pi1.pdf Fig. 3</code> 右侧价值专家同时输出 <code>V</code> 与 <code>Q</code> 两个槽位），预测执行特定动作块 \(a\) 之后的回报分布，从而给出该动作块干净的去噪价值评估，再参照 \(Z_V(s)\) 的分布位置映射为连续分位数 \(q \in [0, 1]\)。</li>
+  </ul>
+
+  <h3>3.2 为什么必须采用分布式 TD（Distributional TD）？</h3>
+
+  <p>传统的标量时序差分学习（Scalar TD）直接用均方误差（MSE）拟合期望回报 \(V(s) = \E[G_t]\)。在多任务具身操作中，标量 MSE 存在臭名昭著的病态行为。举个真机场景（对照模块 8 中的工业装配任务）：机器手伸向一颗小螺丝，<strong>60% 的概率一次夹稳并在 10 秒内放进料袋</strong>（高回报峰），<strong>30% 的概率滑脱后花 35 秒重抓</strong>（中等回报峰），<strong>10% 的概率把螺丝弹飞导致任务失败</strong>（极低回报峰）。</p>
+
+  <p>如果只回归标量期望，网络被迫把三个完全不同的物理结局揉成一个「谁也不像的平均值」；在跨任务混合批次下，不同任务的回报量级差异还会让 MSE 梯度剧烈震荡。<strong>分布式强化学习（Distributional RL，经典代表如 Bellemare et al. 2017 的 C51 分类分布 TD）</strong>把目标从标量期望升级为完整的随机回报分布 \(Z(s)\) 与 \(Z(s, a)\)。下面我们写出标准的分类分布式 Bellman 算子与交叉熵 TD 损失作为原理展开（<strong>明确区分</strong>：这是标准分布式 RL 理论框架，\(\pi_1\) 原文并未披露具体的离散桶数 / atom count、支撑上下界 \([v_{\min}, v_{\max}]\) 或折扣因子 \(\gamma\)）：</p>
+
+  <div class="formula">
+    \[\mathcal{T}^{\pi_{\mathrm{ref}}} Z_Q(s_t, a_t) \stackrel{D}{=} r_t + \gamma Z_V(s_{t+1}), \qquad \Loss_{\mathrm{dist\text{-}TD}}(\psi) = \E_{(s_t, a_t, r_t, s_{t+1}) \sim \Data} \Bigl[\DKL\bigl(\Phi\,\mathcal{T}^{\pi_{\mathrm{ref}}} \bar{Z}_{\bar{\psi}} \,\big\|\, Z_\psi\bigr)\Bigr]\]
+    <small>标准分类分布式 TD 框架（原理说明，非 \(\pi_1\) 披露闭式）：\(Z_\psi = \sum_{i=1}^{M} p_i(s, \cdot; \psi)\,\delta_{z_i}\) 为定义在 \(M\) 个支撑原子上的离散概率分布（\(\pi_1\) 未公开 \(M\)），\(\bar{\psi}\) 为目标网络/止梯度备份参数，\(\Phi\) 为将平移缩放后的目标支撑 \(r_t + \gamma z_j\) 投影回固定原子网格 \(\{z_i\}_{i=1}^M\) 的 Cramér 投影算子。</small>
+  </div>
+
+  <p>将标量 MSE 替换为分布式交叉熵（即最小化投影后的 KL 散度），给大规模预训练带来三项不可替代的工程红利：</p>
+  <ol>
+    <li><strong>梯度有界且尺度稳健</strong>：交叉熵损失的梯度直接由概率残差 \(p_\psi - p_{\text{target}}\) 给出，天然有界于 \([-1, 1]\)，彻底告别 MSE 在异构长短程任务混训时因离群回报导致的梯度爆炸。</li>
+    <li><strong>保留多峰结局与不确定性几何</strong>：\(Z_V(s)\) 与 \(Z_Q(s, a)\) 显式捕捉「一次成功」「滑落重抓」「彻底失败」的多峰结构，避免表征坍塌，这也是为什么分类价值头在大规模 Transformer 训练中显著比标量回归头更易收敛。</li>
+    <li><strong>天然支持分位数与分布对比</strong>：分布本身即携带了当前状态的价值离散度（spread）与累积分布函数形状，使得把动作价值 \(Q^{\pi_{\mathrm{ref}}}(s, a)\) 校准为跨任务可比的分位数 \(q \in [0, 1]\) 成为水到渠成的概率运算。</li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">严谨边界 · \(\pi_1\) 论文明确陈述 vs. 未披露实现细节</span>
+    请务必严格区分一手事实与理论推导：<code>pi1.pdf §3.4 (p.6)</code> 与 <code>Fig. 3 (p.4)</code> 明确披露了——① \(\pi_1\) 同时学习 \(V^{\pi_{\mathrm{ref}}}\) 与 \(Q^{\pi_{\mathrm{ref}}}\)；② 使用分布式 TD 学习损失（distributional TD-learning loss）；③ 明确指出学习 \(Q^{\pi_{\mathrm{ref}}}\) 是为了计算动作的连续分位数 \(q \in [0, 1]\)；④ 价值专家挂载在 VLM 主干 KV Cache 上，且遵循知识隔离（Knowledge Insulation）。但论文<strong>未披露</strong>：分布式价值头的桶数 / atom 数 \(M\)、奖励函数 \(r_t\) 的具体定义（如稀疏成功还是负时间步惩罚）、折扣因子 \(\gamma\)、从 \((Z_V, Z_Q)\) 到标量 \(q\) 的具体解析公式，以及价值专家的参数量。阅读与复现研究时切勿臆造这些超参。
+  </div>
+
+  <div class="steps-line">
+    原文溯源：
+    <span class="chip">pi1.pdf §3 · p.5</span>
+    <span class="chip">§3.4 · p.6</span>
+    <span class="chip">Fig. 3 · p.4</span>
+    <span class="chip">Inventory §5.1 未披露项</span>
+  </div>
+
+  <h2 id="sec-value-expert">4 · 挂载式 MoT 价值专家、算力摊销与知识隔离</h2>
+
+  <p>哪怕数学目标设计得再漂亮，如果落地到千卡级预训练集群上会让算力翻倍或把 8B VLM 底座训崩，这个方案依然是死路一条。<code>pi1.pdf §3.4 (p.6)</code> 的第三个关键决策——同时也是最见系统工程功力的设计——就是把价值函数改造成一个<strong>挂载在同一 8B 动作原生 VLM 主干上的权重独立「价值专家（Value Expert）」</strong>，与「动作与视频生成专家」并排构成模块 3 介绍过的三分支 Mixture-of-Transformers（MoT）结构（<code>Fig. 3, p.4</code>）。</p>
+
+  <figure class="diagram-card" id="fig-m05-arch">
+    <svg viewBox="0 0 800 416" width="800" height="416" xmlns="http://www.w3.org/2000/svg"
+         role="img" aria-label="图 5.2 架构演进：π0.6* 分离式价值模型对比 π1 挂载式 MoT 价值专家">
+      <defs>
+        <marker id="m05-arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+        </marker>
+        <marker id="m05-arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="m05-arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+        <marker id="m05-arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+        <marker id="m05-arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+        </marker>
+      </defs>
+
+      <rect x="0" y="0" width="800" height="416" rx="10" fill="#faf8f3"/>
+      <text x="400" y="27" text-anchor="middle" font-family="-apple-system, PingFang SC, Helvetica Neue, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">
+        图 5.2 · 架构演进：π₀.₆* 分离式二值 RECAP 对比 π₁ 挂载式 MoT 价值专家（对照 Fig. 3）
+      </text>
+
+      <!-- LEFT PANEL: pi0.6* RECAP -->
+      <rect x="18" y="44" width="322" height="354" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.3"/>
+      <rect x="18" y="44" width="322" height="30" rx="8" fill="#fbf0e5"/>
+      <rect x="18" y="64" width="322" height="10" fill="#fbf0e5"/>
+      <text x="179" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">
+        π₀.₆* (RECAP) · 分离式 VLM 价值模型
+      </text>
+
+      <!-- Left Top Outputs -->
+      <rect x="32" y="88" width="144" height="46" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+      <text x="104" y="108" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">仅状态价值 V(s)</text>
+      <text x="104" y="125" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">二值标签 I ∈ {0, 1}</text>
+
+      <rect x="200" y="88" width="126" height="46" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="263" y="108" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#7d5f19">连续动作块输出</text>
+      <text x="263" y="125" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">条件化于二值 I</text>
+
+      <!-- Arrow from Binary I into Policy -->
+      <path d="M 176 111 L 188 111 L 188 192 L 198 192" fill="none" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="4,2" marker-end="url(#m05-arr-warn)"/>
+      <rect x="166" y="142" width="44" height="16" rx="3" fill="#ffffff"/>
+      <text x="188" y="153" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="600" fill="#a1522c">离线打标</text>
+
+      <!-- Left Middle Models -->
+      <rect x="32" y="160" width="136" height="66" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="100" y="182" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">独立 VLM 价值模型</text>
+      <text x="100" y="200" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">独立 ViT + 独立 LLM</text>
+      <text x="100" y="216" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">独立训练阶段</text>
+
+      <rect x="200" y="160" width="126" height="66" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="263" y="182" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">策略 VLA 主干</text>
+      <text x="263" y="200" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">独立 ViT + LLM</text>
+      <text x="263" y="216" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">+ 动作专家</text>
+
+      <!-- Vertical Arrows Middle -> Top -->
+      <line x1="100" y1="160" x2="100" y2="136" stroke="#605690" stroke-width="1.5" marker-end="url(#m05-arr-violet)"/>
+      <line x1="263" y1="160" x2="263" y2="136" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#m05-arr-gold)"/>
+
+      <!-- Left Bottom Shared Inputs (encoded 2x) -->
+      <rect x="32" y="252" width="294" height="38" rx="6" fill="#f3efe5" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="179" y="275" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#2a251d">
+        多视角观测 + 任务指令（两套主干重复编码 2×）
+      </text>
+      <line x1="100" y1="252" x2="100" y2="228" stroke="#2a251d" stroke-width="1.4" marker-end="url(#m05-arr-ink)"/>
+      <line x1="263" y1="252" x2="263" y2="228" stroke="#2a251d" stroke-width="1.4" marker-end="url(#m05-arr-ink)"/>
+
+      <!-- Left Pain Points Box -->
+      <rect x="32" y="302" width="294" height="84" rx="6" fill="#fbf0e5" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="44" y="322" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">✗ 视觉与主干预填充算力翻倍，无法摊销</text>
+      <text x="44" y="343" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">✗ 两阶段训练导致上下文与数据配比漂移</text>
+      <text x="44" y="364" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">✗ 缺少 Q 与连续分位数，跨任务尺度失衡</text>
+
+      <!-- RIGHT PANEL: pi1 Unified MoT -->
+      <rect x="356" y="44" width="426" height="354" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <rect x="356" y="44" width="426" height="30" rx="8" fill="#e9f2ee"/>
+      <rect x="356" y="64" width="426" height="10" fill="#e9f2ee"/>
+      <text x="569" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">
+        π₁ · 挂载式 MoT 价值专家 + 连续分位数 q ∈ [0, 1]
+      </text>
+
+      <!-- Right Top Outputs (3 columns) -->
+      <rect x="370" y="86" width="132" height="48" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="436" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">任务/运动推理文本</text>
+      <text x="436" y="124" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">离散动作 34, 142</text>
+
+      <rect x="514" y="86" width="128" height="48" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="578" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#7d5f19">连续动作 -1.7, 3.14</text>
+      <text x="578" y="124" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">未来视频 z (仅训练)</text>
+
+      <rect x="654" y="86" width="106" height="48" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="707" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#605690">分布式价值头</text>
+      <text x="707" y="124" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#605690">V 与 Q 同步输出</text>
+
+      <!-- Vertical Arrows MoT -> Outputs -->
+      <line x1="436" y1="158" x2="436" y2="136" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#m05-arr-accent)"/>
+      <line x1="578" y1="158" x2="578" y2="136" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#m05-arr-gold)"/>
+      <line x1="707" y1="158" x2="707" y2="136" stroke="#605690" stroke-width="1.5" marker-end="url(#m05-arr-violet)"/>
+
+      <!-- Right Middle Unified MoT Columns -->
+      <rect x="370" y="158" width="132" height="68" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="436" y="180" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">8B 动作原生</text>
+      <text x="436" y="198" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">VLM 主干</text>
+      <text x="436" y="216" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">唯一共享 KV Cache</text>
+
+      <rect x="514" y="158" width="128" height="68" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="578" y="180" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#7d5f19">动作与视频</text>
+      <text x="578" y="198" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#7d5f19">生成专家</text>
+      <text x="578" y="216" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">Flow Matching</text>
+
+      <rect x="654" y="158" width="106" height="68" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.8"/>
+      <text x="707" y="180" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">挂载式</text>
+      <text x="707" y="198" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">价值专家</text>
+      <text x="707" y="216" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#605690">分布式 TD 损失</text>
+
+      <!-- Knowledge Insulation KV Cache Bus -->
+      <rect x="370" y="236" width="390" height="28" rx="5" fill="#f3efe5" stroke="#605690" stroke-width="1.2" stroke-dasharray="4,3"/>
+      <text x="565" y="254" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#605690">
+        Knowledge Insulation：两专家只读 KV Cache · stopgrad 阻断 TD/流梯度回传
+      </text>
+      <!-- Tiny upward read arrows from bus into experts -->
+      <line x1="436" y1="226" x2="436" y2="236" stroke="#1f5a4c" stroke-width="1.5"/>
+      <line x1="578" y1="236" x2="578" y2="228" stroke="#605690" stroke-width="1.4" marker-end="url(#m05-arr-violet)"/>
+      <line x1="707" y1="236" x2="707" y2="228" stroke="#605690" stroke-width="1.4" marker-end="url(#m05-arr-violet)"/>
+
+      <!-- Right Bottom Inputs (encoded 1x) -->
+      <rect x="370" y="278" width="166" height="40" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="453" y="295" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">ViT 视觉流 + 任务指令</text>
+      <text x="453" y="311" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">仅预填充 1×（全分支复用）</text>
+
+      <rect x="546" y="278" width="214" height="40" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="653" y="295" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#7d5f19">元数据 (quality/speed) + 优势 p90</text>
+      <text x="653" y="311" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">训练期由 V, Q 实时算出 q ∈ [0,1]</text>
+
+      <!-- Feedback arrow from V, Q around right margin into p90 box -->
+      <path d="M 760 110 L 772 110 L 772 298 L 762 298" fill="none" stroke="#605690" stroke-width="1.6" stroke-dasharray="3,2" marker-end="url(#m05-arr-violet)"/>
+
+      <!-- Inputs feed VLM -->
+      <line x1="436" y1="278" x2="436" y2="266" stroke="#1f5a4c" stroke-width="1.5"/>
+      <path d="M 546 298 L 538 298" fill="none" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#m05-arr-gold)"/>
+
+      <!-- Right Advantages Box -->
+      <rect x="370" y="330" width="390" height="56" rx="6" fill="#e9f2ee" stroke="#cfe0da" stroke-width="1"/>
+      <text x="382" y="350" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="600" fill="#1f5a4c">✓ 1× 主干算力摊销，零独立价值模型    ✓ 与策略 100% 同源上下文/记忆</text>
+      <text x="382" y="372" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="600" fill="#1f5a4c">✓ 训练期实时在线打分，杜绝标签漂移    ✓ stopgrad 保护 VLM 语义精度</text>
+    </svg>
+    <figcaption><strong>图 5.2 · 价值学习架构演进对照</strong>：左侧为 π₀.₆*（RECAP）的分离式两阶段架构，两套 VLM 重复编码相同多视角观测，且仅输出基于 V(s) 的二值优势；右侧为 π₁（对照 <code>pi1.pdf Fig. 3, p.4</code>）的统一 MoT 架构，挂载式价值专家通过 Knowledge Insulation 只读共享 KV Cache，同步训练分布式 V、Q 并在线生成连续分位数 q ∈ [0, 1]（图中以 <code>p90</code> 示例）。</figcaption>
+  </figure>
+
+  <h3>4.1 三大系统与优化收益的定量拆解</h3>
+
+  <p>把价值专家直接挂在 8B 动作原生 VLM 主干侧旁，一次性打通了算力、表征与训练稳定性三重关卡：</p>
+
+  <ol>
+    <li><strong>视觉与上下文编码算力摊销（Compute Amortization）</strong>：在多视角 VLA（如 4 路相机 × 6 帧滑动视觉记忆 + 任务指令 + 循环 <code>&lt;plan&gt;/&lt;memory&gt;</code> 文本）的前向传播中，最吃 FLOPs 的环节始终是 ViT-g/16 图像编码与 8B VLM 主干的长前缀预填充（prefill）。若像 \(\pi_{0.6}^*\) 那样另起炉灶训一个独立 VLM 价值模型，设主干预填充开销为 \(C_{\mathrm{backbone}}\)、价值头开销为 \(C_{\mathrm{val}}\)（且通常 \(C_{\mathrm{val}} \ll C_{\mathrm{backbone}}\)），则分离方案的总价值学习成本为 \(C_{\mathrm{backbone}} + C_{\mathrm{val}}\)，而挂载式 MoT 价值专家复用同一份已经算好的主干 KV Cache，边际算力开销仅为 \(C_{\mathrm{val}}\)——几乎把昂贵的视觉–语言编码成本<strong>白嫖摊销掉了</strong>！</li>
+    <li><strong>原生继承策略的完整上下文与训练配比（Context &amp; Data-Mix Inheritance）</strong>：由于价值专家与策略共享同一条输入流水线，它天然「看」到与策略一模一样的 1 Hz 滑动视觉记忆窗、文本状态档案、指令细节以及多源预训练数据配比。相比分离式两阶段方案（先用旧数据冻住一个外部 critic，再去指导不断演进的新策略），同源同步训练彻底消除了外部价值模型对新场景、新任务分布失配（distribution shift）的顽疾。</li>
+    <li><strong>Knowledge Insulation（知识隔离 <code>[30]</code>）保护 8B VLM 底座</strong>：这是整个设计中最容易被忽略却最致命的护栏。TD 自举目标 \(r_t + \gamma Z_V(s_{t+1})\) 本质上是<strong>非平稳的移动靶（moving target）</strong>，在训练早期包含大量噪声。如果允许分布式 TD 损失的梯度穿透交叉注意力直接反传进 8B VLM 主干，这些高频振荡的 RL 梯度会迅速破坏主干的通用视觉语言语义、2D 空间指代定位能力（模块 10 中 \(\pi_1\) 之所以能在 56 项 VLM 基准上拿到 76.0% 高分、在 4 项空间基准上夺冠，正是得益于底座免受噪声梯度污染）。通过对 KV Cache 接口施加 <code>stopgrad</code>（见 <code>pi1.pdf §3, p.5</code>），价值专家可以无损汲取动作原生主干的全部多模态表征，却绝不反噬主干权重。</li>
+  </ol>
+
+  <h3>4.2 与 \(\pi_{0.7}\) 风格元数据标记的协同（Fig. 3 与官方博客）</h3>
+
+  <p>仔细观察 <code>pi1.pdf Fig. 3 (p.4)</code> 以及官方博客的架构图，你会发现 8B VLM 主干的输入端并不只有优势分位数 <code>p90</code>，在它正上方还紧挨着一组 <code>metadata</code> 令牌：<code>quality: ★★★★★</code>（5/5 星）与 <code>speed: ★★★★☆</code>（4/5 星）；而在 <code>§2 (p.4)</code> 中论文进一步指出，\(\pi_{0.7}\) <code>[6]</code> 正是通过在预训练中条件化 <code>quality</code>（质量）、<code>speed</code>（速度）与 <code>mistake</code>（失误）元数据来赋予模型可操控性。</p>
+
+  <p>为什么要同时保留<strong>外显元数据（metadata）</strong>与<strong>内生价值分位数（\(q \in [0, 1]\)）</strong>，二者不是重复了吗？完全不是！它们在信息源与粒度上形成了精妙的互补：</p>
+
+  <div class="compare-grid">
+    <div class="compare-col gold">
+      <span class="col-tag">显式先验信号 · Metadata（π₀.₇ 传承）</span>
+      <h4>质量 / 速度 / 失误元数据</h4>
+      <p>来源于数据采集与标注管线（如操作员熟练度评级、任务节奏快慢、是否存在人工标注的失误片段），属于<strong>人类可直观理解、偏向回合/片段级的粗粒度语义旋钮</strong>。</p>
+      <ul>
+        <li><strong>擅长</strong>：指定宏观行为风格（例如希望机器人动作干脆迅速 <code>speed ★★★★☆</code>、拒绝已知低质标注片段）。</li>
+        <li><strong>局限</strong>：人工或启发式元数据成本高、粒度粗，且在海量无人工精标的自主部署回放中往往缺失或噪声大。</li>
+      </ul>
+    </div>
+    <div class="compare-col violet">
+      <span class="col-tag">内生细粒度 RL 信号 · Advantage Quantile（π₁ 升级）</span>
+      <h4>连续优势分位数 \(q \in [0, 1]\)</h4>
+      <p>由挂载式价值专家基于分布式 \(V^{\pi_{\mathrm{ref}}}, Q^{\pi_{\mathrm{ref}}}\) 在训练期<strong>按步、实时在线计算（on the fly）</strong>，完全自动扩展到任意规模的自主回放数据。</p>
+      <ul>
+        <li><strong>擅长</strong>：精确到每一个动作块 \(a_{t:t+H}\) 的细粒度优劣排序——哪怕一条整体高分演示里某 2 秒手抖了一下，价值专家也能给这 2 秒打低分位，同时给成功纠偏的那 2 秒打高分位！</li>
+        <li><strong>协同</strong>：二者均作为持久可见的条件令牌保留在滑动视觉窗之外的上下文前缀中（<code>pi1.pdf §3.2, p.5</code>），合力把生成分布推向「高成功率、少失误、高吞吐」的帕累托前沿。</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="code-card">
+    <div class="code-header">Algorithm 1 · π₁ 联合预训练中的价值专家与优势条件化单步流程（依据 pi1.pdf Fig. 3 &amp; §3.4 综合示意）</div>
+    <pre class="code-block"><code># 注：以下为教学示意伪代码，展示数据流、止梯度边界与在线分位耦合；
+# 论文未披露分布式 TD 具体桶数 M、折扣因子 gamma、损失权重及确切分位解析式。
+
+def pi1_pretrain_rl_step(obs_win, prompt, metadata, action_chunk, next_obs_win, reward):
+    # 1. [仅 1× 算力] 8B 动作原生 VLM 主干前向预填充（视觉窗 + 指令 + 元数据）
+    #    注：价值专家先在不依赖本步 q 标签的状态/动作上下文上评估 V 与 Q
+    kv_state = vlm_backbone.prefill(obs_win, prompt, metadata)
+
+    # 2. Knowledge Insulation [30]：阻断价值专家梯度回传至 VLM 主干
+    kv_val = stop_gradient(kv_state)
+
+    # 3. 挂载式 MoT 价值专家同步预测分布式状态值 Z_V 与动作值 Z_Q
+    z_v = value_expert.predict_V(kv_val)                        # 分布 V^{\pi_ref}(s)
+    z_q = value_expert.predict_Q(kv_val, action_chunk)          # 分布 Q^{\pi_ref}(s, a)
+
+    # 4. 分布式 TD 损失更新价值专家参数（使用目标分支 / 止梯度目标分布）
+    with no_grad():
+        kv_next = vlm_backbone.prefill(next_obs_win, prompt, metadata)
+        z_v_next = target_value_expert.predict_V(kv_next)
+        td_target_dist = distributional_bellman_project(reward, z_v_next)
+    loss_value = kl_divergence(td_target_dist, z_v) + kl_divergence(td_target_dist, z_q)
+
+    # 5. 训练期实时在线（on the fly）由 V 与 Q 计算动作块的连续优势分位数 q in [0, 1]
+    with no_grad():
+        q_quantile = compute_advantage_quantile(z_v, z_q)       # e.g., 映射至 [0, 1]
+
+    # 6. 将连续分位数 q 作为条件令牌注入 VLM 前缀，驱动生成专家（同样遵循 Knowledge Insulation）
+    kv_policy = vlm_backbone.prefill(obs_win, prompt, metadata, advantage=q_quantile)
+    loss_vlm_aux = vlm_backbone.discrete_action_and_reasoning_loss(kv_policy, action_chunk)
+    loss_gen = generation_expert.flow_matching_loss(stop_gradient(kv_policy), action_chunk)
+
+    # 推理期：跳过价值专家与未来视频，直接设定 q = p90（或消融时设 q = 0 恢复 BC）
+    return loss_vlm_aux + loss_gen + loss_value</code></pre>
+  </div>
+
+  <p>留意伪代码最后一行注释揭示的<strong>部署期零额外延迟特性</strong>：价值专家的核心使命是「在预训练（与后训练）阶段作为在线裁判，把海量异构动作块精准标注到 \(q \in [0, 1]\) 光谱上」；一旦模型进入真实机器人推理部署，我们直接把条件令牌固定在高分位（如 <code>Fig. 3</code> 的 <code>p90</code>），无需在推理循环里为了动作选择而额外运行价值专家或做昂贵的候选重采样（re-ranking）——保持了与纯流匹配策略完全一致的极速推理延迟！</p>
+
+  <div class="steps-line">
+    原文溯源：
+    <span class="chip">pi1.pdf §3 · p.4–5</span>
+    <span class="chip">Fig. 3 · p.4</span>
+    <span class="chip">§3.2 · p.5</span>
+    <span class="chip">§3.4 · p.6</span>
+    <a class="chip blog" href="https://www.pi.website/blog/pi1#-an-architecture-for-general-long-horizon-control" target="_blank" rel="noopener">Blog · MoT 架构图 ↗</a>
+  </div>
+
+  <h2 id="sec-papers">5 · 奠基脉络深读：\(\pi_{0.6}^*\) / RECAP 与条件化离线 RL 谱系</h2>
+
+  <p>要真正具备研究品味，不能把 \(\pi_1\) 的价值专家看作凭空冒出的「灵光一现」，而要看清它如何站在两座关键学术路标的肩膀上，精准踩中了前人尚未解决的痛点。下面用两张论文深读卡片完整复盘这条技术谱系。</p>
+
+  <div class="paper-card" id="card-pi06star">
+    <h3>\(\pi_{0.6}^\star\): A VLA That Learns From Experience（RECAP）</h3>
+    <div class="paper-meta">
+      <span class="org">Physical Intelligence</span> · 2025 ·
+      <a href="https://arxiv.org/abs/2511.14759" target="_blank" rel="noopener">arXiv:2511.14759</a> ·
+      <code>pi1.pdf Ref. [24]</code>
+    </div>
+    <div class="tldr">一句话定位：首次将优势条件化离线强化学习（RECAP）大规模引入通用 VLA 预训练与经验学习，证明机器人策略可以通过二值优势标签从次优演示与真机自主回放中持续自我进化——它是 \(\pi_1\) §3.4 最直接的前身。</div>
+
+    <h4>背景与动机</h4>
+    <p>在 \(\pi_0\) <code>[9]</code> 与 \(\pi_{0.5}\) <code>[3]</code> 证明了流匹配 VLA 的灵巧操作与开放世界泛化能力之后，Physical Intelligence 面临一个核心工程瓶颈：靠纯模仿学习（SFT/BC）很难突破人工演示质量的上限，也无法把真机部署时产生的海量成功/失败自主回放（autonomous rollouts）转化为性能增益。同时，直接对大型多模态流匹配策略做在线 PPO 梯度更新极易引发策略坍塌与高昂的真机交互成本。</p>
+
+    <h4>核心方法（RECAP 范式）</h4>
+    <p>RECAP 走通了一条既稳定又可扩展的「优势条件化」路线：先利用多任务演示与真机经验训练一个独立的 VLM 价值函数 \(V(s)\)，据此为历史数据中的动作计算优势估计，并将优势<strong>二值化</strong>为离散指示符（好动作 vs. 差动作）；随后把该二值指示符作为条件输入喂给 VLA 策略做监督/流匹配训练。推理时强制将条件设为「正向优势（1）」，即可从混合经验分布中抽取更优、更可靠的物理操作行为。</p>
+
+    <h4>关键演进对照：\(\pi_{0.6}^*\)（RECAP）vs. \(\pi_1\)（§3.4）</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead>
+          <tr><th>设计维度</th><th>\(\pi_{0.6}^*\) / RECAP <code>[24]</code></th><th>\(\pi_1\) <code>§3.4, Fig. 3</code></th><th>演进解决的本质瓶颈</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>条件变量形式</strong></td>
+            <td>二值优势指示器 \(I \in \{0, 1\}\)</td>
+            <td><strong>连续优势分位数 \(q \in [0, 1]\)</strong>（如 <code>p90</code>）</td>
+            <td>消除跨任务（12 秒 vs. 21 分钟）回报尺度失调；支持 \(q=0\) 精确退化为 BC 到 \(q \to 1\) 近最优提取的连续调控</td>
+          </tr>
+          <tr>
+            <td><strong>学习的价值函数</strong></td>
+            <td>仅状态价值函数 \(V\)</td>
+            <td><strong>同步学习分布式 \(V^{\pi_{\mathrm{ref}}}\) 与 \(Q^{\pi_{\mathrm{ref}}}\)</strong></td>
+            <td>唯有显式引入 \(Q\) 与分布式 TD，才能去噪并在线计算任意动作块在当前状态下的条件分位数 \(q\)</td>
+          </tr>
+          <tr>
+            <td><strong>价值网络拓扑</strong></td>
+            <td>独立训练的 VLM 价值模型（分离阶段）</td>
+            <td><strong>挂载于同一 8B VLM 主干 KV Cache 的 MoT 价值专家</strong></td>
+            <td>摊销昂贵的视觉+主干编码算力；原生继承策略上下文、视觉记忆与训练数据配比</td>
+          </tr>
+          <tr>
+            <td><strong>主干梯度保护</strong></td>
+            <td>物理分离（天然无梯度干扰，但算力加倍）</td>
+            <td><strong>Knowledge Insulation <code>[30]</code></strong>（止梯度只读 KV Cache）</td>
+            <td>兼得「单主干 1× 算力摊销」与「VLM 语义表征零 TD 噪声污染」两全其美</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>影响与传承（与 \(\pi_1\) 的关系）</h4>
+    <p>\(\pi_1\) 完整继承了 RECAP「保留全量异构数据 + 优势条件化提取」的核心哲学，但对其三大工程短板（二值量化粗糙、仅学 \(V\) 无法在线算动作分位、独立 VLM 价值模型算力浪费且易漂移）做了教科书级的系统重构。值得一提的是，<code>pi1.pdf §6 (p.19)</code> 在展望「通往多小时自主」时再次强调，未来持续从部署经验中学习（continual learning from deployment experience）正是沿着这条由 \(\pi_{0.6}^*\) 开创、由 \(\pi_1\) 架构化的主航道继续推进。</p>
+    <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §2 · p.4</span> <span class="chip">§3.4 · p.6</span> <a class="chip paper" href="https://arxiv.org/abs/2511.14759" target="_blank" rel="noopener">arXiv:2511.14759 ↗</a></div>
+  </div>
+
+  <div class="paper-card" id="card-cond-rl">
+    <h3>条件化离线强化学习的理论谱系：从 RCP / DT 到优势条件化扩散与可控策略改进</h3>
+    <div class="paper-meta">
+      <span class="org">UC Berkeley / Stanford</span> · Kumar et al. 2019 (<code>[99]</code>) · Chen et al. 2021 (<code>[100]</code>) · Kuba et al. 2023 (<code>[101]</code>) · Frans et al. 2025 (<code>[102]</code>)
+    </div>
+    <div class="tldr">一句话定位：这四篇论文共同构筑了「把强化学习转化为条件生成建模」的数学地基，从理论上阐明了为什么优势条件化（而非原始回报条件化）在扩散与流匹配模型上能充当严格可控的策略改进算子。</div>
+
+    <h4>四步理论演进脉络</h4>
+    <ul>
+      <li><strong>RCP（Kumar, Peng &amp; Levine 2019, <code>[99]</code>）与 Decision Transformer（Chen et al. 2021, <code>[100]</code>）</strong>：打破「离线 RL 必须靠 Q-learning 显式最大化动作」的教条，证明仅通过把目标回报 \(R_t\) 作为监督条件输入，就能用稳定的最大似然损失把序列模型变成离线 RL 策略。但也暴露了在随机环境中的「乐观偏差（hindsight bias）」。</li>
+      <li><strong>Advantage-Conditioned Diffusion（Kuba, Abbeel &amp; Levine 2023, <code>[101]</code>）</strong>：指出用期望意义下的<strong>优势函数 \(A(s, a)\)</strong> 替换单条轨迹的实现回报 \(R_t\)，可从根源消除环境随机性污染；并将其与连续动作扩散模型结合，证明优势条件化具备优异的组合泛化（generalization）能力，天然避开了离线 Q-learning 对分布外动作的过度高估。</li>
+      <li><strong>Diffusion Guidance as a Controllable Policy Improvement Operator（Frans, Park, Abbeel &amp; Levine 2025, <code>[102]</code>, <code>arXiv:2505.23458</code>）</strong>：进一步揭示了条件扩散/流生成中的引导强度与经典策略改进算子（如 KL 约束下的指数倾斜策略 \(\pi'(a \mid s) \propto \pi_{\mathrm{ref}}(a \mid s)\exp(A(s,a)/\beta)\)）之间的等价桥梁，为在推理期通过调节条件强度安全提升策略质量提供了理论背书。</li>
+    </ul>
+
+    <h4>同期 RL-in-VLA-Pretraining 生态横评（<code>pi1.pdf §2, p.4</code>）</h4>
+    <p>论文在 Related Work 中还系统定位了同期把 RL 融入 VLA 预训练的另外三条路线，便于读者看清整个 2025–2026 年的学术版图：</p>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead>
+          <tr><th>代表工作</th><th>核心路线</th><th>与 \(\pi_1\) 架构的核心差异</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>AXIS-Bench <code>[103]</code></strong><br>(Yan et al., 2026)</td>
+            <td>系统基准对比质量感知 VLA 预训练中的加权、过滤与条件化三大范式</td>
+            <td>为条件化路线提供实证参照；\(\pi_1\) 进一步用内生分布式 \(V, Q\) 与连续分位数 \(q\) 替代静态质量标号</td>
+          </tr>
+          <tr>
+            <td><strong>RL 数据引擎 <code>[104]</code></strong><br>(Yang et al., 2025)</td>
+            <td>用 RL 策略作为可扩展数据生成器，合成多样轨迹反哺 VLA 预训练</td>
+            <td>RL 处于数据生产上游；\(\pi_1\) 直接将价值专家与优势条件化嵌入模型内部联合训练</td>
+          </tr>
+          <tr>
+            <td><strong>ActionX <code>[105]</code></strong><br>(Yi et al., 2026)</td>
+            <td>在与 VLM 联合训练之前，先用 RL 单独预训练流匹配动作专家</td>
+            <td>分阶段预训练；\(\pi_1\) 在单次动作原生预训练中同步训练 VLM、生成专家与价值专家</td>
+          </tr>
+          <tr>
+            <td><strong>车队级边部署边学 <code>[106]</code></strong><br>(Wang et al., 2026)</td>
+            <td>离线 RL 预训练策略与分布式 Critic，再耦合大规模在线后训练</td>
+            <td>同样印证分布式 Critic 在通用机器人中的关键价值；\(\pi_1\) 将其深度融入 MoT 共享主干 KV Cache</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §2 · p.3–4</span> <a class="chip paper" href="https://arxiv.org/abs/2505.23458" target="_blank" rel="noopener">arXiv:2505.23458 ↗</a> <a class="chip paper" href="https://arxiv.org/abs/2610.18869" target="_blank" rel="noopener">AXIS-Bench ↗</a></div>
+  </div>
+
+  <h2 id="sec-ablation">6 · 消融实验解剖：为什么优势条件化对吞吐的提升远大于进度</h2>
+
+  <p>理论推导再漂亮，最终必须接受真实物理机器人的残酷检验。在 <code>pi1.pdf §5.5 (p.17–18, Fig. 17)</code> 与官方博客的交互式消融面板 <code>#pi1-ablations</code> 中，Physical Intelligence 在<strong>严格对齐所见机器人训练样本数（matched robot training samples）</strong>的控制变量条件下，评测了移除四大核心组件各自造成的性能退化。其中 <code>No advantage</code>（官方博客标注为 <code>No RL</code>）的评测方式极其干净——<strong>直接把推理期优势分位数设为 \(q = 0\)</strong>，从而在同一个模型权重上精确模拟不带优势条件化的标准行为克隆（BC）基线。</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>消融变体（严格对齐机器人训练样本数）</th>
+        <th>短程吞吐（次/小时）<br><small>PDF 标称 / Blog 均值±误差</small></th>
+        <th>吞吐相对完整 \(\pi_1\) 变化</th>
+        <th>短程任务进度<br><small>PDF 标称 / Blog 均值±误差</small></th>
+        <th>进度绝对变化</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>\(\pi_1\)（完整模型，含连续分位数 \(q\)）</strong></td>
+        <td><strong>49.9</strong>（<code>49.90 ± 5.77</code>）</td>
+        <td>基准（100%）</td>
+        <td><strong>83%</strong>（<code>83.4 ± 2.2%</code>）</td>
+        <td>基准</td>
+      </tr>
+      <tr>
+        <td><strong>No advantage（推理期设 \(q = 0\)，标准 BC）</strong></td>
+        <td><strong>44.8</strong>（<code>44.80 ± 5.21</code>）</td>
+        <td><strong>−5.1 次/时（−10.2%）</strong></td>
+        <td><strong>79%</strong>（<code>79.2 ± 2.5%</code>）</td>
+        <td><strong>−4 pts（−4.2 pp）</strong></td>
+      </tr>
+      <tr>
+        <td>No video co-training（移除未来视频流损失）</td>
+        <td>44.0（<code>44.00 ± 5.34</code>）</td>
+        <td>−5.9 次/时（−11.8%）</td>
+        <td>76%（<code>76.2 ± 2.7%</code>）</td>
+        <td>−7 pts</td>
+      </tr>
+      <tr>
+        <td>No reasoning（退化为指令→子任务→动作）</td>
+        <td>41.7（<code>41.70 ± 4.68</code>）</td>
+        <td>−8.2 次/时（−16.4%）</td>
+        <td>78%（<code>78.3 ± 2.7%</code>）</td>
+        <td>−5 pts</td>
+      </tr>
+      <tr>
+        <td>Qwen3-VL base（换用同尺寸现成 VLM 底座）</td>
+        <td>36.4（<code>36.40 ± 4.34</code>）</td>
+        <td>−13.5 次/时（−27.1%）</td>
+        <td>73%（<code>73.2 ± 2.7%</code>）</td>
+        <td>−10 pts</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>仔细盯着表格前两行，你会发现一个非常耐人寻味的定量现象：把优势条件化关掉（\(q = 0\)）之后，任务进度只掉了 <strong>4 个百分点</strong>（<code>83% → 79%</code>，相对降幅约 5.0%），但成功吞吐量却一口气掉了 <strong>5.1 次/小时</strong>（<code>49.9 → 44.8</code>，相对降幅达 <strong>10.2%</strong>；反过来看，启用优势条件化让吞吐量提升了 <strong>+11.4%</strong>）——<strong>吞吐的相对增益几乎是任务进度相对增益的两倍！</strong></p>
+
+  <p>为什么会这样？<code>pi1.pdf §5.5 (p.18)</code> 给出了一段堪称真机评测方法论金句的精准剖析：</p>
+
+  <div class="formula formula-quote no-mathjax">
+    “Note that throughput measures both the speed of the policies and their tendency to avoid mistakes: since stronger policies often recover from mistakes such as missed grasps at the cost of execution time, more capable policies that make fewer mistakes will end up with higher throughput.”
+    <small>译注：吞吐量同时衡量了策略的「执行速度」与「规避失误的能力」：由于更强的策略常常能靠额外消耗时间从漏抓等失误中自我补救，单看任务进度容易抹平这种差距；而真正更强、更少犯错的策略最终会展现出显著更高的吞吐量（pi1.pdf §5.5, p.18）。</small>
+  </div>
+
+  <p>把这段话翻译成物理执行动力学，道理立刻豁然开朗：即使把优势分位数降到 \(q = 0\)，\(\pi_1\) 的多层级推理（模块 6）依然在工作！因此当标准 BC 动作出现轻微抓空、滑落或路线犹豫时，机器人靠着推理层的闭环纠偏，往往还是能磨磨蹭蹭地把子任务救回来——于是<strong>最终进度得分只掉了 4 个点</strong>。但每一次抓空重来、每一次原地试探，都在实打实地烧掉宝贵的挂钟时间（wall-clock time）。启用高分位优势条件化（如 <code>p90</code>）后，策略直接把预训练数据里那些「迟疑、抓偏、绕远路」的低优势动作模式从采样分布里压制了下去，把本该花在反复补救上的时间直接转化成了干净利落的一击即中，从而把单位时间成功吞吐硬生生拉高了 <strong>+11.4%</strong>！</p>
+
+  <div class="note">
+    <span class="tag">实验设计细节 · 为什么 Fig. 17 的长程消融未测 No advantage？</span>
+    严谨读图会注意到：<code>Fig. 17 (p.18)</code> 的右侧「Longer-horizon tasks」只画了 <code>Qwen3-VL base</code>、<code>No reasoning</code> 和完整 <code>π₁</code> 三条柱子，没有画 <code>No advantage</code> 和 <code>No video co-training</code>。论文在 <code>§5.5 (p.18)</code> 诚实地交代了评测预算权衡：为了在有限的真机评测机时内压低方差，团队先在从长程任务中拆出的短程子任务集上跑完所有 4 项消融，再把其中效应最大的两项（动作原生底座与多层级推理）带入耗时高得多的第二轮长程完整回合测试。因此我们在讨论优势条件化的定量贡献时，必须严格锚定其「短程子任务实测增益（44.8→49.9 次/时，79%→83%）」，绝不自行臆测未实测的长程数字。
+  </div>
+
+  <div class="steps-line">
+    原文溯源：
+    <span class="chip">pi1.pdf §5.5 · p.17–18</span>
+    <span class="chip">Fig. 17 · p.18</span>
+    <a class="chip blog" href="https://www.pi.website/blog/pi1#pi1-ablations" target="_blank" rel="noopener">Blog · 交互式消融 #pi1-ablations ↗</a>
+  </div>
+
+  <h2 id="sec-recap">全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    海量异构预训练数据（专家演示 + 迟疑/失误 + 自主部署回放）［根本矛盾］<br>
+    &nbsp;&nbsp;└─ 纯行为克隆（BC / 前向 KL）忠实拟合混合行为策略 π_β → 性能被锁死在数据均值<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 硬过滤丢弃次优轨迹 → 丧失失误邻域的状态覆盖与纠偏知识<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 指数加权（AWR）→ 跨任务尺度失调、梯度方差爆炸<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;└─ 条件化路线：保留 100% 数据训练表征，推理期定向抽取高优子分布<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ RCP / DT（回报条件化）→ 受环境随机性（事后偏差）与跨任务量纲差异破坏<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ π₀.₆* RECAP（二值优势 + 独立 VLM 价值模型）→ 绝对阈值跨任务失效 + 算力翻倍 + 表征漂移<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ π₁ 预训练 RL 三重升级（§3.4, Fig. 3）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ ① 连续优势分位数 q ∈ [0, 1]（如 p90）→ 严格单调尺度不变；q=0 恢复 BC，q→1 提取近最优<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ ② 分布式 TD 同步学习 V^{π_ref} 与 Q^{π_ref} → 抑制多峰回报方差，且唯有 Q 能在线定位动作分位数<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ ③ 挂载式 MoT 价值专家 + Knowledge Insulation → 1× 摊销 8B 主干算力，同源上下文，stopgrad 保护语义<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 消融实证（Fig. 17）：q=0 退化至 44.8 次/时（79%）vs. 完整 π₁ 49.9 次/时（83%，吞吐 +11.4%）
+    <small>价值专家让 π₁ 知道了「哪些动作更高效」；但面对 20 分钟、上百步且充满视野遮挡的复杂任务，光靠单步最优动作远远不够——进入模块 6，解剖驱动 π₁ 长程自主的多层级具身推理、MEM 文本档案与实时异步伺服系统。</small>
+  </div>
+
+  <h2 id="sec-quiz">自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1 · 对比原始回报条件化（RCP / Decision Transformer）、二值优势条件化（\(\pi_{0.6}^*\) RECAP）与 \(\pi_1\) 的连续优势分位数 \(q \in [0, 1]\)，从数学上说明为什么只有分位数 \(q\) 同时解决了「环境随机性污染」与「跨任务尺度异构」两大难题。</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<strong>消除环境随机性</strong>：原始回报 \(R_t\) 是单条实现轨迹的随机样本，会把碰巧运气好的鲁莽动作错标为高回报（事后偏差）；优势 \(A^{\pi_{\mathrm{ref}}}(s, a) = Q^{\pi_{\mathrm{ref}}}(s, a) - V^{\pi_{\mathrm{ref}}}(s)\) 通过期望价值函数对环境转移与后续策略取期望，滤掉了随机噪声，同时减去 \(V(s)\) 消除了状态基线偏移。（2）<strong>消除跨任务尺度异构</strong>：\(A(s, a)\) 仅具备平移不变性，不具备缩放不变性——12 秒关抽屉与 21 分钟清收餐桌的优势方差相差 1–2 个数量级，固定二值阈值 \(\tau\) 必然失效。而条件分位数 \(U(s, a) = \mathbb{P}_{a' \sim \pi_{\mathrm{ref}}(\cdot \mid s)}(Q(s, a') \le Q(s, a)) \in [0, 1]\) 在任意严格递增变换 \(R' = \alpha R + \beta\)（\(\alpha \gt 0\)）下严格不变，将所有任务、所有阶段都统一校准到无量纲的 \([0, 1]\) 区间。</div>
+    </details>
+
+    <details>
+      <summary>2 · 论文 §3.4 指出 \(q \to 1\) 提取近最优行为、\(q = 0\) 恢复标准行为克隆（BC）。为什么 \(q = 0\) 不是抽取「最差动作」？此外，为什么 Fig. 3 在实际部署示意中写的是 <code>p90</code> 而不是 <code>p100</code>（\(q = 1\)）？</summary>
+      <div class="answer"><span class="tag">参考答案</span>若将 \(q\) 理解为「点分位事件 \(U(s,a)=q\)」，则 \(q=0\) 确实对应最差动作；但 \(\pi_1\) 的边界语义对应<strong>上尾累积阈值条件化</strong> \(\pi(a \mid s, q) \approx \pi_{\mathrm{ref}}(a \mid s, U(s, a) \ge q)\)：当 \(q = 0\) 时，约束 \(U(s, a) \ge 0\) 对全体数据恒成立（无任何过滤），因此策略精确退化为标准行为克隆 \(\pi_{\mathrm{ref}}(a \mid s)\)，这正是 §5.5 用 \(q = 0\) 做 <code>No advantage</code> 消融的数学基础。至于为何取 <code>p90</code>（\(q=0.90\)）而非字面 \(q = 1.0\)：随着 \(q \to 1\)，满足条件的数据支撑集体积按 \((1-q)\) 急剧收缩；在极尾 \(q \approx 1\) 处训练样本极度稀疏，强行条件化极易触发分布外（OOD）外推错误或数值不稳定，而 <code>p90</code> 在「提取前 10% 高效动作」与「停留在数据流形安全支撑内」之间取得了稳健平衡。</div>
+    </details>
+
+    <details>
+      <summary>3 · 既然状态价值 \(V^{\pi_{\mathrm{ref}}}(s)\) 已经可以通过 \(n\)-步轨迹回报估算优势，为什么 \(\pi_1\) 必须同时学习 \(V^{\pi_{\mathrm{ref}}}\) 与 \(Q^{\pi_{\mathrm{ref}}}\)，且采用分布式 TD 而非标量 MSE 回归？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<strong>为何必须同时学 \(Q\)</strong>：\(n\)-步轨迹残差混入了未来步动作与环境转移的高方差噪声；更根本的是，要实时在线计算特定动作块 \(a\) 在状态 \(s\) 下的条件分位数 \(q(s, a)\)，必须有一个以 \((s, a)\) 为输入的去噪估值函数 \(Q^{\pi_{\mathrm{ref}}}(s, a)\)，将其落点与以 \(s\) 为条件的状态价值分布 \(V^{\pi_{\mathrm{ref}}}(s)\)（刻画该状态下参考动作的整体回报分布形态）相对照——仅学 \(V(s)\) 无法对任意动作块直接定位分位。（2）<strong>为何必须用分布式 TD</strong>：长程物理操作的回报高度多峰（一次成功 vs. 滑落重抓 vs. 彻底失败），标量 MSE 会坍缩到无物理意义的均值并在跨任务异构尺度下产生极大梯度方差；分布式 TD 通过交叉熵/KL 损失建模完整离散回报分布，梯度天然有界、保留多峰不确定性，并直接提供校准分位数所需的分布形态信息（注：\(\pi_1\) 未披露具体桶数 \(M\)）。</div>
+    </details>
+
+    <details>
+      <summary>4 · 从系统算力与优化动力学两方面分析：\(\pi_1\) 将价值专家作为 MoT 分支挂载到 8B VLM 主干 KV Cache 上并施加 Knowledge Insulation，相比 \(\pi_{0.6}^*\) 的独立 VLM 价值模型究竟省掉了什么、又防住了什么风险？</summary>
+      <div class="answer"><span class="tag">参考答案</span>（1）<strong>省掉了什么（算力与对齐成本）</strong>：在多视角滑动视觉窗 + 长上下文推理的 VLA 中，ViT-g/16 编码与 8B 主干预填充占据绝大部分 FLOPs（\(C_{\mathrm{backbone}} \gg C_{\mathrm{val}}\)）。\(\pi_{0.6}^*\) 训练独立 VLM 价值模型使主干编码开销近似翻倍，且两阶段训练易造成价值模型与演进策略之间的上下文/数据配比漂移；\(\pi_1\) 的挂载式价值专家直接复用同一份主干 KV Cache，1× 摊销编码算力，并 100% 同步继承策略的视觉记忆、文本记忆与数据配比，支持训练期实时在线算分。（2）<strong>防住了什么风险（优化稳定性）</strong>：TD 自举目标是非平稳的移动靶，带有显著噪声方差；Knowledge Insulation <code>[30]</code> 在 KV Cache 处施加 <code>stopgrad</code>，阻止价值专家的 TD 梯度反传污染 8B VLM 主干权重，从而在不牺牲通用 VLM 语义理解与空间定位能力（模块 10）的前提下完成 RL 价值学习。</div>
+    </details>
+
+    <details>
+      <summary>5 · 在 Fig. 17 的短程控制变量消融中，关闭优势条件化（\(q = 0\)）使任务进度从 83% 降至 79%（−4 pts），但吞吐量却从 49.9 骤降至 44.8 次/小时（−10.2%）。请结合机器人闭环纠偏机制解释为何吞吐对 RL 更加敏感，并说明 \(q\) 与 <code>quality/speed</code> 元数据如何互补。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>原因剖析</strong>：在 <code>No advantage</code> 变体中，\(\pi_1\) 强大的动作原生主干与多层级推理仍然开启。当 \(q=0\) 的标准 BC 策略采样到预训练数据中混杂的迟疑动作或轻微抓偏时，推理层的闭环纠错往往能靠多花几轮尝试把子任务救回来，因此最终「是否完成（进度）」只掉了 4 个点；但每一次滑脱重抓都在消耗真实挂钟时间，导致「单位时间成功次数（吞吐）」遭受了近两倍幅度的打击（49.9 → 44.8/hr）。这恰恰印证了优势条件化在压缩无效试探、提升一击即中效率上的独特价值。<strong>与元数据互补</strong>：<code>quality/speed/mistake</code> 元数据来自人类/管线标注，提供宏观风格控制（粗粒度）；而 \(q \in [0, 1]\) 由价值专家实时在线自动计算，精确到每个动作块（细粒度）且可无人工标注地扩展到海量真机自主部署回放，二者共同约束动作生成分布。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_04.html"><span class="dir">← 上一模块</span>模块 4 · 动作与视频联合生成专家</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>模块 6 · 多层级具身推理与实时异步系统</a>
+  </div>
+
+</div>
+</main>
+</body>
+</html>

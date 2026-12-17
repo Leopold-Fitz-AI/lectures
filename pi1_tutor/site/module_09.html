@@ -1,0 +1,780 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 9 · 零样本跨本体迁移剖析 · π₁ 深度论文讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">π₁ · Tutor</a><span>深度论文讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 范式转向与历史脉络</div>
+    <a href="module_01.html">1 · 为什么需要动作原生预训练</a>
+    <a href="module_02.html">2 · 具身基础模型的四条技术谱系</a>
+    <div class="nav-group">第二部分 · π₁ 统一架构深拆</div>
+    <a href="module_03.html">3 · MoT 总架构与从零视觉底座</a>
+    <a href="module_04.html">4 · 动作与视频联合生成专家</a>
+    <a href="module_05.html">5 · 预训练中的强化学习与价值专家</a>
+    <a href="module_06.html">6 · 多层级具身推理与实时异步系统</a>
+    <div class="nav-group">第三部分 · 评测科学与真机实验</div>
+    <a href="module_07.html">7 · 物理任务视野（Horizon）评测科学</a>
+    <a href="module_08.html">8 · 六大复杂长程任务与自主纠错</a>
+    <a href="module_09.html" class="active">9 · 零样本跨本体迁移剖析</a>
+    <div class="nav-group">第四部分 · 表征验证、消融与未来</div>
+    <a href="module_10.html">10 · 动作原生 VLM 与冻结 ViT 探针</a>
+    <a href="module_11.html">11 · 控制变量消融与未披露项审计</a>
+    <a href="module_12.html">12 · 全局综览与通往多小时自主</a>
+  </nav>
+  <div class="foot">
+    Physical Intelligence · π₁<br>
+    Action-Native Pre-training · Dec 2026<br>
+    <a href="https://www.pi.website/blog/pi1" target="_blank" rel="noopener">官方博客 π₁ ↗</a> ·
+    <a href="https://www.pi.website/download/pi1.pdf" target="_blank" rel="noopener">论文 PDF ↗</a>
+  </div>
+</aside>
+
+<main>
+<div class="content">
+
+  <div class="kicker">MODULE 9 · 第三部分 · 评测科学与真机实验</div>
+  <h1>零样本跨本体迁移剖析：相对末端动作空间、仿真八平台与真机双臂 95.2%</h1>
+  <p class="lede">前两个模块检验了 \(\pi_1\) 在未见环境、未见物体与超长指令上的泛化极限，但测试载体始终是训练分布内的机器人本体。本模块把问题推向更残酷的物理维度：<strong>如果不做任何微调，直接把策略部署到从未见过的机器人硬件上——自由度、臂长、外观、构型与工业负载全部换血——会发生什么？</strong>在完全相同的相对末端动作接口下，\(\pi_{0.7}\) 在仿真八大未见平台上暴跌超 <strong>90%</strong>（<code>77.2% → 4.9%</code>）；而未经任何显式跨本体优化的 \(\pi_1\) 借助推理涌现出强零样本迁移能力：仿真未见均值达到 <strong>70.1%</strong>（相对降幅仅 <strong>25%</strong>），真机双未见平台（Dexmate Vega-1P 与大型工业协作臂 FANUC CRX-30iA）均值高达 <strong>95.2%</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-why-hard">为什么零样本跨本体迁移如此残酷：运动学、视觉域偏移与 &gt;90% 断崖</a></li>
+      <li><a href="#sec-rel-ee">相对末端动作空间的几何形式化：抽象了什么，留不住什么？</a></li>
+      <li><a href="#sec-sim-bench">仿真八平台评测深拆：从 77% → 5% 的坍塌到 70.1% 的零样本跃迁</a></li>
+      <li><a href="#sec-real-world">真机双平台零样本验证：Dexmate Vega-1P (94.2%) 与 FANUC CRX-30iA (96.2%)</a></li>
+      <li><a href="#sec-attribution">架构归因：为什么 π₁ 未经显式跨本体优化却涌现强迁移？</a></li>
+      <li><a href="#sec-papers">跨本体迁移谱系与瓶颈机制深读卡片</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-why-hard">1 · 为什么零样本跨本体迁移如此残酷：运动学、视觉域偏移与 &gt;90% 断崖</h2>
+
+  <p>在语言模型或纯视觉模型中，模型只与抽象的 token 序列打交道，更换一台服务器显卡并不会改变模型的“身体”。但在机器人控制中，策略与物理执行器之间存在强耦合的<strong>具身契约（embodiment coupling）</strong>：传感器长在谁的身体上、机械臂占了画面多大比例、关节坐标系如何排布、末端执行器能伸到多远，全部被隐式编码进了策略的权重之中。因此，过去绝大多数通用机器人策略谈“泛化”，指的是<strong>跨任务、跨物体、跨场景</strong>；一旦换一台新机器人，几乎都必须收集目标本体的遥操作数据重新微调（如 <code>pi1.pdf §2</code> 引用的一系列少样本适配工作）。</p>
+
+  <p>当我们把标准拔高到<strong>零样本跨本体迁移（zero-shot cross-embodiment transfer）</strong>——训练数据中完全没有该机器人本体、部署前不给哪怕一条微调轨迹——策略会同时遭遇四重分布偏移的正面撞击：</p>
+
+  <ul>
+    <li><strong>运动学与自由度壁垒（Kinematic &amp; DoF mismatch）</strong>：不同机器人的关节数 \(n\) 截然不同（如 6-DoF 的 UFactory Lite 6 / FANUC CRX 系列、7-DoF 冗余臂 Flexiv Rizon 4 / Kinova Gen3 / Rethink Sawyer、以及双臂/人形移动底座 Dexmate Vega-1P），连杆长度、关节零位、旋转轴方向与关节限位完全不互通。关节空间策略 \(q_t \in \R^n\) 甚至无法直接维度对齐。</li>
+    <li><strong>视觉本体域偏移（Visual embodiment domain shift）</strong>：这是最隐蔽也最致命的杀手。即便把动作空间统一到末端执行器，相机画面里依然赫然横亘着一条“陌生手臂”——不同的外壳颜色（如白色流线型 FANUC 协作臂、黑色碳纤或金属臂杆、带屏幕头部的 Rethink Sawyer、人形双臂躯干 Vega-1P）、不同的夹爪手指几何、以及与训练机完全不同的腕部/第三方相机内外参（intrinsics &amp; extrinsics）。</li>
+    <li><strong>物理尺度与工作空间跃迁（Physical scale &amp; workspace shift）</strong>：从桌面级轻量双臂 <strong>ARX Bimanual</strong> 切换到重型长臂工业协作机器人 <strong>FANUC CRX-30iA</strong>，机械臂自重、臂展与工作台相对尺度发生剧烈拉伸；同样大小的图像像素位移，对应的真实三维米制位移与透视畸变已经截然不同。</li>
+    <li><strong>动力学、接触顺应性与奇异点差异（Dynamics &amp; singularity coupling）</strong>：不同底层伺服控制器的刚度、加速度约束、夹爪闭合行程与运动学奇异区位置各不相同；如果策略习惯了训练机在特定姿态下的贴桌微调，换到新构型上可能瞬间触碰关节限位或发生碰撞。</li>
+  </ul>
+
+  <p>这四重偏移叠加后的真实破坏力有多大？<code>pi1.pdf §5.3</code> 与 <code>Fig. 13</code> 给出了极其震撼的基线对照：在<strong>同样输出相对末端动作</strong>的前提下，仅八个月前发布的上一代旗舰模型 \(\pi_{0.7}\) 在训练见过的 ARX 双臂上能拿到 <strong>77%</strong>（博客精确值 <code>77.2 ± 1.5%</code>）的平均任务进度；可一旦零样本迁移到 8 个未见仿真平台，其平均进度断崖式跌至 <strong>5%</strong>（精确值 <code>4.9 ± 0.4%</code>）——<strong>相对性能损失高达 93.7%（按论文整数 77%→5% 计为 93.5%，即原文所称“超过 90%”）</strong>，几乎彻底丧失操作能力！</p>
+
+  <div class="warn">
+    <span class="tag">关键区分 · 涌现式迁移 vs. 显式跨本体训练</span>
+    精读论文 p.14 与官方博客第 6 节时，务必抓住一个核心事实：Physical Intelligence 明确指出，<strong>他们并没有为 \(\pi_1\) 设计专门的跨本体迁移目标函数或显式遮罩机制</strong>（<em>“Despite not being explicitly optimized for this type of generalization...”</em>）。\(\pi_1\) 的跨本体能力是一种<strong>涌现性质（emergent zero-shot generalization）</strong>——它是动作原生视觉表征、视频联合预测、多视角位置编码与多层级具身推理共同作用下的副产品。这也正是本模块要层层剥洋葱的原因：既然没专门训，它凭什么赢 \(\pi_{0.7}\) 超过 65 个百分点？
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §5.3 · p.14–15</span> <span class="chip">Fig. 12–13 · p.14–15</span> <a class="chip blog" href="https://www.pi.website/blog/pi1#zero-shot-generalization-over-robot-embodiments" target="_blank" rel="noopener">Blog · 跨本体零样本泛化 ↗</a></div>
+
+  <h2 id="sec-rel-ee">2 · 相对末端动作空间的几何形式化：抽象了什么，留不住什么？</h2>
+
+  <p>要拆解 \(\pi_{0.7}\) 为何崩盘而 \(\pi_1\) 为何立住，我们必须先在白板上把<strong>动作空间接口（action interface）</strong>写清楚。在 <code>pi1.pdf §3</code>（Eq. 1，p.4）中，模型输出的连续动作块写为 \(a' \in \R^{T \times d}\)，原文明确说明其可以定义在关节空间（joint space）或末端执行器空间（end-effector space）；而在 §5.3（p.15）的跨本体实验中，\(\pi_1\) 与 \(\pi_{0.7}\) 均输出<strong>相对末端执行器动作（relative end-effector actions）</strong>。</p>
+
+  <p>下面我们用<strong>机器人运动学的标准 \(\mathrm{SE}(3)\) 刚体变换框架</strong>（用于把原理讲透；需注意 <code>pi1.pdf</code> 原文只说明使用相对末端动作，并未公开具体的旋转参数化形式、参考坐标系约定、块长 \(T\) 或控制频率 Hz）来形式化这一接口。设机器人在时刻 \(t\) 的末端执行器位姿在基座坐标系下表示为刚体变换矩阵：</p>
+
+  <div class="formula">
+    \[T_t = \begin{bmatrix} R_t & p_t \\ \mathbf{0}^\top & 1 \end{bmatrix} \in \mathrm{SE}(3), \qquad R_t \in \mathrm{SO}(3),\; p_t \in \R^3\]
+    <small>标准刚体位姿表示：\(p_t\) 为末端三维位置，\(R_t\) 为正交旋转矩阵（满足 \(R_t^\top R_t = I,\; \det R_t = 1\)）。双臂系统则对左右末端各自维护一份位姿 \((T_t^L, T_t^R)\)。</small>
+  </div>
+
+  <p>与直接预测绝对目标位姿 \(T_{t+k}\) 或绝对关节角 \(q_{t+k} \in \R^n\) 不同，<strong>相对末端动作</strong>描述的是从当前末端位姿出发的增量位姿变换与夹爪开合指令。在单臂情形下，动作块内第 \(k\) 步（\(1 \le k \le T\)）的相对末端指令可以记作：</p>
+
+  <div class="formula">
+    \[a'_k = \bigl(\Delta p_k,\; \Delta R_k,\; g_k\bigr), \qquad \Delta T_{t \to t+k} = T_t^{-1} T_{t+k} = \begin{bmatrix} R_t^\top R_{t+k} & R_t^\top (p_{t+k} - p_t) \\ \mathbf{0}^\top & 1 \end{bmatrix}\]
+    <small>理论展开说明：此处写出的是末端体坐标系（body-frame）相对增量 \(\Delta T_{t \to t+k} \in \mathrm{SE}(3)\) 及夹爪状态 \(g_k\)；实际工程中也可采用平移与旋转在基座/相机系下解耦的增量 \((\Delta p_k, \Delta R_k, g_k)\)，<code>pi1.pdf</code> 未披露具体参数化（如轴角、欧拉角或 6D 连续旋转表示）。</small>
+  </div>
+
+  <p>拿到策略输出的相对末端目标位姿 \(\hat{T}_{t+k} = T_t \cdot \Delta \hat{T}_k\) 后，目标机器人本体上的底层运动学求解器只需根据<strong>目标机器人自身的几何参数</strong>（URDF / DH 参数）计算逆运动学（IK）或微分运动学伪逆，把任务空间旋量（twist）\(\xi_k \in \R^6\) 映射回该本体专属的 \(n\) 维关节增量：</p>
+
+  <div class="formula">
+    \[\Delta q_k = J_{\text{target}}(q_t)^{+} \, \xi_k = J_{\text{target}}(q_t)^\top \bigl(J_{\text{target}}(q_t) J_{\text{target}}(q_t)^\top + \lambda^2 I_6\bigr)^{-1} \xi_k\]
+    <small>标准阻尼最小二乘（Damped Least-Squares, DLS）微分逆解：\(J_{\text{target}}(q_t) \in \R^{6 \times n}\) 是目标新本体的几何雅可比矩阵，\(\lambda \gt 0\) 为奇异区阻尼系数。无论目标机器人是 6-DoF 还是 7-DoF，只要它有自己的 \(J_{\text{target}}\)，就能消费完全相同的 \(\mathrm{SE}(3)\) 相对末端动作。</small>
+  </div>
+
+  <p>把上面三个公式对照起来看，相对末端动作空间的“威力边界”立刻一目了然。我们用双栏对比卡片把它<strong>抽象掉了什么</strong>与<strong>根本抽象不掉什么</strong>彻底划清：</p>
+
+  <div class="compare-grid">
+    <div class="compare-col">
+      <span class="col-tag">相对末端动作能抽象掉的（语法统一层）</span>
+      <h4>硬件运动学与基座绝对坐标</h4>
+      <p>把控制指令从本体私有的关节空间 \(q \in \R^n\) 提升到物理世界通用的三维刚体增量 \(\mathrm{SE}(3)\)，由各本体的 IK 消化硬件差异：</p>
+      <ul>
+        <li><strong>自由度解耦</strong>：6-DoF（Lite 6、CRX-5iA/30iA）与 7-DoF（Rizon 4、Kinova Gen3、Sawyer）共享完全相同的动作维度 \(d\)。</li>
+        <li><strong>连杆几何解耦</strong>：臂长、偏置与关节零点全部封装进目标本体的 \(J_{\text{target}}(q)\) 与正/逆运动学。</li>
+        <li><strong>基座平移不变性</strong>：使用相对增量 \(\Delta p_k\) 而非绝对坐标 \(p_{t+k}\)，避免了不同机器人基座高度与安装位置偏移造成的硬误差。</li>
+      </ul>
+    </div>
+    <div class="compare-col warn">
+      <span class="col-tag">相对末端动作抽象不掉的（表征与物理层）</span>
+      <h4>视觉域偏移、相机外参与几何尺度</h4>
+      <p>相对末端接口只解决了“动作怎么发出去”，完全没有解决“策略看懂新身体与新视角后该发什么增量”：</p>
+      <ul>
+        <li><strong>手臂外观与夹爪视觉偏移</strong>：观测图像 \(I = \Phi(s_{\text{obj}},\, s_{\text{robot}},\, C_{\text{cam}})\) 强依赖新机器人的连杆纹理、构型轮廓与夹爪形状；若视觉编码器死记硬背训练臂外观，特征会直接漂移到分布外（OOD）。</li>
+        <li><strong>相机内外参与视角变化</strong>：不同平台的腕部相机偏置、第三视角俯仰角与画幅比例各异，导致同样的图像位移对应不同的三维相对方向。</li>
+        <li><strong>物理尺度与可达性边界</strong>：巨型工业臂（CRX-30iA）与桌面臂（ARX）的相对画面比例、工作空间曲率与夹爪接触包络迥异，直接反射式策略极易出现尺度错估与抓取偏斜。</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="note">
+    <span class="tag">反虚构标注 · 论文原文边界</span>
+    请明确区分两类内容：<strong>（1）原文明确陈述</strong>：<code>pi1.pdf §3</code>（p.4）定义动作块 \(a' \in \R^{T \times d}\) 可位于关节或末端空间，<code>§5.3</code>（p.15）明确所有跨本体对比实验（\(\pi_{0.7}\)、\(\pi_1\)、\(\pi_1\text{+thinking}\)）均采用 <em>relative end-effector actions</em>；<strong>（2）本文标准理论展开</strong>：上述 \(\mathrm{SE}(3)\) 矩阵写法与 DLS 雅可比伪逆 \(\Delta q = J^+ \xi\) 是机器人运动学通用形式化，旨在解释为何该接口能打通 6/7-DoF 与双臂硬件，同时阐明它为何无法消除视觉与尺度偏移。<code>pi1.pdf</code> 并未披露动作块步长 \(T\)、底层控制频率 Hz 或旋转表示具体格式。
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3 · Eq. (1) · p.4</span> <span class="chip">pi1.pdf §5.3 · p.14–15</span></div>
+
+  <h2 id="sec-sim-bench">3 · 仿真八平台评测深拆：从 77% → 5% 的坍塌到 70.1% 的零样本跃迁</h2>
+
+  <p>既然相对末端动作只是必要条件而非充分条件，那么在<strong>锁死相同相对末端接口</strong>的公平擂台上，\(\pi_1\) 与 \(\pi_{0.7}\) 的真实差距有多大？<code>pi1.pdf §5.3</code> 首先在照片级真实感仿真（photorealistic simulation，<code>Fig. 12</code> 左侧）中搭建了一个覆盖 <strong>9 种机器人平台</strong>的大规模评测基准：</p>
+
+  <ul>
+    <li><strong>1 个训练已见平台（Seen Platform）</strong>：<strong>ARX Bimanual</strong>（双臂桌面平台），用来测量模型在分布内（in-distribution）的能力天花板，作为计算跨本体“性能留存率”的锚点。</li>
+    <li><strong>8 个完全未见平台（Unseen Platforms）</strong>：覆盖单臂、双臂与人形移动操作三大形态谱系——5 个单臂平台（<strong>Fanuc CRX-5iA</strong>、<strong>Flexiv Rizon 4</strong>、<strong>Kinova Gen3</strong>、<strong>Rethink Sawyer</strong>、<strong>UFactory Lite 6</strong>）以及 3 个双臂/人形平台（<strong>Fanuc CRX-5iA Bimanual</strong>、<strong>Flexiv Rizon 4 Bimanual</strong>、<strong>Dexmate Vega-1P</strong>）。</li>
+    <li><strong>3 项梯度难度操作任务与统计规模</strong>：包含（1）将物体放入收纳箱（placing an object into a bin）、（2）将铅笔插入笔筒（inserting pencils into a cup，高精度轴孔对准）、（3）叠放四块积木（stacking four blocks，长序多步精细放置）。<strong>每个方法 × 每个机器人 × 每个任务执行 100 次独立试验</strong>——即单台机器人单方法评测 300 次，8 台未见仿真平台单方法合计 2,400 次，全仿真矩阵（9 平台 × 3 方法 × 3 任务 × 100 试验）总计高达 <strong>8,100 次试验</strong>，把随机误差压到了均值 ±0.4%～±0.7% 的极窄区间。</li>
+  </ul>
+
+  <p>下表汇总了 <code>pi1.pdf Fig. 13</code> 的整数柱标以及官方博客第 6 节可精确复原的<strong>一位小数均值与误差棒</strong>（连同真机双平台数据一并列出，便于跨形态全局对照）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>评测体制</th>
+          <th>机器人平台</th>
+          <th>\(\pi_{0.7}\)</th>
+          <th>\(\pi_1\)（无推理）</th>
+          <th>\(\pi_1\) + thinking</th>
+          <th>推理增益 \(\Delta\)（有−无）</th>
+          <th>\(\pi_1\)+think vs. \(\pi_{0.7}\)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>仿真 · 已见</strong></td>
+          <td>ARX Bimanual（Seen）</td>
+          <td>77%（77.2 ± 1.5%）</td>
+          <td><strong>96%</strong>（96.3 ± 0.8%）</td>
+          <td>94%（94.0 ± 1.1%）</td>
+          <td>−2.3 pp</td>
+          <td>+16.8 pp</td>
+        </tr>
+        <tr>
+          <td>仿真 · 未见</td>
+          <td>Fanuc CRX-5iA（单臂）</td>
+          <td>6%（6.3 ± 1.1%）</td>
+          <td>55%（55.1 ± 2.0%）</td>
+          <td><strong>65%</strong>（65.2 ± 1.7%）</td>
+          <td><strong>+10.1 pp</strong></td>
+          <td>+58.9 pp</td>
+        </tr>
+        <tr>
+          <td>仿真 · 未见</td>
+          <td>Flexiv Rizon 4（单臂）</td>
+          <td>4%（3.7 ± 0.9%）</td>
+          <td>65%（65.4 ± 1.9%）</td>
+          <td><strong>69%</strong>（68.8 ± 1.9%）</td>
+          <td>+3.4 pp</td>
+          <td>+65.1 pp</td>
+        </tr>
+        <tr>
+          <td>仿真 · 未见</td>
+          <td>Kinova Gen3（单臂）</td>
+          <td>4%（4.0 ± 0.9%）</td>
+          <td>63%（63.0 ± 1.8%）</td>
+          <td><strong>69%</strong>（68.5 ± 1.8%）</td>
+          <td>+5.5 pp</td>
+          <td>+64.5 pp</td>
+        </tr>
+        <tr>
+          <td>仿真 · 未见</td>
+          <td>Rethink Sawyer（单臂）</td>
+          <td>2%（1.8 ± 0.6%）</td>
+          <td>68%（68.0 ± 1.8%）</td>
+          <td><strong>86%</strong>（86.1 ± 1.5%）</td>
+          <td><strong>+18.1 pp</strong></td>
+          <td>+84.3 pp</td>
+        </tr>
+        <tr>
+          <td>仿真 · 未见</td>
+          <td>UFactory Lite 6（单臂）</td>
+          <td>1%（0.5 ± 0.3%）</td>
+          <td><strong>63%</strong>（63.3 ± 1.8%）</td>
+          <td>57%（57.3 ± 1.8%）</td>
+          <td>−6.0 pp</td>
+          <td>+56.8 pp</td>
+        </tr>
+        <tr>
+          <td>仿真 · 未见</td>
+          <td>Fanuc CRX-5iA Bimanual</td>
+          <td>8%（8.3 ± 1.3%）</td>
+          <td>66%（66.2 ± 2.0%）</td>
+          <td><strong>80%</strong>（80.3 ± 1.8%）</td>
+          <td><strong>+14.1 pp</strong></td>
+          <td>+72.0 pp</td>
+        </tr>
+        <tr>
+          <td>仿真 · 未见</td>
+          <td>Flexiv Rizon 4 Bimanual</td>
+          <td>3%（3.3 ± 0.9%）</td>
+          <td>44%（43.8 ± 2.1%）</td>
+          <td><strong>62%</strong>（62.3 ± 2.0%）</td>
+          <td><strong>+18.5 pp</strong></td>
+          <td>+59.0 pp</td>
+        </tr>
+        <tr>
+          <td>仿真 · 未见</td>
+          <td>Dexmate Vega-1P（人形移动）</td>
+          <td>11%（11.2 ± 1.5%）</td>
+          <td>59%（59.1 ± 1.8%）</td>
+          <td><strong>72%</strong>（72.2 ± 1.6%）</td>
+          <td><strong>+13.1 pp</strong></td>
+          <td>+61.0 pp</td>
+        </tr>
+        <tr>
+          <td><strong>仿真 · 未见均值</strong></td>
+          <td><strong>8 平台未见总平均（Sim Avg）</strong></td>
+          <td><strong>5%（4.9 ± 0.4%）</strong></td>
+          <td><strong>60%（60.5 ± 0.7%）</strong></td>
+          <td><strong>70%（70.1 ± 0.6%）</strong></td>
+          <td><strong>+9.6 pp（+10 pp）</strong></td>
+          <td><strong>+65.2 pp（14.3×）</strong></td>
+        </tr>
+        <tr>
+          <td>真机 · 未见</td>
+          <td>Dexmate Vega-1P（10 次/任务）</td>
+          <td>42%（41.6 ± 8.1%）</td>
+          <td>—（真机未测无推理）</td>
+          <td><strong>94%</strong>（94.2 ± 4.2%）</td>
+          <td>—</td>
+          <td>+52.6 pp（2.26×）</td>
+        </tr>
+        <tr>
+          <td>真机 · 未见</td>
+          <td>FANUC CRX-30iA（10 次/任务）</td>
+          <td>20%（19.9 ± 2.6%）</td>
+          <td>—（真机未测无推理）</td>
+          <td><strong>96%</strong>（96.2 ± 2.0%）</td>
+          <td>—</td>
+          <td>+76.3 pp（4.83×）</td>
+        </tr>
+        <tr>
+          <td><strong>真机 · 未见均值</strong></td>
+          <td><strong>2 平台未见总平均（Real Avg）</strong></td>
+          <td><strong>31%（30.8 ± 4.3%）</strong></td>
+          <td>—</td>
+          <td><strong>95%（95.2 ± 2.3%）</strong></td>
+          <td>—</td>
+          <td><strong>+64.4 pp（3.09×）</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <figure class="diagram-card" id="fig-m09-bars">
+    <svg viewBox="0 0 800 500" width="800" height="500" xmlns="http://www.w3.org/2000/svg"
+         role="img" aria-label="图 9.1 零样本跨本体迁移性能对比水平条形图，涵盖已见仿真 ARX、8 个未见仿真平台及均值、2 个未见真机平台及均值">
+      <rect x="0" y="0" width="800" height="500" rx="10" fill="#faf8f3"/>
+
+      <!-- 标题与图例 -->
+      <text x="400" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, Helvetica Neue, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">
+        图 9.1 · 零样本跨本体迁移平均任务进度全景对比（仿真 1+8 平台 &amp; 真机 2 平台）
+      </text>
+      <!-- 图例 -->
+      <rect x="200" y="38" width="12" height="10" rx="2" fill="#a1522c"/>
+      <text x="217" y="47" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">π₀.₇（相对末端基线）</text>
+      <rect x="355" y="38" width="12" height="10" rx="2" fill="#d9b252"/>
+      <text x="372" y="47" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">π₁（无推理，仅仿真）</text>
+      <rect x="510" y="38" width="12" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="527" y="47" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">π₁ + thinking（含推理）</text>
+
+      <!-- 坐标网格 (x=176 对应 0%, x=606 对应 100%, 宽 430px => 4.3 px / %) -->
+      <g stroke="#e5dfd0" stroke-width="1">
+        <line x1="176" y1="60" x2="176" y2="466"/>
+        <line x1="262" y1="60" x2="262" y2="466" stroke-dasharray="3,3"/>
+        <line x1="348" y1="60" x2="348" y2="466" stroke-dasharray="3,3"/>
+        <line x1="434" y1="60" x2="434" y2="466" stroke-dasharray="3,3"/>
+        <line x1="520" y1="60" x2="520" y2="466" stroke-dasharray="3,3"/>
+        <line x1="606" y1="60" x2="606" y2="466" stroke-dasharray="3,3"/>
+      </g>
+      <g font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d" text-anchor="middle">
+        <text x="176" y="482">0%</text>
+        <text x="262" y="482">20%</text>
+        <text x="348" y="482">40%</text>
+        <text x="434" y="482">60%</text>
+        <text x="520" y="482">80%</text>
+        <text x="606" y="482">100%</text>
+      </g>
+
+      <!-- 分组底色带：已见 ARX -->
+      <rect x="14" y="61" width="772" height="31" rx="4" fill="#f3efe5"/>
+      <text x="168" y="80" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">ARX 双臂 [SEEN]</text>
+      <!-- 77.2, 96.3, 94.0 (x4.3) -->
+      <rect x="176" y="64" width="332.0" height="7" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="73" width="414.1" height="7" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="82" width="404.2" height="7" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="80" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">77 / 96 / 94%</text>
+
+      <!-- 分隔虚线 -->
+      <line x1="14" y1="96" x2="786" y2="96" stroke="#9c7a2a" stroke-width="1" stroke-dasharray="4,3"/>
+
+      <!-- 8 个未见仿真平台 (每行高 27px, 起始 y=100) -->
+      <!-- 1. Fanuc CRX-5iA: 6.3, 55.1, 65.2 -->
+      <text x="168" y="117" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">Fanuc CRX-5iA</text>
+      <rect x="176" y="102" width="27.1" height="6.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="110" width="236.9" height="6.5" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="118" width="280.4" height="6.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="117" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">6 / 55 / <tspan fill="#1f5a4c" font-weight="700">65%</tspan></text>
+
+      <!-- 2. Flexiv Rizon 4: 3.7, 65.4, 68.8 -->
+      <text x="168" y="144" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">Flexiv Rizon 4</text>
+      <rect x="176" y="129" width="15.9" height="6.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="137" width="281.2" height="6.5" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="145" width="295.8" height="6.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="144" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">4 / 65 / <tspan fill="#1f5a4c" font-weight="700">69%</tspan></text>
+
+      <!-- 3. Kinova Gen3: 4.0, 63.0, 68.5 -->
+      <text x="168" y="171" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">Kinova Gen3</text>
+      <rect x="176" y="156" width="17.2" height="6.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="164" width="270.9" height="6.5" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="172" width="294.6" height="6.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="171" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">4 / 63 / <tspan fill="#1f5a4c" font-weight="700">69%</tspan></text>
+
+      <!-- 4. Rethink Sawyer: 1.8, 68.0, 86.1 -->
+      <text x="168" y="198" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">Rethink Sawyer</text>
+      <rect x="176" y="183" width="7.7" height="6.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="191" width="292.4" height="6.5" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="199" width="370.2" height="6.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="198" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">2 / 68 / <tspan fill="#1f5a4c" font-weight="700">86%</tspan></text>
+
+      <!-- 5. UFactory Lite 6: 0.5, 63.3, 57.3 -->
+      <text x="168" y="225" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">UFactory Lite 6</text>
+      <rect x="176" y="210" width="3.0" height="6.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="218" width="272.2" height="6.5" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="226" width="246.4" height="6.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="225" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">1 / <tspan fill="#9c7a2a" font-weight="700">63</tspan> / 57%</text>
+
+      <!-- 6. Fanuc CRX-5iA Bimanual: 8.3, 66.2, 80.3 -->
+      <text x="168" y="252" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">CRX-5iA 双臂</text>
+      <rect x="176" y="237" width="35.7" height="6.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="245" width="284.7" height="6.5" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="253" width="345.3" height="6.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="252" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">8 / 66 / <tspan fill="#1f5a4c" font-weight="700">80%</tspan></text>
+
+      <!-- 7. Flexiv Rizon 4 Bimanual: 3.3, 43.8, 62.3 -->
+      <text x="168" y="279" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">Rizon 4 双臂</text>
+      <rect x="176" y="264" width="14.2" height="6.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="272" width="188.3" height="6.5" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="280" width="267.9" height="6.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="279" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">3 / 44 / <tspan fill="#1f5a4c" font-weight="700">62%</tspan></text>
+
+      <!-- 8. Dexmate Vega-1P (Sim): 11.2, 59.1, 72.2 -->
+      <text x="168" y="306" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">Dexmate Vega-1P</text>
+      <rect x="176" y="291" width="48.2" height="6.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="299" width="254.1" height="6.5" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="307" width="310.5" height="6.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="306" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">11 / 59 / <tspan fill="#1f5a4c" font-weight="700">72%</tspan></text>
+
+      <!-- 仿真未见总均值高亮带 -->
+      <rect x="14" y="320" width="772" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="168" y="341" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">仿真 8 平台未见均值</text>
+      <!-- 4.9, 60.5, 70.1 -->
+      <rect x="176" y="324" width="21.1" height="7.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="333" width="260.2" height="7.5" rx="1.5" fill="#d9b252"/>
+      <rect x="176" y="342" width="301.4" height="7.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="335" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">4.9 / 60.5 / 70.1%</text>
+      <text x="616" y="349" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">相对降幅: −93.7% vs −25.4%</text>
+
+      <!-- 分隔线：真机未见平台 -->
+      <line x1="14" y1="362" x2="786" y2="362" stroke="#605690" stroke-width="1.2" stroke-dasharray="5,3"/>
+
+      <!-- 真机 1: Dexmate Vega-1P Real: 41.6 vs 94.2 -->
+      <text x="168" y="384" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">真机 · Vega-1P [UNSEEN]</text>
+      <rect x="176" y="370" width="178.9" height="8.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="381" width="405.1" height="8.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="384" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">41.6% → <tspan fill="#1f5a4c" font-weight="700">94.2%</tspan></text>
+
+      <!-- 真机 2: FANUC CRX-30iA Real: 19.9 vs 96.2 -->
+      <text x="168" y="413" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">真机 · CRX-30iA [UNSEEN]</text>
+      <rect x="176" y="399" width="85.6" height="8.5" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="410" width="413.7" height="8.5" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="413" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">19.9% → <tspan fill="#1f5a4c" font-weight="700">96.2%</tspan></text>
+
+      <!-- 真机未见总均值高亮带 -->
+      <rect x="14" y="427" width="772" height="34" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="168" y="448" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#7d5f19">真机 2 平台未见均值</text>
+      <rect x="176" y="433" width="132.4" height="9" rx="1.5" fill="#a1522c"/>
+      <rect x="176" y="445" width="409.4" height="9" rx="1.5" fill="#1f5a4c"/>
+      <text x="616" y="442" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">30.8% → 95.2%</text>
+      <text x="616" y="456" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#7d5f19">双平台均破 90%（+64.4 pp）</text>
+    </svg>
+    <figcaption><strong>图 9.1 · 零样本跨本体迁移平均任务进度全景对比</strong>：对照 <code>pi1.pdf Fig. 13</code>（整数柱标）与官方博客第 6 节精确一位小数数据。在相同相对末端接口下，\(\pi_{0.7}\) 从已见 ARX（77.2%）跌至 8 个未见仿真平台均值 4.9%（相对损失 93.7%）；而 \(\pi_1\) 仅靠动作原生底座便守住 60.5%，叠加推理后进一步拉升至 70.1%（相对降幅压缩至 25.4%），并在真机双未见平台上取得 95.2% 均值。</figcaption>
+  </figure>
+
+  <h3>深层机制洞见：“推理悖论”——为何思考在已见本体上略降 2.3 pp，却在未见本体上暴涨 +9.6 pp？</h3>
+
+  <p>把上面这张表读到骨髓里，会立刻发现一个极具教学价值的反直觉现象：在训练见过的 <strong>ARX Bimanual</strong> 上，关闭推理的直接反射式 \(\pi_1\) 反而比开启推理的 \(\pi_1\text{+thinking}\) 高出 <strong>2.3 个百分点</strong>（<code>96.3%</code> vs. <code>94.0%</code>）；然而一旦切换到 8 个未见仿真平台，格局瞬间逆转——开启推理在 <strong>8 个平台中的 7 个</strong>实现反超，未见总均值从 <code>60.5%</code> 跃升至 <strong><code>70.1%</code>（+9.6 pp）</strong>，其中在构型变化最剧烈的 <strong>Flexiv Rizon 4 Bimanual</strong> 上暴涨 <strong>+18.5 pp</strong>（<code>43.8% → 62.3%</code>），在 <strong>Rethink Sawyer</strong> 上暴涨 <strong>+18.1 pp</strong>（<code>68.0% → 86.1%</code>），在 <strong>Fanuc CRX-5iA Bimanual</strong> 与 <strong>Dexmate Vega-1P</strong> 上分别拉升 <strong>+14.1 pp</strong> 与 <strong>+13.1 pp</strong>！</p>
+
+  <p>这绝非统计噪声，而是具身控制中<strong>信息瓶颈（information bottleneck）与域泛化权衡</strong>的教科书级案例。我们可以从概率图因式分解的角度把直觉写成清晰的条件链（以下为对 <code>pi1.pdf §3.5 &amp; §5.3</code> 的理论分析展开）：</p>
+
+  <div class="formula">
+    \[p_{\text{direct}}(a \mid o, l) \quad \text{vs.} \quad p_{\text{think}}(a \mid o, l) = \sum_{z_{\text{task}},\, z_{\text{motion}}} \underbrace{p(a \mid z_{\text{motion}}, o)}_{\text{局部几何-末端映射}} \cdot \underbrace{p(z_{\text{motion}} \mid z_{\text{task}}, o)}_{\text{本体无关的运动级瓶颈}} \cdot \underbrace{p(z_{\text{task}} \mid o, l)}_{\text{高层任务状态推理}}\]
+    <small>分析框架：\(o\) 为新本体的多视角观测，\(z_{\text{task}}\) 为任务级推理与子目标，\(z_{\text{motion}}\) 为 EgoLAP 风格的运动级推理（描述物体接触状态、短时目标与夹爪相对移动方向）。</small>
+  </div>
+
+  <p>顺着这条分解链，一正一反两个结果同时得到完美解释：</p>
+
+  <ol>
+    <li><strong>为何已见 ARX 上直接反射略占优（96.3% vs. 94.0%）？</strong>仿真中的三个任务（放箱、插笔、叠四块积木）属于短程、结构化操作；在训练见过的 ARX 视觉分布内，动作专家早已对高频视觉—运动反射形成了近乎 96%+ 的饱和拟合。此时强行插入显式语言推理环节，反而可能引入微小的推理延迟、语言离散化误差或文本描述与高速肌肉记忆间的偶发轻微错配，因而出现 2 个百分点左右的“天井微损”。（类似地，在紧凑型轻量化 6-DoF 桌面臂 <strong>UFactory Lite 6</strong> 上，无推理 <code>63.3%</code> 高于有推理 <code>57.3%</code>，也是唯一出现小幅倒挂的未见平台。）</li>
+    <li><strong>为何未见本体上推理化身“跨本体稳定器”（+9.6 pp 至 +18.5 pp）？</strong>当机器人外形、双臂肩距、工作台透视与末端夹爪样式全部改变时，直接映射 \(o \mapsto a\) 必须从高维像素的分布外区域一步硬跳到连续 \(\mathrm{SE}(3)\) 增量，极易因局部视觉干扰跑偏。而加入<strong>任务级与运动级推理 \(z_{\text{motion}}\)</strong> 后，VLM 主干首先利用其动作原生预训练获得的通用 3D 空间与物体接触理解，把陌生机器人的原始像素蒸馏为一句<strong>本体无关（embodiment-invariant）的几何与接触描述</strong>——例如“蓝色铅笔直立于桌面，右侧张开的夹爪位于其左上方，向右下方移动并闭合夹紧笔杆，再水平移至笔筒正上方”。动作专家只需执行这段高度结构化的相对运动指令，从而把<strong>“外貌改变引起的全局视觉域偏移”</strong>与<strong>“局部相对末端伺服执行”</strong>彻底解耦！</li>
+  </ol>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 把两个数字拆开看：谁贡献了 65.2 pp 的总跃迁？</span>
+    在 8 个未见仿真平台上，从 \(\pi_{0.7}\)（<code>4.9%</code>）到 \(\pi_1\text{+thinking}\)（<code>70.1%</code>）总共提升了惊人的 <strong>+65.2 个百分点</strong>。千万不要把功劳全归给“思考”！看表里中间那一列：<strong>即使完全关闭推理</strong>，单纯把底座从 \(\pi_{0.7}\) 换成动作原生预训练的 \(\pi_1\)，未见均值就从 <code>4.9%</code> 飙升到了 <strong><code>60.5%</code>（+55.6 pp，占总增量的 85.3%）</strong>；在此之上开启多层级推理，再锦上添花推高 <strong>+9.6 pp（占总增量的 14.7%）</strong>，把相对跨本体损失从 37.2% 进一步压低到 25.4%。这给出一条极硬的科研结论：<strong>底层动作原生视觉-视频表征决定了跨本体泛化的“基本盘”，而运动级思维链则是压榨高难构型上限的“几何桥梁”。</strong>
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §5.3 · p.14–15</span> <span class="chip">Fig. 12–13 · p.14–15</span> <a class="chip blog" href="https://www.pi.website/blog/pi1#zero-shot-generalization-over-robot-embodiments" target="_blank" rel="noopener">Blog · 跨本体评测数据 ↗</a></div>
+
+  <h2 id="sec-real-world">4 · 真机双平台零样本验证：Dexmate Vega-1P (94.2%) 与 FANUC CRX-30iA (96.2%)</h2>
+
+  <p>仿真能测广度（8 种构型 × 100 次试验），但只有真机才能检验真实的光学反射、相机畸变、物理摩擦与工业级机械刚度。在真机零样本评测中，作者刻意挑选了<strong>两台与训练分布差异极大</strong>的陌生平台，并把它们置于<strong>未见真实环境</strong>中，每台机器人在 2 项任务上各执行 <strong>10 次真实物理试验</strong>（<code>pi1.pdf §5.3</code>，<code>Fig. 12</code> 右侧与 <code>Fig. 13</code> 右侧）：</p>
+
+  <div class="compare-grid">
+    <div class="compare-col">
+      <span class="col-tag">真机未见平台 1 · 构型拓扑剧变</span>
+      <h4>Dexmate Vega-1P（人形移动操作平台）</h4>
+      <p><strong>核心挑战</strong>：人形上肢躯干与双臂肩部排布，整体运动学形态（morphology）与训练集中任何平台截然不同。</p>
+      <ul>
+        <li><strong>测试场景与任务（办公桌整理）</strong>：（1）合上笔记本电脑（close the laptop）；（2）将头戴式耳机放置到笔记本上（place headphones on notebook）。</li>
+        <li><strong>实测成绩（10 次/任务）</strong>：\(\pi_{0.7}\) 仅达 <strong>42%</strong>（<code>41.6 ± 8.1%</code>），而 \(\pi_1\text{+thinking}\) 飙升至 <strong>94%</strong>（<code>94.2 ± 4.2%</code>），绝对提升 <strong>+52.6 pp</strong>（<code>2.26×</code>）。</li>
+      </ul>
+    </div>
+    <div class="compare-col gold">
+      <span class="col-tag">真机未见平台 2 · 物理尺度剧变</span>
+      <h4>FANUC CRX-30iA（重型长臂工业协作机器人）</h4>
+      <p><strong>核心挑战</strong>：远比训练集中任何桌面机械臂更重、臂展更长的工业级大型单臂，物理工作空间尺度与机械惯量跨越量级。</p>
+      <ul>
+        <li><strong>测试场景与任务（厨房与工作台）</strong>：（1）将茶叶盒放入白色托盘（place tea box in tray）；（2）按颜色叠放胶带卷（stack tape rolls by color）。</li>
+        <li><strong>实测成绩（10 次/任务）</strong>：\(\pi_{0.7}\) 跌至 <strong>20%</strong>（<code>19.9 ± 2.6%</code>），而 \(\pi_1\text{+thinking}\) 达到惊人的 <strong>96%</strong>（<code>96.2 ± 2.0%</code>），绝对提升 <strong>+76.3 pp</strong>（<code>4.83×</code>）！</li>
+      </ul>
+    </div>
+  </div>
+
+  <p>综合两台真机未见平台，\(\pi_{0.7}\) 的平均任务进度为 <strong>31%</strong>（<code>30.8 ± 4.3%</code>），而 \(\pi_1\text{+thinking}\) 达到 <strong>95%</strong>（<code>95.2 ± 2.3%</code>），<strong>两台陌生真机全部稳定跨过 90% 大关</strong>。特别是 FANUC CRX-30iA 的结果极具工业冲击力：从消费/科研级桌面臂零样本直接接管大型工业协作臂并完成按颜色叠放等语义-几何复合任务，意味着机器人基础模型开始打破“一台硬件一个专属模型”的孤岛格局。</p>
+
+  <h3>批判性追问：为什么真机未见均值（95.2%）反而比仿真未见均值（70.1%）高出 25 个百分点？</h3>
+
+  <p>作为一名严谨的博士生或审稿人，看到这组数字时必须立刻敲响警钟：通常仿真比真机简单，为什么这里真机 <code>95.2%</code> 反超仿真 <code>70.1%</code>？绝不能用“\(\pi_1\) 真机特别强”一带而过，必须对照原文拆出三个实打实的实验混淆因素：</p>
+
+  <ol>
+    <li><strong>任务几何精度梯度不同</strong>：仿真三任务包含高公差轴孔装配（插铅笔入杯）与四层积木连续叠放（任一步偏斜都会导致倒塌扣分）；而真机四任务（合笔记本、放耳机、放茶盒、叠胶带卷）相对容错率更高——作者在 <code>pi1.pdf p.15</code> 末尾也非常诚实地把这批任务定性为<em>“relatively simple manipulation tasks”</em>（相对简单的操作任务）。</li>
+    <li><strong>仿真渲染与接触物理的额外 Sim-to-Real 域偏移</strong>：\(\pi_1\) 的预训练视觉与机器人交互数据主体来自真实世界，因此当策略被放进仿真器时，它同时承受了<strong>“本体偏移 + 真实到仿真的渲染/接触域偏移”</strong>双重打击！最好的旁证就藏在基线里：\(\pi_{0.7}\) 在真机未见平台上也能拿到 <code>30.8%</code>，而在仿真未见平台上却被压到了 <code>4.9%</code>——这说明仿真器本身的额外域偏移把两代模型同时拉低了。</li>
+    <li><strong>评测样本规模与置信区间差异</strong>：仿真每平台每任务跑了 100 次试验（总均值误差 ±0.6%），真机受限于物理重置成本为每任务 10 次试验（Vega-1P 误差 ±4.2%，总均值 ±2.3%），且真机仅评测了 2 种新构型而非 8 种。</li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">失效边界 · 原文坦承的未竟前沿</span>
+    <code>pi1.pdf p.15</code> 最后一句与博客第 6 节末尾都刻意泼了一盆清醒的冷水：尽管 \(\pi_1\) 在上述基础操作任务上取得了 &gt;90% 的真机零样本成绩，但<strong>“在像 §5.1 那样的长程、高灵巧操作任务中实现稳定的零样本跨本体迁移，仍然是一个尚未解决的开放挑战”</strong>。一旦进入需要连续 20 分钟、上百步精密工具操作（如剥线焊接、调节磨豆机刻度）的领域，微小的工作空间奇异点偏差与夹爪力矩差异都会在长程链条上指数级放大。
+  </div>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §5.3 · p.14–15</span> <span class="chip">Fig. 12–13 · p.14–15</span> <a class="chip blog" href="https://www.pi.website/blog/pi1#zero-shot-generalization-over-robot-embodiments" target="_blank" rel="noopener">Blog · 真机零样本实验 ↗</a></div>
+
+  <h2 id="sec-attribution">5 · 架构归因：为什么 π₁ 未经显式跨本体优化却涌现强迁移？</h2>
+
+  <p>现在把镜头拉回第二部分（模块 3–6）拆解过的全部架构齿轮，你会惊喜地发现：\(\pi_1\) 看似没有一行专门写给“跨本体迁移”的代码，但它的四大核心架构决策却在底层形成了一条<strong>端到端的本体不变性流水线（embodiment-invariance pipeline）</strong>：</p>
+
+  <ol>
+    <li><strong>从零动作原生 ViT-g/16 + NaViT 打包（模块 3 · §3.1）——剥离背景手臂纹理，锁死 3D 几何与接触语义</strong>：传统互联网预训练 VLM 的视觉编码器极易对高频外观纹理（机械臂外壳颜色、Logo、背景桌面）产生虚假相关性；而 \(\pi_1\) 的 ViT 在预训练期就叠加了动作 \(\ell_1\)/对比损失、目标框/关键点定位以及<strong>深度、表面法向量、分割掩码</strong>等稠密 3D 预测头（下一模块 10 的冻结探针将用硬数据证明其深度与夹爪状态精度远超 Qwen3-VL）。同时，<strong>NaViT 原生变分辨率打包</strong>确保换到不同画幅比例和分辨率的新机器人相机时，图像无需拉伸裁切变形，保护了三维透视几何的保真度。</li>
+    <li><strong>共享时间原点 mRoPE + 可学习视角嵌入（模块 4 · §3.3）——消化多相机安装拓扑变化</strong>：不同机器人拥有不同数量与布局的相机（如单臂只有 1 个腕部+1 个外置视角，双臂有 4 路视角，人形移动平台带头部视角）。\(\pi_1\) 在生成专家中把多视角旋转位置编码（mRoPE）锚定在同一时间原点并配合可学习视角嵌入，原文明确指出这保证了<strong>删减某个相机视角或改变动作块长度时，其余 token 的位置索引保持不变</strong>——天然兼容从单臂到双臂、从桌面到移动底盘的相机拓扑切换。</li>
+    <li><strong>动作—视频联合流匹配（模块 4 · §3.3）——学习本体无关的物理世界动力学</strong>：冻结 Wan 视频 VAE 空间里的未来视频预测，迫使生成专家理解“物体被推、被夹、被旋转、叠放失衡时三维世界如何演化”。牛顿力学与刚体接触规律不认机器人品牌：无论推动茶盒的是 ARX 还是 FANUC CRX-30iA，接触点附近的物体运动学规律完全一致。</li>
+    <li><strong>人类第一视角视频 + EgoLAP 运动级推理共训（模块 6 · §3.5，[4]）——把人类双手当作终极“跨本体桥梁”</strong>：这是最容易被忽视却最深刻的一环！在 \(\pi_1\) 的预训练混合数据中，包含大量<strong>第一视角人类操作视频（egocentric human video）及其运动级语言推理轨迹</strong>。从形态学上看，<strong>人类的双手和手臂本身就是与任何机械臂差异最悬殊的“终极未见本体”</strong>！在海量人手数据与机器人数据之间共享同一套 EgoLAP 运动级语义（物体状态 → 接触关系 → 短时几何目标 → 手部相对运动），迫使模型把运动推理抽象到本体之上——当模型已经学会把“人手运动”与“ARX 机械臂运动”映射到同一套空间语言时，再泛化到 Dexmate Vega-1P 或 Rethink Sawyer 就成了水到渠成的插值！</li>
+  </ol>
+
+  <figure class="diagram-card" id="fig-m09-bottleneck">
+    <svg viewBox="0 0 800 360" width="800" height="360" xmlns="http://www.w3.org/2000/svg"
+         role="img" aria-label="图 9.2 直接视觉运动映射与 π₁ 本体不变性信息瓶颈机制对比架构图">
+      <defs>
+        <marker id="m09-arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+        </marker>
+        <marker id="m09-arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+        <marker id="m09-arr-jade" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+
+      <rect x="0" y="0" width="800" height="360" rx="10" fill="#faf8f3"/>
+      <text x="400" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, Helvetica Neue, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">
+        图 9.2 · 跨本体信息瓶颈对比：为何直接视觉映射崩盘，而 π₁ 实现三层本体解耦
+      </text>
+
+      <!-- 上半区：失败路径 π0.7 直接视觉运动映射 -->
+      <rect x="18" y="42" width="764" height="104" rx="8" fill="#fbf0e5" stroke="#a1522c" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="32" y="61" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">
+        路径 A · 常规直接视觉运动映射（如 π₀.₇）：像素与手臂外观强纠缠 → 视觉域偏移直接击穿动作头
+      </text>
+
+      <rect x="32" y="73" width="166" height="58" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="115" y="94" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">未见本体原始观测 o</text>
+      <text x="115" y="111" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">陌生臂杆 / 异构相机 / 新尺度</text>
+      <text x="115" y="124" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">强 OOD 像素纠缠</text>
+
+      <line x1="198" y1="102" x2="236" y2="102" stroke="#a1522c" stroke-width="1.8" marker-end="url(#m09-arr-warn)"/>
+
+      <rect x="240" y="73" width="184" height="58" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="332" y="94" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">无中间瓶颈的直接策略</text>
+      <text x="332" y="111" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">像素直接回归连续动作</text>
+      <text x="332" y="124" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">过拟合训练臂视觉纹理</text>
+
+      <line x1="424" y1="102" x2="462" y2="102" stroke="#a1522c" stroke-width="1.8" marker-end="url(#m09-arr-warn)"/>
+
+      <rect x="466" y="73" width="132" height="58" rx="6" fill="#ffffff" stroke="#78705d" stroke-width="1.2"/>
+      <text x="532" y="96" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">相对末端增量</text>
+      <text x="532" y="113" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">(Δp, ΔR, g) → IK</text>
+      <text x="532" y="125" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">仅统一输出语法</text>
+
+      <line x1="598" y1="102" x2="628" y2="102" stroke="#a1522c" stroke-width="1.8" marker-end="url(#m09-arr-warn)"/>
+
+      <rect x="632" y="73" width="136" height="58" rx="6" fill="#a1522c"/>
+      <text x="700" y="95" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">零样本严重坍塌</text>
+      <text x="700" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.2" fill="#faf4e1">Sim: 77.2% → 4.9%</text>
+      <text x="700" y="125" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#fbf0e5">损失 −93.7%</text>
+
+      <!-- 下半区：成功路径 π1 三层解耦信息瓶颈 -->
+      <rect x="18" y="160" width="764" height="184" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="32" y="180" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">
+        路径 B · π₁ 三层本体不变性瓶颈：感知解耦 × 语义几何瓶颈 × 运动学解耦 → 涌现跨本体泛化
+      </text>
+
+      <!-- 模块 1: 感知解耦 -->
+      <rect x="32" y="194" width="166" height="96" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="115" y="212" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">① 感知与视角解耦</text>
+      <text x="115" y="230" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">动作原生 ViT-g/16</text>
+      <text x="115" y="247" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">NaViT 原生变画幅打包</text>
+      <text x="115" y="262" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">深度/法向/接触语义聚焦</text>
+      <text x="115" y="277" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#1f5a4c">mRoPE 视角增删不变</text>
+
+      <line x1="198" y1="242" x2="222" y2="242" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m09-arr-jade)"/>
+
+      <!-- 模块 2: 语义与运动瓶颈 (烟紫高亮) -->
+      <rect x="226" y="194" width="200" height="96" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="326" y="212" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#605690">② 语义与几何信息瓶颈</text>
+      <text x="326" y="230" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">任务 + EgoLAP 运动推理</text>
+      <text x="326" y="247" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#2a251d">2D 坐标锚定 + 物体接触描述</text>
+      <text x="326" y="262" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#605690">人手视频共训 → 本体无关语言</text>
+      <text x="326" y="277" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#605690">未见仿真额外 +9.6 pp</text>
+
+      <line x1="426" y1="242" x2="450" y2="242" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m09-arr-jade)"/>
+
+      <!-- 模块 3: 动力学与相对末端 -->
+      <rect x="454" y="194" width="166" height="96" rx="7" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="537" y="212" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#7d5f19">③ 动力学与运动学解耦</text>
+      <text x="537" y="230" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">动作-视频流匹配专家</text>
+      <text x="537" y="247" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">视频共训 → 通用物理规律</text>
+      <text x="537" y="262" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.2" fill="#2a251d">输出 (Δp, ΔR, g) 相对末端</text>
+      <text x="537" y="277" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#7d5f19">目标本体 IK 映射至 6/7-DoF</text>
+
+      <line x1="620" y1="242" x2="640" y2="242" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#m09-arr-jade)"/>
+
+      <!-- 结果卡片 -->
+      <rect x="644" y="194" width="124" height="96" rx="7" fill="#1f5a4c"/>
+      <text x="706" y="216" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">涌现强迁移</text>
+      <text x="706" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.8" fill="#faf4e1">Sim: 70.1%</text>
+      <text x="706" y="252" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#e9f2ee">（降幅仅 −25.4%）</text>
+      <text x="706" y="271" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#fcde88">Real: 95.2%</text>
+      <text x="706" y="284" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#e9f2ee">Vega 94% · CRX 96%</text>
+
+      <!-- 底部跨层协同总结条 -->
+      <rect x="32" y="302" width="736" height="30" rx="5" fill="#ffffff" stroke="#cfe0da" stroke-width="1"/>
+      <text x="400" y="321" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#1f5a4c">
+        协同归因：无需显式手臂遮罩或目标机微调，动作原生底座贡献 +55.6 pp 基本盘，运动级推理再补足 +9.6 pp 复杂构型泛化。
+      </text>
+    </svg>
+    <figcaption><strong>图 9.2 · 直接视觉运动映射与 \(\pi_1\) 三层本体不变性瓶颈机制对比</strong>：综合 <code>pi1.pdf §3.1, §3.3, §3.5</code> 与 <code>§5.3</code>。相对末端动作仅完成第三层的运动学语法解耦；\(\pi_1\) 通过第一层动作原生视觉/mRoPE 与第二层 EgoLAP 运动推理瓶颈，彻底堵住了导致 \(\pi_{0.7}\) 损失 &gt;90% 的视觉与构型偏移漏洞。</figcaption>
+  </figure>
+
+  <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.1, §3.3, §3.5 · p.5–7</span> <span class="chip">pi1.pdf §5.3 · p.14–15</span> <span class="chip">Ref [4] EgoLAP · p.20</span></div>
+
+  <h2 id="sec-papers">6 · 跨本体迁移谱系与瓶颈机制深读卡片</h2>
+
+  <div class="paper-card" id="card-cross-emb-lineage">
+    <h3>零样本跨本体迁移谱系：LAP [25]、Cloak [26] 与 Dream-1 [27] 对照 π₁</h3>
+    <div class="paper-meta">
+      <span class="org">跨本体前沿谱系（pi1.pdf §2 引用）</span> ·
+      Zha 等（2026，<a href="https://arxiv.org/abs/2602.10556" target="_blank" rel="noopener">arXiv:2602.10556</a>）·
+      Piseno, Tevet &amp; Liu（2026，<a href="https://arxiv.org/abs/2606.22836" target="_blank" rel="noopener">arXiv:2606.22836</a>）·
+      Dream Labs（2026，<a href="https://dreamlabs.ai/research/dream-1" target="_blank" rel="noopener">Dream-1</a>）
+    </div>
+    <div class="tldr">一句话定位：在 2026 年的零样本跨本体操作浪潮中，LAP、Cloak 与 Dream-1 分别代表“语言-动作桥接”“视觉遮罩去本体化”与“专用跨本体基础模型”三条显式路径；而 π₁ 证明了通用动作原生预训练+运动级推理可以不依赖显式手臂遮罩就自然涌现出更强的跨本体迁移。</div>
+
+    <h4>背景与三条前置路线</h4>
+    <p><code>pi1.pdf §2</code>（p.3）在综述通用机器人策略时，明确点名了三项展示出零样本跨本体迁移能力的代表工作：<strong>LAP [25]</strong>（<em>Language-Action Pre-training Enables Zero-Shot Cross-Embodiment Transfer</em>，注意其作者团队 Lihan Zha、Dhruv Shah、Allen Z. Ren 同样是 EgoLAP [4] 的核心作者及 \(\pi_1\) 贡献者）、<strong>Cloak [26]</strong>（<em>Zero-Shot Cross-Embodiment Manipulation by Masking the End-Effector from the VLA</em>）以及工业界系统 <strong>Dream-1 [27]</strong>（<em>Zero-Shot to New Robots</em>）。这三条路线各自切中了前面拆解的四重偏移中的不同一环：</p>
+
+    <div class="table-scroll">
+      <table class="kv">
+        <thead>
+          <tr>
+            <th>代表工作</th>
+            <th>核心跨本体思路（含论文定位）</th>
+            <th>直击哪类域偏移</th>
+            <th>潜在代价与局限</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>LAP [25]</strong><br>（arXiv:2602.10556）</td>
+            <td>语言—动作联合预训练，以自然语言动作描述作为不同形态机器人之间的共享中间表示</td>
+            <td>构型差异与视觉—动作对齐偏移</td>
+            <td>仍需下游将语言动作精确落地为高灵巧连续控制</td>
+          </tr>
+          <tr>
+            <td><strong>Cloak [26]</strong><br>（arXiv:2606.22836）</td>
+            <td>在视觉输入中显式遮罩（mask）末端执行器区域，迫使 VLA 对新夹爪外观“视而不见”</td>
+            <td>机械臂与夹爪的视觉外观域偏移</td>
+            <td>遮罩会损失精细抓握瞬间的夹爪—物体接触视觉反馈，且依赖前置分割器</td>
+          </tr>
+          <tr>
+            <td><strong>Dream-1 [27]</strong><br>（Dream Labs 2026）</td>
+            <td>面向零样本新机器人部署构建的专用跨本体基础模型</td>
+            <td>多平台端到端硬件泛化</td>
+            <td>专用化路线与通用 VLM / 超长程推理能力并非同一优化目标</td>
+          </tr>
+          <tr>
+            <td><strong>\(\pi_1\)（本文）</strong><br>（Physical Intelligence）</td>
+            <td>无显式遮罩或专有跨本体损失；依靠动作原生 ViT + 视频共训 + EgoLAP 运动推理 + 相对末端自然涌现</td>
+            <td>同时缓解视觉外观、相机视角、构型与尺度偏移</td>
+            <td>当前仅在基础操作验证 &gt;90%；长程高灵巧零样本跨本体仍为开放挑战</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>与 π₁ 的传承与启示</h4>
+    <p>如果把 <code>Cloak [26]</code> 与 \(\pi_1\) 并排对比，你会看到具身智能设计哲学的一次典型分叉：<code>Cloak</code> 通过<strong>外部工程干预（把末端擦掉）</strong>强行制造视觉不变性，但代价是牺牲了精细操作最宝贵的“夹爪边缘—物体接触缝隙”像素信息；而 \(\pi_1\) 保留了完整的原始多视角画面（下一模块 10 将看到其腕部相机夹爪状态探针高达 <strong>95%</strong>），转而通过<strong>动作原生 3D 预训练 + LAP/EgoLAP 谱系演化来的运动级推理</strong>让模型在内部表征层面学会“看懂夹爪与物体的相对几何关系而非死记夹爪长相”。</p>
+
+    <div class="note"><span class="tag">文献边界说明</span><code>pi1.pdf §2</code>（p.3）将 <code>[25–27]</code> 一并作为零样本跨本体迁移的先驱工作引用，并未在 §5.3 中与三者进行同台数值评测；上表对三条路线的机制归纳严格依据其论文标题与领域公开定位，用于帮助读者理解 \(\pi_1\) 所处的学术坐标。</div>
+    <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §2 · p.3</span> <span class="chip">Refs [4, 25–27] · p.20–22</span></div>
+  </div>
+
+  <div class="paper-card" id="card-emb-bottleneck">
+    <h3>核心机制深拆：相对末端接口 × 运动级思维链 × mRoPE 的失效模式—缓解映射</h3>
+    <div class="paper-meta">
+      <span class="org">Physical Intelligence · π₁ 跨模块机理综述</span> · 综合 §3.1、§3.3、§3.5 与 §5.3
+    </div>
+    <div class="tldr">一句话定位：零样本跨本体不是靠某一个“银弹模块”解决的，而是将硬件差异按物理层级切分为五类子偏移，分别由 π₁ 的五个架构组件逐层吸收。</div>
+
+    <h4>五类跨本体偏移与 π₁ 架构落点对照</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead>
+          <tr>
+            <th>跨本体偏移类型</th>
+            <th>代表真机/仿真案例</th>
+            <th>\(\pi_1\) 对应缓解机制</th>
+            <th>当前剩余边界</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>关节数与连杆几何差异</td>
+            <td>6-DoF Lite 6 / CRX vs. 7-DoF Rizon 4 / Sawyer</td>
+            <td>相对末端执行器动作空间 + 目标本体 IK</td>
+            <td>奇异区附近与极限可达边界的运动学规划仍受限于底层 IK</td>
+          </tr>
+          <tr>
+            <td>相机数量、视角与画幅变化</td>
+            <td>单臂双相机 vs. 双臂四相机 vs. Vega-1P 视角</td>
+            <td><code>NaViT</code> 变分辨率打包 + <code>mRoPE</code> 共享时间原点与视角嵌入</td>
+            <td>极端未见相机外参（如倒装、超大鱼眼畸变）仍会削弱 3D 估计</td>
+          </tr>
+          <tr>
+            <td>手臂外观与夹爪纹理偏移</td>
+            <td>ARX 黑臂 vs. 白色 CRX-30iA vs. 人形 Vega-1P</td>
+            <td>从零动作原生 <code>ViT-g/16</code>（深度/法向/分割/动作对比监督）</td>
+            <td>全新末端工具形态（如多指灵巧手、吸盘）与二指平行爪差异极大</td>
+          </tr>
+          <tr>
+            <td>构型拓扑与双臂协作策略变化</td>
+            <td>Flexiv Rizon 4 双臂（推理增益 +18.5 pp）</td>
+            <td>任务级 + <code>EgoLAP</code> 运动级推理瓶颈 + 人手视频共训</td>
+            <td>对简单已见任务可能带来轻微延迟或 2 pp 天井微损</td>
+          </tr>
+          <tr>
+            <td>物理尺度与接触动力学跃迁</td>
+            <td>桌面级 ARX → 大型工业重臂 FANUC CRX-30iA</td>
+            <td>动作—视频联合流匹配学习的物体级通用动力学 + 闭环重规划</td>
+            <td>高速接触、柔性物体精密操作（如剥线焊接）的零样本迁移尚未攻克</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="steps-line">原文溯源：<span class="chip">pi1.pdf §3.1–3.5 · p.5–7</span> <span class="chip">pi1.pdf §5.3 · p.14–15</span></div>
+  </div>
+
+  <h2 id="sec-recap">全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    零样本跨本体迁移的核心难题［起点：换硬件不微调］<br>
+    &nbsp;&nbsp;└─ 关节空间动作直接维度/几何失效 → 改用相对末端动作 (Δp, ΔR, g) + 目标机 IK 统一语法<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;└─ 但相对末端无法消除视觉外观、相机视角、物理尺度与接触偏移<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 残酷反证：π₀.₇ 在相同相对末端下从已见 ARX 77.2% 暴跌至 8 未见仿真均值 4.9%（损失 −93.7%）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ π₁ 涌现式三层解耦（未经显式跨本体优化）：<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ 第一层（底座基本盘，+55.6 pp）：动作原生 ViT-g/16 + NaViT + mRoPE + 视频动力学共训 → 仿真未见 60.5%<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 第二层（几何推理瓶颈，+9.6 pp）：EgoLAP 运动推理 + 人手视频共训 → 仿真未见 70.1%（降幅仅 −25.4%）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 推理悖论：已见 ARX 略降 2.3 pp，但复杂未见构型最高暴涨 +18.5 pp（Rizon 4 双臂）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 真机双未见验证：Vega-1P 94.2%（vs 41.6%）· FANUC CRX-30iA 96.2%（vs 19.9%）· 均值 95.2%<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 清醒边界：基础操作突破 90%，但长程高灵巧任务的零样本跨本体仍是开放前沿
+    <small>带着一个尖锐悬念进入模块 10：动作原生预训练造就了如此强悍的跨本体表征——那么把 π₁ 拆出来单独当通用 VLM 与视觉编码器评测，它是被动作数据“拖累”了，还是反过来打穿了同量级开源模型并逼近前沿闭源 API？</small>
+  </div>
+
+  <h2 id="sec-quiz">自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1 · 既然 π₀.₇ 和 π₁ 在 §5.3 跨本体实验中都使用了相对末端执行器动作（relative end-effector actions），为什么 π₀.₇ 依然从已见 ARX 的 77.2% 暴跌到未见仿真均值的 4.9%？请用几何与表征语言列出相对末端接口无法消除的三类偏移。</summary>
+      <div class="answer"><span class="tag">参考答案</span>相对末端动作 \((\Delta p, \Delta R, g)\) 配合目标本体的逆运动学 \(\Delta q = J_{\text{target}}^+ \xi\)，仅统一了输出层的<strong>运动学接口语法</strong>（抽象掉了关节自由度 \(n\)、连杆长度与基座绝对位置），却完全无法消除输入端与物理层的三类偏移：<strong>（1）视觉本体域偏移</strong>：图像 \(I = \Phi(s_{\text{obj}}, s_{\text{robot}}, C_{\text{cam}})\) 中的陌生臂杆外观与夹爪构型会把依赖训练臂纹理的视觉编码器推向分布外；<strong>（2）相机内外参与拓扑偏移</strong>：新平台的相机数量、安装偏置、俯仰角与画幅比例改变，导致像素位移与三维相对方向的映射失配；<strong>（3）物理尺度与可达性偏移</strong>：不同平台（如桌面 ARX vs. 大型工业臂 CRX-30iA）的尺度比例、工作空间曲率与接触刚度差异会破坏反射式策略的米制增量估计。</div>
+    </details>
+    <details>
+      <summary>2 · 根据仿真基准精确数据（已见 ARX：π₀.₇ 77.2%、π₁ 96.3%、π₁+thinking 94.0%；8 平台未见均值：4.9%、60.5%、70.1%），分别计算三种方法的相对性能降幅，并量化拆解从 π₀.₇ 到 π₁+thinking 总计 +65.2 pp 的未见平台提升中，“底座升级”与“推理开启”各自占多大比例？</summary>
+      <div class="answer"><span class="tag">参考答案</span>相对性能降幅为 \((S_{\text{seen}} - S_{\text{unseen}}) / S_{\text{seen}}\)：① \(\pi_{0.7}\)：\((77.2 - 4.9)/77.2 = 93.7\%\)（按 PDF 整数 77→5 为 \(93.5\%\)，对应原文“超过 90%”）；② \(\pi_1\)（无推理）：\((96.3 - 60.5)/96.3 = 37.2\%\)（整数 96→60 为 \(37.5\%\)）；③ \(\pi_1\text{+thinking}\)：\((94.0 - 70.1)/94.0 = 25.4\%\)（整数 94→70 为 \(25.5\%\)，对应原文“25%”）。在总增量 \(70.1 - 4.9 = +65.2\text{ pp}\) 中：仅将底座从 \(\pi_{0.7}\) 升级为无推理的动作原生 \(\pi_1\) 就贡献了 \(60.5 - 4.9 = +55.6\text{ pp}\)（占 <strong>85.3%</strong>）；在此之上叠加推理再贡献 \(70.1 - 60.5 = +9.6\text{ pp}\)（占 <strong>14.7%</strong>）。这表明动作原生表征是跨本体泛化的决定性基本盘，而推理则在高难未见构型上进一步压缩了残留损失。</div>
+    </details>
+    <details>
+      <summary>3 · 解释本模块揭示的“推理悖论”：为什么加上 thinking 后，π₁ 在已见 ARX 上反而下降 2.3 pp（96.3% → 94.0%）、在 UFactory Lite 6 上下降 6.0 pp（63.3% → 57.3%），却在 Flexiv Rizon 4 双臂（+18.5 pp）和 Rethink Sawyer（+18.1 pp）等未见平台上暴涨？</summary>
+      <div class="answer"><span class="tag">参考答案</span>在分布内已见平台（ARX）面对短程标准任务时，直接视觉—运动反射通道已逼近饱和天花板（96.3%），此时强行经由离散语言推理反而可能带来轻微延迟、语言表达粗糙化或与熟稔反射的偶发错配，从而产生约 2 pp 的微损（紧凑型 6-DoF 臂 Lite 6 则可能因语言规划触及较窄工作空间边界或响应延迟而略逊于直接通道）。相反，在构型差异悬殊的未见平台（如 Rizon 4 双臂、Sawyer 单臂、Vega-1P 人形双臂）上，直接映射 \(o \mapsto a\) 面临剧烈像素域偏移；任务级与 EgoLAP 运动级推理 \(z_{\text{motion}}\) 充当了一个<strong>本体无关的语义—几何信息瓶颈</strong>，先把陌生像素压缩为“物体接触状态 + 相对移动方向”的通用语言描述，使动作专家只需完成局部相对伺服，大幅抑制了视觉外观偏移向底层动作的传播。</div>
+    </details>
+    <details>
+      <summary>4 · 实测中 π₁+thinking 在真机未见平台上的均值（95.2%）比仿真未见平台均值（70.1%）高出 25.1 个百分点。这能证明“真机跨本体迁移比仿真更容易”吗？请从实验方法学角度列出三个关键混淆因素及论文明确指出的能力边界。</summary>
+      <div class="answer"><span class="tag">参考答案</span><strong>不能</strong>直接得出“真机更容易”的结论，存在三个显著实验混淆因素：<strong>（1）任务难度与精度差异</strong>：仿真包含插铅笔入杯与四层积木连续叠放等高精度、低容错任务，而真机四项任务（合笔记本、放耳机、放茶盒、叠胶带）被原文明确界定为“相对简单的操作任务”；<strong>（2）额外的 Sim-to-Real 域偏移</strong>：\(\pi_1\) 主体在真实世界数据上预训练，进入仿真器时同时叠加了“跨本体 + 真实到仿真渲染/接触物理”双重偏移（旁证：\(\pi_{0.7}\) 同样是真机 30.8% 高于仿真 4.9%）；<strong>（3）覆盖广度与样本量不同</strong>：仿真评测 8 种构型 × 100 次试验（均值误差 ±0.6%），真机仅评测 2 种构型 × 10 次试验（均值误差 ±2.3%）。原文在 p.15 明确指出：目前仅在基础操作上验证了高成功率，<strong>长程、高灵巧任务的稳定零样本跨本体迁移仍是开放挑战</strong>。</div>
+    </details>
+    <details>
+      <summary>5 · 【跨模块系统设计】假设你要将 π₁ 零样本部署到一台全新的 7-DoF 工业协作臂上：它配备 1 个 16:9 顶部外置相机与 1 个 4:3 腕部相机（与训练集相机数和画幅均不同），臂展为 ARX 的 1.6 倍。请逐一说明 π₁ 的哪四个架构/接口机制分别消化这些差异，并预判当任务升级为 20 分钟精密线束装配时最先暴露的失效瓶颈。</summary>
+      <div class="answer"><span class="tag">参考答案</span>四个机制分工如下：<strong>（1）NaViT 变分辨率打包（§3.1）</strong>原生吸收 16:9 与 4:3 异构画幅而不做强行裁切拉伸，保真透视几何；<strong>（2）共享时间原点 mRoPE + 视角嵌入（§3.3）</strong>保证相机数量从多路变为 2 路时，其余 token 的时空位置关系不变；<strong>（3）动作原生 ViT-g/16 + EgoLAP 运动级推理（§3.1, §3.5）</strong>将 1.6× 放大后的陌生白臂外观过滤掉，把场景压缩为物体—夹爪相对接触语义与方向指令，防止视觉域偏移击穿策略；<strong>（4）相对末端动作空间 + 目标 7-DoF 臂专属 IK（§5.3）</strong>吸收 7 自由度冗余运动学与 1.6 倍连杆长度差异。当任务升级到 20 分钟精密线束装配（剪线、剥线、上锡、焊接）时，最先暴露的瓶颈将是<strong>毫厘级接触力/刚度失配与误差复合</strong>：新机械臂不同的末端柔顺度、夹爪几何包络以及 1.6 倍臂长下的微米级绝对定位/重复精度差异，在缺乏目标机力触觉适配与微调时会让剥线、穿孔与焊锡等高公差子步骤高频失败并在百步长程中迅速放大。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_08.html"><span class="dir">← 上一模块</span>模块 8 · 六大复杂长程任务与自主纠错</a>
+    <a class="next" href="module_10.html"><span class="dir">下一模块 →</span>模块 10 · 动作原生 VLM 与冻结 ViT 探针</a>
+  </div>
+
+</div>
+</main>
+</body>
+</html>

@@ -1,0 +1,882 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · 临界批量、μP 学习率迁移与下游缩放警示 · CS336 Lecture 9 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L9</a><span>缩放定律基础深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 缩放定律的历史与数据缩放理论</div>
+    <a href="module_01.html">1 · 为何需要缩放定律与历史谱系（1993–2017）</a>
+    <a href="module_02.html">2 · 数据缩放幂律与数学理论（均值估计到本征维度）</a>
+    <a href="module_03.html">3 · 高级数据缩放：配比、分布偏移、重复与数据筛选</a>
+    <div class="nav-group">第二部分 · 模型工程与超参数缩放定律</div>
+    <a href="module_04.html">4 · 架构、优化器与形状超参的缩放定律</a>
+    <a href="module_05.html" class="active">5 · 临界批量、μP 学习率迁移与下游缩放警示</a>
+    <div class="nav-group">第三部分 · 算力最优联合缩放与实战全景</div>
+    <a href="module_06.html">6 · 模型-数据联合缩放与 Chinchilla 三大拟合法</a>
+    <a href="module_07.html">7 · Kaplan vs Chinchilla 悬案侦破与 Method 3 复核</a>
+    <a href="module_08.html">8 · 超越训练最优：推理最优、跨模态 IsoFLOPs 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 9 (Tatsu Hashimoto)<br><a href="../../lecture_09.pdf">原始 PDF · 57 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 5 · 第二部分 · 模型工程与超参数缩放定律</div>
+  <h1>临界批量、\(\muP\) 学习率迁移与下游缩放警示</h1>
+  <p class="lede">上一模块我们看到了一幅近乎梦幻的画面：架构、优化器、深宽比在预训练损失上呈现干净的尺度不变性或平行偏移。但当你真正把训练规模从 100M 推向 100B、把 8 张卡扩展到 10,000 张 B200 时，有两个最棘手的<strong>优化动力学超参数</strong>绝不能“闭眼照搬小模型”——<strong>批量大小（Batch Size, \(B\)）</strong>与<strong>学习率（Learning Rate, \(\eta\)）</strong>。批太小，万卡集群吃不满并行度、墙上时间拖成几年；批太大，跨过<strong>临界批量 \(\Bcrit\)</strong> 之后每多花一倍算力几乎不再提速。学习率若按标准参数化（SP）照搬，模型变宽后直接梯度爆炸！本模块带你彻底吃透 <strong>McCandlish et al. (2018)</strong> 的梯度噪声尺度与临界批量双曲线定律、<strong>Yang et al. (2022) \(\muP\)</strong> 与 <strong>Yao et al. (2024)</strong> 的尺度感知超参迁移表，并在最后浇上一盆极其清醒的冷水——<strong>Tay et al. (2023)</strong> 揭示的“预训练困惑度与下游 SuperGLUE 缩放脱钩”警示，最终凝练成一套可落地的三步缩放设计规程。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-batch-diminishing">批量大小的收益递减与梯度噪声尺度直觉（PDF p.37）</a></li>
+      <li><a href="#sec-bcrit-math">临界批量 \(\Bcrit\) 的精确数学定义：双曲线前沿与二阶信噪比推导（PDF p.38）</a></li>
+      <li><a href="#sec-bcrit-loss">目标损失越低，临界批量越大：\(\Bcrit(L)\) 幂律与 Llama 3 阶梯增批实战（PDF p.39）</a></li>
+      <li><a href="#sec-mup-lr">学习率的尺度漂移难题：\(\muP\)（Yang 2022）与 Yao et al. (2024) 精确缩放表（PDF p.40）</a></li>
+      <li><a href="#sec-downstream-caution">冷静警示：当下游任务与预训练损失“分道扬镳”（Tay et al. 2023, PDF p.41）</a></li>
+      <li><a href="#sec-surprising-takeaways">超参数缩放的惊人启示与“三步缩放设计规程”（PDF p.42）</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-batch-diminishing">1 · 批量大小的收益递减与梯度噪声尺度直觉（PDF p.37）</h2>
+
+  <p>回到模块 1 开篇那个价值数千万美元的场景：你手握 10,000 张 B200 GPU，要在 1 个月内训完一个前沿大模型。从分布式系统（Lecture 8）的角度，你想把<strong>全局批量大小（Global Batch Size, \(B\)）</strong>开得越大越好——因为数据并行（DP）吞吐与 \(B\) 成正比，只有 \(B\) 足够大，才能把上万张卡全部喂饱、大幅压缩总步数 \(S\) 和墙上时钟时间（Wall-Clock Time）。</p>
+
+  <p>但从统计优化的角度，批量大小存在剧烈的<strong>边际收益递减（Diminishing Returns）</strong>（PDF p.37）。为什么？请看幻灯片 p.37 左下角那张传神的等高线示意图：</p>
+  <ul>
+    <li><strong>小批量（Smaller batch，红色锥形）</strong>：随机梯度 \(\hat{g}_B\) 的方差极大（采样噪声淹没了真实梯度信号），方向摇摆不定。此时你绝不敢迈大步——步子一大就会一头撞出等高线谷底（图中红色虚线尽头的 <code>X</code> 标记，即损失反弹甚至发散）。因此，每次参数更新只能迈出谨慎的小步。在这个区间里，把批量扩大 2 倍，梯度方差减半，你就能把最优步长 \(\epsilon_{\text{opt}}(B)\) 放大近 2 倍——<strong>算力花得一分不亏，每步进展几乎与 \(B\) 成正比（Perfect Scaling）！</strong></li>
+    <li><strong>大批量（Larger batch，蓝色窄锥）</strong>：随着 \(B\) 不断增大，随机梯度已经非常逼近真实的总体梯度 \(G = \mathbb{E}[g]\)，方向极其精准。可一旦方向已经足够准，再把批量扩大 10 倍，并不会让真实梯度本身指向更神奇的地方——步长上限已经不再受限于“采样噪声”，而是受限于<strong>损失曲面的真实局部曲率（Hessian 矩阵 \(H\)）</strong>！此时无论你再堆多少倍样本，每步能安全迈出的最大最优步长都卡死在天花板 \(\epsilon_{\max}\) 附近——这就是幻灯片右图横轴跨过 \(B / \mathcal{B} = 10^0 = 1\) 之后的<strong>无效缩放区（Ineffective Scaling）</strong>！</li>
+  </ul>
+
+  <div class="paper-card" id="card-mccandlish-2018">
+    <h3>An Empirical Model of Large-Batch Training</h3>
+    <div class="paper-meta"><span class="org">OpenAI · Johns Hopkins University</span> · Sam McCandlish*, Jared Kaplan, Dario Amodei, and the OpenAI Dota Team · arXiv 2018 · <a href="https://arxiv.org/abs/1812.06162">arXiv:1812.06162</a></div>
+    <div class="tldr">一句话定位：首次用统一的“梯度噪声尺度 \(\mathcal{B}_{\text{noise}}\)”理论，在图像分类、语言模型、强化学习（OpenAI Five Dota 2）等迥异领域中精确预测了大批量训练的“时间（步数）—算力（样本数）”帕累托前沿，给出了工业界沿用至今的临界批量定义。</div>
+
+    <h4>核心洞察：从局部二次模型推导最优步长饱和律</h4>
+    <p>McCandlish 等人把参数空间局部近似为一个二次碗型损失函数 \(L(\theta - \epsilon \hat{g}_B) \approx L(\theta) - \epsilon G^\top \hat{g}_B + \frac{1}{2}\epsilon^2 \hat{g}_B^\top H \hat{g}_B\)，其中随机梯度满足 \(\mathbb{E}[\hat{g}_B] = G\)、\(\operatorname{Cov}(\hat{g}_B) = \frac{1}{B}\Sigma\)。对期望损失下降量 \(\Delta L(\epsilon) = \epsilon |G|^2 - \frac{1}{2}\epsilon^2 \left(G^\top H G + \frac{1}{B}\tr(H\Sigma)\right)\) 关于步长 \(\epsilon\) 求导并令其为零，立刻得出<strong>单步最优学习率与最大期望下降率</strong>：</p>
+    <p>\[\epsilon_{\text{opt}}(B) = \frac{\epsilon_{\max}}{1 + \mathcal{B}_{\text{noise}} / B}, \qquad \text{其中} \quad \epsilon_{\max} = \frac{|G|^2}{G^\top H G}, \qquad \mathcal{B}_{\text{noise}} = \frac{\tr(H\Sigma)}{G^\top H G}\]</p>
+    <p>当 \(B \ll \mathcal{B}_{\text{noise}}\) 时，\(\epsilon_{\text{opt}}(B) / \epsilon_{\max} \approx B / \mathcal{B}_{\text{noise}}\)，在双对数坐标下呈现斜率为 1 的完美线性加速；当 \(B \gg \mathcal{B}_{\text{noise}}\) 时，\(\epsilon_{\text{opt}}(B) / \epsilon_{\max} \to 1\)，彻底进入平坦饱和区；而恰在 <strong>\(B = \mathcal{B}_{\text{noise}}\)</strong> 时，训练速度达到天花板的一半（\(\epsilon_{\text{opt}} / \epsilon_{\max} = 0.5\)），这正是幻灯片 p.37 右图中那条垂直虚线所在的位置！</p>
+
+    <h4>跨越模态的震撼实证</h4>
+    <p>团队在 MNIST、SVHN、CIFAR-10、ImageNet、语言模型以及 OpenAI Five（Dota 2 强化学习）上进行了系统扫描，发现不同任务的 \(\mathcal{B}_{\text{noise}}\) 跨越了超过 4 个数量级（图像分类仅数百至数千样本，而高方差的策略梯度强化学习高达数百万帧），但只要把横轴归一化为 \(B / \mathcal{B}_{\text{noise}}\)，所有曲线全部坍缩到同一条普适双曲线上！</p>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=37">PDF p.37</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-bcrit-math">2 · 临界批量 \(\Bcrit\) 的精确数学定义：双曲线前沿与二阶信噪比推导（PDF p.38）</h2>
+
+  <p>幻灯片 p.37 末尾抛出了一个直击灵魂的追问：<em>“Critical batch = min number of examples before diminishing returns (what does that mean?)”</em>——“收益递减之前的最大有效批量”听起来很直观，但工程上必须给出一个<strong>无歧义、可测量、可拟合</strong>的数学定义。这就是幻灯片 p.38 的核心。</p>
+
+  <h3>2.1 操作性定义：固定目标损失，扫描批量大小</h3>
+  <p>具体实验做法（PDF p.38）极其干净：</p>
+  <ol>
+    <li><strong>选定一个目标验证损失（Target Loss）\(L_{\text{target}}\)</strong>（例如在语言模型上达到 \(L = 3.0\)）；</li>
+    <li><strong>扫描一系列不同的批量大小 \(B\)</strong>（每个 \(B\) 都配好对应的最优学习率，防止因学习率没调好造成假性退化）；</li>
+    <li>对每个 \(B\)，记录模型首次触及 \(L_{\text{target}}\) 时所需的两个代价指标：
+      <ul>
+        <li><strong>优化步数 \(S\)</strong>（Steps needed，衡量串行时间 / 延迟开销）；</li>
+        <li><strong>消耗样本数（或 Token 数）\(E = B \cdot S\)</strong>（Examples needed，衡量总算力 / 吞吐开销）。</li>
+      </ul>
+    </li>
+  </ol>
+
+  <p>当你把所有 \((S, E)\) 数据点画在平面上，McCandlish 等人（以及后续 Kaplan et al., 2020）发现它们惊人地贴合一条极简的<strong>帕累托双曲线（Pareto Hyperbola）</strong>（PDF p.38 原式）：</p>
+
+  <div class="formula">\[
+    \frac{S}{\Smin} - 1 = \left(\frac{E}{\Emin} - 1\right)^{-1}
+    \qquad \Longleftrightarrow \qquad
+    \left(\frac{S}{\Smin} - 1\right)\left(\frac{E}{\Emin} - 1\right) = 1
+  \]<small>两条渐近线的物理含义一目了然：当 \(B \to 0\)（极限小批、每步几乎零冗余数据）时，总样本数趋近下限 \(E \to \Emin\)（算力最省，但步数 \(S \to \infty\) 跑不完）；当 \(B \to \infty\)（极限大批、接近全量梯度下降）时，步数趋近串行下限 \(S \to \Smin\)（墙上时间最短，但样本浪费 \(E \to \infty\) 烧穿算力）。</small></div>
+
+  <h3>2.2 为什么 \(\Bcrit = \Emin / \Smin\) 恰好是“双 2 倍”黄金拐点？</h3>
+  <p>既然我们永远同时受限于“时间预算（\(S\)）”和“算力预算（\(E\)）”，把批量选在双曲线的对称拐点处最为合理。由上述方程拟合出两个渐近常数 \(\Smin\) 与 \(\Emin\) 后，定义<strong>临界批量（Critical Batch Size）</strong>（PDF p.38）：</p>
+
+  <div class="formula">\[
+    \Bcrit \equiv \frac{\Emin}{\Smin}
+  \]<small>现在我们用 3 行代数严格验证幻灯片 p.38 的那句名言：<em>“This balances both sides of the equation, giving roughly 2x the steps / passes optimal.”</em></small></div>
+
+  <p>把 \(E = B \cdot S\) 代入双曲线方程 \(\left(\frac{S}{\Smin}-1\right)\left(\frac{B S}{\Emin}-1\right) = 1\)，并令 \(\Bcrit = \Emin / \Smin\)（从而 \(\frac{B S}{\Emin} = \frac{B}{\Bcrit}\frac{S}{\Smin}\)）。展开整理：</p>
+  <p>\[\frac{B}{\Bcrit}\left(\frac{S}{\Smin}\right)^2 - \left(1 + \frac{B}{\Bcrit}\right)\frac{S}{\Smin} + 1 = 1 \quad \Longrightarrow \quad \frac{S}{\Smin}\left[\frac{B}{\Bcrit}\frac{S}{\Smin} - \left(1 + \frac{B}{\Bcrit}\right)\right] = 0\]</p>
+  <p>由于 \(S > 0\)，直接解出任意批量 \(B\) 下的精确步数与样本数闭式解：</p>
+
+  <div class="formula">\[
+    S(B) = \Smin \left(1 + \frac{\Bcrit}{B}\right), \qquad
+    E(B) = B \cdot S(B) = \Emin \left(1 + \frac{B}{\Bcrit}\right)
+  \]<small>多么清澈的公式！代入 <strong>\(B = \Bcrit\)</strong>：立刻得到 \(S(\Bcrit) = \mathbf{2\,\Smin}\) 且 \(E(\Bcrit) = \mathbf{2\,\Emin}\)！也就是说，恰在临界批量处，你用“仅 2 倍于理论极限的步数”换来了“仅 2 倍于理论极限的样本/算力开销”，两端完全对称平衡！</small></div>
+
+  <p>再看两端的极限行为，你立刻明白为什么绝不能把 \(B\) 设得远大于 \(\Bcrit\)：</p>
+  <ul>
+    <li>若 \(B = 0.1\,\Bcrit\)：样本开销 \(E = 1.1\,\Emin\)（只浪费 10% 算力），但步数高达 \(S = 11\,\Smin\)（极慢，没充分利用并行度）；</li>
+    <li>若 \(B = \Bcrit\)：步数 \(S = 2\,\Smin\)，样本开销 \(E = 2\,\Emin\)（黄金拐点）；</li>
+    <li>若 \(B = 10\,\Bcrit\)：步数仅从 \(2\,\Smin\) 压缩到 \(1.1\,\Smin\)（墙上时间连一半都没省下来！），但样本与算力账单却从 \(2\,\Emin\) 暴涨到 <strong>\(11\,\Emin\)</strong>（白白烧掉 5.5 倍算力预算，91% 的计算都浪费在重复平均早已低噪声的梯度上！）。</li>
+  </ul>
+
+  <h3>2.3 梯度噪声尺度近似：无需扫描也能在线估算 \(\Bcrit\)</h3>
+  <p>在真实大模型训练中，每次都跑一整套不同 batch size 的扫频实验太昂贵了。幻灯片 p.38 底部特意加了一行括号注记：<em>“(this is claimed to be close to the ratio of the trace of the gradient covariance and squared norm of the gradient)”</em>。在假设 Hessian 近似各向同性（\(H \propto I\)）时，前述二次模型中的 \(\mathcal{B}_{\text{noise}} = \frac{\tr(H\Sigma)}{G^\top H G}\) 退化为极易在线测量的<strong>简单噪声尺度（Simple Gradient Noise Scale）</strong>：</p>
+
+  <div class="formula">\[
+    \Bcrit \approx \mathcal{B}_{\text{simple}} = \frac{\tr(\Sigma)}{\|G\|_2^2}
+    = \frac{\mathbb{E}\big[\|g_i - G\|_2^2\big]}{\|G\|_2^2}
+  \]<small>物理直觉极其深刻：分子 \(\tr(\Sigma)\) 是单样本随机梯度各分量方差之和（<strong>总噪声能量</strong>），分母 \(\|G\|_2^2\) 是真实期望梯度模长的平方（<strong>真实信号能量</strong>）。因此，\(\mathcal{B}_{\text{simple}}\) 就是<strong>“噪声与信号功率之比（NSR）”</strong>！噪声越大、真实梯度越微弱（比如训练后期快收敛时），你就需要把越多样本平均在一起才能把噪声压到与信号同量级——这直接预告了下一页的核心定律！</small></div>
+
+  <div class="note">
+    <span class="tag">工程技巧 · 如何用大小两个批在线无偏估计 \(\mathcal{B}_{\text{simple}}\)？</span>
+    在多卡数据并行训练中，我们根本不需要显式构造巨型协方差矩阵 \(\Sigma\)！记每张卡上的本地小批梯度为 \(g_{\text{small}}\)（批量 \(B_{\text{small}}\)），All-Reduce 后的全局大批梯度为 \(g_{\text{big}}\)（批量 \(B_{\text{big}} = K \cdot B_{\text{small}}\)）。由于 \(\mathbb{E}[\|g_B\|_2^2] = \|G\|_2^2 + \frac{1}{B}\tr(\Sigma)\)，联立 \(B_{\text{small}}\) 与 \(B_{\text{big}}\) 两个方程即可瞬间解出无偏估计：
+    \[\hat{S} = \frac{\|g_{\text{small}}\|_2^2 - \|g_{\text{big}}\|_2^2}{\frac{1}{B_{\text{small}}} - \frac{1}{B_{\text{big}}}}, \qquad |\hat{G}|^2 = \frac{B_{\text{big}}\|g_{\text{big}}\|_2^2 - B_{\text{small}}\|g_{\text{small}}\|_2^2}{B_{\text{big}} - B_{\text{small}}}, \qquad \widehat{\mathcal{B}}_{\text{simple}} = \frac{\hat{S}}{|\hat{G}|^2}\]
+    几乎零额外计算开销，就能在训练日志里实时监控当前的临界批量！
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="临界批量双曲线帕累托前沿与有效训练速度饱和曲线">
+      <rect x="0" y="0" width="840" height="330" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 5-1：临界批量 B_crit 的两面一体（PDF p.37–38）—— 左：步数-样本双曲线前沿；右：归一化加速饱和律</text>
+
+      <!-- Left Panel: Steps S vs Examples E Pareto Hyperbola -->
+      <rect x="24" y="44" width="388" height="246" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="218" y="65" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">目标损失前沿：(S/S_min - 1)(E/E_min - 1) = 1</text>
+
+      <!-- Axes inside left panel: origin at (76, 252), width=310, height=172 -->
+      <line x1="76" y1="252" x2="386" y2="252" stroke="#4d4736" stroke-width="1.3"/>
+      <line x1="76" y1="252" x2="76" y2="80" stroke="#4d4736" stroke-width="1.3"/>
+      <text x="232" y="278" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">总消耗样本 / Token 数 E（算力开销）</text>
+      <text x="44" y="166" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736" transform="rotate(-90 44 166)">优化步数 S（时间开销）</text>
+
+      <!-- Asymptotes: E_min at x=122, S_min at y=214 -->
+      <line x1="122" y1="84" x2="122" y2="252" stroke="#9c7a2a" stroke-width="1.3" stroke-dasharray="5 3"/>
+      <text x="122" y="264" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#9c7a2a">E_min</text>
+      <line x1="76" y1="214" x2="380" y2="214" stroke="#9c7a2a" stroke-width="1.3" stroke-dasharray="5 3"/>
+      <text x="69" y="218" text-anchor="end" font-family="monospace" font-size="9.5" font-weight="700" fill="#9c7a2a">S_min</text>
+
+      <!-- 2*E_min at x=168, 2*S_min at y=176 -->
+      <line x1="168" y1="176" x2="168" y2="252" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="76" y1="176" x2="168" y2="176" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="3 3"/>
+      <text x="168" y="264" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">2 E_min</text>
+      <text x="69" y="180" text-anchor="end" font-family="monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">2 S_min</text>
+
+      <!-- Shaded infeasible region (bottom-left of hyperbola) -->
+      <path d="M 131 86 C 134 134, 146 160, 168 176 C 194 195, 240 205, 372 209" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+
+      <!-- Rays from origin representing batch size B = E/S -->
+      <line x1="76" y1="252" x2="168" y2="176" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="4 2"/>
+      <circle cx="168" cy="176" r="5.5" fill="#a1522c" stroke="#ffffff" stroke-width="1.5"/>
+
+      <!-- Small batch point (B << B_crit) -->
+      <circle cx="133" cy="112" r="4" fill="#605690"/>
+      <text x="142" y="106" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#605690">小批区 (B ≪ B_crit)</text>
+      <text x="142" y="119" font-family="sans-serif" font-size="9" fill="#78705d">算力省，步数极多</text>
+
+      <!-- Critical batch callout -->
+      <rect x="178" y="138" width="136" height="40" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="246" y="154" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#a1522c">临界拐点 B = B_crit</text>
+      <text x="246" y="169" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#4d4736">S=2S_min, E=2E_min</text>
+
+      <!-- Large batch point (B >> B_crit) -->
+      <circle cx="318" cy="206" r="4" fill="#c96b3b"/>
+      <text x="310" y="196" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">大批区 (B ≫ B_crit)</text>
+      <text x="310" y="232" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#78705d">步数难再降，样本暴涨</text>
+
+      <!-- Right Panel: Predicted Training Speed (p.37 right plot) -->
+      <rect x="428" y="44" width="388" height="246" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="622" y="65" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">预测训练速度：ε_opt(B)/ε_max = 1 / (1 + B_noise/B)</text>
+
+      <!-- Chart area: x from 484 (10^-2) to 796 (10^2), width=312 (78px per decade); y from 252 (10^-2) to 92 (10^0), height=160 (80px per decade) -->
+      <rect x="484" y="88" width="312" height="164" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1"/>
+      <!-- Shaded zones -->
+      <rect x="484" y="88" width="156" height="164" fill="#e9f2ee" opacity="0.55"/>
+      <rect x="640" y="88" width="156" height="164" fill="#fbf0e5" opacity="0.55"/>
+
+      <!-- Grid lines -->
+      <g stroke="#e5dfd0" stroke-width="0.9">
+        <line x1="562" y1="88" x2="562" y2="252"/>
+        <line x1="718" y1="88" x2="718" y2="252"/>
+        <line x1="484" y1="172" x2="796" y2="172"/>
+        <line x1="484" y1="92" x2="796" y2="92"/>
+      </g>
+      <!-- Critical vertical dashed line at B/B_noise = 10^0 (x=640) -->
+      <line x1="640" y1="88" x2="640" y2="252" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="5 3"/>
+
+      <!-- Axes labels -->
+      <g font-family="monospace" font-size="9.5" fill="#78705d" text-anchor="middle">
+        <text x="484" y="264">10⁻²</text>
+        <text x="562" y="264">10⁻¹</text>
+        <text x="640" y="264" fill="#a1522c" font-weight="700">10⁰</text>
+        <text x="718" y="264">10¹</text>
+        <text x="796" y="264">10²</text>
+      </g>
+      <g font-family="monospace" font-size="9.5" fill="#78705d" text-anchor="end">
+        <text x="478" y="255">10⁻²</text>
+        <text x="478" y="175">10⁻¹</text>
+        <text x="478" y="96">10⁰</text>
+      </g>
+      <text x="640" y="280" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">批量 / 噪声尺度 (B / B_noise)</text>
+      <text x="444" y="170" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736" transform="rotate(-90 444 170)">ε_opt(B) / ε_max</text>
+
+      <!-- Curve: f(x)=1/(1+1/x).
+           x=10^-2 (484): y=0.0099 -> 252
+           x=10^-1 (562): y=0.0909 -> 175.3
+           x=10^0 (640): y=0.5 -> log10(0.5)=-0.301 -> 92 + 0.301*80 = 116.1
+           x=10^1 (718): y=0.909 -> log10=-0.041 -> 92 + 3.3 = 95.3
+           x=10^2 (796): y=0.99 -> 92.3 -->
+      <path d="M 484 252 L 562 175 C 594 143, 616 127, 640 116 C 668 103, 692 97, 718 95 L 796 92" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+      <circle cx="640" cy="116" r="5" fill="#a1522c" stroke="#ffffff" stroke-width="1.5"/>
+
+      <text x="560" y="218" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">Perfect Scaling</text>
+      <text x="560" y="233" text-anchor="middle" font-family="sans-serif" font-size="9.2" fill="#4d4736">速度与 B 呈 1:1 线性增长</text>
+
+      <text x="722" y="142" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">Ineffective Scaling</text>
+      <text x="722" y="157" text-anchor="middle" font-family="sans-serif" font-size="9.2" fill="#4d4736">速度触顶饱和，算力空转</text>
+
+      <text x="646" y="130" font-family="monospace" font-size="9" font-weight="700" fill="#a1522c">0.5 ε_max</text>
+
+      <!-- Bottom takeaway strip -->
+      <text x="420" y="315" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">工程铁律：批量应保持在 B ≤ B_crit（至多略高于 B_crit）区间；跨过 B_crit 强行堆卡会造成严重算力浪费</text>
+    </svg>
+    <div class="diagram-cap">图 5-1：左图展现幻灯片 p.38 的步数-样本帕累托双曲线 \(\left(\frac{S}{\Smin}-1\right)\left(\frac{E}{\Emin}-1\right)=1\)，临界批量 \(\Bcrit = \Emin/\Smin\) 恰好对应 \((2\Smin, 2\Emin)\) 拐点；右图精确复现幻灯片 p.37 的归一化有效步长饱和曲线 \(\epsilon_{\text{opt}}(B)/\epsilon_{\max} = (1 + \mathcal{B}_{\text{noise}}/B)^{-1}\)，垂直虚线 \(B = \mathcal{B}_{\text{noise}}\) 划出了线性加速与算力空转的分水岭。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=38">PDF p.38</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-bcrit-loss">3 · 目标损失越低，临界批量越大：\(\Bcrit(L)\) 幂律与 Llama 3 阶梯增批实战（PDF p.39）</h2>
+
+  <p>既然知道了临界批量 \(\Bcrit\) 是“时间与算力的黄金拐点”，下一个立即可落地的问题是：<strong>\(\Bcrit\) 到底取决于什么？是模型参数量 \(N\)，还是训练所达到的损失水平 \(L\)？</strong></p>
+
+  <p>幻灯片 p.39 给出了 Kaplan et al. (2020) 在 WebText2 上测量出的著名结论——<strong>它几乎不直接取决于模型参数量 \(N\)，而是惊人地只取决于当前的损失值 \(L\)！</strong>请仔细观察 p.39 图中的三条关键证据：</p>
+  <ul>
+    <li>横轴是 <code>WebText2 Train Loss</code>（注意横轴从左到右是<strong>递减</strong>的：\(10^1 \to 6\times 10^0 \to 4\times 10^0 \to 3\times 10^0\)），纵轴是 <code>Critical Batch Size (Tokens)</code>（\(10^3\) 飙升至超过 \(10^6\)）；</li>
+    <li>蓝色曲线（\(N = 3\text{M}\) 实测 \(\Bcrit\)）与橙色曲线（\(N = 85\text{M}\) 实测 \(\Bcrit\)）相差近 30 倍参数量，却在同一个损失水平上<strong>几乎严丝合缝地重合在一起</strong>，且与绿色的在线梯度噪声尺度采样点（Noise Scale Measurement）高度一致！</li>
+    <li>拟合出的幂律直线（图中灰色虚线）写得一清二楚：</li>
+  </ul>
+
+  <div class="formula">\[
+    \Bcrit(L) = \frac{B_*}{L^{1/\alpha_B}} \;\approx\; 2.1 \times 10^8\text{ tokens} \cdot L^{-4.8}
+    \qquad \big(\alpha_B \approx 0.21\big)
+  \]<small>直觉验算：当训练刚开始、模型还在胡言乱语（\(L \approx 10\)）时，代入公式得 \(\Bcrit \approx 2.1\times 10^8 \times 10^{-4.8} \approx \mathbf{3{,}300\text{ tokens}}\)——随便看几个句子就知道大方向该往哪走，根本不需要大批量！而当模型已经练得炉火纯青、损失降到 \(L \approx 2.0\) 时，\(\Bcrit \approx 2.1\times 10^8 \times 2^{-4.8} \approx \mathbf{7.5\times 10^6\text{ tokens}}\)（750 万 tokens）——模型已经吃透了所有明显规律，真实梯度信号 \(\|G\|_2^2\) 变得极小，必须聚合数百万 token 才能从噪声里辨认出微弱的改进方向！</small></div>
+
+  <h3>3.1 最小算力折算公式：\(C_{\min}(C)\)（PDF p.39 底部）</h3>
+  <p>幻灯片 p.39 右下角特意放出了 Kaplan 等人用来剥离大批量算力浪费的折算公式——把真实消耗的总算力 \(C\) 折算为理论极限小批（\(B \ll \Bcrit\)）下所需的<strong>最小等价算力 \(C_{\min}\)</strong>：</p>
+
+  <div class="formula">\[
+    C_{\min}(C) \equiv \frac{C}{1 + B / \Bcrit(L)}
+    \qquad \text{（等价于 } C = C_{\min}\left(1 + \frac{B}{\Bcrit(L)}\right)\text{）}
+  \]<small>推导立即可见：由于 \(C \approx 6 N E\) 与样本量 \(E\) 成正比，把第 2 节的精确公式 \(E(B) = \Emin(1 + B/\Bcrit)\) 两边同乘 \(6N\) 即得 \(C = C_{\min}(1 + B/\Bcrit)\)！因此，当 \(B = \Bcrit\) 时，\(C_{\min} = C / 2\)（恰有一半算力用于换取步数加速）；而若你以 \(B \ll \Bcrit\) 训练，则 \(C \approx C_{\min}\)，算力零浪费。</small></div>
+
+  <div class="insight">
+    <span class="tag">工程前沿连线 · 为什么 Llama 3 / DeepSeek-V3 都在训练中途“动态阶梯增批”？</span>
+    理解了 \(\Bcrit(L) \propto L^{-4.8}\)，你就彻底看懂了现代千亿大模型预训练的 <strong>Batch Size Ramp-up（批量预热/阶梯爬坡）</strong> 配方！
+    <ul>
+      <li>在预训练早期（头几百 B tokens），模型损失 \(L\) 还很高，\(\Bcrit(L)\) 很小。如果你一上来就开 16M tokens 的巨型批量，就会远远越过早期 \(\Bcrit\)，造成早期算力严重浪费甚至收敛停滞；</li>
+      <li>随着训练推进、\(L\) 逐步下降，\(\Bcrit(L)\) 随 \(L^{-4.8}\) 暴涨，模型能消化越来越大的批量！</li>
+      <li>正因如此，<strong>Meta Llama 3 405B</strong> 的预训练严格采用了<strong>三阶段批量爬坡</strong>：初始 4M tokens → 252M tokens 后翻倍至 8M tokens → 2.87T tokens 后再翻倍至 16M tokens！既避免了前期超批浪费，又在后期拉满了 16,384 张 H100 的数据并行吞吐！</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=39">PDF p.39</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-mup-lr">4 · 学习率的尺度漂移难题：\(\muP\)（Yang 2022）与 Yao et al. (2024) 精确缩放表（PDF p.40）</h2>
+
+  <p>搞定了批量大小，接下来是让无数炼丹师夜不能寐的头号超参数——<strong>学习率（Learning Rate）</strong>。在传统直觉里，大家总幻想：“我在 100M 小模型上网格搜索出最优学习率 \(\eta^* = 10^{-3}\)，等训 70B 大模型时直接沿用不就行了吗？”</p>
+
+  <p>幻灯片 p.40 左边那张来自 <strong>Yang et al. (2022)</strong> 的震撼对比图，一巴掌打醒了这种幻想：</p>
+  <ul>
+    <li><strong>标准参数化（Standard Practice, SP，左面板）</strong>：当 Transformer 隐藏宽度（Width）从 \(128 \to 256 \to 512 \to 1024 \to 2048 \to 4096 \to 8192\) 逐倍放大时，损失曲线的谷底（最优 \(\log_2 \text{LR}\)）一路疯狂向左漂移——宽度 128 的最优学习率在 \(\log_2 \text{LR} \approx -10.5\)，到了宽度 8192 却暴跌到 \(\log_2 \text{LR} \approx -16\)（整整缩小了近 <strong>45 倍</strong>！）。更可怕的是，如果你把小模型最优的 \(-10.5\) 直接塞给宽度 8192 的大模型，大模型直接梯度爆炸、彻底发散！这意味着在 SP 下，你根本无法把小模型调出来的超参直接迁移到大模型，只能在万卡集群上盲猜或花天价重扫学习率。</li>
+    <li><strong>极大更新参数化（\(\muP\), “Our Work”，右面板）</strong>：仅仅通过一套由数学推导出的<strong>宽度感知初始化 + 逐层学习率缩放规则</strong>，奇迹发生了！从宽度 128 到宽度 8192，跨越 <strong>64 倍宽度、数千倍参数量</strong>的 7 条损失曲线，它们的谷底像被铅垂线锁死一样，<strong>全部精准对齐在同一个 \(\log_2 \text{LR} \approx -9.5\)</strong>（图中标注 <code>optimum stable</code>）！而且，你还能看到一条极其关键的水平虚线（Loss \(\approx 4.05\)）：SP 下即使把 8192 宽的模型调到它自己的最优学习率，最终损失也止步在 ~4.05；而 \(\muP\) 下的 8192 宽模型一路下探到了 <strong>~3.65</strong>，不仅省了调参费，性能还全面碾压 SP！</li>
+  </ul>
+
+  <h3>4.1 第一性原理：为什么 SP 在模型变宽时会崩，而 \(\muP\) 能保持特征演化尺度不变？</h3>
+  <p>别把 \(\muP\) 当成玄学黑盒！用 4 行量纲分析（线性代数里的期望与方差法则），就能彻底看透为什么 SP 会漂移：</p>
+  <ol>
+    <li>考虑一个宽度为 \(d\) 的隐藏层矩阵乘法 \(h = W x\)，其中输入激活每个分量量级为 \(\Theta(1)\)。为了保证初始化时输出激活 \(h_i = \sum_{j=1}^d W_{ij} x_j\) 不随 \(d\) 爆炸（维持 \(\Theta(1)\)），独立零均值权重的初始化方差必须按扇入（fan-in）缩放为 \(\Var(W_{ij}) = \Theta(1/d)\)（标准差 \(1/\sqrt{d}\)，这就是常见的 LeCun / He / Xavier 初始化）。</li>
+    <li>现在执行<strong>一步 AdamW 更新</strong>！注意 AdamW 会把梯度除以其移动平均标准差（\(\Delta W_{ij} \approx -\eta \cdot \operatorname{sign}(g_{ij})\)），所以<strong>权重矩阵每个元素的单步更新幅度就是 \(\Theta(\eta)\)</strong>，且因为梯度源于同一个上游信号 \(\delta\) 与输入 \(x\) 的外积（\(g_{ij} \propto \delta_i x_j\)），这一步更新 \(\Delta W\) 与输入 \(x\) 是<strong>高度相干（非独立、方向对齐）</strong>的！</li>
+    <li>于是，更新后的激活变化量是 \(d\) 个同号相干项的直接相加（不是独立随机游走的 \(\sqrt{d}\) 抵消！）：
+      \[\Delta h_i = \sum_{j=1}^d \Delta W_{ij} x_j \;=\; \Theta(d \cdot \eta)\]</li>
+    <li><strong>破案了！</strong>在 SP 中，大家对所有层共用固定学习率 \(\eta = \Theta(1)\)，结果当宽度 \(d\) 放大 \(r\) 倍时，激活更新量 \(\Delta h\) 跟着暴涨 \(r\) 倍——模型越宽，迈出的有效步子越猛，直到把激活推向无穷大、训练炸毁！要想让特征演化幅度 \(\Delta h = \Theta(1)\) 在任意宽度下都保持<strong>严格尺度不变（Maximal Feature Learning）</strong>，隐藏矩阵层的 AdamW 学习率就<strong>必须按 \(\eta_{\text{hidden}} \propto 1/d\)（即放大 \(r\) 倍宽度时缩小为 \(1/r\)）</strong>！</li>
+    <li>再看两个边界层：
+      <ul>
+        <li><strong>输入嵌入层（Embedding，维度 \(V \times d\)）</strong>：每次只查表取出一个向量 \(e_t \in \mathbb{R}^d\)，每个坐标仅依赖单个权重元素（不是 \(d\) 项求和），因此初始化方差保持 \(\Theta(1)\)、AdamW 学习率保持 \(\Theta(1)\) 即可保证 \(\Delta e_t = \Theta(1)\)；</li>
+        <li><strong>输出解码层（<code>lm_head</code>，维度 \(d \times V\)）</strong>：把宽度 \(d\) 映射回固定词表维 \(V\)，同样有 \(d\) 项求和，因此必须把输出乘子（或等效权重与学习率）按 \(1/d\) 缩放，防止 logits 随宽度暴涨、softmax 瞬间饱和成 one-hot！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="paper-card" id="card-yang-mup-2022">
+    <h3>Tensor Programs V: Tuning Large Neural Networks via Zero-Shot Hyperparameter Transfer (\(\muP\))</h3>
+    <div class="paper-meta"><span class="org">Microsoft Research · OpenAI</span> · Greg Yang, Edward J. Hu, Igor Babuschkin, Szymon Sidor, Xiaodong Liu, David Farhi, Nick Ryder, Jakub Pachocki, Weizhu Chen, Jianfeng Gao · arXiv 2022 · <a href="https://arxiv.org/abs/2203.03466">arXiv:2203.03466</a></div>
+    <div class="tldr">一句话定位：提出极大更新参数化（Maximal Update Parameterization, \(\muP\)），在理论上唯一刻画了无限宽极限下既不退化为懒惰核机制（NTK）又不发散的特征学习极限，使小代理模型（如 40M）上网格搜索出的学习率、初始化、权重衰减等超参可以“零样本（Zero-Shot）”直接迁移到 6.7B 乃至千亿参数大模型。</div>
+
+    <h4>与 NTK 参数化的本质区别</h4>
+    <p>早期的 Neural Tangent Kernel（NTK）理论通过把学习率缩得过小，让无限宽网络的权重几乎不动（特征表示冻结在初始化附近，退化成线性核机器）。\(\muP\) 的革命性在于找到了一条<strong>“恰到好处的极限边界”</strong>：让每一层的激活变化 \(\Delta h\) 严格维持在 \(\Theta(1)\)——既不趋于 0（确保大模型依然能深度学特征，避免 NTK 退化），也不趋于 \(\infty\)（确保训练永不爆炸）。而且 Yang 等人证明，一旦用 \(\muP\) 参数化，包括 6.7B GPT-3 在内的大模型无需在大尺度上做任何超参扫频，直接沿用小模型的最优超参即可击败手工精调的 SP 基线（调参成本仅占总预训练算力的 7%）。</p>
+
+    <h4>落地实战：Yao et al. (2024) MiniCPM 的 \(\muP\) 缩放速查表（PDF p.40 右表）</h4>
+    <p>幻灯片 p.40 右侧直接引用了 <strong>Yao et al. (2024)</strong>（清华大学与面壁智能 <em>MiniCPM</em> 团队，<code>arXiv:2404.06395</code>）的 <strong>Table 2</strong>——这是工程上最清晰、最不易写错的 AdamW-\(\muP\) 实操规则！假设大模型 \(M'\) 的宽度是小代理模型 \(M\) 的 <strong>\(r\) 倍</strong>（即 \(r = d_{M'} / d_M\)）：</p>
+    <ul>
+      <li><strong>矩阵类参数（<code>matrix-like</code>）</strong>：当模型宽度趋于无穷时，有 <strong>2 个维度</strong>随之趋于无穷的参数张量（如隐藏层的 \(W_Q, W_K, W_V, W_O, W_{\text{up}}, W_{\text{gate}}, W_{\text{down}}\)）；</li>
+      <li><strong>其余参数（<code>others</code>）</strong>：仅有 <strong>1 个或 0 个维度</strong>随宽度趋于无穷的参数张量（注意：<strong>词嵌入层 Embedding 属于 <code>others</code></strong>，LayerNorm/RMSNorm 缩放向量与偏置也属于 <code>others</code>）；</li>
+      <li><strong>输出层（<code>output</code>）</strong>：把无穷宽度维度映射到有限词表维度的解码层（即 Transformer 的 <code>lm_head</code>）；<strong>乘子（Multiplier）\(\tau\)</strong> 是乘在参数张量/输出上的缩放常数（类似 softmax 温度）。</li>
+    </ul>
+
+    <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>超参数（对应权重类别）</th>
+          <th>基础小模型 \(M\)（宽度 \(d\)）</th>
+          <th>放大模型 \(M'\)（宽度 \(r \cdot d\)）</th>
+          <th>核心物理原因</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>AdamW 学习率（<code>matrix-like</code>）</strong></td>
+          <td>\(l\)</td>
+          <td><strong>\(l / r\)</strong></td>
+          <td>隐藏矩阵有 \(d\) 项相干求和，必须按 \(1/r\) 缩减学习率以保持 \(\Delta h = \Theta(1)\)</td>
+        </tr>
+        <tr>
+          <td><strong>AdamW 学习率（<code>others</code>，含 Embedding / LN）</strong></td>
+          <td>\(l\)</td>
+          <td><strong>\(l\)</strong></td>
+          <td>Embedding 查表与逐元素 Norm 无宽度维求和，学习率保持尺度不变</td>
+        </tr>
+        <tr>
+          <td><strong>初始化方差（<code>matrix-like</code>）</strong></td>
+          <td>\(\sigma\)</td>
+          <td><strong>\(\sigma / r\)</strong></td>
+          <td>即标准差按 \(1/\sqrt{r}\) 缩放（独立随机初始化求和方差 \(\propto d \cdot \Var\)）</td>
+        </tr>
+        <tr>
+          <td><strong>初始化方差（<code>others</code>）</strong></td>
+          <td>\(\sigma\)</td>
+          <td><strong>\(\sigma\)</strong></td>
+          <td>输入嵌入、偏置、Norm 权重初始化分布不随宽度变化</td>
+        </tr>
+        <tr>
+          <td><strong>输出乘子（<code>output</code> / <code>lm_head</code>）</strong></td>
+          <td>\(\tau\)</td>
+          <td><strong>\(\tau / r\)</strong></td>
+          <td>抵消解码投影沿宽度 \(d\) 的求和放大，防止 logits 爆炸与 softmax 饱和</td>
+        </tr>
+        <tr>
+          <td><strong>其余乘子（<code>others</code>）</strong></td>
+          <td>\(\tau\)</td>
+          <td><strong>\(\tau\)</strong></td>
+          <td>其余层（含 Embedding 乘子）无需随宽度缩放</td>
+        </tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+
+  <div class="warn">
+    <span class="tag">符号细节点拨 · Yao et al. (2024) Table 2 中的 \(\sigma\)</span>
+    细心的同学看幻灯片 p.40 右表时会注意到：Yao 等人在 Table 2 里把 <code>Initialization variance</code>（初始化<strong>方差</strong>）记作了符号 \(\sigma\)，所以写成 \(\sigma \to \sigma / r\)。在自己写 PyTorch 初始化代码（如 <code>nn.init.normal_(w, std=...)</code>）时千万别手滑把方差当成标准差——<strong>方差缩为 \(1/r\)，意味着标准差 <code>std</code> 缩为 \(1/\sqrt{r}\)！</strong>另外，若权重共享（Tied Embedding 与 <code>lm_head</code> 共享参数），则权重本身按 <code>others</code> 初始化与更新，只在 <code>lm_head</code> 前向输出 logits 时额外乘上 \(\tau / r\)（即把输出乘子显式放在前向计算里），既简洁又零冲突！
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="标准参数化SP与极大更新参数化muP跨宽度最优学习率对比图">
+      <rect x="0" y="0" width="840" height="330" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 5-2：标准参数化（SP）vs. μP 跨宽度最优学习率迁移（复现 PDF p.40 · Yang et al. 2022）</text>
+
+      <defs>
+        <marker id="mup-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+        </marker>
+      </defs>
+
+      <!-- Left Panel: Standard Practice -->
+      <rect x="24" y="44" width="386" height="244" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="217" y="65" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#a1522c">Standard Practice（SP）：最优 LR 随宽度严重左移</text>
+
+      <!-- Plot area left: x in [72, 392] for log2 LR in [-20, -8] (26.67 px per unit); y in [78, 250] for Loss in [7.2, 3.3] -->
+      <rect x="72" y="78" width="320" height="172" fill="#f7f5f0" stroke="#e5dfd0" stroke-width="1"/>
+      <g stroke="#e5dfd0" stroke-width="0.8">
+        <line x1="125" y1="78" x2="125" y2="250"/>
+        <line x1="179" y1="78" x2="179" y2="250"/>
+        <line x1="232" y1="78" x2="232" y2="250"/>
+        <line x1="285" y1="78" x2="285" y2="250"/>
+        <line x1="339" y1="78" x2="339" y2="250"/>
+        <line x1="72" y1="112" x2="392" y2="112"/>
+        <line x1="72" y1="156" x2="392" y2="156"/>
+        <line x1="72" y1="200" x2="392" y2="200"/>
+      </g>
+      <!-- Dotted reference line at Loss ~ 4.05 (y=217) -->
+      <line x1="72" y1="217" x2="808" y2="217" stroke="#2a251d" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.6"/>
+
+      <!-- SP Curves: shifting left from width=128 (light) to width=8192 (dark) -->
+      <!-- Width 128 (min at -10.2 -> x=333, loss 4.55 -> y=195) -->
+      <path d="M 110 82 Q 245 140 333 195 Q 355 190 378 148" fill="none" stroke="#d8b8c8" stroke-width="1.8"/>
+      <!-- Width 256 (min at -11.2 -> x=306, loss 4.4 -> y=202) -->
+      <path d="M 96 82 Q 218 148 306 202 Q 326 196 352 130" fill="none" stroke="#c392ab" stroke-width="1.8"/>
+      <!-- Width 512 (min at -12.0 -> x=285, loss 4.3 -> y=206) -->
+      <path d="M 84 82 Q 196 154 285 206 Q 304 196 330 112" fill="none" stroke="#a66c8e" stroke-width="1.9"/>
+      <!-- Width 1024 (min at -12.8 -> x=264, loss 4.2 -> y=211) -->
+      <path d="M 76 86 Q 176 160 264 211 Q 280 198 304 102" fill="none" stroke="#854d74" stroke-width="2.0"/>
+      <!-- Width 2048 (min at -13.6 -> x=242, loss 4.1 -> y=215) -->
+      <path d="M 74 96 Q 162 168 242 215 Q 258 192 278 96" fill="none" stroke="#66355c" stroke-width="2.1"/>
+      <!-- Width 4096 (min at -14.6 -> x=216, loss 4.1 -> y=215) -->
+      <path d="M 74 110 Q 146 176 216 215 Q 230 185 248 106" fill="none" stroke="#472043" stroke-width="2.2"/>
+      <!-- Width 8192 (min at -15.8 -> x=184, loss 4.12 -> y=214) -->
+      <path d="M 74 126 Q 130 184 184 214 Q 198 182 216 116" fill="none" stroke="#261128" stroke-width="2.4"/>
+
+      <!-- Optimum shifts callout -->
+      <line x1="216" y1="234" x2="216" y2="220" stroke="#2a251d" stroke-width="1.6" marker-end="url(#mup-arr)"/>
+      <text x="224" y="239" font-family="sans-serif" font-size="10" font-weight="700" fill="#a1522c">optimum shifts（一路左移！）</text>
+
+      <!-- Legend inside SP -->
+      <rect x="80" y="156" width="76" height="86" rx="4" fill="#ffffff" fill-opacity="0.9" stroke="#e5dfd0"/>
+      <text x="118" y="170" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#2a251d">Width</text>
+      <line x1="88" y1="181" x2="106" y2="181" stroke="#d8b8c8" stroke-width="2"/><text x="112" y="184" font-family="monospace" font-size="8.5" fill="#4d4736">128</text>
+      <line x1="88" y1="194" x2="106" y2="194" stroke="#a66c8e" stroke-width="2"/><text x="112" y="197" font-family="monospace" font-size="8.5" fill="#4d4736">512</text>
+      <line x1="88" y1="207" x2="106" y2="207" stroke="#66355c" stroke-width="2"/><text x="112" y="210" font-family="monospace" font-size="8.5" fill="#4d4736">2048</text>
+      <line x1="88" y1="220" x2="106" y2="220" stroke="#472043" stroke-width="2"/><text x="112" y="223" font-family="monospace" font-size="8.5" fill="#4d4736">4096</text>
+      <line x1="88" y1="233" x2="106" y2="233" stroke="#261128" stroke-width="2.4"/><text x="112" y="236" font-family="monospace" font-size="8.5" fill="#2a251d" font-weight="700">8192</text>
+
+      <!-- Left axis ticks -->
+      <g font-family="monospace" font-size="9" fill="#78705d" text-anchor="middle">
+        <text x="72" y="263">-20</text>
+        <text x="125" y="263">-18</text>
+        <text x="179" y="263">-16</text>
+        <text x="232" y="263">-14</text>
+        <text x="285" y="263">-12</text>
+        <text x="339" y="263">-10</text>
+      </g>
+      <g font-family="monospace" font-size="9" fill="#78705d" text-anchor="end">
+        <text x="66" y="88">7.0</text>
+        <text x="66" y="116">6.0</text>
+        <text x="66" y="160">5.0</text>
+        <text x="66" y="204">4.0</text>
+        <text x="66" y="246">3.5</text>
+      </g>
+      <text x="232" y="279" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">log₂(Learning Rate)</text>
+      <text x="41" y="164" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736" transform="rotate(-90 41 164)">Training Loss</text>
+
+      <!-- Right Panel: muP ("Our Work") -->
+      <rect x="430" y="44" width="386" height="244" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="623" y="65" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">μP（Yang et al. 2022）：全宽度最优 LR 精准锁死对齐</text>
+
+      <!-- Plot area right: x in [478, 798] for log2 LR in [-20, -8] (26.67 px per unit) -->
+      <rect x="478" y="78" width="320" height="172" fill="#f7f5f0" stroke="#e5dfd0" stroke-width="1"/>
+      <g stroke="#e5dfd0" stroke-width="0.8">
+        <line x1="531" y1="78" x2="531" y2="250"/>
+        <line x1="585" y1="78" x2="585" y2="250"/>
+        <line x1="638" y1="78" x2="638" y2="250"/>
+        <line x1="691" y1="78" x2="691" y2="250"/>
+        <line x1="745" y1="78" x2="745" y2="250"/>
+        <line x1="478" y1="112" x2="798" y2="112"/>
+        <line x1="478" y1="156" x2="798" y2="156"/>
+        <line x1="478" y1="200" x2="798" y2="200"/>
+      </g>
+
+      <!-- Vertical green highlight band at aligned optimum log2 LR ≈ -9.6 (x=755) -->
+      <rect x="745" y="78" width="22" height="172" fill="#1f5a4c" opacity="0.14"/>
+      <line x1="756" y1="78" x2="756" y2="250" stroke="#1f5a4c" stroke-width="1.4" stroke-dasharray="4 3"/>
+
+      <!-- muP Curves: ALL share left descent and hit minimum at x=756, strictly lower as width grows! -->
+      <path d="M 530 82 Q 635 126 706 168 Q 738 186 756 189 Q 770 185 784 162" fill="none" stroke="#d8b8c8" stroke-width="1.8"/>
+      <path d="M 530 82 Q 635 128 706 174 Q 738 194 756 198 Q 770 194 784 172" fill="none" stroke="#c392ab" stroke-width="1.8"/>
+      <path d="M 530 82 Q 635 130 706 179 Q 738 202 756 207 Q 770 202 784 182" fill="none" stroke="#a66c8e" stroke-width="1.9"/>
+      <path d="M 530 82 Q 635 132 706 184 Q 738 210 756 216 Q 770 210 784 192" fill="none" stroke="#854d74" stroke-width="2.0"/>
+      <path d="M 530 82 Q 635 134 706 188 Q 738 216 756 224 Q 770 218 784 202" fill="none" stroke="#66355c" stroke-width="2.1"/>
+      <path d="M 530 82 Q 635 135 706 191 Q 738 222 756 232 Q 770 226 784 211" fill="none" stroke="#472043" stroke-width="2.2"/>
+      <path d="M 530 82 Q 635 136 706 194 Q 738 228 756 239 Q 770 233 784 218" fill="none" stroke="#261128" stroke-width="2.5"/>
+
+      <!-- Optimum stable callout -->
+      <line x1="712" y1="236" x2="740" y2="236" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#mup-arr)"/>
+      <text x="638" y="240" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">optimum stable（零样本迁移！）</text>
+      <text x="642" y="211" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#4d4736">虚线：SP 最优上限 (~4.05)</text>
+
+      <!-- Right axis ticks -->
+      <g font-family="monospace" font-size="9" fill="#78705d" text-anchor="middle">
+        <text x="478" y="263">-20</text>
+        <text x="531" y="263">-18</text>
+        <text x="585" y="263">-16</text>
+        <text x="638" y="263">-14</text>
+        <text x="691" y="263">-12</text>
+        <text x="745" y="263">-10</text>
+      </g>
+      <text x="638" y="279" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">log₂(Learning Rate)</text>
+
+      <!-- Bottom takeaway strip -->
+      <text x="420" y="315" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">核心收益：在 Width=128/256 小模型上花几十美元搜出最优 LR，即可直接零样本迁移到 Width=8192 大模型且损失更低！</text>
+    </svg>
+    <div class="diagram-cap">图 5-2：复现幻灯片 p.40 左侧 Yang et al. (2022) 的经典对照实验。在标准参数化（左）下，宽度从 128 扩至 8192 时最优 \(\log_2\text{LR}\) 持续左移超过 5 个单位（学习率缩小 30–50 倍）；而在 \(\muP\)（右）下，所有宽度的损失谷底全部垂直锁死在同一学习率处，且宽模型在特征充分学习下突破了 SP 的 ~4.05 损失平台，一路压至 ~3.65。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=40">PDF p.40</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-downstream-caution">5 · 冷静警示：当下游任务与预训练损失“分道扬镳”（Tay et al. 2023, PDF p.41）</h2>
+
+  <p>走到这里，你可能已经对缩放定律产生了近乎宗教般的信仰：<em>“太爽了！只要死盯预训练交叉熵损失（Cross-Entropy Loss），深宽比随便选（模块 4），批大小看 \(\Bcrit\)，学习率用 \(\muP\)，一切都能从小模型精确预测！”</em></p>
+
+  <p>慢着！Tatsu 在幻灯片 p.41 专门亮起了一盏刺眼的黄灯：<strong>“Caution – scaling behaviors can differ downstream. Thus far: scaling is predictable and depends mainly on parameters. Catch: downstream scaling can often be much less predictable.”</strong></p>
+
+  <p>请仔细对照幻灯片 p.41 的左右两张散点图——它们来自 Google Research 的 <strong>Tay et al. (2023)</strong>（<em>Scale Efficiently: Insights from Pre-training and Fine-tuning Transformers</em>），在横跨 \(2.7\times 10^8\) 到 \(1.7\times 10^{10}\) 参数量、不同深度（<code>NL6</code> 仅 6 层、<code>NL8</code> 8 层、<code>NL12</code> 12 层、<code>NL24</code> 24 层、<code>NL32</code> 32 层、<code>NL36</code> 36 层）与宽度（<code>LG / XL / XXL / XXXL</code>）的十余个 T5 变体上同时测量了<strong>上游预训练指标（Negative Log-Perplexity）</strong>与<strong>下游微调基准（SuperGLUE Accuracy）</strong>：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>模型代号（深度 × 宽度）</th>
+        <th>近似参数量</th>
+        <th>上游 Negative Log-PPL（越高越好）</th>
+        <th>下游 SuperGLUE 准确率（%）</th>
+        <th>揭示的“反直觉反转”</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>NL32-XL</code>（深而适中）</td>
+        <td>~3.8B</td>
+        <td>~ \(-1.50\)（与 <code>XL</code> 持平）</td>
+        <td><strong>~ 79.9%（全场冠军！）</strong></td>
+        <td>参数量不到 <code>NL6-XXXL</code> 的一半，下游却反超近 <strong>+4.7 个百分点</strong>！</td>
+      </tr>
+      <tr>
+        <td><code>NL6-XXXL</code>（极浅极宽）</td>
+        <td>~7.5B</td>
+        <td><strong>~ \(-1.43\)（上游前二！）</strong></td>
+        <td>~ 75.2%（惨跌至中游）</td>
+        <td>在预训练困惑度上光芒四射，一到下游推理任务就被“浅层瓶颈”打回原形！</td>
+      </tr>
+      <tr>
+        <td><code>NL12-XXXL</code>（中浅极宽）</td>
+        <td>~14B</td>
+        <td><strong>~ \(-1.36\)（上游第一！）</strong></td>
+        <td>~ 77.9%（逊于 <code>NL32-XL</code> 与 <code>XL</code>）</td>
+        <td>参数量接近 <code>NL32-XL</code> 的 4 倍，SuperGLUE 反而低了 2 个百分点！</td>
+      </tr>
+      <tr>
+        <td><code>NL6-XXL</code>（极浅较宽）</td>
+        <td>~1.9B</td>
+        <td>~ \(-1.52\)（优于 <code>Large</code>）</td>
+        <td><strong>~ 73.6%（几乎垫底！）</strong></td>
+        <td>参数量是 <code>Large</code>（~770M）的 2.5 倍、困惑度更优，下游反输 2.4 个百分点！</td>
+      </tr>
+      <tr>
+        <td><code>Large</code> / <code>NL32-LG</code>（深而窄）</td>
+        <td>~0.8B–1.0B</td>
+        <td>~ \(-1.60\) / \(-1.57\)</td>
+        <td>~ 76.0% / 76.1%</td>
+        <td>“深而窄（DeepNarrow）”的 <code>Large</code> 在下游全面吊打两倍参数的浅宽模型！</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="paper-card" id="card-tay-2023">
+    <h3>Scale Efficiently: Insights from Pre-training and Fine-tuning Transformers</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Yi Tay, Mostafa Dehghani, Jinfeng Rao, William Fedus, Samira Abnar, Hyung Won Chung, Sharan Narang, Dani Yogatama, Ashish Vaswani, Donald Metzler · ICLR 2022 / arXiv · <a href="https://arxiv.org/abs/2109.10686">arXiv:2109.10686</a></div>
+    <div class="tldr">一句话定位：系统揭穿了“预训练困惑度完全决定下游性能”的迷思——相同参数量下，极浅极宽的模型可以靠大矩阵轻松刷低上游 Cross-Entropy，但在复杂下游推理基准（SuperGLUE）上会严重失血；“深而窄（DeepNarrow）”结构在下游质量、训练速度与参数效率上全面胜出。</div>
+
+    <h4>为什么上游损失平滑单调，下游准确率却剧烈离散甚至反转？</h4>
+    <p>结合幻灯片 p.41 与后续缩放研究（如 Schaeffer et al., 2023 <em>Are Emergent Abilities of Large Language Models a Mirage?</em> 与 Gadre et al., 2024），上游与下游的脱钩源于三大机制：</p>
+    <ol>
+      <li><strong>归纳偏置与表达深度差异（Tay et al. 的核心机制）</strong>：预训练下一词预测包含大量表层词法共现与记忆任务，6 层超宽矩阵就能把词频统计与浅层模式背得滚瓜烂熟，从而刷出极佳的 Negative Log-Perplexity；但 SuperGLUE（如蕴含推理 RTE/CB、共指消解 WSC、多步阅读理解 MultiRC）要求多跳组合推理，没有足够的 Transformer 深度（如 24–32 层），模型在结构上就缺乏多步串行计算通路。</li>
+      <li><strong>非线性指标断崖与多步精确匹配（Metric Discontinuity）</strong>：Cross-Entropy 衡量的是正确词的对数概率（连续平滑）；而下游任务（如代码通过率、多位数算术、精确匹配 EM）往往是连续 \(k\) 个 token 全对才得 1 分的“全有或全无”指标。即便每步对数概率平滑提升（\(p^k\)），在某个阈值之前得分长期贴地，过阈值后骤然起跳（表观“涌现”或陡变）。</li>
+      <li><strong>逆向缩放与分布偏移（Inverse Scaling &amp; Task Mismatch）</strong>：在少数存在表面陷阱的任务（如 McKenzie et al. 的 Inverse Scaling Prize）或微调分布与预训练语料存在结构性偏移时，更大模型可能更熟练地拟合了“错误捷径”或记忆了误导性模式，导致下游准确率随规模不升反降。</li>
+    </ol>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 335" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tay et al. 2023 预训练负对数困惑度与下游SuperGLUE准确率缩放脱钩对比图">
+      <rect x="0" y="0" width="840" height="335" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 5-3：上游预训练平滑缩放 vs. 下游 SuperGLUE 剧烈脱钩（复现 PDF p.41 · Tay et al. 2023）</text>
+
+      <!-- Left Panel: Negative Log-Perplexity vs Params -->
+      <rect x="24" y="44" width="388" height="248" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="218" y="65" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">上游指标：Negative Log-Perplexity（几乎只看参数量）</text>
+
+      <rect x="78" y="78" width="314" height="174" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1"/>
+      <!-- Grid lines -->
+      <g stroke="#e5dfd0" stroke-width="0.8">
+        <line x1="130" y1="78" x2="130" y2="252"/>
+        <line x1="183" y1="78" x2="183" y2="252"/>
+        <line x1="235" y1="78" x2="235" y2="252"/>
+        <line x1="287" y1="78" x2="287" y2="252"/>
+        <line x1="340" y1="78" x2="340" y2="252"/>
+        <line x1="78" y1="103" x2="392" y2="103"/>
+        <line x1="78" y1="153" x2="392" y2="153"/>
+        <line x1="78" y1="203" x2="392" y2="203"/>
+      </g>
+      <!-- Tight trend band -->
+      <path d="M 94 242 L 378 86" stroke="#1f5a4c" stroke-width="16" stroke-linecap="round" opacity="0.12"/>
+      <line x1="94" y1="242" x2="378" y2="86" stroke="#1f5a4c" stroke-width="1.4" stroke-dasharray="5 3"/>
+
+      <!-- Left Points:
+           x: 2.7e8=78, 5.4e8=130, 1.1e9=183, 2.1e9=235, 4.3e9=287, 8.6e9=340, 1.7e10=392
+           y: -1.35=78, -1.70=252 (174px / 0.35 = 497px per unit) -->
+      <!-- NL24 (3.8e8 -> x=104, -1.668 -> y=236) -->
+      <polygon points="104,231 99,240 109,240" fill="#4f8f7e"/>
+      <text x="112" y="241" font-family="sans-serif" font-size="8.5" fill="#4d4736">NL24</text>
+      <!-- Large (7.7e8 -> x=156, -1.605 -> y=205) -->
+      <circle cx="156" cy="205" r="4.2" fill="#d9534f"/>
+      <text x="163" y="210" font-family="sans-serif" font-size="8.5" fill="#4d4736">Large</text>
+      <!-- NL32-LG (1.0e9 -> x=176, -1.568 -> y=186) -->
+      <polygon points="172,181 172,191 182,186" fill="#c9a227"/>
+      <text x="184" y="189" font-family="sans-serif" font-size="8.5" fill="#4d4736">NL32-LG</text>
+      <!-- NL6-XXL (1.8e9 -> x=222, -1.519 -> y=162) -->
+      <circle cx="222" cy="162" r="4.5" fill="#ffffff" stroke="#78705d" stroke-width="1.8"/>
+      <text x="230" y="167" font-family="sans-serif" font-size="8.5" fill="#78705d">NL6-XXL</text>
+      <!-- XL (2.9e9 -> x=258, -1.486 -> y=145) -->
+      <rect x="253" y="140" width="8.5" height="8.5" fill="#3a7ca5"/>
+      <text x="265" y="148" font-family="sans-serif" font-size="8.5" fill="#3a7ca5">XL</text>
+      <!-- NL32-XL (3.8e9 -> x=278, -1.497 -> y=151) -->
+      <polygon points="282,146 282,156 272,151" fill="#c73e79"/>
+      <text x="285" y="156" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#c73e79">NL32-XL</text>
+      <!-- NL6-XXXL (7.2e9 -> x=326, -1.434 -> y=120) -->
+      <rect x="321" y="115" width="9" height="9" fill="#5ca45c" transform="rotate(45 325.5 119.5)"/>
+      <text x="333" y="124" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#2e7d32">NL6-XXXL</text>
+      <!-- NL12-XXXL (1.4e10 -> x=376, -1.360 -> y=83) -->
+      <polygon points="376,77 382,83 376,89 370,83" fill="#7e57c2"/>
+      <text x="342" y="96" font-family="sans-serif" font-size="8.5" fill="#605690">NL12-XXXL</text>
+
+      <!-- Left axis ticks -->
+      <g font-family="monospace" font-size="8.5" fill="#78705d" text-anchor="middle">
+        <text x="78" y="264">2.7e8</text>
+        <text x="130" y="264">5.4e8</text>
+        <text x="183" y="264">1.1e9</text>
+        <text x="235" y="264">2.1e9</text>
+        <text x="287" y="264">4.3e9</text>
+        <text x="340" y="264">8.6e9</text>
+        <text x="392" y="264">1.7e10</text>
+      </g>
+      <g font-family="monospace" font-size="8.5" fill="#78705d" text-anchor="end">
+        <text x="73" y="83">-1.35</text>
+        <text x="73" y="107">-1.40</text>
+        <text x="73" y="157">-1.50</text>
+        <text x="73" y="207">-1.60</text>
+        <text x="73" y="253">-1.70</text>
+      </g>
+      <text x="235" y="281" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">Params（对数坐标）</text>
+      <text x="39" y="165" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#4d4736" transform="rotate(-90 39 165)">Negative Log-Perplexity</text>
+
+      <!-- Right Panel: SuperGLUE Accuracy vs Params -->
+      <rect x="428" y="44" width="388" height="248" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="622" y="65" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#a1522c">下游指标：SuperGLUE 准确率（深度结构剧烈改写排名！）</text>
+
+      <rect x="478" y="78" width="318" height="174" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1"/>
+      <g stroke="#e5dfd0" stroke-width="0.8">
+        <line x1="531" y1="78" x2="531" y2="252"/>
+        <line x1="584" y1="78" x2="584" y2="252"/>
+        <line x1="637" y1="78" x2="637" y2="252"/>
+        <line x1="690" y1="78" x2="690" y2="252"/>
+        <line x1="743" y1="78" x2="743" y2="252"/>
+        <line x1="478" y1="121.5" x2="796" y2="121.5"/>
+        <line x1="478" y1="165" x2="796" y2="165"/>
+        <line x1="478" y1="208.5" x2="796" y2="208.5"/>
+      </g>
+
+      <!-- Highlight boxes: DeepNarrow winner vs ShallowWide trap -->
+      <rect x="652" y="79" width="96" height="30" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="700" y="99" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#1f5a4c">深模型冠军 79.9!</text>
+
+      <rect x="706" y="170" width="84" height="32" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="748" y="184" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#a1522c">浅宽陷阱</text>
+      <text x="748" y="196" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#4d4736">7.5B 仅 75.2%</text>
+
+      <!-- Right Points: y: 80=78, 72=252 (21.75px per 1%) -->
+      <!-- NL24: 74.6% -> y=195 -->
+      <polygon points="504,190 499,199 509,199" fill="#4f8f7e"/>
+      <text x="511" y="199" font-family="sans-serif" font-size="8.5" fill="#4d4736">NL24</text>
+      <!-- Large: 76.0% -> y=165 -->
+      <circle cx="556" cy="165" r="4.2" fill="#d9534f"/>
+      <text x="563" y="168" font-family="sans-serif" font-size="8.5" fill="#4d4736">Large</text>
+      <!-- NL32-LG: 76.1% -> y=163 -->
+      <polygon points="572,158 572,168 582,163" fill="#c9a227"/>
+      <text x="584" y="166" font-family="sans-serif" font-size="8.5" fill="#4d4736">NL32-LG</text>
+      <!-- NL6-XXL: 73.65% -> y=216 -->
+      <circle cx="622" cy="216" r="4.5" fill="#ffffff" stroke="#a1522c" stroke-width="2"/>
+      <text x="630" y="220" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#a1522c">NL6-XXL (73.6%)</text>
+      <!-- XL: 78.0% -> y=121.5 -->
+      <rect x="653" y="117" width="8.5" height="8.5" fill="#3a7ca5"/>
+      <text x="665" y="126" font-family="sans-serif" font-size="8.5" fill="#3a7ca5">XL</text>
+      <!-- NL32-XL: 79.9% -> y=80 -->
+      <polygon points="684,78 684,88 674,83" fill="#c73e79"/>
+      <text x="687" y="88" font-family="sans-serif" font-size="9" font-weight="700" fill="#c73e79">NL32-XL</text>
+      <!-- NL6-XXXL: 75.2% -> y=182 -->
+      <rect x="723" y="177" width="9" height="9" fill="#5ca45c" transform="rotate(45 727.5 181.5)"/>
+      <!-- NL12-XXXL: 77.9% -> y=124 -->
+      <polygon points="779,118 785,124 779,130 773,124" fill="#7e57c2"/>
+      <text x="738" y="138" font-family="sans-serif" font-size="8.5" fill="#605690">NL12-XXXL</text>
+
+      <!-- Right axis ticks -->
+      <g font-family="monospace" font-size="8.5" fill="#78705d" text-anchor="middle">
+        <text x="478" y="264">2.7e8</text>
+        <text x="531" y="264">5.4e8</text>
+        <text x="584" y="264">1.1e9</text>
+        <text x="637" y="264">2.1e9</text>
+        <text x="690" y="264">4.3e9</text>
+        <text x="743" y="264">8.6e9</text>
+        <text x="796" y="264">1.7e10</text>
+      </g>
+      <g font-family="monospace" font-size="8.5" fill="#78705d" text-anchor="end">
+        <text x="473" y="83">80</text>
+        <text x="473" y="125">78</text>
+        <text x="473" y="168">76</text>
+        <text x="473" y="212">74</text>
+        <text x="473" y="253">72</text>
+      </g>
+      <text x="637" y="281" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">Params（对数坐标）</text>
+      <text x="446" y="165" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#4d4736" transform="rotate(-90 446 165)">SuperGLUE Accuracy (%)</text>
+
+      <text x="420" y="319" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">实践铁律：预训练损失缩放定律是极佳的指南针，但绝不能替代对目标下游任务的结构验证！</text>
+    </svg>
+    <div class="diagram-cap">图 5-3：复现幻灯片 p.41（Tay et al., 2023）的核心对比实验。左图中，所有 T5 变体的上游 Negative Log-Perplexity 紧密贴合参数量单调直线，极浅极宽的 <code>NL6-XXXL</code> 与 <code>NL12-XXXL</code> 稳居榜首；然而右图切换至下游 SuperGLUE 基准后，单调关系瞬间瓦解——深而适中的 <code>NL32-XL</code>（~3.8B）以 ~79.9% 碾压两倍参数的 <code>NL6-XXXL</code>（~75.2%）与四倍参数的 <code>NL12-XXXL</code>（~77.9%）。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=41">PDF p.41</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-surprising-takeaways">6 · 超参数缩放的惊人启示与“三步缩放设计规程”（PDF p.42）</h2>
+
+  <p>现在，让我们把模块 4（架构、优化器、深宽比、嵌入层/MoE）与模块 5（临界批量、\(\muP\) 学习率、下游警示）全部收拢到幻灯片 p.42 的全局总结——为什么 Tatsu 称之为 <strong>“Some surprising takeaways”</strong>？</p>
+
+  <p>在 2020 年之前，深度学习社区普遍把大模型超参调优看成一门无法预测的“炼丹玄学”——大家总以为“换个大 100 倍的模型，整个世界就全变了，必须重新摸石头过河”。而第二部分整整 15 页幻灯片（p.28–42）建立起的新范式彻底颠覆了这一点：<strong>在正式启动昂贵的百亿/千亿模型训练之前，核心工程决策的影响完全可以通过小模型缩放曲线提前预测！</strong></p>
+
+  <h3>6.1 超参数缩放行为全景分类表</h3>
+  <p>把模块 4 和模块 5 讨论过的所有工程超参数放在一张总账本里，你会瞬间看清“哪些可以放心外推，哪些必须套用缩放律，哪些需要留心下游”：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>工程决策 / 超参数</th>
+        <th>跨尺度缩放行为</th>
+        <th>实操选型策略</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>优化器选择</strong>（如 Adam vs SGD）</td>
+        <td>平行偏移（同斜率、常数倍算力优势）</td>
+        <td>在小模型上建两者的缩放曲线，验证斜率不交叉后外推选优</td>
+      </tr>
+      <tr>
+        <td><strong>模型架构</strong>（Transformer vs LSTM / 变体）</td>
+        <td>可能常数偏移，也可能<strong>斜率交叉</strong>（Tay 2022）</td>
+        <td>绝不能只看单一小点胜负！必须在多尺度拟合斜率后再外推</td>
+      </tr>
+      <tr>
+        <td><strong>深宽比与形状超参</strong>（\(d_{\text{model}}/n_{\text{layer}}\)）</td>
+        <td>预训练损失呈宽平盆地；但<strong>下游推理重度偏好深度</strong></td>
+        <td>避开极浅（&lt;6–8 层）陷阱，优先选择“深而适中”结构并做下游校验</td>
+      </tr>
+      <tr>
+        <td><strong>批量大小 \(B\)</strong></td>
+        <td>临界批量随目标损失呈幂律扩张 \(\Bcrit(L) \propto L^{-4.8}\)</td>
+        <td>保持 \(B \le \Bcrit(L)\)，结合动态阶梯增批（如 Llama 3 4M→8M→16M）</td>
+      </tr>
+      <tr>
+        <td><strong>学习率与初始化</strong></td>
+        <td>SP 下剧烈左移（不可直接迁移）；<strong>\(\muP\) 下严格尺度不变</strong></td>
+        <td>采用 \(\muP\) 参数化（Yao 2024 Table 2），小模型精调后零样本迁移到大模型</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>6.2 幻灯片 p.42 的“三步缩放设计规程（The Scaling Law Based Design Procedure）”</h3>
+  <p>记住 Tatsu 总结的这三步标准工业研发闭环，它把一次次拍脑袋的豪赌变成了低风险的工程科学：</p>
+  <ol>
+    <li><strong>第 1 步 · 训练一组小规模代理模型（Train a few smaller models）</strong>：在可控算力预算内（例如 50M、150M、500M、1.5B），在统一且尺度感知的超参框架（\(\muP\) + 低于 \(\Bcrit\) 的安全批量）下跑通候选方案（如优化器 A vs B、架构 X vs Y）。</li>
+    <li><strong>第 2 步 · 拟合各自的缩放曲线（Establish a scaling law）</strong>：在双对数坐标中分别拟合每个候选方案的缩放定律（例如 Adam 缩放线 vs SGD 缩放线），同时检验斜率是否一致、是否会在目标大尺度发生交叉，并抽检关键下游 proxy 指标。</li>
+    <li><strong>第 3 步 · 基于外推预测锁定大模型超参（Select optimal hyperparam based on the scaling law prediction）</strong>：直接读取目标算力预算处的外推优胜者，把 \(\muP\) 缩放规则、目标损失对应的 \(\Bcrit\) 批量爬坡计划一并写入千亿大模型的正式训练配置！</li>
+  </ol>
+
+  <div class="note">
+    <span class="tag">承上启下 · 最后一个终极资源分配之问</span>
+    至此，我们把“如何造一个好模型、如何稳稳训起来”的工程超参问题（Part 2）全部攻克完毕。但还有一个价值连城的终极问题悬在头顶：<strong>当我手里有一笔固定的总算力预算 \(C\)（比如 10,000 张 B200 跑一个月，总计 \(C \approx 10^{25}\,\FLOPs\)），我到底该造一个多大的模型 \(N\)，去喂多少数据 \(D\)？</strong>模型太大训不充分，数据太多小模型记不下——下一模块（模块 6），我们将正式进入全讲的皇冠明珠：<strong>模型-数据联合缩放定律与 Chinchilla 三大拟合法！</strong>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=42">PDF p.42</a></div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-quiz">7 · 分层自测题</h2>
+  <p>先独立推演与计算，再点击展开核对参考解答。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [概念与直觉] 在 McCandlish et al. (2018) 的局部二次模型中，为什么批量 \(B\) 从极小值增大到 \(\Bcrit\) 之前能带来近乎线性的训练加速，而一旦超过 \(\Bcrit\) 之后再增大批量几乎不再提速？请从“采样噪声”与“损失曲面曲率”的博弈角度解释。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        随机梯度的二阶期望下降量受两项惩罚约束：一是<strong>真实梯度方向上的曲率惩罚 \(G^\top H G\)</strong>，二是<strong>随机采样噪声引起的曲率惩罚 \(\frac{1}{B}\tr(H\Sigma)\)</strong>。最优步长为 \(\epsilon_{\text{opt}}(B) = \epsilon_{\max} / (1 + \mathcal{B}_{\text{noise}}/B)\)。<br>
+        • 当 \(B \ll \mathcal{B}_{\text{noise}}\) 时，采样噪声项占绝对主导。此时扩大批量 2 倍，噪声方差减半，最优步长即可放大近 2 倍，每步前进距离翻倍，因此总步数 \(S\) 减半、总样本数 \(E = B S\) 几乎不变（算力零浪费，完美加速）。<br>
+        • 当 \(B \gg \mathcal{B}_{\text{noise}}\) 时，采样噪声已被压到微不足道，步长天花板完全卡死在损失曲面本身的曲率 \(\epsilon_{\max} = |G|^2 / (G^\top H G)\) 上。此时即使把批量再放大 10 倍，单步也无法迈得更远，总步数 \(S\) 贴近下限 \(\Smin\) 降无可降，多出来的 9 倍样本全部沦为算力空转。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [数学推导与定量核算] 已知某次训练目标的临界批量双曲线满足 \(\left(\frac{S}{\Smin}-1\right)\left(\frac{E}{\Emin}-1\right)=1\)，其中 \(\Smin = 5{,}000\) 步，\(\Emin = 10^{10}\) tokens。(a) 求 \(\Bcrit\)；(b) 若实际训练批量分别设为 \(B_1 = \Bcrit\) 与 \(B_2 = 4\Bcrit\)，分别计算各自需要的步数 \(S\)、总消耗 token 数 \(E\)，以及 \(B_2\) 相比 \(B_1\) 节省了多少百分比的训练步数（时间）、又多花了几倍总算力？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 临界批量</strong>：\(\Bcrit = \dfrac{\Emin}{\Smin} = \dfrac{10^{10}}{5{,}000} = \mathbf{2 \times 10^6\text{ tokens}}\)（2M tokens/step）。<br><br>
+        <strong>(b) 两种批量方案对比</strong>（利用闭式解 \(S(B)=\Smin(1+\Bcrit/B)\)，\(E(B)=\Emin(1+B/\Bcrit)\)）：<br>
+        • 当 \(B_1 = \Bcrit = 2\text{M}\)：\(S_1 = 5000 \times (1 + 1) = \mathbf{10{,}000\text{ 步}}\)；\(E_1 = 10^{10} \times (1 + 1) = \mathbf{2.0 \times 10^{10}\text{ tokens}}\)。<br>
+        • 当 \(B_2 = 4\Bcrit = 8\text{M}\)：\(S_2 = 5000 \times (1 + 0.25) = \mathbf{6{,}250\text{ 步}}\)；\(E_2 = 10^{10} \times (1 + 4) = \mathbf{5.0 \times 10^{10}\text{ tokens}}\)。<br><br>
+        <strong>边际性价比结论</strong>：把批量从 \(\Bcrit\) 强行拉大到 \(4\Bcrit\)，墙上步数仅仅减少了 \(\frac{10000 - 6250}{10000} = \mathbf{37.5\%}\)（不到四成），但总样本与总算力开销却暴涨了 \(\frac{5.0}{2.0} = \mathbf{2.5\text{ 倍}}\)（比理论下限 \(\Emin\) 多烧了 4 倍冗余算力）！这就是超临界批量导致算力效率崩盘的精确数学写照。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [公式应用] 利用幻灯片 p.39 的 Kaplan 实证公式 \(\Bcrit(L) \approx 2.1 \times 10^8 \cdot L^{-4.8}\) tokens 与最小算力折算公式 \(C_{\min}(C) = \frac{C}{1 + B/\Bcrit(L)}\)：(a) 分别估算语言模型训练初期（\(L = 5.0\)）与后期（\(L = 2.2\)）的临界批量；(b) 解释为何训练后期临界批量会暴涨超过 50 倍，并说明这对集群调度有何工程启发？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 数值估算</strong>：<br>
+        • 初期 \(L = 5.0\)：\(5.0^{4.8} \approx 2{,}257\)，故 \(\Bcrit(5.0) \approx \dfrac{2.1\times 10^8}{2{,}257} \approx \mathbf{9.3 \times 10^4\text{ tokens}}\)（约 9.3 万 tokens）；<br>
+        • 后期 \(L = 2.2\)：\(2.2^{4.8} \approx 44.0\)，故 \(\Bcrit(2.2) \approx \dfrac{2.1\times 10^8}{44.0} \approx \mathbf{4.77 \times 10^6\text{ tokens}}\)（约 477 万 tokens）！<br>
+        两者相差 \(\left(\frac{5.0}{2.2}\right)^{4.8} \approx \mathbf{51.3\text{ 倍}}\)！<br><br>
+        <strong>(b) 物理原因与工程启发</strong>：损失越低，模型已经学会了所有高信噪比的常见语言统计规律，剩余的真实期望梯度 \(\|G\|_2^2\) 越来越微弱，而不同文档之间的细微差异导致梯度方差 \(\tr(\Sigma)\) 相对凸显，从而梯度噪声尺度 \(\tr(\Sigma)/\|G\|_2^2\) 急剧膨胀。工程上，应当采用<strong>动态阶梯增批（Batch Size Ramp-up）</strong>：早期使用较小批量避免 \(B \gg \Bcrit\) 造成 \(C_{\min}/C\) 骤降，随着训练损失下降逐步倍增全局批量，既省算力又把后期多卡并行效率吃到极致。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [μP 工程实操] 你正在用 AdamW 训练一个代理小模型 \(M\)（隐藏维 \(d = 512\)），通过小规模网格搜索找到最佳超参：所有层的学习率均为 \(l = 4\times 10^{-3}\)，隐藏矩阵与嵌入层初始化标准差均为 \(0.04\)，输出解码层 <code>lm_head</code> 的输出乘子为 \(\tau = 1.0\)。现在你要按 Yao et al. (2024) 的 \(\muP\) 缩放表将其宽度放大 8 倍到 \(d' = 4096\)（即 \(r = 8\)）。请写出新模型 \(M'\) 中 (i) 隐藏线性层（如 \(W_Q, W_{\text{up}}\)）、(ii) Embedding 与 RMSNorm、(iii) <code>lm_head</code> 三类模块的精确学习率、初始化<strong>标准差</strong>与输出乘子配置。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        宽度缩放倍率 \(r = 4096 / 512 = 8\)，严格套用 Yao et al. (2024) Table 2（注意表格中 \(\sigma\) 是初始化<strong>方差</strong>，换算成标准差需开平方除以 \(\sqrt{r} = \sqrt{8} \approx 2.828\)）：<br>
+        1. <strong>隐藏线性层（<code>matrix-like</code>：\(W_Q, W_K, W_V, W_O, W_{\text{up}}, W_{\text{gate}}, W_{\text{down}}\)）</strong>：<br>
+           • AdamW 学习率：\(l / r = 4\times 10^{-3} / 8 = \mathbf{5\times 10^{-4}}\)；<br>
+           • 初始化标准差：\(0.04 / \sqrt{8} \approx \mathbf{0.01414}\)（等价于方差缩小为 \(1/8\)）；<br>
+           • 乘子：保持 \(\tau = 1.0\)。<br>
+        2. <strong>Embedding 与 RMSNorm（<code>others</code>）</strong>：<br>
+           • AdamW 学习率：保持 \(l = \mathbf{4\times 10^{-3}}\)（不缩放！）；<br>
+           • 初始化标准差：保持 \(\mathbf{0.04}\)（RMSNorm 缩放向量常规初始化为 1，保持不变）；<br>
+           • 乘子：保持 \(\tau = 1.0\)。<br>
+        3. <strong>输出解码层（<code>output</code> / <code>lm_head</code>）</strong>：<br>
+           • 若采用乘子法（如 Yao et al. Table 2，适合 tied/untied 通用）：<code>lm_head</code> 权重本身属于单无限维（\(d \times V\)，归类为 <code>others</code>），学习率保持 \(4\times 10^{-3}\)、初始化标准差保持 \(0.04\)，但在前向输出 logits 时乘以缩放后的<strong>输出乘子 \(\tau' = \tau / r = 1.0 / 8 = \mathbf{0.125}\)</strong>！（注：在等价的经典 Yang 2022 无乘子实现中，则是把非绑定 <code>lm_head</code> 的学习率设为 \(l/r\)、初始化标准差设为 \(0.04/r\)，二者在梯度与特征尺度上数学等价。）
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [批判性诊断] 团队准备斥资训练一个 7B 参数的新架构大模型。工程师甲用预训练验证集的 Negative Log-Perplexity 做了对比：发现把层数压成 6 层、宽度暴拉（类似 <code>NL6-XXXL</code>）时，预训练困惑度不仅比 32 层常规模型更优，而且单步前向因少做层间同步还快了 15%，于是提议直接全量开训 6 层超宽模型。请你基于 Tay et al. (2023)（PDF p.41）给出专业评审意见，指出这一方案的致命风险与修正流程。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>评审结论：强烈反对直接上马 6 层极浅超宽架构！</strong><br>
+        1. <strong>致命风险——上游困惑度与下游推理脱钩</strong>：正如 Tay et al. (2023) 在 p.41 所证实，预训练困惑度对深宽比极其迟钝（只看总参数量），因此 6 层超宽模型（如 <code>NL6-XXXL</code>）可以靠超大单层容量把表层语言统计背得极好，刷出非常漂亮的 Negative Log-Perplexity。然而一旦进入需要多步组合推理的下游基准（如 SuperGLUE），6 层缺乏足够的串行计算深度，准确率会出现断崖式崩塌（p.41 中 ~7.5B 的 <code>NL6-XXXL</code> 仅得 75.2%，惨败给参数不到一半的 32 层 <code>NL32-XL</code> 的 79.9%！）。<br>
+        2. <strong>修正流程</strong>：遵循 p.42 的“三步缩放设计规程”并补充下游护栏——在 500M–2B 的小代理尺度上，不仅要绘制上游 Cross-Entropy 缩放曲线，还必须挑选与最终业务高度相关的<strong>连续可测下游代理基准</strong>（如多选任务的正确选项对数似然 / Brier Score / 少量微调 SuperGLUE 或 GSM8K proxy），优先在 <code>DeepNarrow</code>（较深且适中宽度）区间内选定架构形状，绝不能仅凭单一预训练困惑度与单步吞吐指标做架构拍板！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_04.html"><span class="dir">← 上一模块</span>4 · 架构、优化器与形状超参的缩放定律</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>6 · 模型-数据联合缩放与 Chinchilla 三大拟合法</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,782 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · 架构、优化器与形状超参的缩放定律 · CS336 Lecture 9 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L9</a><span>缩放定律基础深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 缩放定律的历史与数据缩放理论</div>
+    <a href="module_01.html">1 · 为何需要缩放定律与历史谱系（1993–2017）</a>
+    <a href="module_02.html">2 · 数据缩放幂律与数学理论（均值估计到本征维度）</a>
+    <a href="module_03.html">3 · 高级数据缩放：配比、分布偏移、重复与数据筛选</a>
+    <div class="nav-group">第二部分 · 模型工程与超参数缩放定律</div>
+    <a href="module_04.html" class="active">4 · 架构、优化器与形状超参的缩放定律</a>
+    <a href="module_05.html">5 · 临界批量、μP 学习率迁移与下游缩放警示</a>
+    <div class="nav-group">第三部分 · 算力最优联合缩放与实战全景</div>
+    <a href="module_06.html">6 · 模型-数据联合缩放与 Chinchilla 三大拟合法</a>
+    <a href="module_07.html">7 · Kaplan vs Chinchilla 悬案侦破与 Method 3 复核</a>
+    <a href="module_08.html">8 · 超越训练最优：推理最优、跨模态 IsoFLOPs 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 9 (Tatsu Hashimoto)<br><a href="../../lecture_09.pdf">原始 PDF · 57 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 4 · 第二部分 · 模型工程与超参数缩放定律</div>
+  <h1>架构、优化器与形状超参的缩放定律</h1>
+  <p class="lede">现在我们正式跨入 Lecture 9 的第二大部分——<strong>模型工程与超参数缩放定律（Scaling Laws for Model Engineering）</strong>（<a class="chip" href="../../lecture_09.pdf#page=28">PDF p.28</a>–<a class="chip" href="../../lecture_09.pdf#page=36">PDF p.36</a>）。回想开篇那个价值数千万美元的现实难题：你手握一万张 B200，准备从零打造新一代开源大模型——究竟该选 Transformer 还是某种宣称在小模型上打败 Transformer 的新架构？优化器选 AdamW 还是 SGD？模型该做“深而窄”还是“浅而宽”？词嵌入层（Embedding）与 MoE 里的非激活专家参数，和稠密 Transformer 块里的参数价值一样吗？这一模块我们将用严谨的缩放曲线逐项审判这些关键设计决策，揭开“哪些选择有平坦的容错盆地、哪些选择暗藏致命的尺度交叉陷阱”。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-model-eng-intro">从数据缩放跃迁到模型工程：Kaplan 超参清单</a></li>
+      <li><a href="#sec-transformer-vs-lstm">架构对比之一：Transformer vs LSTM 与“截距/斜率”判据</a></li>
+      <li><a href="#sec-tay-2022">架构对比之二：跨架构缩放的“交叉陷阱”（Tay et al. 2022）</a></li>
+      <li><a href="#sec-optimizer">优化器缩放定律：Adam vs SGD（Hestness et al. 2017）</a></li>
+      <li><a href="#sec-depth-width">深度、宽度与 Transformer 形状超参的“平坦盆地”</a></li>
+      <li><a href="#sec-embedding-params">并非所有参数生而平等：词嵌入层与非嵌入参数</a></li>
+      <li><a href="#sec-moe-value">延伸深读：MoE 架构下的“参数价值”重构（Abnar et al. 2025）</a></li>
+      <li><a href="#sec-misconceptions">三个高频误区与模型工程决策速查表</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-model-eng-intro">1 · 从数据缩放跃迁到模型工程：Kaplan 超参清单</h2>
+
+  <p>在 <a class="chip" href="../../lecture_09.pdf#page=28">PDF p.28</a>（<em>Scaling laws for model engineering</em>），Tatsu 把大模型工程的核心痛点归结为两大类根本决策：</p>
+  <ol>
+    <li><strong>如何高效设计超大语言模型（Design Choices）</strong>：例如 <em>LSTMs vs Transformers</em>（架构怎么选）、<em>Adam vs SGD</em>（优化器怎么选），以及模型的深度/宽度纵横比、注意力头维、批量大小与学习率等；</li>
+    <li><strong>如何分配有限的计算与数据资源（Resource Allocation）</strong>：例如 <em>Train models longer vs train bigger models?</em>（把算力砸在更长的训练步数上，还是砸在更大的参数量上？）以及 <em>Collect more data vs get more GPUs?</em>（应该花钱采集新数据，还是再买一批卡？）。</li>
+  </ol>
+
+  <p>如果对每一项决策都用旗舰规模（如 175B 参数）暴力做 A/B 对照，哪怕只试两三种变体就要烧掉数千万美元。而 <strong>Scaling laws provide a simple procedure to answer these</strong>（缩放定律提供了一套简洁、低成本的实验程序）：我们在几个数量级的小规模模型上绘制双对数缩放曲线，直接观察候选方案究竟是<strong>平行下移（恒定倍率优势）</strong>、<strong>斜率更陡（越放大优势越恐怖）</strong>，还是<strong>半路躺平/发生交叉（小规模海市蜃楼）</strong>！</p>
+
+  <p>紧接着，<a class="chip" href="../../lecture_09.pdf#page=29">PDF p.29</a> 给出了沿着经典 <strong>Kaplan et al. (2020)</strong> 论文展开的四大核心超参审查清单（加上模块 5 的学习率与下游评测警示，构成完整的 Part 2）：</p>
+  <ul>
+    <li><strong>1. Architecture（架构选择）</strong> → 本模块第 2–3 节（p.30–31）；</li>
+    <li><strong>2. Optimizer（优化器选择）</strong> → 本模块第 4 节（p.32）；</li>
+    <li><strong>3. Aspect ratio / depth（纵横比、深度与参数等价性）</strong> → 本模块第 5–7 节（p.33–36）；</li>
+    <li><strong>4. Batch size（临界批量）与 5. Learning rates（\(\muP\) 迁移）</strong> → 下一模块（模块 5，p.37–42）。</li>
+  </ul>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=28">PDF p.28</a>（模型工程两大核心决策）· <a class="chip" href="../../lecture_09.pdf#page=29">PDF p.29</a>（Kaplan 超参清单）</div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-transformer-vs-lstm">2 · 架构对比之一：Transformer vs LSTM 与“截距/斜率”判据</h2>
+
+  <p>先看第一个最直观、也最具历史震撼力的案例（<a class="chip" href="../../lecture_09.pdf#page=30">PDF p.30</a>）：<strong>“Q: Are transformers better than LSTMs?”</strong>（Transformer 真的比 LSTM 更强吗？）</p>
+  <ul>
+    <li><strong>蛮力做法（Brute force way）</strong>：直接花掉几千万美元（<em>spend tens of millions</em>），硬着头皮从零训一个 175B 参数的“LSTM 版 GPT-3”，看它到底打不打得过 Transformer 版 GPT-3——显然荒唐且无人承受得起。</li>
+    <li><strong>缩放定律做法（Scaling law way）</strong>：只需在 \(10^5\) 到 \(10^8\text{–}10^9\) <strong>非嵌入参数（non-embedding parameters）</strong>这一低成本区间内，画出两者的测试损失（Test Loss）随参数规模变化的双对数曲线！（注：原幻灯片右下角将出处标注为 <code>[Kaplan+ 2021]</code>，实为 <strong>Kaplan et al. (2020)</strong>，arXiv:2001.08361，2020 年 1 月发布，此处予以精准勘正。）</li>
+  </ul>
+
+  <p>细读 <a class="chip" href="../../lecture_09.pdf#page=30">PDF p.30</a> 的 Kaplan 原图，有三个极其关键的定量观察：</p>
+  <ol>
+    <li><strong>全尺度持续碾压的截距优势</strong>：在横轴 \(N \in [10^5, 2\times 10^8]\) 的每一个点上，蓝色 Transformer 曲线都稳稳压在红色 LSTM（1 Layer / 2 Layers / 4 Layers）曲线下方。以测试损失 <strong>3.2</strong> 为例：Transformer 仅需约 <strong>\(2\times 10^7\)（20M）</strong>非嵌入参数，而 2–4 层 LSTM 需要超过 <strong>\(1.5\times 10^8\)（150M+）</strong>参数才能追平——<strong>整整近 8–10 倍的参数效率优势！</strong></li>
+    <li><strong>不只是平行偏移，斜率与长上下文表现也在拉开</strong>：仔细看 \(10^6 \to 10^8\) 区间，蓝色 Transformer 曲线一路笔直向下（一路顺滑延续到 \(1.5\times 10^9\) 参数、Loss 降至 2.3 以下），而 1 层 LSTM 明显向上弯曲变缓，即便 2–4 层 LSTM 的斜率也略逊于 Transformer。在原论文更细粒度的位置损失分析中，Kaplan et al. 进一步发现：<strong>LSTM 的损失随着序列位置 \(t\) 超过 ~100 个 Token 后便不再继续下降</strong>（因为固定维度的循环隐藏状态塞不下长程历史），而 Transformer 通过全局自注意力能在整个 1024 上下文窗口内持续压低损失！</li>
+    <li><strong>用几百美元的实验，省下几千万美元的赌注</strong>：无需真的去训 LSTM 版 GPT-3——仅仅在 10M–100M 尺度花几百到几千美元跑完两条曲线，就以压倒性证据证明：哪怕继续往百亿参数外推，LSTM 也只会被越甩越远，绝无翻盘可能。</li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=30">PDF p.30</a>（Kaplan et al. 2020：Transformer vs 1/2/4 层 LSTM 非嵌入参数缩放曲线，含原稿 “[Kaplan+ 2021]” 年份勘正）</div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-tay-2022">3 · 架构对比之二：跨架构缩放的“交叉陷阱”（Tay et al. 2022）</h2>
+
+  <p>看到 Transformer 干脆利落击败 LSTM，很多同学可能会得出一个偷懒的推论：“那太好了！以后只要有新论文提出一种新架构，我们在 10M 或 50M 小模型上跑一个点比个高低，谁赢就选谁上万卡集群！”</p>
+  <p><strong>大错特错！</strong> <a class="chip" href="../../lecture_09.pdf#page=31">PDF p.31</a> 引入了 Google Research 的里程碑工作 <strong>Tay et al. (2022)</strong>（<em>Scaling Laws vs Model Architectures</em>），给出了足以改写整个架构研发范式的残酷警示：<strong>不同架构的归纳偏置（Inductive Bias）不仅改变截距，更会剧烈改变缩放斜率——很多在小模型上旗鼓相当甚至领先的“网红架构”，一放大就发生曲线交叉、惨败给朴素 Transformer！</strong></p>
+
+  <p>仔细核对 <a class="chip" href="../../lecture_09.pdf#page=31">PDF p.31</a> 右侧整整 <strong>11 张子图（a–k）</strong>——每一张图里，<strong>绿线</strong>都是标准 <strong>Vanilla Transformer</strong>（从 Mini、Small、Base、Large 到 XL，纵轴为 <em>Negative Log-Perplexity</em>，注意是<strong>负值，越高越好</strong>，范围 \(-3.0\) 到 \(-1.4\)；横轴为单步/序列计算量 <em>FLOPS</em>，对数刻度从 \(1.1\times 10^{12}\) 到 \(8.4\times 10^{14}\)），<strong>红线</strong>则是对应候选架构的缩放轨迹。我们把全部 11 种架构完整分类建档：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>缩放行为类别</th>
+          <th>p.31 原图子图编号与架构名称</th>
+          <th>相对标准 Transformer（绿线）的缩放曲线特征</th>
+          <th>机制解读与工程教训</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>一、全尺度稳健胜出型</strong><br>（更高截距 + 良好斜率）</td>
+          <td>
+            <strong>(e) Transformer-GLU</strong><br>
+            <strong>(h) MoS Transformer</strong><br>
+            <strong>(j) Switch Transformer</strong>
+          </td>
+          <td>红线从 Mini 到 XL/3B <strong>全程紧贴并略高于绿线</strong>；其中 Switch Transformer（稀疏 MoE）借参数容量优势持续领跑，GLU（门控线性单元）与 MoS（混合 Softmax，最高达 <code>MoS 3B</code>）也稳定占优。</td>
+          <td>真正经受住尺度考验的改进！这也解释了为什么今天几乎所有现代大模型（Llama / Qwen / DeepSeek）都标配 <strong>SwiGLU（GLU 家族）</strong>，并且前沿大模型全面转向 <strong>MoE（Switch 家族）</strong>！</td>
+        </tr>
+        <tr>
+          <td><strong>二、势均力敌追踪型</strong><br>（斜率与截距相近）</td>
+          <td>
+            <strong>(c) Evolved Transformer</strong><br>
+            <strong>(d) Funnel Transformer</strong>
+          </td>
+          <td>红线与绿线几乎重合，仅在极小或极大尺度出现微弱偏差（Evolved 在 XL 处略低于 Transformer）。</td>
+          <td>Evolved Transformer 是用神经架构搜索（NAS）在中小规模花巨资搜出的“最优架构”，但一到大规模竟讨不到任何便宜——说明小规模 NAS 容易过拟合到小尺度局部最优。</td>
+        </tr>
+        <tr>
+          <td><strong>三、小尺度幻象 / 放大掉队型</strong><br>（起点相近甚至领先，高 FLOPs 斜率塌陷）</td>
+          <td>
+            <strong>(b) DConv（动态卷积）</strong><br>
+            <strong>(f) LConv（轻量卷积）</strong><br>
+            <strong>(g) MLP Mixer</strong>
+          </td>
+          <td>在 Tiny / Mini 起点红线与绿线几乎贴在一起（极易让人误以为“卷积/纯 MLP 能替代 Attention”！），但进入 Small → Base → Large/3B 后红线<strong>明显向下弯曲变平</strong>，与标准 Transformer 的差距越拉越大！</td>
+          <td><strong>最经典的“交叉陷阱”！</strong> 局部卷积与固定 token-mixing MLP 在小模型上靠强局部归纳偏置占便宜，但缺乏全局动态路由能力，一旦规模放大立刻撞上表达力天花板。</td>
+        </tr>
+        <tr>
+          <td><strong>四、全程落后或严重早衰型</strong><br>（低截距 + 糟糕斜率）</td>
+          <td>
+            <strong>(a) ALBERT（跨层权重共享）</strong><br>
+            <strong>(i) Performer（线性核注意力）</strong><br>
+            <strong>(k) Universal Transformer</strong>
+          </td>
+          <td>红线在所有尺度都大幅落后于绿线；尤以 <strong>ALBERT</strong> 与 <strong>Performer</strong> 最为惨烈——曲线在中等算力就几乎彻底水平躺平（Performer Base/Large、ALBERT Large 几乎零提升）。</td>
+          <td><strong>血泪警示</strong>：① 省参数不等于省算力（ALBERT 跨层共享参数虽省显存，却严重锁死有效容量，同等 FLOPs 惨败）；② 核近似线性注意力（Performer）的近似误差随规模放大反而成为致命瓶颈。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="架构缩放对比：平行偏移 vs 斜率交叉陷阱示意图">
+  <defs>
+    <marker id="arr-m4-1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+    <marker id="arr-m4-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="350" rx="8" fill="#faf8f3"/>
+  <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">为什么绝不能只看单点小模型选架构？平行优势 vs 斜率交叉陷阱（PDF p.30–31）</text>
+
+  <!-- Left panel: Ideal parallel shift (e.g. GLU / Switch vs Vanilla vs LSTM) -->
+  <g transform="translate(24, 44)">
+    <rect width="378" height="284" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="189" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">① 理想外推情形：斜率一致或更优（可安心外推）</text>
+
+    <line x1="56" y1="42" x2="56" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="56" y1="230" x2="354" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+
+    <!-- Grid -->
+    <line x1="56" y1="88" x2="354" y2="88" stroke="#ede7d9"/>
+    <line x1="56" y1="136" x2="354" y2="136" stroke="#ede7d9"/>
+    <line x1="56" y1="184" x2="354" y2="184" stroke="#ede7d9"/>
+
+    <text x="18" y="138" text-anchor="middle" transform="rotate(-90 18 138)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">测试损失 Test Loss（对数，越低越好）</text>
+    <text x="205" y="254" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">计算量 FLOPs 或 非嵌入参数量 N（对数）</text>
+
+    <!-- Small-scale experiment window -->
+    <rect x="64" y="46" width="90" height="184" fill="#e9f2ee" opacity="0.5"/>
+    <text x="109" y="61" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">小规模实验区</text>
+    <line x1="154" y1="46" x2="154" y2="230" stroke="#1f5a4c" stroke-width="1.1" stroke-dasharray="3,3"/>
+    <text x="256" y="61" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#78705d">百亿级目标外推区 →</text>
+
+    <!-- LSTM (higher & flatter) -->
+    <path d="M 68 74 L 154 102 L 344 152" fill="none" stroke="#a1522c" stroke-width="2.3"/>
+    <text x="342" y="144" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">LSTM（截距高 + 斜率缓）</text>
+
+    <!-- Vanilla Transformer -->
+    <path d="M 68 98 L 154 134 L 344 202" fill="none" stroke="#2d6396" stroke-width="2.4"/>
+    <text x="342" y="194" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#2d6396">Vanilla Transformer</text>
+
+    <!-- Transformer-GLU / Switch MoE -->
+    <path d="M 68 112 L 154 148 L 344 218" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+    <text x="342" y="226" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">GLU / Switch MoE（全尺度领先）</text>
+
+    <text x="189" y="274" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c" font-weight="700">✓ 小规模多点测出平行/更陡斜率，外推结论高度可靠</text>
+  </g>
+
+  <!-- Right panel: Crossing slopes trap (Tay et al. 2022) -->
+  <g transform="translate(418, 44)">
+    <rect width="378" height="284" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="189" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">② 真实跨架构陷阱：斜率交叉与高尺度早衰（Tay 2022）</text>
+
+    <line x1="56" y1="42" x2="56" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="56" y1="230" x2="354" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+
+    <line x1="56" y1="88" x2="354" y2="88" stroke="#ede7d9"/>
+    <line x1="56" y1="136" x2="354" y2="136" stroke="#ede7d9"/>
+    <line x1="56" y1="184" x2="354" y2="184" stroke="#ede7d9"/>
+
+    <text x="18" y="138" text-anchor="middle" transform="rotate(-90 18 138)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">测试损失 Test Loss（对数，越低越好）</text>
+    <text x="205" y="254" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">计算量 FLOPs（从 Tiny/Mini 到 Large/3B）</text>
+
+    <!-- Single-scale misleading slice -->
+    <rect x="74" y="46" width="44" height="184" fill="#fbf0e5" opacity="0.7"/>
+    <text x="96" y="61" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" font-weight="700" fill="#a1522c">单点评估</text>
+
+    <!-- Performer / ALBERT (bad flat line) -->
+    <path d="M 68 88 Q 160 104 240 110 L 344 112" fill="none" stroke="#605690" stroke-width="2.1" stroke-dasharray="4,3"/>
+    <text x="342" y="104" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#605690">Performer / ALBERT（过早躺平）</text>
+
+    <!-- LConv / DConv / MLP-Mixer: starts BELOW Transformer at x=96, crosses around x=165, ends far ABOVE -->
+    <path d="M 68 118 Q 130 132 195 144 Q 268 153 344 156" fill="none" stroke="#a1522c" stroke-width="2.6"/>
+    <text x="342" y="148" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">DConv / LConv / Mixer（斜率变缓）</text>
+
+    <!-- Vanilla Transformer: steeper clean line, crosses below candidate! -->
+    <path d="M 68 106 L 164 139 L 344 214" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+    <text x="342" y="224" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">Vanilla Transformer（更陡斜率反超）</text>
+
+    <!-- Crossover circle -->
+    <circle cx="164" cy="139" r="6" fill="none" stroke="#a1522c" stroke-width="2"/>
+    <circle cx="164" cy="139" r="3" fill="#a1522c"/>
+    <line x1="164" y1="178" x2="164" y2="148" stroke="#a1522c" stroke-width="1.3" marker-end="url(#arr-m4-1)"/>
+    <rect x="114" y="180" width="114" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+    <text x="171" y="193" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" font-weight="700" fill="#a1522c">尺度交叉点！</text>
+    <text x="171" y="205" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#2a251d">小模型胜者被彻底翻盘</text>
+
+    <text x="189" y="274" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c" font-weight="700">✗ 必须跨至少 3–4 个尺度画整条曲线，看斜率而非单点！</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 4-1：架构工程的黄金判据（对照 <a class="chip" href="../../lecture_09.pdf#page=30">PDF p.30</a> 与 <a class="chip" href="../../lecture_09.pdf#page=31">PDF p.31</a>）。左图展示截距/斜率一致优胜的架构（如 Transformer vs LSTM、GLU/Switch MoE vs Vanilla）；右图揭示 Tay et al. (2022) 发现的斜率交叉陷阱——只测一个 Tiny/Small 尺度可能选出高尺度早衰的“伪冠军”。</div>
+  </div>
+
+  <div class="paper-card" id="paper-tay-2022">
+    <h3>Scaling Laws vs Model Architectures: How does Inductive Bias Influence Scaling?</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Yi Tay, Mostafa Dehghani, Samira Abnar, Hyung Won Chung, William Fedus, Jinfeng Rao, Sharan Narang, Vinh Q. Tran, Dani Yogatama, Donald Metzler · Findings of EMNLP 2023 · <a href="https://arxiv.org/abs/2207.10551">arXiv:2207.10551</a></div>
+    <div class="tldr">一句话定位：系统评测了 10+ 种主流 Transformer 变体与替代架构跨越 3 个数量级算力的预训练缩放曲线，证明归纳偏置会直接改变缩放斜率，许多在小尺度上表现亮眼的架构在大尺度上会与标准 Transformer 发生交叉甚至停滞。</div>
+    <h4>核心方法论与深远影响</h4>
+    <ul>
+      <li><strong>同一把尺子（Iso-FLOPs 跨尺度对照）</strong>：作者摒弃了“只固定参数量比单点”的陋习（因为 ALBERT 权重共享、MoE 稀疏激活、卷积算子密度各不相同，单看参数量毫无公平性），统一以实际计算量（FLOPs）为横轴、跨越 Mini/Small/Base/Large/XL 多个尺度绘制完整缩放曲线。</li>
+      <li><strong>架构筛选的“双门槛法则”</strong>：一项新架构要进入万卡级预训练，必须同时满足：① 在目标下游/预训练损失上优于基准；② <strong>其双对数缩放斜率不逊于基准 Transformer</strong>。凡是靠强硬手工归纳偏置（如局部卷积、静态混合、低秩核近似）在小模型赚便宜的架构，几乎都倒在了第二道门槛上；而保留自注意力通用表达力、同时增强门控非线性（GLU）或稀疏容量（Switch MoE）的改进则大获全胜。</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=31">PDF p.31</a>（Tay et al. 2022：11 种架构跨 FLOPs 缩放全景与交叉斜率）</div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-optimizer">4 · 优化器缩放定律：Adam vs SGD（Hestness et al. 2017）</h2>
+
+  <p>选定架构之后，第二项核心工程抉择就是<strong>优化器（Optimizer）</strong>（<a class="chip" href="../../lecture_09.pdf#page=32">PDF p.32</a>）：<em>“What about ADAM vs SGD?”</em> 幻灯片引用了我们在模块 1 精读过的奠基之作 <strong>Hestness et al. (2017)</strong> 在字符级语言建模任务（10 层循环高速网络，Depth-10 Recurrent Highway Networks, RHNs）上的经典对比实验（Tatsu 特意加注提醒：<em>“Note, this is in 2017, so pre-transformers. RHN is recurrent highway nets”</em>）。</p>
+
+  <p>把原图上的两条精确拟合方程直接抄录并剖析：</p>
+  <div class="formula">
+    \[\text{Depth-10 RHN + SGD：}\quad \varepsilon_{\text{SGD}}(m) = 5.37\, m^{-0.094}\]
+    \[\text{Depth-10 RHN + Adam：}\quad \varepsilon_{\text{Adam}}(m) = 5.25\, m^{-0.095}\]
+    <small>对照 <a class="chip" href="../../lecture_09.pdf#page=32">PDF p.32</a> 原图：横轴为训练集字符数 \(m \in [2^{19}, 2^{27}]\)（约 50 万到 1.34 亿字符，对数刻度），纵轴为最小验证损失（0.86 到 1.59，对数刻度）。</small>
+  </div>
+
+  <p>两条公式里藏着非常耐人寻味的信号：</p>
+  <ol>
+    <li><strong>优化器几乎不改变数据缩放斜率，只改变截距（乘性常数）</strong>：SGD 的指数是 \(-0.094\)，Adam 的指数是 \(-0.095\)——在实验误差范围内完全平行！这与我们在第 2 节 Hashimoto (2021) 看到的规律异曲同工：<strong>数据缩放斜率 \(\alpha\) 深刻绑定于数据分布本身的复杂度，而优化器（Adam vs SGD）主要通过更高效的参数空间导航来压低截距，换取固定的等效数据/算力倍率</strong>。</li>
+    <li><strong>别被“5.37 vs 5.25 看起来只差 2%”骗了！算一笔等效数据账</strong>：在 \(m = 2^{23} \approx 8.39\times 10^6\) 字符处，SGD 损失约 \(5.37 \times (2^{23})^{-0.094} \approx 1.199\)，Adam 损失约 \(5.25 \times (2^{23})^{-0.095} \approx 1.154\)，相对低了约 \(3.8\%\)。可由于斜率 \(\alpha \approx 0.0945\) 极小，要让 SGD 追上 Adam 的这 3.8% 损失差，需要把训练集扩大多少倍？
+      <div class="formula">
+        \[\frac{m_{\text{SGD}}}{m_{\text{Adam}}} = \left(\frac{\varepsilon_{\text{SGD}}(m)}{\varepsilon_{\text{Adam}}(m)}\right)^{1/0.0945} \approx (1.038)^{10.58} \approx \mathbf{1.48\times}\]
+        <small>在 2017 年的 RHN 上，仅仅换用 Adam 就相当于白捡了接近 <strong>50% 的额外数据量</strong>（且在更高字符数 \(2^{27}\) 处随微小斜率差进一步拉大到 ~1.6–1.8×）！</small>
+      </div>
+    </li>
+    <li><strong>导师延伸：为什么 Tatsu 专门提醒“这是 2017 年的 pre-Transformer”？</strong><br>
+      因为到了现代 <strong>Transformer 时代</strong>，Adam / AdamW 相对 SGD 的优势比 2017 年 RHN 还要悬殊得多！大量后续研究（如 Zhang et al. 2020 <em>Why are Adaptive Methods Good for Attention Models?</em>、Kunstner et al. 2023/2024）表明：Transformer 的自注意力与词频长尾分布造成了极端的<strong>重尾随机梯度噪声（Heavy-tailed gradient noise）</strong>与<strong>跨层/跨块 Hessian 曲率异质性</strong>（QKV 投影、FFN、Embedding、LayerNorm 的局部曲率相差数个数量级）。在这种病态地形上，用单一标量步长的 SGD 甚至很难稳定收敛到与 AdamW 同等的缩放前沿；而近年兴起的新一代优化器（如 Lion、Sophia、Shampoo、Muon）同样必须接受这一检验——<strong>它们究竟是提供了 1.3×–2× 的常数截距加速（同样极具商业价值！），还是真的改变了缩放斜率？</strong> 绝大多数实证表明，优秀优化器带来的主要是可观的常数算力倍率（Offset shift），极少能打破幂律斜率本身。</li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=32">PDF p.32</a>（Hestness et al. 2017：Depth-10 RHN 上 Adam vs SGD 平行幂律拟合方程）</div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-depth-width">5 · 深度、宽度与 Transformer 形状超参的“平坦盆地”</h2>
+
+  <p>接下来是每个模型架构师设计配置文件（<code>config.json</code>）时每天都在纠结的问题：<strong>总参数量 \(N\) 定下来了，我该做成“深而窄”（如 80 层、窄宽度）还是“浅而宽”（如 24 层、超宽维度）？FFN 的扩张倍率 \(d_{\text{ff}}/d_{\text{model}}\) 选 2、4 还是 8？每个注意力头的维度 \(d_{\text{head}}\) 选 64 还是 128？最重要的是——在小模型上调好的这些“形状超参（Shape Hyperparameters）”，放大 100 倍后需要重新搜吗？</strong></p>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_09.pdf#page=33">PDF p.33</a> 与 <a class="chip" href="../../lecture_09.pdf#page=34">PDF p.34</a> 给出了 Kaplan et al. (2020) 最让大模型系统工程师喜出望外的一组实证结论。</p>
+
+  <h3>5.1 层数之跃：1 层 vs 2 层的断崖，与多层塌缩（PDF p.33）</h3>
+  <p>观察 <a class="chip" href="../../lecture_09.pdf#page=33">PDF p.33</a> 的实测图（Test Loss vs 非嵌入参数量 \(N \in [10^3, 1.5\times 10^9]\)，分别标出 <code>1 Layer</code>、<code>2 Layers</code>、<code>3 Layers</code>、<code>6 Layers</code>、<code>&gt; 6 Layers</code> 五条曲线），幻灯片凝练了两条铁律：</p>
+  <ol>
+    <li><strong>“1 vs 2 layers makes a huge difference.”（1 层和 2 层之间存在天壤之别！）</strong><br>
+      图中深紫色的 <code>1 Layer</code> 曲线不仅整体高出一大截，而且斜率明显比所有多层曲线更缓——在 \(N = 5\times 10^7\) 时，1 层模型的 Loss 高达 ~3.6，而同参数量的 2 层以上模型已降到 ~3.1 甚至 ~2.9！<br>
+      <em>【导师机制解读】</em> 这背后藏着机械可解释性（Mechanistic Interpretability, Olsson et al. 2022）最著名的发现之一：<strong>归纳头（Induction Heads）</strong>。要完成上下文检索与复制（即看到 <code>[A][B] ... [A]</code> 预测 <code>[B]</code>），注意力网络至少需要<strong>两层串联</strong>——第 1 层把前一个 token 的信息复制到下一个位置（previous-token head），第 2 层再用当前 <code>[A]</code> 去匹配之前携带 <code>[A]</code> 标记的 <code>[B]</code>！<strong>1 层 Transformer 从数学表达能力上就无法实现两步组合注意，因此天生缺了一条腿！</strong></li>
+    <li><strong>“More layers have diminishing returns below \(10^7\) params.”（在 \(10^7\) 参数以下，继续加层的收益迅速递减）</strong><br>
+      令人惊叹的是，从 \(10^4\) 到 \(10^7\) 非嵌入参数，<code>2 Layers</code>、<code>3 Layers</code>、<code>6 Layers</code> 与 <code>&gt; 6 Layers</code> 四条曲线几乎完全重合塌缩成一条直线！直到跨过 \(10^7\text{–}10^8\) 参数后，2 层和 3 层模型由于宽度变得过于畸形宽胖（极端的纵横比），才开始轻微向上偏离主线，而 6 层与 &gt;6 层一路紧贴至 \(10^9\) 以上！</li>
+  </ol>
+
+  <h3>5.2 形状超参的尺度不变“宽阔平底盆地”（Kaplan Figure 5 · PDF p.34）</h3>
+  <p><a class="chip" href="../../lecture_09.pdf#page=34">PDF p.34</a> 完整展示了 Kaplan et al. (2020) 经典的 <strong>Figure 5</strong>（三联图），以固定非嵌入参数量 \(N\) 时的<strong>相对损失增幅（Loss Increase, 0%–10%）</strong>为纵轴，逐一扫描了 Transformer 的三大核心形状超参：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>形状超参（Figure 5 三子图）</th>
+          <th>测试模型规模</th>
+          <th>“平坦盆地”安全区间（Loss 增幅 &lt; 1%）</th>
+          <th>极端偏离时的表现与原图关键数据</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>左图：前馈网络倍率</strong><br>\(d_{\text{ff}} / d_{\text{model}}\)</td>
+          <td>50M 参数（对比 \(n_{\text{head}}=8\) 与 \(d_{\text{head}}=64\)）</td>
+          <td><strong>\([1, 4]\)</strong> 区间近乎完全水平（0%–0.3% 增幅）</td>
+          <td>标准 Transformer 取 \(d_{\text{ff}}/d_{\text{model}} = 4\)（SwiGLU 取 \(8/3 \approx 2.67\) 以维持三矩阵同参量），正落在盆地最平缓处；直到极端倍率 16–32 才飙升至 5%–8% 损失增加。</td>
+        </tr>
+        <tr>
+          <td><strong>中图：模型纵横比（Aspect Ratio）</strong><br>\(d_{\text{model}} / n_{\text{layer}}\)</td>
+          <td><strong>跨 3 个尺度</strong>：50M、274M、1.5B 参数</td>
+          <td><strong>\([10, 300]\)</strong>（横跨超过 <strong>30–40 倍</strong>范围，损失变化仅在 1%–2% 以内！）</td>
+          <td><strong>跨尺度完全对齐！</strong> 50M、274M、1.5B 三条曲线的谷底位置几乎一模一样。原图题注震撼举例：一个极扁的 <strong>\((n_{\text{layer}}, d_{\text{model}}) = (6, 4288)\)</strong> 模型（纵横比 715），竟能做到与 GPT-2 1.5B 的 <strong>\((48, 1600)\)</strong>（纵横比 33.3）损失差距<strong>不到 3%</strong>！</td>
+        </tr>
+        <tr>
+          <td><strong>右图：单头注意力维度</strong><br>\(d_{\text{head}} = d_{\text{model}} / n_{\text{head}}\)</td>
+          <td>25M 参数（\(d_{\text{model}} = 256, 512, 1024\)）</td>
+          <td><strong>\([16, 128]\)</strong> 全程平坦（&lt; 0.5%–1% 增幅）</td>
+          <td>右图标出了极为实用的换算标尺：<strong>“22% additional compute compensates for 1% loss increase”</strong>（1% 的损失上升，大约等价于多花 22% 的训练算力）！</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">系统工程大解放：为什么说“平坦盆地”是硬件优化的天赐良机？</span>
+    既然只要避开 1 层极端与病态比例，模型损失对纵横比（\(d_{\text{model}}/n_{\text{layer}} \in [32, 128]\)）、FFN 倍率与头维度（\(d_{\text{head}} \in \{64, 128\}\)）几乎不敏感，而且<strong>最佳区间不随模型规模剧烈漂移</strong>，这意味着模型架构师可以把宝贵的自由度大方让渡给<strong>系统与硬件效率（回顾 Lecture 5 与 Lecture 8！）</strong>：<br>
+    • <strong>对齐 GPU Tensor Core 与 FlashAttention 块大小</strong>：坚定选取 \(d_{\text{head}} = 128\)（或 64），令 \(d_{\text{model}}\) 与 \(d_{\text{ff}}\) 为 128/256 的整倍数以榨干 GEMM 的 MFU；<br>
+    • <strong>适配 3D 并行切分</strong>：让 \(n_{\text{layer}}\) 容易被流水线并行度 \(\text{PP}\) 整除，让 \(n_{\text{head}}\) 与 KV 头数容易被张量并行度 \(\text{TP}\) 整除；<br>
+    • <strong>服务推理延迟优化</strong>：同样参数量下，适度做宽做浅（更少层数）能减少串行层间同步延迟与 All-Reduce 次数（例如在合理盆地内取 \(d_{\text{model}}/n_{\text{layer}} \approx 64\text{–}128\)，这也是 Llama 3 8B/70B/405B 与 DeepSeek 普遍落在的黄金舒适区）。注意：虽说 “1% 损失 = 22% 算力” 提醒我们在百亿级训练中仍不能随意浪费 3% 损失，但只要落在盆地核心区（损失波动 &lt; 0.2%），优先照顾硬件吞吐量往往稳赚不赔！
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Kaplan 层数塌缩与跨尺度平坦纵横比盆地示意图">
+  <rect width="820" height="350" rx="8" fill="#faf8f3"/>
+  <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">深度与形状超参的缩放规律：1 层断崖与尺度不变的平坦盆地（Kaplan et al. 2020 · PDF p.33–34）</text>
+
+  <!-- Left panel: Number of layers (1 vs 2/3/6/>6) -->
+  <g transform="translate(24, 44)">
+    <rect width="378" height="284" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="189" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">① 层数效应：1 层断崖落后，≥2 层高度塌缩（p.33）</text>
+
+    <line x1="54" y1="42" x2="54" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="54" y1="230" x2="354" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+
+    <!-- Grid -->
+    <line x1="54" y1="84" x2="354" y2="84" stroke="#ede7d9"/>
+    <line x1="54" y1="132" x2="354" y2="132" stroke="#ede7d9"/>
+    <line x1="54" y1="180" x2="354" y2="180" stroke="#ede7d9"/>
+    <!-- 10^7 vertical guide: 10^3(66) to 10^9(342) => 46px/decade => 10^7 = 66 + 4*46 = 250 -->
+    <line x1="250" y1="42" x2="250" y2="230" stroke="#9c7a2a" stroke-width="1.1" stroke-dasharray="3,3"/>
+
+    <text x="47" y="54" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">7</text>
+    <text x="47" y="102" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">5</text>
+    <text x="47" y="160" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">3.5</text>
+    <text x="47" y="224" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2</text>
+    <text x="17" y="138" text-anchor="middle" transform="rotate(-90 17 138)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">Test Loss（对数）</text>
+
+    <text x="66" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">10³</text>
+    <text x="158" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">10⁵</text>
+    <text x="250" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#9c7a2a">10⁷</text>
+    <text x="342" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">10⁹</text>
+    <text x="204" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">非嵌入参数量 N（对数刻度）</text>
+
+    <!-- 1 Layer curve (high & flatter) -->
+    <path d="M 66 56 L 158 98 L 250 132 L 288 144" fill="none" stroke="#605690" stroke-width="2.5"/>
+    <text x="292" y="142" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#605690">1 Layer</text>
+    <text x="292" y="155" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#605690">（缺归纳头）</text>
+
+    <!-- 2 Layers curve (collapses below 10^7, peels up slightly after 10^7) -->
+    <path d="M 105 74 L 158 110 L 250 156 L 302 178" fill="none" stroke="#a1522c" stroke-width="2.2"/>
+    <text x="306" y="180" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#a1522c">2 Layers</text>
+
+    <!-- 6 & >6 Layers (main collapsed power-law line) -->
+    <path d="M 118 82 L 158 110 L 250 158 L 344 214" fill="none" stroke="#1f5a4c" stroke-width="2.8"/>
+    <text x="344" y="225" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">3 / 6 / &gt;6 Layers（紧贴主幂律）</text>
+
+    <!-- Callout at 10^7 -->
+    <rect x="66" y="182" width="174" height="36" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.9"/>
+    <text x="153" y="197" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#5c4d22">&lt; 10⁷ 参数时，≥2 层几乎重合</text>
+    <text x="153" y="211" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#4d4736">仅 1 层→2 层产生巨大质变</text>
+  </g>
+
+  <!-- Right panel: Aspect Ratio Flat Basin across 50M, 274M, 1.5B -->
+  <g transform="translate(418, 44)">
+    <rect width="378" height="284" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="189" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">② 纵横比平坦盆地：50M / 274M / 1.5B 三尺度对齐（p.34）</text>
+
+    <!-- Flat basin highlight: x in [54, 354] maps log10(aspect) from 0.4(~2.5) to 3.2(~1600): scale 107px/decade -->
+    <!-- 10^1=118, 10^2=225, 10^3=332; basin [10, 300] => x=[118, 276] -->
+    <rect x="118" y="42" width="158" height="188" fill="#e9f2ee" opacity="0.6"/>
+    <line x1="118" y1="78" x2="118" y2="230" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="3,3"/>
+    <line x1="276" y1="78" x2="276" y2="230" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="3,3"/>
+
+    <line x1="54" y1="42" x2="54" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="54" y1="230" x2="354" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+
+    <!-- Y labels: Loss Increase 0% (y=222) to 10% (y=48) => 17.4px per 1% -->
+    <line x1="54" y1="222" x2="354" y2="222" stroke="#ede7d9"/>
+    <line x1="54" y1="187" x2="354" y2="187" stroke="#ede7d9"/>
+    <line x1="54" y1="152" x2="354" y2="152" stroke="#ede7d9"/>
+    <line x1="54" y1="118" x2="354" y2="118" stroke="#ede7d9"/>
+
+    <text x="47" y="52" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">10%</text>
+    <text x="47" y="121" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">6%</text>
+    <text x="47" y="190" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2%</text>
+    <text x="47" y="225" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">0%</text>
+    <text x="17" y="138" text-anchor="middle" transform="rotate(-90 17 138)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">相对损失增幅 Loss Increase</text>
+
+    <text x="118" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">10¹</text>
+    <text x="225" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">10²</text>
+    <text x="332" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">10³</text>
+    <text x="204" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">纵横比 Aspect Ratio = d_model / n_layer</text>
+
+    <!-- 50M Params (blue) -->
+    <path d="M 88 175 L 128 196 L 178 214 L 222 221 L 270 210 L 312 142" fill="none" stroke="#2d6396" stroke-width="2.2"/>
+    <!-- 274M Params (orange) -->
+    <path d="M 70 204 L 136 213 L 188 221 L 238 218 L 284 196 L 348 84" fill="none" stroke="#c08a2b" stroke-width="2.2"/>
+    <!-- 1.5B Params (teal) -->
+    <path d="M 84 187 L 132 212 L 182 222 L 244 214 L 276 208 L 318 173" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+
+    <!-- Basin callout -->
+    <text x="197" y="62" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">宽达 ~40× 的平坦盆地</text>
+    <text x="197" y="76" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#2a251d">d_model/n_layer ∈ [10, 300]</text>
+    <text x="197" y="90" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#2a251d">损失波动 &lt; 1–2%，且不随规模漂移</text>
+
+    <!-- Legend -->
+    <rect x="64" y="102" width="90" height="50" rx="4" fill="#faf8f3" stroke="#d5cbb6" stroke-width="0.9"/>
+    <line x1="70" y1="115" x2="86" y2="115" stroke="#2d6396" stroke-width="2.2"/>
+    <text x="91" y="118" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#2a251d">50M Params</text>
+    <line x1="70" y1="129" x2="86" y2="129" stroke="#c08a2b" stroke-width="2.2"/>
+    <text x="91" y="132" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#2a251d">274M Params</text>
+    <line x1="70" y1="143" x2="86" y2="143" stroke="#1f5a4c" stroke-width="2.4"/>
+    <text x="91" y="146" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#2a251d">1.5B Params</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 4-2：对照 <a class="chip" href="../../lecture_09.pdf#page=33">PDF p.33</a> 与 <a class="chip" href="../../lecture_09.pdf#page=34">PDF p.34</a>（Kaplan Figure 5）。左图显示跨过 1 层门槛后，2 至 &gt;6 层模型在 \(10^7\) 参数以下高度重合；右图展示纵横比在 50M、274M、1.5B 三个数量级上共享完全相同的宽阔平底盆地，赋予工程师极大的硬件对齐自由度。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=33">PDF p.33</a>（层数对比与 \(10^7\) 参数门槛）· <a class="chip" href="../../lecture_09.pdf#page=34">PDF p.34</a>（Kaplan Figure 5 三联形状超参图与 22% 算力换算尺）</div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-embedding-params">6 · 并非所有参数生而平等：词嵌入层与非嵌入参数</h2>
+
+  <p>到目前为止，细心的你一定注意到了一件事：在 p.30、p.33 和 p.34 的所有横轴上，Kaplan 写的都不是“Total Parameters”，而是加了个括号——<strong><code>Parameters (non-embedding)</code>（非嵌入参数量）</strong>！为什么要费事把词嵌入层（Embedding）扣掉？</p>
+  <p>幻灯片 <a class="chip" href="../../lecture_09.pdf#page=35">PDF p.35</a>（<em>3. Depth/Width: But not all parameters are made equal</em>）把同一批模型按两种横轴口径并排画在一起，画面极具视觉冲击力：</p>
+  <ul>
+    <li><strong>左图：<code>Parameters (with embedding)</code>（包含词嵌入的总参数）</strong>：曲线横轴起点被顶到了 \(10^6\) 附近，各层数曲线（<code>0 Layer</code>、<code>1 Layer</code>、<code>2 Layers</code>、<code>3 Layers</code>、<code>6 Layers</code>、<code>&gt; 6 Layers</code>）像一把撑开的折扇，明显<strong>向下弯曲且彼此错开</strong>！尤其刺眼的是最顶上那条深蓝色的 <strong><code>0 Layer</code></strong>（零层 Transformer，纯粹只有输入词嵌入 + 输出分类头的 bigram 级别模型）：就算你把它的隐藏维度做宽、硬塞进 <strong>5,000 万（\(5\times 10^7\)）个嵌入参数</strong>，它的测试损失依然死死卡在 ~5.85–6.0 纹丝不动！</li>
+    <li><strong>右图：<code>Parameters (non-embedding)</code>（剔除词嵌入后的参数）</strong>：只要把嵌入层参数从横轴减掉，奇迹瞬间发生——不仅 0 层模型自然消失，2 层、3 层、6 层、&gt;6 层模型在整整 6 个数量级（\(10^3 \to 1.5\times 10^9\)）上瞬间拉直并紧贴成一条完美的幂律直线！</li>
+  </ul>
+
+  <h3>6.1 精确算一笔参数与计算账：为什么嵌入参数“不按常规出牌”？</h3>
+  <p>回忆一个标准 Decoder-only Transformer 的总参数量构成（设词表大小 \(V \approx 50{,}257\)，如 GPT-2/Kaplan；层数 \(n_{\text{layer}}\)；模型维度 \(d_{\text{model}}\)；若输入输出权重绑定则 1 份嵌入，若解绑则 2 份）：</p>
+  <div class="formula">
+    \[N_{\text{total}} = \underbrace{12\, n_{\text{layer}}\, d_{\text{model}}^2}_{N_{\text{non-emb}}\;\text{（主体注意力 + FFN 参数）}} + \underbrace{V\, d_{\text{model}}\;(\text{或 } 2 V d_{\text{model}})}_{N_{\text{emb}}\;\text{（词嵌入 + Unembedding 参数）}}\]
+    <small>对比小模型与大模型中 \(N_{\text{emb}}\) 的占比（取 \(V = 50{,}257\)，绑定词表）：<br>
+    • <strong>极小模型</strong>（\(n_{\text{layer}}=4, d_{\text{model}}=256\)）：\(N_{\text{non-emb}} \approx 3.15\text{M}\)，而 \(N_{\text{emb}} = 50{,}257 \times 256 \approx \mathbf{12.9\text{M}}\)——<strong>词嵌入竟占了总参数的 80%！</strong><br>
+    • <strong>大模型</strong>（\(n_{\text{layer}}=48, d_{\text{model}}=1600\)，GPT-2 1.5B）：\(N_{\text{non-emb}} \approx 1.47\text{B}\)，而 \(N_{\text{emb}} \approx 80\text{M}\)——占比骤降至仅 <strong>5.2%</strong>！</small>
+  </div>
+
+  <p>为什么一个词嵌入参数和一个 Transformer 稠密层参数完全不等价？从<strong>前向计算密度（FLOPs per parameter per token）</strong>一眼就能看穿：</p>
+  <ul>
+    <li><strong>主体 Transformer 块参数（\(N_{\text{non-emb}}\)）</strong>：每来一个 Token，<strong>每一个参数都要参与一次乘加运算</strong>（前向 \(2\;\FLOPs/\text{param/token}\)，训练总计 \(6\;\FLOPs/\text{param/token}\)），深度参与上下文混合与语义推理；</li>
+    <li><strong>输入词嵌入矩阵（\(V \times d_{\text{model}}\)）</strong>：本质上是一张<strong>极其稀疏的查表（Lookup Table）</strong>！每来一个 Token，仅仅查出其中<strong>一行</strong>（占比 \(1/V \approx 0.002\%\)），其余 \(99.998\%\) 的参数在该 Token 上压根没有被激活（0 FLOPs 矩阵乘）！因此即使词表很大、塞进几千万个嵌入参数，它也只是一张死记词元映射的静态字典，无法贡献深层表征计算力。（至于输出端的 Unembedding 矩阵 \(d_{\text{model}} \to V\)，它确实需要每个 Token 乘一遍，但在小模型上占总 FLOPs 的比例极高——这就埋下了一颗历史级定时炸弹！）</li>
+  </ul>
+
+  <div class="warn">
+    <span class="tag">重磅伏笔（直通模块 7）：正是这个“剔除嵌入层”的决定，引发了 Kaplan vs Chinchilla 历史悬案！</span>
+    在 p.35 里，剔除 \(N_{\text{emb}}\) 确实让 \(L(N_{\text{non-emb}})\) 变成了一条赏心悦目的直线——但当 Kaplan et al. (2020) 接着做<strong>算力最优（Compute-Optimal）</strong>分析时，他们同时也在算力公式 \(C \approx 6 N_{\text{non-emb}} D\) 中<strong>把嵌入/输出头（last-layer）的 FLOPs 和参数都忽略了</strong>！正如上面算的那样：在小模型上嵌入层占比高达 50%–80%，在大模型上仅占 5%。这种在大小模型间极度不对称的口径偏移，直接把算力最优指数从真实的 \(N_{\text{opt}} \propto C^{0.50}\) 扭曲成了 Kaplan 著名的 \(N_{\text{opt}} \propto C^{0.73}\)！到了<strong>模块 7（PDF p.50–52，Porian et al. 2024 &amp; Pearce &amp; Song 2024）</strong>，我们会完整侦破这起震撼整个大模型界的悬案——此刻先把 p.35 这条伏笔牢牢记在心里！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=35">PDF p.35</a>（含嵌入 vs 非嵌入参数对照图与 0 层模型行为）</div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-moe-value">7 · 延伸深读：MoE 架构下的“参数价值”重构（Abnar et al. 2025）</h2>
+
+  <p>刚刚我们在 p.35 领悟了一个深刻洞察：<strong>词嵌入层之所以特殊，是因为它把“总存储参数量”和“每 Token 实际激活参与计算的参数量”解耦了！</strong> 顺着这个思路往下走一步，现代大模型里还有一个把这种解耦玩到极致的重量级架构——<strong>混合专家模型（Mixture-of-Experts, MoE）</strong>！</p>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_09.pdf#page=36">PDF p.36</a>（<em>Side note – ‘Value of parameters’</em>）指出：<em>“With MoEs, we expect parameter scaling to change”</em>（在 MoE 中，参数缩放规律必然改写），并展示了 Apple 与 MIT 团队的 2025 年代表作 <strong>Abnar et al. (2025)</strong>（<em>Parameters vs FLOPs: Scaling Laws for Optimal Sparsity for Mixture-of-Experts Language Models</em>）。</p>
+
+  <h3>7.1 解耦两大变量：总参数 \(N\)、激活参数 \(N_a\) 与稀疏度 \(S\)</h3>
+  <p>在稠密模型（Dense Transformer）中，总参数量 \(N\) 等于每 Token 激活参数量 \(N_a\)，单 Token 训练算力死死锁在 \(C \approx 6 N D\)。但在稀疏 MoE 模型中（例如共有 \(E\) 个专家、每个 Token 由路由器动态激活 Top-\(k\) 个专家），我们必须把“模型有多大”拆成两个独立维度：</p>
+
+  <div class="formula">
+    \[S = 1 - \frac{N_a}{N} \;\;(\text{或专家级稀疏度 } S = 1 - \frac{k}{E}) \qquad\Longleftrightarrow\qquad N = \frac{N_a}{1 - S}, \qquad C \approx 6\, N_a\, D\]
+    <small>核心物理分离：<strong>内存容量 / 知识存储</strong>由总参数 \(N\) 决定；而<strong>每 Token 的实际计算量（FLOPs）</strong>仅由激活参数 \(N_a\) 决定！当稀疏度 \(S = 0\%\) 时退化为稠密模型（\(N_a = N\)）；当 \(S = 95\%\) 时，总参数量是激活参数的 <strong>20 倍</strong>，但每个 Token 花掉的 FLOPs 只看那 \(5\%\) 的激活参数！</small>
+  </div>
+
+  <h3>7.2 精读 p.36 三张原图：为何 \(N^*\) 向右跑，而 \(N_a^*\) 却向左跑？</h3>
+  <p>仔细观察 <a class="chip" href="../../lecture_09.pdf#page=36">PDF p.36</a> 的三张实证图（在固定等算力 IsoFLOP 预算下，颜色从浅橙 \(S=0\%\) 稠密渐变到深紫 \(S=95\%\text{–}98\%\) 高稀疏，星号标出每条稀疏度 U 形曲线的最低 Loss 点）：</p>
+  <ol>
+    <li><strong>左图 (b) <code>Optimal Total Parameters N*</code>（最优总参数量）</strong>：随着 MoE 稀疏度 \(S\) 从 \(0\%\) 一路提升到 \(95\%\)，U 形曲线的谷底（星号）一路<strong>向右下方滑行</strong>！最优总参数量 \(N^*\) 从稠密模型的 <strong>~1B</strong> 狂飙了整整 10 倍至 <strong>~10B</strong>，同时预训练损失 \(L\) 从 <strong>~2.43</strong> 暴跌至 <strong>~2.20</strong>！（绿线构成不同稀疏度下的全局下包络线。）</li>
+    <li><strong>中图 (c) <code>Optimal Active Parameters N_a*</code>（最优激活参数量）</strong>：同一批实验，把横轴换成每 Token 激活参数 \(N_a\) 后，神奇的反方向移动出现了——随着稀疏度 \(S\) 升高，U 形曲线谷底（星号）一路<strong>向左下方滑行</strong>！最优激活参数量 \(N_a^*\) 反而从稠密模型的 <strong>~1B</strong> <strong>缩小了一半以上，降到 ~450M–500M</strong>！</li>
+    <li><strong>右图 (b) <code>IsoFLOP surface over sparsity and active parameters</code>（三维等算力曲面）</strong>：将横轴 \(N_{\text{active}}\)（\(66\text{M} \to 10\text{B}\)）与纵轴 \(S\)（\(0\% \to 98\%\)）张成二维平面，Loss 呈现出一张光滑的倾斜曲面——沿高稀疏方向稳定下沉，但随着 \(S\) 逼近极限，受限于总显存墙与路由开销，最终需结合部署显存预算（Memory Budget）共同确定最优稀疏度！</li>
+  </ol>
+
+  <div class="insight">
+    <span class="tag">透视这一反向漂移背后的算力经济学</span>
+    为什么固定总 FLOPs 时，提高稀疏度 \(S\) 会同时让<strong>最优总参数 \(N^*\) 变大（1B→10B）</strong>、而<strong>最优激活参数 \(N_a^*\) 变小（1B→0.45B）</strong>？<br>
+    答案极其美妙：在固定总算力 \(C \approx 6 N_a D\) 下，\(N_a\) 越小，意味着你可以把同一笔 FLOPs 用来训练<strong>更多的 Token \(D = C / (6 N_a)\)</strong>！<br>
+    • 对稠密模型而言，不敢把 \(N_a\) 做小，因为 \(N = N_a\)，缩小 \(N_a\) 会同步阉割模型的知识存储容量；<br>
+    • 而 MoE 通过把大量非激活专家放在总参数 \(N\) 里，<strong>廉价地保住了甚至 10 倍放大了模型总容量 \(N^*\)</strong>！于是模型不再需要靠庞大的激活宽度去硬撑容量，反而主动把激活参数 \(N_a^*\) 往左压缩到 ~450M，把省出来的单步 FLOPs 全部换算成<strong>超过 2 倍的额外训练 Token \(D\)</strong>——结果就是<strong>“总容量更大 × 训练 Token 更多 × 推理单步更便宜”的三重红利</strong>！这正是 DeepSeek-V3（671B 总参 / 37B 激活，稀疏度 \(S \approx 94.5\%\)）等现代超稀疏 MoE 横扫天下的底层缩放定律！
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Abnar et al. 2025 MoE 等算力缩放：总参数右移与激活参数左移对比图">
+  <defs>
+    <marker id="arr-moe-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+    </marker>
+    <marker id="arr-moe-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="350" rx="8" fill="#faf8f3"/>
+  <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">MoE 参数价值解耦：固定 IsoFLOP 下稀疏度 S 升高导致 N* 右移而 N_a* 左移（Abnar et al. 2025 · PDF p.36）</text>
+
+  <!-- Left panel: Optimal Total Parameters N* (shifts RIGHT & DOWN) -->
+  <g transform="translate(24, 44)">
+    <rect width="378" height="284" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="189" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">① 最优总参数量 N*：随稀疏度 S 升高向【右下】大步扩展</text>
+
+    <line x1="54" y1="42" x2="54" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="54" y1="230" x2="354" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+
+    <line x1="54" y1="84" x2="354" y2="84" stroke="#ede7d9"/>
+    <line x1="54" y1="132" x2="354" y2="132" stroke="#ede7d9"/>
+    <line x1="54" y1="180" x2="354" y2="180" stroke="#ede7d9"/>
+
+    <text x="47" y="54" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">3.0</text>
+    <text x="47" y="114" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2.6</text>
+    <text x="47" y="174" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2.4</text>
+    <text x="47" y="222" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2.2</text>
+    <text x="17" y="138" text-anchor="middle" transform="rotate(-90 17 138)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">预训练损失 Loss L</text>
+
+    <!-- X ticks: 178M(72), 1B(162), 4B(232), 10B(284), 26B(338) -->
+    <text x="72" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#78705d">178M</text>
+    <text x="162" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#c08a2b" font-weight="700">1B</text>
+    <text x="232" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#78705d">4B</text>
+    <text x="284" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#605690" font-weight="700">10B</text>
+    <text x="338" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#78705d">26B</text>
+    <text x="204" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">总参数量 Total Parameters N（对数）</text>
+
+    <!-- S=0% Dense U-curve (peach/amber): min at x=162, y=150 -->
+    <path d="M 68 112 Q 112 150 162 150 Q 222 150 326 62" fill="none" stroke="#d4955e" stroke-width="2.3"/>
+    <!-- S=50% U-curve (rose): min at x=204, y=172 -->
+    <path d="M 68 96 Q 134 172 204 172 Q 266 172 338 96" fill="none" stroke="#a66278" stroke-width="2.3"/>
+    <!-- S=80% U-curve (purple): min at x=244, y=194 -->
+    <path d="M 68 80 Q 160 194 244 194 Q 300 194 344 132" fill="none" stroke="#6d4c8a" stroke-width="2.3"/>
+    <!-- S=95% U-curve (deep purple/green envelope): min at x=284, y=214 -->
+    <path d="M 68 58 Q 186 214 284 214 Q 320 214 348 182" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+
+    <!-- Minima stars / dots + trajectory arrow -->
+    <circle cx="162" cy="150" r="4.5" fill="#d4955e" stroke="#2a251d" stroke-width="1"/>
+    <circle cx="204" cy="172" r="4.5" fill="#a66278" stroke="#2a251d" stroke-width="1"/>
+    <circle cx="244" cy="194" r="4.5" fill="#6d4c8a" stroke="#2a251d" stroke-width="1"/>
+    <circle cx="284" cy="214" r="5" fill="#1f5a4c" stroke="#2a251d" stroke-width="1.1"/>
+
+    <line x1="170" y1="154" x2="274" y2="209" stroke="#605690" stroke-width="1.8" stroke-dasharray="4,2" marker-end="url(#arr-moe-r)"/>
+
+    <rect x="64" y="182" width="136" height="40" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="0.9"/>
+    <text x="132" y="198" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#605690">S: 0% → 95%</text>
+    <text x="132" y="213" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#2a251d">N* 从 ~1B 暴增至 ~10B</text>
+  </g>
+
+  <!-- Right panel: Optimal Active Parameters N_a* (shifts LEFT & DOWN) -->
+  <g transform="translate(418, 44)">
+    <rect width="378" height="284" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="189" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">② 最优激活参数 N_a*：随稀疏度 S 升高向【左下】收缩！</text>
+
+    <line x1="54" y1="42" x2="54" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="54" y1="230" x2="354" y2="230" stroke="#2a251d" stroke-width="1.3"/>
+
+    <line x1="54" y1="84" x2="354" y2="84" stroke="#ede7d9"/>
+    <line x1="54" y1="132" x2="354" y2="132" stroke="#ede7d9"/>
+    <line x1="54" y1="180" x2="354" y2="180" stroke="#ede7d9"/>
+
+    <text x="47" y="54" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2.7</text>
+    <text x="47" y="114" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2.5</text>
+    <text x="47" y="174" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2.3</text>
+    <text x="47" y="222" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2.2</text>
+    <text x="17" y="138" text-anchor="middle" transform="rotate(-90 17 138)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">预训练损失 Loss L</text>
+
+    <!-- X ticks: 178M(72), 485M(156), 1B(226), 2B(284), 4B(340) -->
+    <text x="72" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#78705d">178M</text>
+    <text x="156" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#1f5a4c" font-weight="700">485M</text>
+    <text x="226" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#c08a2b" font-weight="700">1B</text>
+    <text x="284" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#78705d">2B</text>
+    <text x="340" y="246" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#78705d">4B</text>
+    <text x="204" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">激活参数量 Active Parameters N_a（对数）</text>
+
+    <!-- S=0% Dense: min at x=226, y=126 -->
+    <path d="M 68 58 Q 148 126 226 126 Q 290 126 346 96" fill="none" stroke="#d4955e" stroke-width="2.3"/>
+    <!-- S=50%: min at x=204, y=156 -->
+    <path d="M 68 88 Q 138 156 204 156 Q 280 156 346 118" fill="none" stroke="#a66278" stroke-width="2.3"/>
+    <!-- S=80%: min at x=182, y=184 -->
+    <path d="M 68 120 Q 128 184 182 184 Q 268 184 346 138" fill="none" stroke="#6d4c8a" stroke-width="2.3"/>
+    <!-- S=95%: min at x=156, y=214 -->
+    <path d="M 68 164 Q 112 214 156 214 Q 256 214 346 156" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+
+    <!-- Minima + leftward arrow -->
+    <circle cx="226" cy="126" r="4.5" fill="#d4955e" stroke="#2a251d" stroke-width="1"/>
+    <circle cx="204" cy="156" r="4.5" fill="#a66278" stroke="#2a251d" stroke-width="1"/>
+    <circle cx="182" cy="184" r="4.5" fill="#6d4c8a" stroke="#2a251d" stroke-width="1"/>
+    <circle cx="156" cy="214" r="5" fill="#1f5a4c" stroke="#2a251d" stroke-width="1.1"/>
+
+    <line x1="220" y1="133" x2="164" y2="205" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="4,2" marker-end="url(#arr-moe-l)"/>
+
+    <rect x="206" y="182" width="142" height="40" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+    <text x="277" y="198" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">N_a* 收缩 ~2× → 省单步算力</text>
+    <text x="277" y="213" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#2a251d">腾出 FLOPs 多训 2× Token！</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 4-3：对照 <a class="chip" href="../../lecture_09.pdf#page=36">PDF p.36</a>（Abnar et al. 2025）还原的 MoE 等算力（IsoFLOP）缩放规律。稀疏度 \(S\) 从 0% 升至 95% 时，由于容量与每 Token 计算量解耦，最优总参数 \(N^*\) 向右下大幅扩张（1B → 10B），而最优激活参数 \(N_a^*\) 反向往左下收缩（1B → 485M），把节省下来的单 Token 算力全部转化为更多训练 Token 与更低 Loss。</div>
+  </div>
+
+  <div class="paper-card" id="paper-abnar-2025">
+    <h3>Parameters vs FLOPs: Scaling Laws for Optimal Sparsity for Mixture-of-Experts Language Models</h3>
+    <div class="paper-meta"><span class="org">Apple · MIT</span> · Samira Abnar*, Harshay Shah*, Dan Busbridge, Alaaeldin Mohamed Elnouby Ali, Josh Susskind, Vimal Thilak* · arXiv:2501.12370 (2025)</div>
+    <div class="tldr">一句话定位：系统构建了稀疏 MoE 语言模型的三维联合缩放定律（总参数 \(N\)、激活参数 \(N_a\)、稀疏度 \(S\)），证明在给定算力下提高稀疏度能同时实现“更大总容量、更小激活算力、更低预训练损失”，并给出了显存与算力双重约束下的最优稀疏度方程。</div>
+    <h4>核心发现与系统约束</h4>
+    <ul>
+      <li><strong>为什么稀疏度不会无限趋近 100%？</strong> 在纯 IsoFLOP 视角（仅限制训练 FLOPs、不限显存）下，损失确实随稀疏度 \(S\) 升高单调下降；但在真实硬件上存在两大物理硬约束：① <strong>总显存墙（Memory Budget）</strong>——总参数 \(N = N_a / (1 - S)\) 受限于集群可用 HBM 容量；② <strong>路由负载与通信开销（All-to-All / 专家容量因子）</strong>——回顾 Lecture 8 模块 10，专家过细过稀疏会放大跨卡通信与负载不均衡。</li>
+      <li><strong>与本讲主线的呼应</strong>：到<strong>模块 8（PDF p.55）</strong>，我们还会再次见到 Abnar et al. (2025) 作为“IsoFLOPs 跨架构普适性”的典范——用统一的三维等算力曲面，即可在训练旗舰 MoE 之前精准算出给定显存与 FLOPs 下的黄金稀疏度 \(S^*\)。</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=36">PDF p.36</a>（Abnar et al. 2025：MoE 稀疏度下的最优总参 \(N^*\)、激活参 \(N_a^*\) 与三维 IsoFLOP 曲面）</div>
+
+  <!-- ==================== 8 ==================== -->
+  <h2 id="sec-misconceptions">8 · 三个高频误区与模型工程决策速查表</h2>
+
+  <div class="warn">
+    <span class="tag">误区一：“新论文提出了某某线性注意力 / 卷积替代架构，在 125M 模型上比 Transformer 低了 0.05 Perplexity，说明它能全面取代 Transformer！”</span>
+    <strong>最经典的新手踩坑！</strong> <a class="chip" href="../../lecture_09.pdf#page=31">PDF p.31</a> 的 Tay et al. (2022) 已经用 11 种架构的血泪教训证明：单点小模型的胜负说明不了任何问题！DConv、LConv、MLP-Mixer 在 Tiny/Mini 尺度都能紧咬甚至压制 Vanilla Transformer，却在 Base → Large → 3B 尺度因缩放斜率变缓而惨遭反超；Performer 更是在中等规模便过早躺平。评价任何新架构的唯一金标准，是<strong>跨越至少 3–4 个数量级 FLOPs 画出完整的 IsoFLOP 缩放曲线，并检验斜率是否至少与 Transformer-GLU 持平！</strong>
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“Kaplan Figure 5 证明纵横比和深度几乎不影响 Loss，所以我把一个 70B 模型做成 2 层超宽模型（或 500 层超窄模型）也一样好！”</span>
+    <strong>滥用“平坦盆地”的边界外推错误！</strong> 仔细看 <a class="chip" href="../../lecture_09.pdf#page=34">PDF p.34</a> 中图：平坦盆地覆盖的是 \(d_{\text{model}}/n_{\text{layer}} \in [10, 300]\)（损失变化 &lt; 1%–2%）；一旦冲出盆地两端（比如纵横比超过 1000 或小于 5），Loss 曲线立刻陡峭上扬（增幅飙升至 5%–8%，按右图换算标尺相当于<strong>白白烧掉超过 2 倍的训练算力</strong>！）。更何况在极深窄模型里还会遭遇严重的梯度传播不稳定、训练发散以及推理串行高延迟。盆地的真正用法是：<strong>稳稳待在 \([32, 160]\) 核心区内部，在该区间内优先对齐硬件并行与张量核效率！</strong>
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“做 MoE 模型时，既然固定了总 FLOPs，那每个 Token 的激活参数 \(N_a\) 应该跟同算力的稠密 Chinchilla 最优参数量保持一致！”</span>
+    <strong>直觉与实证恰恰相反！</strong> 根据 <a class="chip" href="../../lecture_09.pdf#page=36">PDF p.36</a>（Abnar et al. 2025），在固定 IsoFLOP 预算下，随着 MoE 稀疏度 \(S\) 升高，最优激活参数 \(N_a^*\) <strong>并不是固定的，而是显著小于同算力稠密最优参数量（向左下方移动）</strong>！因为非激活专家已经承担了大量参数记忆容量，主动缩小 \(N_a\) 可以把更多 FLOPs 腾出来延长训练 Token 数 \(D = C/(6N_a)\)，从而在相同算力下拿到比“固定 \(N_a = N_{\text{dense}}^*\)”低得多的 Loss。
+  </div>
+
+  <h3>模型工程四维决策速查表（PDF p.28–36 汇总）</h3>
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>工程维度</th>
+          <th>缩放行为规律（斜率 vs 截距）</th>
+          <th>小模型能否外推？</th>
+          <th>现代 LLM 实战黄金法则</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>架构选择</strong>（p.30–31）</td>
+          <td><strong>既改截距，又改斜率！</strong> 存在明显的尺度交叉风险</td>
+          <td>不能靠单点；必须跨 \(\ge 3\) 个算力量级画完整缩放曲线</td>
+          <td>以 Transformer + SwiGLU 为稳健基线；大规模算力下引入稀疏 MoE；慎选未经大规模斜率验证的线性/卷积替代品</td>
+        </tr>
+        <tr>
+          <td><strong>优化器</strong>（p.32）</td>
+          <td><strong>主要改截距，斜率近乎不变</strong>（如 RHN 上 \(-0.094\) vs \(-0.095\)）</td>
+          <td>中等尺度可较可靠预测，但需配合正确的学习率缩放（见模块 5 \(\muP\)）</td>
+          <td>LLM 默认 AdamW；新优化器（如 Muon）用等算力截距倍率（如 1.3×–2×）精确评估投入产出比</td>
+        </tr>
+        <tr>
+          <td><strong>深度与形状超参</strong>（p.33–34）</td>
+          <td>1→2 层巨变；\(\ge 2\) 层后在宽阔盆地内极度平坦且<strong>尺度不变</strong></td>
+          <td><strong>极易迁移！</strong> 50M / 274M / 1.5B 谷底高度对齐</td>
+          <td>待在 \(d_{\text{model}}/n_{\text{layer}} \in [32, 160]\)、\(d_{\text{head}} \in \{64, 128\}\) 盆地内，优先满足 Tensor Core、FlashAttention 与 TP/PP 整除需求</td>
+        </tr>
+        <tr>
+          <td><strong>参数口径与 MoE</strong>（p.35–36）</td>
+          <td>嵌入参数查表稀疏、不遵循主体幂律；MoE 将容量 \(N\) 与算力 \(N_a\) 解耦</td>
+          <td><strong>口径必须统一！</strong> 忽略嵌入层 FLOPs 会严重扭曲小模型算力最优斜率</td>
+          <td>做 Chinchilla/IsoFLOP 拟合必须完整计入总参数与输出头 FLOPs；MoE 必须联合优化三维曲面 \((N_a, S, D)\)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- ==================== 9 Quiz ==================== -->
+  <h2 id="sec-quiz">9 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【实验方法批判】某研究团队宣称发明了新一代无注意力架构 <code>FastConvNet</code>，并在 60M 参数、5B tokens 的单点实验中以 2.91 的测试损失击败了标准 Transformer（2.95）。作为技术负责人，你要不要立刻批准他们用 10,000 张 B200 训一个 70B 版本的 <code>FastConvNet</code>？请结合 Tay et al. (2022)（PDF p.31）给出完整的否决理由与正确的验证方案。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>坚决否决！</strong> 理由来自 Tay et al. (2022) 揭示的跨架构“斜率交叉陷阱”：<br>
+        1. <strong>单点领先可能只是小尺度归纳偏置红利</strong>：卷积类架构（如 p.31 中的 DConv、LConv）在 Tiny/Small 尺度极易靠强局部偏置打平甚至小胜标准 Transformer，但一旦进入大算力区间，由于缺乏全局动态路由能力，其缩放斜率明显变缓、曲线提前弯曲，最终被 Transformer 远远甩开；<br>
+        2. <strong>参数量相等不等于算力相等</strong>：必须以实际 FLOPs（而非仅参数量）为横轴做公平对比；<br>
+        3. <strong>正确的低成本验证方案</strong>：先花不到目标算力 0.5% 的预算，在至少 <strong>4 个跨越 2–3 个数量级的等算力档位</strong>（例如 \(10^{18}, 10^{19}, 10^{20}, 10^{21}\;\FLOPs\)，对应约 50M、150M、500M、1.5B 模型）上，将 <code>FastConvNet</code> 与现代 <strong>Transformer-SwiGLU</strong> 基线同场竞技。只有当 <code>FastConvNet</code> 的双对数斜率<strong>至少不逊于基线</strong>（差距未见收窄或反超趋势）、且实测硬件 MFU 达标时，才有资格放行大规模训练。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【幂律换算】在 Hestness et al. (2017) 的 Depth-10 RHN 字符语言建模实验（PDF p.32）中，SGD 曲线拟合为 \(\varepsilon_{\text{SGD}}(m) = 5.37\, m^{-0.094}\)，Adam 曲线拟合为 \(\varepsilon_{\text{Adam}}(m) = 5.25\, m^{-0.095}\)。当训练集大小为 \(m = 2^{25}\) 字符时，请计算：(a) Adam 与 SGD 各自的预测验证损失；(b) 若想用 SGD 达到 Adam 在 \(m = 2^{25}\) 处取得的相同验证损失，需要多大的训练集（是 \(2^{25}\) 的多少倍）？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) 先算 \(m = 2^{25} \approx 3.3554 \times 10^7\)，\(\ln m = 25 \ln 2 \approx 17.3287\)：<br>
+        • \(\varepsilon_{\text{SGD}}(2^{25}) = 5.37 \cdot e^{-0.094 \times 17.3287} = 5.37 \cdot e^{-1.6289} \approx 5.37 \times 0.19615 \approx \mathbf{1.053}\)；<br>
+        • \(\varepsilon_{\text{Adam}}(2^{25}) = 5.25 \cdot e^{-0.095 \times 17.3287} = 5.25 \cdot e^{-1.6462} \approx 5.25 \times 0.19278 \approx \mathbf{1.012}\)。<br>
+        （与 p.32 原图在 \(2^{25}\) 处读数完全吻合：绿虚线约 1.05、红虚线约 1.01！）<br>
+        (b) 令 \(5.37\, m_{\text{SGD}}^{-0.094} = 1.012\)，即 \(\left(\frac{m_{\text{SGD}}}{2^{25}}\right)^{0.094} = \frac{1.053}{1.012} \approx 1.0405\)，两边取 \(1/0.094 \approx 10.638\) 次方：
+        \[\frac{m_{\text{SGD}}}{2^{25}} = (1.0405)^{10.638} \approx \mathbf{1.526\times}.\]
+        也就是说，看似微小的 0.041 损失优势，在 \(\alpha \approx 0.094\) 的平缓幂律下，等价于直接把训练语料规模凭空放大了 <strong>52.6%</strong>！
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【定量反推】Kaplan et al. (2020) Figure 5 右图（PDF p.34）标注了一条极为经典的工程换算尺：“<strong>22% additional compute compensates for 1% loss increase</strong>”（多花 22% 的算力可以抵消 1% 的损失上升）。假设算力最优损失服从幂律 \(L(C) \propto C^{-\alpha_C}\)，请由“1% 损失上升 ↔ 22% 额外算力”精确反推出 Kaplan 论文中算力缩放指数 \(\alpha_C\) 的数值！并据此估算：若某种糟糕的形状超参导致 3% 的损失增加，大约相当于浪费了多少比例的训练算力？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        若 \(L(C) = c \cdot C^{-\alpha_C}\)，当算力变为 \(1.22\, C\) 时损失刚好下降 \(1\%\)（即抵消 \(1.01\times\) 损失增幅），满足：
+        \[(1.22)^{-\alpha_C} = \frac{1}{1.01} \quad\Longrightarrow\quad \alpha_C = \frac{\ln(1.01)}{\ln(1.22)} \approx \frac{0.009950}{0.19885} \approx \mathbf{0.050}.\]
+        <strong>完美印证！</strong> 这与 Kaplan et al. (2020) 著名的算力缩放指数 \(\alpha_C^{\min} \approx 0.050\) 严丝合缝！<br>
+        据此估算 <strong>3% 损失增加</strong>（损失变为 \(1.03\times\)）对应的算力补偿倍率：
+        \[\frac{C'}{C} = (1.03)^{1/0.050} = (1.03)^{20} \approx \mathbf{1.806\times}\]
+        ——也就是需要多烧掉高达 <strong>80.6%</strong> 的额外算力才能抹平 3% 的损失！这深刻说明：虽然纵横比盆地很宽，但绝不能跑出盆地去承受 3%–5% 的“看似不大”的损失恶化！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【参数账本与悬案推演】设一个现代大模型采用 128K 大词表（\(V = 128{,}000\)，输入输出词嵌入不绑定，故 \(N_{\text{emb}} = 2 V d_{\text{model}}\)），主体非嵌入参数近似为 \(N_{\text{non-emb}} = 12\, n_{\text{layer}}\, d_{\text{model}}^2\)。请分别计算两个模型中嵌入参数占总参数的比例：(a) 代理小模型：\(n_{\text{layer}} = 12, d_{\text{model}} = 768\)；(b) 旗舰大模型：\(n_{\text{layer}} = 80, d_{\text{model}} = 8192\)。并简述为什么词表越大，按 Kaplan 口径忽略嵌入层造成的缩放拟合失真就越严重？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>代理小模型（12 层, \(d = 768\)）</strong>：<br>
+        • \(N_{\text{non-emb}} = 12 \times 12 \times 768^2 = 144 \times 589{,}824 \approx \mathbf{84.9\text{M}}\)；<br>
+        • \(N_{\text{emb}} = 2 \times 128{,}000 \times 768 \approx \mathbf{196.6\text{M}}\)；<br>
+        • 总参数 \(N_{\text{total}} \approx 281.5\text{M}\)，嵌入参数占比高达 \(196.6 / 281.5 \approx \mathbf{69.8\%}\)！（嵌入层比整个 Transformer 主体大两倍多！）<br>
+        (b) <strong>旗舰大模型（80 层, \(d = 8192\)）</strong>：<br>
+        • \(N_{\text{non-emb}} = 12 \times 80 \times 8192^2 = 960 \times 67{,}108{,}864 \approx \mathbf{64.42\text{B}}\)；<br>
+        • \(N_{\text{emb}} = 2 \times 128{,}000 \times 8192 \approx \mathbf{2.10\text{B}}\)；<br>
+        • 总参数 \(N_{\text{total}} \approx 66.52\text{B}\)，嵌入参数占比暴跌至仅 \(2.10 / 66.52 \approx \mathbf{3.15\%}\)。<br>
+        <strong>对缩放拟合的失真机制</strong>：在 128K 现代大词表（如 Llama 3 / Qwen 3）下，小模型的真实总参和输出头 Unembedding FLOPs 被 \(V d_{\text{model}}\) 严重主导，而大模型几乎不受影响。如果做小模型缩放实验时像 Kaplan 那样把嵌入层剔除，会导致小模型的真实参数/算力成本被系统性严重低估，从而在拟合 \(N_{\text{opt}}(C) \propto C^a\) 时把斜率 \(a\) 人为拉高（如把 \(0.50\) 拉偏到 \(0.73\)）——这正是模块 7 剖析 Kaplan vs Chinchilla 悬案的核心钥匙！
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【MoE 等算力推演】根据 Abnar et al. (2025)（PDF p.36），固定总训练预算为 \(C = 6 \times 10^{22}\;\FLOPs\)。现对比两个在各自稀疏度下达到 IsoFLOP 最优的模型：① 稠密模型（\(S = 0\%\)），最优总参 \(N_{\text{dense}}^* = N_a^* = 10\text{B}\)；② 稀疏 MoE（\(S = 90\%\)，即 \(N = 10 N_a\)），根据 p.36 的左移趋势，其最优激活参数降至 \(N_{a,\text{moe}}^* = 5\text{B}\)。请分别计算两者的：(a) 总参数量 \(N\)；(b) 分配到的训练 Token 数 \(D = C / (6 N_a)\)；(c) 比较两者在训练显存占用与单 Token 推理算力上的核心权衡。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>总参数量 \(N\)</strong>：<br>
+        • 稠密模型：\(N_{\text{dense}}^* = \mathbf{10\text{B}}\)；<br>
+        • 90% 稀疏 MoE：\(N_{\text{moe}}^* = \dfrac{N_{a,\text{moe}}^*}{1 - S} = \dfrac{5\text{B}}{0.10} = \mathbf{50\text{B}}\)（总容量是稠密模型的 <strong>5×</strong>！）。<br>
+        (b) <strong>分配到的训练 Token 数 \(D = C / (6 N_a)\)</strong>：<br>
+        • 稠密模型：\(D_{\text{dense}} = \dfrac{6 \times 10^{22}}{6 \times 10^{10}} = \mathbf{1.0\text{T}}\;\text{tokens}\)（\(100\times N_{\text{dense}}^*\)）；<br>
+        • 90% 稀疏 MoE：\(D_{\text{moe}} = \dfrac{6 \times 10^{22}}{6 \times 5 \times 10^9} = \mathbf{2.0\text{T}}\;\text{tokens}\)（训练 Token 数直接<strong>翻倍</strong>！）。<br>
+        (c) <strong>系统权衡</strong>：在完全相同的训练总 FLOPs 下，MoE 既获得了 <strong>5× 的总知识容量</strong>，又吃进了 <strong>2× 的训练数据</strong>，而且在线推理时每个 Token 只需执行 <strong>5B 级别（减半）</strong>的矩阵乘算力，因此预训练 Loss 大幅领先、单步推理 FLOPs 减半；但它付出的代价是<strong>静态权重显存暴增 5×</strong>（必须装下全部 50B 参数，否则小批量推理时受限于 HBM 显存容量与带宽，且分布式训练需要引入 Expert Parallelism 的 All-to-All 通信）。这正是“Parameters vs FLOPs”标题的精髓所在！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_03.html"><span class="dir">← 上一模块</span>模块 3 · 高级数据缩放：配比、分布偏移、重复与数据筛选</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>模块 5 · 临界批量、μP 学习率迁移与下游缩放警示</a>
+  </div>
+</div></main>
+</body>
+</html>

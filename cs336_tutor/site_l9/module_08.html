@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8 · 超越训练最优：推理最优、跨模态 IsoFLOPs 与全讲复盘 · CS336 Lecture 9 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L9</a><span>缩放定律基础深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 缩放定律的历史与数据缩放理论</div>
+    <a href="module_01.html">1 · 为何需要缩放定律与历史谱系（1993–2017）</a>
+    <a href="module_02.html">2 · 数据缩放幂律与数学理论（均值估计到本征维度）</a>
+    <a href="module_03.html">3 · 高级数据缩放：配比、分布偏移、重复与数据筛选</a>
+    <div class="nav-group">第二部分 · 模型工程与超参数缩放定律</div>
+    <a href="module_04.html">4 · 架构、优化器与形状超参的缩放定律</a>
+    <a href="module_05.html">5 · 临界批量、μP 学习率迁移与下游缩放警示</a>
+    <div class="nav-group">第三部分 · 算力最优联合缩放与实战全景</div>
+    <a href="module_06.html">6 · 模型-数据联合缩放与 Chinchilla 三大拟合法</a>
+    <a href="module_07.html">7 · Kaplan vs Chinchilla 悬案侦破与 Method 3 复核</a>
+    <a href="module_08.html" class="active">8 · 超越训练最优：推理最优、跨模态 IsoFLOPs 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 9 (Tatsu Hashimoto)<br><a href="../../lecture_09.pdf">原始 PDF · 57 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">MODULE 08 · 第三部分 · 算力最优联合缩放与实战全景</div>
+<h1>超越训练最优：推理最优、跨模态 IsoFLOPs 与全讲复盘</h1>
+<p class="lede">当我们费尽周折侦破了 Kaplan 与 Chinchilla 的百年悬案、把“20 tokens/param”的训练算力最优法则牢牢攥在手里时，真实世界的工业部署立刻向我们抛出了一个更锋利的反问：<strong>既然 Chinchilla 说 70B 模型训 1.4T tokens 就已达到算力最优，为什么 Meta 却把 Llama 3 70B 硬生生喂到了 15T tokens（215 tokens/param，超过 Chinchilla 整整 10 倍）？为什么 Llama 3 8B 甚至喂到了 1,875 tokens/param？</strong>在 Lecture 9 的收官模块里，我们逐页精读 PDF p.54–57：先用拉格朗日乘数法把“全生命周期推理算力 \(2 N D_{\text{inf}}\)”纳入优化目标，彻底讲透现代开源大模型的<strong>推理最优过训练（Inference-Optimal Overtraining）</strong>经济学；再见证 <strong>IsoFLOPs</strong> 如何以惊人的普适性跨界征服文本扩散模型（Gulrajani &amp; Hashimoto, 2023）与混合专家 MoE（Abnar et al., 2025）；随后带着全讲的武器库回到开篇 PDF p.2 的<strong>“一万张 B200 训一个月”</strong>终极考题，亲手写出一份端到端的工业级缩放工程剧本；最后站上 PDF p.57 的山顶，把 8 个模块熔铸为一张贯穿数据、模型与预测力的<strong>缩放定律大统一心智地图</strong>。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-inference-optimal">超越训练最优：推理最优过训练的经济学与拉格朗日推导（PDF p.54）</a></li>
+    <li><a href="#sec-isoflops-everywhere">IsoFLOPs 无处不在：文本扩散模型与 MoE 三维缩放面（PDF p.55）</a></li>
+    <li><a href="#sec-playbook">端到端工程剧本：如何花掉一万张 B200 一个月的算力？（PDF p.56 &amp; 回扣 p.2）</a></li>
+    <li><a href="#sec-grand-recap">Lecture 9 全讲 8 模块大统一总复盘与 6 步上线前审计清单（PDF p.57）</a></li>
+    <li><a href="#sec-quiz">终极综合自测题（6 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-inference-optimal">1 · 超越训练最优：推理最优过训练的经济学与拉格朗日推导</h2>
+
+<p>翻到幻灯片 p.54（<em>Important note – train-optimal is likely not what you want</em>），Tatsu Hashimoto 开头两句话一针见血地戳破了“死背 Chinchilla 20× 法则”的教条主义：</p>
+<ul>
+  <li><strong>“Chinchilla aims to tell you what gives the best model for fixed training compute..”</strong>——Chinchilla 回答的问题是：<em>如果我把模型训完、测完验证集困惑度，然后就立刻把它扔进垃圾桶再也不用，怎样分配 \((N, D)\) 最省训练 FLOPs？</em></li>
+  <li><strong>“But most of the compute in a real deployment is inference.. So we should ‘over’ train.”</strong>——但在真实生产环境与开源生态里，训练是一次性固定成本（upfront cost），推理则是持续数月乃至数年、服务数百万用户与亿万次 API 调用的长期变动成本！每生成 1 个推理 token，模型都要把全部（或激活的）权重从 HBM 搬运并做一次前向计算，消耗约 \(2N\;\FLOPs\)（更致命的是，自回归解码受限于 HBM 内存带宽，模型越小，首字延迟与单 token 吞吐优势越是指数级放大，甚至决定模型能不能塞进单张消费级 GPU！）。</li>
+</ul>
+
+<h3>1.1 时代演进谱：从 2× 欠训到 215× 乃至 1,875× 过训练（PDF p.54）</h3>
+
+<p>幻灯片 p.54 列出了从 2020 到 2024 年六座极具代表性的模型里程碑，忠实勾勒出整个行业词参比 \(D/N\) 横跨两个数量级的范式跃迁（表末一行标注“扩展对照”的近期小尺寸强模型为导师补充，便于看清端点边界）：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>模型名称</th>
+      <th>发布年份</th>
+      <th>参数量 \(N\)</th>
+      <th>预训练 Token 数 \(D\)</th>
+      <th>词参比 \(D/N\)<br>（PDF p.54 原文口径）</th>
+      <th>相对 Chinchilla (20×)</th>
+      <th>背后的算力范式阶段</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>GPT-3</strong></td><td>2020</td><td>175B</td><td>~300B</td><td><strong>2 tokens / param</strong><br><small>（精确 1.71×，幻灯片取整 2×）</small></td><td>0.1×（严重欠训）</td><td>Kaplan \(C^{0.73}\) 范式巅峰：重参数、轻数据</td>
+    </tr>
+    <tr>
+      <td><strong>Chinchilla</strong></td><td>2022</td><td>70B</td><td>1.4T</td><td><strong>20 tokens / param</strong></td><td><strong>1.0×（训练最优基准）</strong></td><td>等比例算力最优基准：\(C_{\text{train}} = 6ND\) 极小值</td>
+    </tr>
+    <tr>
+      <td><strong>LLaMA 65B</strong></td><td>2023.02</td><td>65B</td><td>1.4T</td><td><strong>22 tokens / param</strong></td><td>1.1×</td><td>开源觉醒：Meta 明确指出小模型长训对推理极友好（同系列 7B 达 143×）</td>
+    </tr>
+    <tr>
+      <td><strong>Llama 2 70B</strong></td><td>2023.07</td><td>70B</td><td>2.0T</td><td><strong>29 tokens / param</strong></td><td>1.45×</td><td>迈入温和过训练区（同系列 7B 达 286×）</td>
+    </tr>
+    <tr>
+      <td><strong>Mistral 7B</strong></td><td>2023.09</td><td>7B</td><td>未公开全量<br><small>（按 p.54 约 0.8T 推算）</small></td><td><strong>110 tokens / param</strong></td><td>5.5×</td><td>单卡消费级神机时代：靠极致过训练在 7B 体积下越级挑战大参数模型</td>
+    </tr>
+    <tr>
+      <td><strong>Llama 3 70B</strong></td><td>2024.04</td><td>70B</td><td>15T</td><td><strong>215 tokens / param</strong></td><td><strong>10.75×</strong></td><td>超大规模过训练常态化：连 70B 大模型也主动过训超 10 倍，且 15T 仍未饱和！</td>
+    </tr>
+    <tr>
+      <td><em>[扩展对照]</em> <strong>Llama 3 8B</strong></td><td>2024.04</td><td>8B</td><td>15T</td><td><em>1,875 tokens / param</em></td><td><em>~94×</em></td><td>高频推理/端侧极致压缩：几乎把 8B 模型压榨到理论容量上限</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>1.2 严格数学推导：将推理算力 \(2 N D_{\text{inf}}\) 纳入拉格朗日极值</h3>
+
+<p>幻灯片 p.54 底部给出了一句极富洞察力的定性金句：<strong>“The more usage we expect, the more it becomes worth it to pay the upfront cost.”</strong> 让我们把这句话翻译成严格的经济学最优化方程（注：这一理论框架在文献中由 <strong>Sardana &amp; Frankle (2024)</strong> <em>Beyond Chinchilla-Optimal: Accounting for Inference in Language Model Scaling Laws</em> 系统形式化，此处作为幻灯片 p.54 原理的完整数学展开）。</p>
+
+<p>假设一个模型在其整个服役生命周期内，除了预训练消耗 \(D\) 个 token（每 token 训练算力 \(\approx 6N\;\FLOPs\)）之外，还预计要对外提供总共 <strong>\(D_{\text{inf}}\)</strong> 个推理 token（每 token 前向推理算力 \(\approx 2N\;\FLOPs\)，忽略短上下文注意力二次项）。则模型全生命周期的总算力账单为：</p>
+
+<div class="formula">\[
+  C_{\text{total}}(N, D)
+  = C_{\text{train}} + C_{\text{infer}}
+  = 6 N D + 2 N D_{\text{inf}}
+  = 2 N \bigl(3 D + D_{\text{inf}}\bigr)
+\]<small>等价对偶问题：给定全生命周期总算力预算 \(C_{\text{total}}\)（或等价地，要求模型达到固定目标质量/损失 \(L_0\) 并最小化全生命周期总算力 \(C_{\text{total}}\)），我们希望在 Chinchilla 损失曲面 \(L(N, D) = \Eirred + \frac{A}{N^\alpha} + \frac{B}{D^\beta}\) 上求解最优参数量 \(N^*\) 与最优训练数据量 \(D^*\)！</small></div>
+
+<p>构造拉格朗日函数 \(\mathcal{L}(N, D, \lambda) = \Eirred + \frac{A}{N^\alpha} + \frac{B}{D^\beta} + \lambda \bigl(6 N D + 2 N D_{\text{inf}} - C_{\text{total}}\bigr)\)，分别对 \(N\) 和 \(D\) 求偏导并令其为零：</p>
+
+<div class="formula">\[
+  \begin{aligned}
+    \frac{\partial \mathcal{L}}{\partial N} &= -\frac{\alpha A}{N^{\alpha+1}} + \lambda (6D + 2D_{\text{inf}}) = 0
+    \;\Longrightarrow\; \frac{\alpha A}{N^\alpha} = \lambda N (6D + 2D_{\text{inf}}) \\
+    \frac{\partial \mathcal{L}}{\partial D} &= -\frac{\beta B}{D^{\beta+1}} + 6\lambda N = 0
+    \;\Longrightarrow\; \frac{\beta B}{D^\beta} = 6 \lambda N D
+  \end{aligned}
+\]<small>两式相除，立刻消去拉格朗日乘子 \(\lambda\)，得到全讲最优雅的<strong>推理最优平衡黄金方程</strong>：</small></div>
+
+<div class="formula">\[
+  \frac{\alpha A / N^\alpha}{\beta B / D^\beta}
+  = \frac{6D + 2D_{\text{inf}}}{6D}
+  = \mathbf{1 + \frac{D_{\text{inf}}}{3D}}
+\]<small>请细品右端那一项 <strong>\(1 + \frac{D_{\text{inf}}}{3D}\)</strong>——整个现代开源大模型的过训练哲学全部浓缩在这个分式里！</small></div>
+
+<p>让我们对这个黄金方程做三层穿透式解剖：</p>
+<ol>
+  <li><strong>极限一：零推理需求（\(D_{\text{inf}} = 0\)，纯发论文跑分场景）</strong>：右端退化为 \(1\)，方程变为 \(\frac{\alpha A}{N^\alpha} = \frac{\beta B}{D^\beta}\)，这正是模块 6 推导的 <strong>Chinchilla 训练最优条件</strong>（当 \(\alpha \approx \beta\) 时对应 \(D/N \approx 20\)）！此时参数边际收益与数据边际收益精确相等。</li>
+  <li><strong>极限二：推理主导场景（\(D_{\text{inf}} \gg 3D\)，爆款 API 或高频开源权重）</strong>：右端 \(1 + \frac{D_{\text{inf}}}{3D} \gg 1\)！为了维持等号成立，必须让左端分子 \(\frac{\alpha A}{N^\alpha}\) 远大于分母 \(\frac{\beta B}{D^\beta}\)——也就是说，<strong>故意缩小参数量 \(N\)、大幅拉长训练数据 \(D\)</strong>，宁可让训练阶段多花 2×–5× 的预付算力（让数据项 \(B/D^\beta\) 压得极低），也要把每天都在流血的推理单价 \(2N\) 砍下来！</li>
+  <li><strong>精确缩放律与定量直觉</strong>：假设在固定目标损失 \(L_0\) 下，当 \(D_{\text{inf}}\) 极大时（\(D_{\text{inf}} \gg 3D\)），黄金方程近似为：
+    \[
+      \frac{D^{\beta + 1}}{N^\alpha} \approx \frac{\beta B}{3 \alpha A}\, D_{\text{inf}}
+      \;\Longrightarrow\;
+      D^* \propto \left(N^\alpha D_{\text{inf}}\right)^{\frac{1}{\beta + 1}}
+    \]
+    取 \(\alpha \approx \beta \approx 0.35\)（如模块 7 Besiroglu 修正值），则 \(\frac{1}{\beta+1} \approx \mathbf{0.74}\)！每当预期全生命周期推理量 \(D_{\text{inf}}\) 放大 100 倍，最优过训练 token 数 \(D^*\) 大约要扩大 \(100^{0.74} \approx 30\) 倍（当然，在实践中你还会额外享受到<strong>更小模型节省 HBM 带宽延迟、降低 GPU 租赁台数、减少 KV Cache 显存</strong>等非 FLOPs 级工程红利，使得实际商业决策比纯 FLOPs 方程更加偏爱小而精的过训练模型！）。</li>
+</ol>
+
+<div class="warn">
+  <span class="tag">过训练的物理边界（回扣模块 3 Muennighoff 2023！）</span>
+  推理最优绝不意味着可以无止境地缩小 \(N\)、狂喂 \(D\)！这里潜伏着两堵硬墙：① <strong>容量下界墙</strong>：即便 \(D \to \infty\)，损失也被参数项 \(\Eirred + A/N^\alpha\) 锁死——如果目标质量 \(L_0\) 低于 \(\Eirred + A/N^\alpha\)，哪怕喂一百万亿 token 也绝对达不到！② <strong>独特数据墙（模块 3 <a class="chip" href="../../lecture_09.pdf#page=24">PDF p.24</a>）</strong>：当你的目标 \(D^*\) 超过了高质量唯一语料总量 \(U_D\) 的 4 倍（4 epochs），重复训练的有效数据量 \(\Deff\) 急剧饱和，继续过训练的边际收益会瞬间崩塌！因此，现代实验室一方面拼命扩充合成数据与高质量语料 \(U_D\)，另一方面发展 <strong>MoE 稀疏架构</strong>——用小激活参数 \(N_{\text{active}}\) 换取低推理成本，同时用大总参数 \(N\) 打破容量下界墙！
+</div>
+
+<!-- 原创高清 SVG 8-1：左图历史过训练词参比演进谱 + 右图全生命周期总算力左移曲线 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="从训练最优到推理最优：历史模型词参比 D/N 演进柱状图与全生命周期总算力最优点左移图">
+    <rect x="0" y="0" width="820" height="355" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">超越 Chinchilla：历史过训练演进谱（左）与推理最优参数左移原理（右）（PDF p.54）</text>
+    <text x="410" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">全生命周期成本 C_total = 6ND + 2ND_inf：预期推理量 D_inf 越大，越值得多付训练成本换取更小的部署模型</text>
+
+    <!-- 左面板：历史 D/N 对数条形图 (x=20..405) -->
+    <rect x="20" y="56" width="386" height="282" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="213" y="77" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">经典模型词参比 D / N（对数横轴）</text>
+
+    <!-- Chinchilla 20x 竖直参考线: log10(1)=126, log10(10)=198, log10(100)=270, log10(1000)=342 (每十倍 72px) -->
+    <!-- log10(20) = 1.301 -> x = 126 + 1.301*72 = 219.7 -->
+    <line x1="220" y1="88" x2="220" y2="306" stroke="#1f5a4c" stroke-width="1.5" stroke-dasharray="4,3"/>
+    <text x="224" y="99" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">Chinchilla 20×</text>
+
+    <!-- 7 根横条 (y: 112, 140, 168, 196, 224, 252, 280) -->
+    <!-- 1. GPT-3: 2x -> log10(2)=0.301 -> w=22 -->
+    <text x="118" y="124" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#4c4636">GPT-3 (175B)</text>
+    <rect x="126" y="112" width="22" height="16" rx="3" fill="#78705d"/>
+    <text x="154" y="124" font-family="ui-monospace,Menlo,monospace" font-size="9.8" font-weight="700" fill="#78705d">2×</text>
+
+    <!-- 2. Chinchilla: 20x -> log10(20)=1.301 -> w=94 -->
+    <text x="118" y="152" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Chinchilla (70B)</text>
+    <rect x="126" y="140" width="94" height="16" rx="3" fill="#1f5a4c"/>
+    <text x="226" y="152" font-family="ui-monospace,Menlo,monospace" font-size="9.8" font-weight="700" fill="#1f5a4c">20× (训练最优)</text>
+
+    <!-- 3. LLaMA 65B: 22x -> log10(22)=1.342 -> w=97 -->
+    <text x="118" y="180" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#2a251d">LLaMA 65B</text>
+    <rect x="126" y="168" width="97" height="16" rx="3" fill="#2b6cb0" fill-opacity="0.72"/>
+    <text x="229" y="180" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#2b6cb0">22×</text>
+
+    <!-- 4. Llama 2 70B: 29x -> log10(29)=1.462 -> w=105 -->
+    <text x="118" y="208" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#2a251d">Llama 2 70B</text>
+    <rect x="126" y="196" width="105" height="16" rx="3" fill="#2b6cb0" fill-opacity="0.9"/>
+    <text x="237" y="208" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#2b6cb0">29×</text>
+
+    <!-- 5. Mistral 7B: 110x -> log10(110)=2.041 -> w=147 -->
+    <text x="118" y="236" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#2a251d">Mistral 7B</text>
+    <rect x="126" y="224" width="147" height="16" rx="3" fill="#d97706"/>
+    <text x="279" y="236" font-family="ui-monospace,Menlo,monospace" font-size="9.8" font-weight="700" fill="#b45309">110×</text>
+
+    <!-- 6. Llama 3 70B: 215x -> log10(215)=2.332 -> w=168 -->
+    <text x="118" y="264" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#a1522c">Llama 3 70B</text>
+    <rect x="126" y="252" width="168" height="16" rx="3" fill="#a1522c"/>
+    <text x="300" y="264" font-family="ui-monospace,Menlo,monospace" font-size="9.8" font-weight="700" fill="#a1522c">215×</text>
+
+    <!-- 7. Llama 3 8B (扩展): 1875x -> log10(1875)=3.273 -> w=235 -->
+    <text x="118" y="292" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#605690">Llama 3 8B (扩展)</text>
+    <rect x="126" y="280" width="224" height="16" rx="3" fill="#605690" fill-opacity="0.85" stroke="#605690" stroke-dasharray="3,2"/>
+    <text x="355" y="292" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#605690">1875×</text>
+
+    <!-- X轴刻度 -->
+    <line x1="126" y1="306" x2="386" y2="306" stroke="#b5ae9c" stroke-width="1"/>
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#78705d" text-anchor="middle">
+      <text x="126" y="320">1×</text>
+      <text x="198" y="320">10×</text>
+      <text x="270" y="320">100×</text>
+      <text x="342" y="320">1000×</text>
+    </g>
+    <text x="256" y="333" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">Tokens / Parameter（对数刻度）</text>
+
+    <!-- 右面板：固定目标质量 L0 下，总算力 C_total(N) 随模型大小 N 的变化曲线 -->
+    <rect x="418" y="56" width="382" height="282" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="609" y="77" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">固定目标损失 L_0 下的全周期总算力 C_total(N)</text>
+
+    <!-- 坐标系: x=468..778, y=95..295 -->
+    <line x1="468" y1="295" x2="778" y2="295" stroke="#4c4636" stroke-width="1.2"/>
+    <line x1="468" y1="95" x2="468" y2="295" stroke="#4c4636" stroke-width="1.2"/>
+
+    <!-- 容量下界禁区 N_min -->
+    <rect x="468" y="95" width="42" height="200" fill="#a1522c" fill-opacity="0.1"/>
+    <line x1="510" y1="95" x2="510" y2="295" stroke="#a1522c" stroke-width="1.2" stroke-dasharray="3,2"/>
+    <text x="489" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#a1522c" transform="rotate(-90 489 148)">容量下界 N_min (达不到 L_0)</text>
+
+    <!-- 曲线 1：D_inf = 0 (纯训练最优, 最低点在 x=675, y=266) -->
+    <path d="M 526 112 Q 560 250 675 266 Q 730 270 770 218" stroke="#1f5a4c" stroke-width="2.3" fill="none"/>
+    <circle cx="675" cy="266" r="5" fill="#1f5a4c"/>
+    <text x="680" y="284" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">D_inf = 0 (Chinchilla)</text>
+
+    <!-- 曲线 2：D_inf = 中等推理流量 (最低点左移至 x=612, y=214) -->
+    <path d="M 523 106 Q 555 210 612 214 Q 685 218 768 152" stroke="#d97706" stroke-width="2.2" fill="none"/>
+    <circle cx="612" cy="214" r="5" fill="#d97706"/>
+    <text x="676" y="182" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#b45309">中等部署流量</text>
+
+    <!-- 曲线 3：D_inf = 海量推理流量 (最低点大幅左移至 x=556, y=156) -->
+    <path d="M 518 100 Q 536 154 556 156 Q 635 162 762 98" stroke="#a1522c" stroke-width="2.3" fill="none"/>
+    <circle cx="556" cy="156" r="5" fill="#a1522c"/>
+    <text x="615" y="114" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">海量推理 (高 D_inf)</text>
+
+    <!-- 左移趋势箭头 -->
+    <path d="M 667 259 Q 625 224 564 164" stroke="#605690" stroke-width="1.8" stroke-dasharray="4,2" fill="none"/>
+    <polygon points="562,169 559,159 569,163" fill="#605690"/>
+    <rect x="526" y="232" width="122" height="32" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="0.9"/>
+    <text x="587" y="246" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#605690">最优点向小 N 左移!</text>
+    <text x="587" y="259" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">过训练 D↑ 换更小模型 N↓</text>
+
+    <text x="623" y="315" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">模型参数量 N（越大推理越贵 →）</text>
+    <text x="444" y="195" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#2a251d" transform="rotate(-90 444 195)">全周期总算力 C_total</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 8-1</strong> · 左图复现 PDF p.54 六大经典模型（外加 Llama 3 8B 扩展端点）的词参比 \(D/N\) 对数演进谱；右图直观刻画固定目标损失 \(L_0\) 下全生命周期总算力 \(C_{\text{total}} = 6ND + 2ND_{\text{inf}}\) 随模型大小 \(N\) 的 U 形谷底变化——随着预期推理量 \(D_{\text{inf}}\) 攀升，谷底一路向左收缩至更小的 \(N^*\)（同时迫使训练量 \(D^*\) 大幅增加），但始终无法越过容量下界 \(N_{\min}\)。</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=54">PDF p.54</a></div>
+
+<h2 id="sec-isoflops-everywhere">2 · IsoFLOPs 无处不在：文本扩散模型与 MoE 三维缩放面</h2>
+
+<p>翻到幻灯片 p.55（<em>Isoflops everywhere</em>），Tatsu Hashimoto 给出了全讲最实用的方法论推荐：<strong>“Methods like IsoFLOPS are pretty easy to execute and usually pretty clean.”</strong> 回想模块 7 中 Besiroglu et al. (2024) 揭露的 Method 3 五参数联合拟合翻车事件，IsoFLOPs（Chinchilla Method 2）的工程统治力立刻一目了然——你不需要赌任何复杂的非凸五参数曲面，只需挑 4–6 个递进的算力切片 \(C_1 &lt; C_2 &lt; \dots &lt; C_k\)，在每个固定算力切片上扫一排模型大小，拟合光滑 U 形抛物线找谷底，再把谷底连成双对数直线！</p>
+
+<p>更令人惊叹的是，IsoFLOPs 绝不仅仅适用于稠密自回归 Transformer——幻灯片 p.55 上下两排分别展示了它在<strong>跨范式生成建模（文本扩散模型）</strong>与<strong>跨稀疏度架构（Mixture-of-Experts）</strong>上的完美落地。</p>
+
+<div class="paper-card">
+  <h3>范例一：文本扩散模型 vs 自回归语言模型的 IsoFLOPs 公平决斗</h3>
+  <div class="paper-meta">
+    Ishaan Gulrajani, Tatsunori B. Hashimoto · <em>Likelihood-Based Diffusion Language Models</em> · <span class="org">Stanford (NeurIPS 2023)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_09.pdf#page=55">PDF p.55 上排</a>
+  </div>
+  <div class="tldr">核心结论：用同一套 IsoFLOPs 协议分别扫描自回归（Autoregressive）与连续/似然文本扩散（Diffusion）语言模型，两者各自呈现极其干净的 U 形谷底，最终最优前沿在双对数图上表现为<strong>两条几乎平行的直线</strong>——意味着在似然建模下，扩散语言模型与自回归模型的缩放斜率近乎一致，但存在约 <strong>64×</strong> 的恒定算力乘数差距（水平截距偏移）！</div>
+
+  <h4>精读 PDF p.55 上排三联图（Figure 5 + Frontier）</h4>
+  <ul>
+    <li><strong>左图（Autoregressive IsoFLOP profiles）</strong>：5 条算力切片从 \(1.0\times 10^{16}\) 到 \(2.6\times 10^{18}\;\FLOPs\)（蓝、绿、红、紫、黄），纵轴为验证集负对数似然 \(\mathrm{NLL\,(val)}\)（3.2–4.1），横轴为非嵌入参数量（\(10^7\text{–}10^8\)）。每条等算力曲线都是教科书般的对称抛物线，五颗星标谷底稳步向右下推移。</li>
+    <li><strong>中图（Diffusion IsoFLOP profiles）</strong>：5 条算力切片从 \(4.0\times 10^{16}\) 到 \(1.0\times 10^{19}\;\FLOPs\)，纵轴 NLL 在 3.6–4.6 之间，同样呈现极其干净、单峰可微的 U 形抛物线！</li>
+    <li><strong>右图（Compute-Optimal Frontier：Diffusion 蓝线 vs Autoregressive 绿线）</strong>：把左中两图所有星标谷底映射到“NLL vs Non-Embedding FLOPs（\(10^{16}\text{–}10^{20}\)）”平面上，两条包络直线<strong>几乎严格平行</strong>！
+      <br><strong>为什么必须用 IsoFLOPs 来比拼两大范式？</strong>因为 Diffusion 模型与 AR 模型的最优词参比可能不同！如果你只凭直觉固定一个模型尺寸和训练步数去对比两家（单点比拼），赢家可能只是碰巧离自家最优谷底更近。唯有各自先用 IsoFLOPs 站在自己的<strong>算力最优前沿</strong>上，才能公平回答模块 4（Tay et al., 2022）的核心问题：<em>两种范式之间是“永远追不上的截距差”，还是“未来会交叉的斜率差”？</em></li>
+  </ul>
+</div>
+
+<div class="paper-card">
+  <h3>范例二：MoE 混合专家模型的二维 IsoFLOP 曲面（Sparsity × Parameters）</h3>
+  <div class="paper-meta">
+    Samira Abnar, Harshay Shah, Dan Busbridge, Alaaeldin Mohamed Elnouby Ali, Josh Susskind, Vimal Thilak · <em>Parameters vs FLOPs: Scaling Laws for Optimal Sparsity for Mixture-of-Experts Language Models</em> · <span class="org">Apple (2025)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_09.pdf#page=55">PDF p.55 下排</a>（联动模块 4 <a class="chip" href="../../lecture_09.pdf#page=36">PDF p.36</a>）
+  </div>
+  <div class="tldr">核心结论：对于 MoE 模型，单靠总参数 \(N\) 已不足以刻画算力，因为每个 token 的训练与推理计算量取决于<strong>激活参数 \(N_{\text{active}} = (1 - S) N\)</strong>（其中 \(S \in [0\%, 98\%]\) 为稀疏度）。于是，一维的 IsoFLOP 抛物线自然升维为<strong>二维 IsoFLOP 碗状曲面（IsoFLOP Surface）</strong>！</div>
+
+  <h4>精读 PDF p.55 下排两张 3D 曲面图</h4>
+  <ul>
+    <li><strong>图 (a)：IsoFLOP surface over Sparsity \(S\) and Total Parameters \(N\)</strong>（总参数 \(294\text{M}\text{–}26\text{B}\)，稀疏度 \(S\) 从橙色 \(0\%\) 稠密到深紫色 \(98\%\) 极致稀疏，纵轴损失 \(\mathcal{L} \in [2.2, 2.9]\)）：在固定训练总 FLOPs 下，沿着稀疏度增大的方向，总参数量 \(N\) 不断膨胀，而曲面最低点（损失谷底）一路向下沉降，直抵最深紫的 2.2 区域——说明在同等算力下，把参数切分成更细粒度的稀疏专家能够持续换取更低损失！</li>
+    <li><strong>图 (b)：IsoFLOP surface over Sparsity \(S\) and Active Parameters \(N_{\text{active}}\)</strong>（激活参数 \(66\text{M}\text{–}10\text{B}\)，纵轴损失 \(\mathcal{L} \in [2.1, 2.8]\)）：换用激活参数作为坐标后，整个 3D 曲面呈现出极其对称、清晰的<strong>马鞍/山谷形态</strong>——对每一个给定的稀疏度 \(S\)，都存在唯一的最优激活参数 \(N_{\text{active}}^*(C, S)\)；更妙的是，随着稀疏度 \(S\) 提高，最优激活参数反而可以变得<strong>更小</strong>（从而推理更便宜！），而总参数容量 \(N = N_{\text{active}}/(1-S)\) 变得更大！</li>
+    <li><strong>为什么 MoE 是推理最优时代的终极答案？</strong>把 §1 的推理经济学和 §2 的 MoE IsoFLOP 曲面拼在一起看：稠密模型要想在推理时便宜（小 \(N\)），就必须承受小容量的硬天花板；而高稀疏度 MoE 通过解耦<strong>内存容量 \(N\)</strong> 与<strong>单 token 计算量 \(N_{\text{active}}\)</strong>，在固定算力下同时赢得更低预训练损失与更低推理单价（这也是 DeepSeek-V3 671B-A37B 与 Qwen 3 235B-A22B 称霸 2025 的缩放定律底层密码！）。</li>
+  </ul>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=55">PDF p.55</a></div>
+
+<h2 id="sec-playbook">3 · 端到端工程剧本：如何花掉一万张 B200 一个月的算力？</h2>
+
+<p>翻到幻灯片 p.56（<em>Scaling laws for models and compute</em>），Tatsu Hashimoto 把第二、三两大部分的核心威力浓缩成两张浅蓝色卡片：</p>
+<ul>
+  <li><strong>总前提</strong>：<strong>“Log-linearity extends to model parameters and compute!”</strong>（双对数线性规律不仅存在于数据量 \(D\)，更完整延展到模型参数 \(N\) 与总算力 \(C\)！）</li>
+  <li><strong>卡片一（小模型定架构与超参）</strong>：<em>Lets us set the following based on small models</em> — <strong>Pick optimizer</strong>（选优化器）+ <strong>Pick architecture and model sizes</strong>（选架构与模型尺度形状）。</li>
+  <li><strong>卡片二（明智的资源权衡）</strong>：<em>Also lets us make smart resource tradeoffs</em> — <strong>Big models vs more data?</strong>（大参数模型还是更多数据？训练最优还是推理过训练？）。</li>
+</ul>
+
+<p>现在，让我们正式<strong>闭环回到本讲第一幕的灵魂拷问（<a class="chip" href="../../lecture_09.pdf#page=2">PDF p.2</a>）</strong>：<em>“Your friend has given you ten thousand B200s for a month, and asked you to build a good open source LM.”</em> 基础设施（Lecture 8 分布式并行）与预训练语料管线已就位，请你作为首席模型架构师，把这一整个月的天价算力拆成一张滴水不漏的<strong>六阶段缩放工程剧本</strong>！</p>
+
+<h3>3.1 先算总算力账本：10,000 张 B200 × 30 天究竟是多少 FLOPs？</h3>
+
+<div class="formula">\[
+  \begin{aligned}
+    \text{单卡 B200 BF16 峰值（假设估算）：}&\quad \approx 2{,}250\text{ TFLOP/s},\quad \text{按 40\% }\MFU \implies 900\text{ TFLOP/s} = 9.0 \times 10^{14}\text{ FLOP/s} \\
+    \text{30 天有效训练秒数：}&\quad T = 30 \times 86{,}400\text{ s} = 2.592 \times 10^6\text{ s} \\
+    \text{集群总有效算力预算：}&\quad C_{\text{budget}} = 10{,}000 \times (9.0 \times 10^{14}) \times (2.592 \times 10^6) \approx \mathbf{2.33 \times 10^{25}\;\FLOPs}
+  \end{aligned}
+\]<small>注：若采用原生 FP8 训练（如 DeepSeek-V3，单卡算力约翻倍至 ~4,500 TFLOP/s 峰值），总有效算力可达 \(\sim 4.6 \times 10^{25}\;\FLOPs\)；此处以稳健的 BF16 \(2.33 \times 10^{25}\;\FLOPs\) 为例做定量推演（恰好与 Meta 在 16,384 张 H100 上训练 Llama 3 405B 所耗费的 \(\sim 3.6 \times 10^{25}\;\FLOPs\) 处于同一量级！）。</small></div>
+
+<p>手握 \(C_{\text{budget}} = 2.33 \times 10^{25}\;\FLOPs\)，立刻对照两种经典分配策略的算术结果（设 \(C = 6 N D\)）：</p>
+<ul>
+  <li><strong>方案 A · 纯 Chinchilla 训练最优（\(D = 20N \implies C = 120 N^2\)）</strong>：
+    \[N_{\text{Chinchilla}} = \sqrt{\frac{2.33 \times 10^{25}}{120}} \approx \mathbf{441\text{B 参数}}, \qquad D_{\text{Chinchilla}} = 20 N \approx \mathbf{8.8\text{T tokens}}\]
+    <em>评判</em>：这是一个纯理论最小预训练 Loss 的庞然大物——但你的朋友要求你做一个<strong>好用的开源模型（good open source LM）</strong>！441B 稠密模型普通人根本部署不起（光 BF16 权重就要 882 GB，至少占满 1–2 台 8 卡 H100 节点），生态采纳率会受重创。</li>
+  <li><strong>方案 B · 推理最优开源过训练（例如取 \(D = 200N \implies C = 1{,}200 N^2\)，或采用 MoE！）</strong>：
+    \[N_{\text{overtrain}} = \sqrt{\frac{2.33 \times 10^{25}}{1{,}200}} \approx \mathbf{139\text{B 参数}}\text{（或主力 70B 稠密 + 15T–30T tokens，或 300B-A30B MoE！）}\]
+    若选择 <strong>70B 稠密模型</strong>在 15T–25T tokens 上过训练，或选择 <strong>250B 总参 / 25B 激活的细粒度 MoE</strong>在 15T–20T tokens 上训练（注意：MoE 按激活参数计训练 FLOPs \(\approx 6 N_{\text{active}} D\)，\(6 \times 25\text{B} \times 20\text{T} = 3\times 10^{24}\;\FLOPs\)，你甚至还有富余算力可以同时训出 8B、70B、MoE 完整全家桶，再留足 10% 算力做长上下文退火与后训练！）。</li>
+</ul>
+
+<h3>3.2 拒绝“货物崇拜”：花 2%–5% 先导算力走完六步缩放工程剧本</h3>
+
+<p>绝对不要在第一天就把 10,000 张 B200 一把梭哈！把最开始的 <strong>2%–5% 算力</strong>（约 \(5\times 10^{23}\text{–}10^{24}\;\FLOPs\)，在万卡集群上仅需半天到一天半！）作为高度结构化的<strong>缩放定律先导实验（Scaling Pilot）</strong>，严格按六步逐一锁定所有设计维度：</p>
+
+<!-- 原创高清 SVG 8-2：10,000 张 B200 一个月端到端六阶段缩放工程剧本流程图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="10000 张 B200 训练一个月的端到端六阶段缩放定律工程剧本流程图">
+    <rect x="0" y="0" width="820" height="390" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">终极实战剧本：10,000 张 B200 × 30 天（~2.3×10^25 FLOPs）六步缩放工程流水线</text>
+    <text x="410" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">先花 2%–5% 算力在小模型上建立预测律，再用 95% 算力满载起飞——彻底告别盲目“货物崇拜”（PDF p.2 + p.56）</text>
+
+    <!-- 上排：Step 1 -> Step 2 -> Step 3 (先导阶段 I: ~1% 算力) -->
+    <rect x="20" y="56" width="780" height="114" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.2"/>
+    <rect x="20" y="56" width="88" height="114" rx="8" fill="#1f5a4c"/>
+    <text x="64" y="100" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">阶段 I</text>
+    <text x="64" y="118" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#e9f2ee">小模型筛查</text>
+    <text x="64" y="134" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#e9f2ee">~0.5% 算力</text>
+
+    <!-- Step 1 -->
+    <rect x="120" y="68" width="206" height="90" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-opacity="0.45"/>
+    <text x="223" y="87" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.6" font-weight="700" fill="#1f5a4c">1. 数据质量与配比摸底 (M3)</text>
+    <text x="132" y="105" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 盘点唯一语料 U_D，防 4-epoch 饱和</text>
+    <text x="132" y="121" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 按目标算力定自适应过滤阈值 (Goyal)</text>
+    <text x="132" y="137" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 多尺度检验配比排名防小模型误导</text>
+
+    <line x1="326" y1="113" x2="346" y2="113" stroke="#1f5a4c" stroke-width="1.8"/>
+    <polygon points="344,109 351,113 344,117" fill="#1f5a4c"/>
+
+    <!-- Step 2 -->
+    <rect x="352" y="68" width="206" height="90" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.5"/>
+    <text x="455" y="87" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.6" font-weight="700" fill="#9c7a2a">2. 架构、MoE 与优化器优选 (M4)</text>
+    <text x="364" y="105" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 双对数多点比对 Dense vs MoE 稀疏度 S</text>
+    <text x="364" y="121" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 检验候选优化器斜率与截距 (AdamW等)</text>
+    <text x="364" y="137" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 锁定稳健宽高比 (aspect ratio) 区间</text>
+
+    <line x1="558" y1="113" x2="578" y2="113" stroke="#9c7a2a" stroke-width="1.8"/>
+    <polygon points="576,109 583,113 576,117" fill="#9c7a2a"/>
+
+    <!-- Step 3 -->
+    <rect x="584" y="68" width="204" height="90" rx="6" fill="#f0edf8" stroke="#605690" stroke-opacity="0.5"/>
+    <text x="686" y="87" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.6" font-weight="700" fill="#605690">3. μP 迁移与临界批量标定 (M5)</text>
+    <text x="596" y="105" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 在宽度 256 代理模型精调 LR 与初始化</text>
+    <text x="596" y="121" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 用 μP 零样本无漂移迁移至百亿宽度</text>
+    <text x="596" y="137" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 测梯度噪声推算目标损失处 B_crit</text>
+
+    <!-- 向下连线 -->
+    <line x1="686" y1="170" x2="686" y2="188" stroke="#2a251d" stroke-width="1.8"/>
+    <polygon points="682,186 686,193 690,186" fill="#2a251d"/>
+
+    <!-- 中排：Step 4 -> Step 5 (先导阶段 II: ~2-4% 算力) -->
+    <rect x="20" y="193" width="780" height="106" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+    <rect x="20" y="193" width="88" height="106" rx="8" fill="#a1522c"/>
+    <text x="64" y="233" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">阶段 II</text>
+    <text x="64" y="251" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#fbf0e5">IsoFLOPs 拟合</text>
+    <text x="64" y="267" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fbf0e5">~2–4% 算力</text>
+
+    <!-- Step 4 -->
+    <rect x="120" y="205" width="324" height="82" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-opacity="0.5"/>
+    <text x="282" y="224" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.6" font-weight="700" fill="#a1522c">4. 无陷阱 IsoFLOPs 扫描与交叉验证 (M6–M7)</text>
+    <text x="132" y="242" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 跑 5 档算力切片 (10^18 ~ 10^21 FLOPs)，严格计总参数 N_T 与末层 FLOPs</text>
+    <text x="132" y="258" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 按总步数比例缩放 Warmup + 尺度调优 Batch/β2（彻底规避 Kaplan 坑！）</text>
+    <text x="132" y="274" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 以 Method 2 抛物线谷底为主，检查残差归零 + 诚实置信区间</text>
+
+    <line x1="444" y1="246" x2="466" y2="246" stroke="#a1522c" stroke-width="1.8"/>
+    <polygon points="464,242 471,246 464,250" fill="#a1522c"/>
+
+    <!-- Step 5 -->
+    <rect x="472" y="205" width="316" height="82" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-opacity="0.5"/>
+    <text x="630" y="224" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.6" font-weight="700" fill="#1f5a4c">5. 推理经济学修正与下游哨兵检验 (M5 + M8)</text>
+    <text x="484" y="242" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 代入预期推理量 D_inf 求解 6ND + 2ND_inf，决策过训练倍数 (100×–250×)</text>
+    <text x="484" y="258" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 核查下游多选/代码/推理基准是否单调缩放（防 Tay 2023 下游背离！）</text>
+    <text x="484" y="274" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">• 锁定最终模型规格（如 70B Dense 或 250B-A25B MoE + 15T–20T tokens）</text>
+
+    <!-- 向下连线 -->
+    <line x1="410" y1="299" x2="410" y2="317" stroke="#2a251d" stroke-width="1.8"/>
+    <polygon points="406,315 410,322 414,315" fill="#2a251d"/>
+
+    <!-- 下排：Step 6 (主力大训: ~95% 算力) -->
+    <rect x="20" y="322" width="780" height="56" rx="8" fill="#1f5a4c"/>
+    <text x="410" y="344" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">阶段 III · Step 6 · 万卡 B200 正式起飞（~95% 算力，结合 Lecture 8 4D/MoE 并行 + 容错）</text>
+    <text x="410" y="364" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#e9f2ee">实时把实测验证集 Loss 叠加在缩放预测曲线上监控：若早早偏离预测带，立刻止损排查数据/梯度/硬件静默故障（SDC）！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 8-2</strong> · 闭环回扣 PDF p.2 与 p.56 的万卡 B200 端到端工程剧本。缩放定律不仅用来决定“开跑前选什么配置”，在正式开跑后更充当整个集群的<strong>仪表盘与早期预警雷达</strong>——例如 GPT-4 技术报告曾公开用千分之一算力精准预测出百亿/万亿级主力训练的最终 Loss，一旦真实曲线偏离预测包络，往往意味着代码 Bug、数据管线损坏或集群硬件异常！</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=56">PDF p.56</a> <a class="chip" href="../../lecture_09.pdf#page=2">回扣 PDF p.2</a></div>
+
+<h2 id="sec-grand-recap">4 · Lecture 9 全讲 8 模块大统一总复盘与 6 步上线前审计清单</h2>
+
+<p>翻到本讲最后一页（<a class="chip" href="../../lecture_09.pdf#page=57">PDF p.57</a>，<em>Recap: scaling laws – surprising and useful!</em>），Tatsu Hashimoto 用三句返璞归真的话，为这堂 57 页的缩放定律基础课画上了圆满句号：</p>
+<ol>
+  <li><strong>Data scaling: understand how data affects models, clean theory.</strong>——数据缩放律（Part 1，模块 1–3）揭示了为何经验损失在海量领域普遍呈现慢速幂律（高维流形本征维度 \(\dint\) 下的非参数估计极限），并用简洁优雅的定量理论刻画了分布偏移截距、4-epoch 重复饱和 \(\Deff\) 与算力感知数据过滤。</li>
+  <li><strong>Model scaling: dramatically reduce costs for training.</strong>——模型与超参缩放律（Part 2–3，模块 4–6）把原本需要烧掉数千万美元的大模型网格搜索，压缩为在 1% 小模型先导实验上就能一锤定音的架构筛选、优化器选择、\(\muP\) 学习率迁移、临界批量 \(\Bcrit\) 设定与 IsoFLOPs 算力分配。</li>
+  <li><strong>Scaling as prediction: understand what problems can be ‘brute forced’.</strong>——<strong>“缩放即预测”</strong>或许是整堂课最具战略眼光的一句话！缩放定律不仅是省钱工具，更是科学界的望远镜：它让我们在砸下十万张 GPU 之前，就能冷静预判哪些难题可以靠扩大数据与算力“大力出奇迹”（平滑幂律持续下降），而哪些瓶颈正撞上不可约熵地板 \(\Eirred\)、唯一语料枯竭墙、或者上游损失下降却下游能力不升反降的“非缩放悬崖”（模块 5 Tay 2023），从而知道何时该继续堆算力、何时必须转向算法与范式创新！</li>
+</ol>
+
+<h3>4.1 全讲 8 模块大统一知识总表</h3>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>模块</th>
+      <th>PDF 页码</th>
+      <th>核心定律 / 关键数学形式</th>
+      <th>代表文献</th>
+      <th>解锁的工程决策</th>
+      <th>核心陷阱 / 证据边界</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>M1 · 历史谱系</strong></td>
+      <td><a class="chip" href="../../lecture_09.pdf#page=1">p.1–11</a></td>
+      <td>三段学习曲线（随机猜测 → 幂律区 → 不可约误差 \(\Eirred\)）；“速度即精度”</td>
+      <td>Cortes (1993) · Banko &amp; Brill (2001) · Kolachina (2012) · Hestness (2017)</td>
+      <td>拒绝“货物崇拜”；用小尺度趋势预判大尺度投入产出</td>
+      <td>经典 VC 维上界过松无法做点预测；小样本随机区易被误判为“不会学”</td>
+    </tr>
+    <tr>
+      <td><strong>M2 · 数据理论</strong></td>
+      <td><a class="chip" href="../../lecture_09.pdf#page=12">p.12–20</a></td>
+      <td>均值 \(\sigma^2/n\)（斜率 \(-1\)）vs 非参数 \(n^{-2/(d+2)}\)（简写 \(n^{-1/d}\)）；\(\alpha_D \approx 4/\dint\)</td>
+      <td>Kaplan (2020) · Bahri et al. (2021)</td>
+      <td>理解为何语言模型指数极小（\(-0.095\)），需十倍数据换微弱降损</td>
+      <td>高维本征维度估计算子极不稳定，理论提供直觉而非精确预测器</td>
+    </tr>
+    <tr>
+      <td><strong>M3 · 高级数据</strong></td>
+      <td><a class="chip" href="../../lecture_09.pdf#page=21">p.21–27</a></td>
+      <td>\(\Deff = U_D + U_D R_D^*(1 - e^{-R_D/R_D^*})\)；分布偏移改截距不改斜率</td>
+      <td>Hashimoto (2021) · Ye / Magnusson · Muennighoff (2023) · Kim · Goyal (2024)</td>
+      <td>严守 ~4 epoch 重复上限；大算力放宽数据筛选阈值以防过拟合</td>
+      <td>小模型上选最佳数据配比（Data Mixing）外推至大模型时排名可能反转</td>
+    </tr>
+    <tr>
+      <td><strong>M4 · 架构形状</strong></td>
+      <td><a class="chip" href="../../lecture_09.pdf#page=28">p.28–36</a></td>
+      <td>宽平谷底的宽高比尺度不变性；MoE 稀疏度 \(S\) 解耦 \(N\) 与 \(N_{\text{active}}\)</td>
+      <td>Kaplan (2020) · Tay (2022) · Hestness (2017) · Abnar (2025)</td>
+      <td>小模型双对数筛选架构、优化器与 MoE 稀疏度，无需精雕微调头数</td>
+      <td>单看一两个小规模点易被截距欺骗；务必区分是否发生斜率交叉</td>
+    </tr>
+    <tr>
+      <td><strong>M5 · 超参下游</strong></td>
+      <td><a class="chip" href="../../lecture_09.pdf#page=37">p.37–42</a></td>
+      <td>\((\frac{S}{\Smin}-1)(\frac{E}{\Emin}-1)=1\)；\(\Bcrit = \frac{\Emin}{\Smin} \approx \frac{\tr(\Sigma)}{\|\nabla L\|^2}\)；\(\muP\)</td>
+      <td>McCandlish (2018) · Yang \(\muP\) (2022) · Yao (2024) · Tay (2023)</td>
+      <td>设置最大无损吞吐批量 \(B \lesssim \Bcrit\)；用 \(\muP\) 零样本迁移大模型 LR</td>
+      <td>上游困惑度平滑下降不保证下游任务单调提升（可能出现阶跃或反转！）</td>
+    </tr>
+    <tr>
+      <td><strong>M6 · 联合最优</strong></td>
+      <td><a class="chip" href="../../lecture_09.pdf#page=43">p.43–49</a></td>
+      <td>\(L = \Eirred + \frac{A}{N^\alpha} + \frac{B}{D^\beta},\; C=6ND \implies a=\frac{\beta}{\alpha+\beta},\; b=\frac{\alpha}{\alpha+\beta}\)</td>
+      <td>Rosenfeld (2020) · Kaplan (2020) · Hoffmann Chinchilla (2022)</td>
+      <td>Chinchilla 基准：\(a \approx b \approx 0.50\)，约 20 tokens/param 等比例扩展</td>
+      <td>三大拟合法各有优劣，Method 3 在原论文中存在异常偏置</td>
+    </tr>
+    <tr>
+      <td><strong>M7 · 悬案侦破</strong></td>
+      <td><a class="chip" href="../../lecture_09.pdf#page=50">p.50–53</a></td>
+      <td>\(a_{\setminus E}(\rho) = \frac{a_T(1+\rho)}{1 + \frac{1}{3}\rho + \frac{2}{3}a_T\rho}\)；\(a: 0.835 \to 0.497\)</td>
+      <td>Porian et al. (2024) · Pearce &amp; Song (2024) · Besiroglu (2024)</td>
+      <td>严用总参数/总 FLOPs、按步缩放 Warmup、尺度调优优化器、核验残差</td>
+      <td>破除“仅因余弦衰减”神话；警惕五参数拟合的虚假窄置信区间</td>
+    </tr>
+    <tr>
+      <td><strong>M8 · 推理实战</strong></td>
+      <td><a class="chip" href="../../lecture_09.pdf#page=54">p.54–57</a></td>
+      <td>\(\frac{\alpha A/N^\alpha}{\beta B/D^\beta} = 1 + \frac{D_{\text{inf}}}{3D}\)；跨模态/MoE 通用 IsoFLOPs</td>
+      <td>现代开源模型谱 · Gulrajani (2023) · Abnar (2025)</td>
+      <td>按预期推理流量决策过训练倍数（100×–250×+）；IsoFLOPs 跨模态推广</td>
+      <td>过训练受限于小模型容量地板 \(N_{\min}\) 与唯一数据 4-epoch 上限</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>4.2 大模型主训上线前：首席架构师随身 6 步缩放审计清单</h3>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>审计项</th><th>必须回答的灵魂问题</th><th>定量红线 / 核验动作</th><th>违规后果</th></tr></thead>
+  <tbody>
+    <tr><td><strong>1. 口径一致性</strong></td><td>小模型缩放曲线是否包含了词表 Embedding 与末层 LM Head 的全部参数与 FLOPs？</td><td>所有点均按精确总参数 \(N_T\) 与精确 \(C_T\) 绘 IsoFLOPs（尤其在词表 \(V \ge 100\text{K}\) 时！）</td><td>触发 Pearce &amp; Song 局部曲率畸变，高估目标模型尺寸数倍</td></tr>
+    <tr><td><strong>2. 小尺度超参卫生</strong></td><td>低算力切片的 Warmup、Batch Size 与 AdamW \(\beta_2\) 是否已随步数下调？</td><td>Warmup \(\le 5\%\) 总步数；每档切片验证 \(B \lesssim \Bcrit\) 且配 \(\muP\) 零样本 LR 迁移</td><td>重演 Kaplan 惨案，小算力模型根本训不熟导致拟合斜率虚高</td></tr>
+    <tr><td><strong>3. 拟合法与统计诊断</strong></td><td>是否以 IsoFLOPs 抛物线谷底为主，并对任何参数化联合拟合做了残差与不确定性核验？</td><td>残差均值严格归零（杜绝 \(-0.05\) 偏置）；用 Bootstrap 给出诚实外推区间</td><td>重演 Chinchilla Method 3 虚假窄 CI 与错误外推</td></tr>
+    <tr><td><strong>4. 唯一数据与过拟合</strong></td><td>目标训练 token 数 \(D\) 与高质量唯一语料 \(U_D\) 的重复倍数 \(R_D\) 是多少？</td><td>核验核心高质量子集重复不远超 4 epochs，且按总算力动态设定过滤留存率</td><td>后半程算力烧在无效重复上，有效数据量 \(\Deff\) 提前停滞</td></tr>
+    <tr><td><strong>5. 推理经济与架构解耦</strong></td><td>预期全生命周期推理量 \(D_{\text{inf}}\) 下，选 Dense 过训练还是高稀疏度 MoE？</td><td>对比 \(6ND + 2ND_{\text{inf}}\) 与单机部署显存门槛；MoE 扫二维 \((N_{\text{active}}, S)\) 曲面</td><td>训出实验室高分但商业部署赔钱的“大象模型”</td></tr>
+    <tr><td><strong>6. 下游能力哨兵</strong></td><td>除了验证集交叉熵，关键下游基准（代码、数学、推理）在缩放曲线上是否同步单调改善？</td><td>在 3 个递增小尺度检查点同步跑连续概率指标（如负对数似然 / Brier 分数）</td><td>上游困惑度一路漂亮下降，交付时核心业务基准却发生退化或反转</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=57">PDF p.57</a></div>
+
+<h2 id="sec-quiz">5 · 终极综合自测题（6 题 · 贯通 Lecture 9 全讲）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [推导演算 · 推理最优黄金方程] 给定 Chinchilla 损失曲面 \(L(N, D) = \Eirred + \frac{A}{N^\alpha} + \frac{B}{D^\beta}\) 与全生命周期总算力 \(C_{\text{total}} = 6ND + 2ND_{\text{inf}}\)（\(D_{\text{inf}}\) 为模型服役期内预计服务的总推理 token 数）。请：(1) 写出拉格朗日一阶条件并推出平衡方程 \(\frac{\alpha A / N^\alpha}{\beta B / D^\beta} = 1 + \frac{D_{\text{inf}}}{3D}\)；(2) 若某开源社区爆款模型预计全球总推理调用量达到训练数据量的 30 倍（\(D_{\text{inf}} = 30D\)），在最优解处参数损失项与数据损失项之比应该是 Chinchilla 基准的多少倍？这直观上解释了什么现象？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>拉格朗日推导</strong>：构造 \(\mathcal{L}(N, D, \lambda) = \Eirred + A N^{-\alpha} + B D^{-\beta} + \lambda(6ND + 2ND_{\text{inf}} - C_{\text{total}})\)。
+          <ul>
+            <li>\(\frac{\partial \mathcal{L}}{\partial N} = -\alpha A N^{-\alpha-1} + \lambda(6D + 2D_{\text{inf}}) = 0 \implies \frac{\alpha A}{N^\alpha} = \lambda N(6D + 2D_{\text{inf}})\)；</li>
+            <li>\(\frac{\partial \mathcal{L}}{\partial D} = -\beta B D^{-\beta-1} + 6\lambda N = 0 \implies \frac{\beta B}{D^\beta} = 6\lambda N D\)。</li>
+          </ul>
+          两式相除即得：
+          \[\frac{\alpha A / N^\alpha}{\beta B / D^\beta} = \frac{6D + 2D_{\text{inf}}}{6D} = 1 + \frac{D_{\text{inf}}}{3D}\]
+        </li>
+        <li><strong>代入 \(D_{\text{inf}} = 30D\)</strong>：
+          \[1 + \frac{30D}{3D} = 1 + 10 = \mathbf{11\text{ 倍}}\]
+          而在 Chinchilla 训练最优（\(D_{\text{inf}} = 0\)）时该比值精确为 \(1\)！这意味着：当全球推理量是训练量的 30 倍时，模型在最优解处应当主动让数据误差项 \(B/D^\beta\) 压到参数误差项 \(A/N^\alpha\) 的 1/11（即疯狂过训练数据、压缩模型尺寸）。假设 \(\alpha \approx \beta \approx 0.35\)，\(\left(\frac{D}{N}\right)^{0.35}\) 需要放大约 11 倍左右（或在固定损失下，词参比 \(D/N\) 飙升超过一个数量级）——完美解释了为什么 Llama 3 70B（215×）与 Mistral 7B（110×）远超 Chinchilla 20×！</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [定量估算 · 推理收支平衡点] 团队面临两个能达到<strong>完全相同测试质量 \(L_0\)</strong> 的候选方案：方案 A（Chinchilla 训练最优）是 <strong>70B 参数 × 1.4T tokens</strong>；方案 B（过训练瘦身）是 <strong>35B 参数 × 4.2T tokens</strong>。已知每 token 训练耗算力 \(6N\)，每 token 推理耗算力 \(2N\)。请精确计算：(1) 方案 B 的预训练算力比方案 A 多烧了多少倍？(2) 当模型上线后，累计服务超过多少 <strong>T tokens</strong> 的推理请求（\(D_{\text{inf}}\)）时，方案 B 的全生命周期总 FLOPs 开始反超方案 A？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>预训练算力对比</strong>：
+          <ul>
+            <li>方案 A：\(C_{\text{train}, A} = 6 \times 70\text{B} \times 1.4\text{T} = \mathbf{5.88 \times 10^{23}\;\FLOPs}\)；</li>
+            <li>方案 B：\(C_{\text{train}, B} = 6 \times 35\text{B} \times 4.2\text{T} = \mathbf{8.82 \times 10^{23}\;\FLOPs}\)。</li>
+          </ul>
+          方案 B 的预训练算力比方案 A 多烧了 \(8.82 / 5.88 = \mathbf{1.5\text{ 倍}}\)（多付 \(2.94 \times 10^{23}\;\FLOPs\) 的预付成本）。</li>
+        <li><strong>推理收支平衡点 \(D_{\text{inf}}^*\)</strong>：
+          每服务 1 个推理 token，方案 B 比方案 A 节省 \(2(70\text{B} - 35\text{B}) = 70\text{B}\;\FLOPs = 7.0 \times 10^{10}\;\FLOPs\)。令总算力相等：
+          \[5.88 \times 10^{23} + 2(70\text{B}) D_{\text{inf}}^* = 8.82 \times 10^{23} + 2(35\text{B}) D_{\text{inf}}^*\]
+          \[7.0 \times 10^{10} \cdot D_{\text{inf}}^* = 2.94 \times 10^{23} \;\Longrightarrow\; D_{\text{inf}}^* = \mathbf{4.2 \times 10^{12}\text{ tokens（4.2T tokens）}}\]
+          <strong>商业直觉</strong>：对于一家大型 API 厂商或下载量百万级的开源模型，全网日均生成量可达数百亿甚至上千亿 tokens——4.2T 推理 tokens 往往只需<strong>几周到几个月</strong>就能回本，此后每一天的电费、延迟与 GPU 数量都是纯赚 50%！</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [跨模态与稀疏架构 · IsoFLOPs 的普适力量] 结合 PDF p.55 的两篇前沿研究——Gulrajani &amp; Hashimoto (2023) 文本扩散模型与 Abnar et al. (2025) MoE 稀疏缩放：(1) 为什么在比较“文本扩散 vs 自回归”时，绝不能只在单一模型尺寸和单一训练步数下比一次 NLL，而必须先各自跑完 IsoFLOPs 前沿？(2) 在 Abnar et al. 的二维 MoE IsoFLOP 曲面里，把横轴从总参数 \(N\) 换成激活参数 \(N_{\text{active}}\) 后，揭示了 MoE 打破稠密模型“训练-推理悖论”的什么底层机制？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>为何必须靠 IsoFLOPs 前沿比拼两大生成范式</strong>：不同范式（AR vs Diffusion）在固定算力下的最优模型-数据配比 \((N^*, D^*)\) 未必相同；单点测试很容易让某一方恰好落在其 U 形抛物线的陡峭侧翼（严重次优）从而得出误导性结论。通过各自跑完多档 IsoFLOPs 谷底并画出双对数包络，Gulrajani &amp; Hashimoto 得以干净地分辨出<strong>斜率是否一致</strong>与<strong>水平算力倍数差距</strong>（两者斜率近乎平行，Diffusion 需要约 64× 更多 FLOPs 达到同等验证集 NLL）。</li>
+        <li><strong>MoE 二维 IsoFLOP 曲面揭示的解耦机制</strong>：稠密模型只有一根参数轴 \(N\)，推理算力 \(2N\) 与记忆容量 \(N\) 被死锁在一起；而 MoE 引入稀疏度 \(S\) 后，单 token 计算量仅正比于 \(N_{\text{active}} = (1-S)N\)。Abnar et al. 的曲面证明：在固定总训练 FLOPs 下，提高稀疏度 \(S\) 不仅能持续压低损失谷底（享有更大的总容量 \(N\)），而且对应的最优激活参数 \(N_{\text{active}}^*\) 还能同步变小——实现了<strong>“用更低推理单价获得更大知识容量”</strong>的双赢（代价是显存占用与 Lecture 8 讨论的 EP All-to-All 通信工程复杂度上升）。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [万卡 B200 综合约束核算] 回到 PDF p.2 场景：你有 10,000 张 B200 用 30 天（有效总算力 \(C = 2.33 \times 10^{25}\;\FLOPs\)），但你的数据团队盘点后报告：经过严格去重和高质量清洗，全网真正可用的<strong>唯一高质量语料总量仅为 \(U_D = 4\text{T tokens}\)</strong>！请综合运用 Chinchilla（M6）、Muennighoff 4-epoch 重复饱和律（M3）与推理最优经济学（M8）：(1) 按 Chinchilla（20×）与 4-epoch 上限（\(D_{\max} \approx 4 U_D = 16\text{T}\)）核算，如果不做数据扩充，你的稠密模型尺寸应该如何决策？(2) 在面临 \(U_D = 4\text{T}\) 数据瓶颈时，你能采取哪两条高阶破局策略？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>三重约束联立核算</strong>：
+          <ul>
+            <li>按纯 Chinchilla（\(D = 20N\)）：需要 \(N \approx 441\text{B},\; D \approx 8.8\text{T}\)——此时 \(8.8\text{T} / 4\text{T} = 2.2\text{ epochs} &lt; 4\)，唯一数据足够支撑，且无严重重复衰减！</li>
+            <li>按极致推理过训练（如想训 70B 稠密并吃满 \(2.33\times 10^{25}\;\FLOPs\)）：所需总 token 数为 \(D = \frac{2.33\times 10^{25}}{6 \times 70\text{B}} \approx \mathbf{55.5\text{T tokens}}\)，意味着要在 4T 唯一语料上重复将近 <strong>14 epochs</strong>！回扣模块 3 Muennighoff (2023) 的 \(\Deff\) 公式，超过 4 epochs 后新增重复的边际收益急剧衰减，把 14 epochs 硬塞进 70B 稠密模型会白白烧掉超过一半的 B200 算力！</li>
+            <li>因此，在 \(U_D = 4\text{T}\)（有效上限 \(D_{\text{safe}} \approx 16\text{T}\)）约束下，若想吃满这批算力训练单个稠密主力模型，最小合理尺寸约为 \(N \ge \frac{2.33\times 10^{25}}{6 \times 16\text{T}} \approx \mathbf{243\text{B}}\)（词参比 ~66×，兼顾了 4-epoch 边界与温和过训练！）。</li>
+          </ul>
+        </li>
+        <li><strong>两条高阶破局策略</strong>：
+          <ul>
+            <li><strong>策略一（放宽筛选 + 合成数据扩展 \(U_D\)，回扣 M3 Goyal 2024）</strong>：既然算力极度充裕、唯一数据稀缺，必须降低数据质量过滤的激进门槛（把中等质量但全新的唯一网页纳入训练集，胜过把 4T 语料死复读 14 遍！），同时用大模型生成高质量数学/代码合成语料与重述语料扩充 \(U_D\)；</li>
+            <li><strong>策略二（转向 MoE 或训全家桶 + 蒸馏）</strong>：与其把所有算力硬压进一个受数据墙限制的稠密模型，不如用一部分算力训出旗舰级超大教师模型（如 400B Dense 或 600B-A40B MoE，吃透 ~10T–16T 高质数据），再用剩余算力对 8B / 32B / 70B 部署模型做在线 logits 蒸馏（缓解数据墙）以及大规模推理时强化学习（RLVR）！</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [全讲贯通 · 缩放定律的五大失效边界] Tatsu Hashimoto 在总结中盛赞缩放定律“surprising and useful”，但全讲 57 页也处处埋下了警示灯。请跨模块（M1–M8）系统总结出 <strong>5 种缩放定律外推会明显失灵或产生误导的场景</strong>，并为每一种指明对应的模块原理与代表文献。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>数据重复饱和失效（M3 · Muennighoff et al., 2023）</strong>：当训练步数超过唯一语料 \(U_D\) 的 ~4 epochs 时，名义 token 数 \(D\) 不再等价于有效信息量 \(\Deff\)，标准 \(D^{-\beta}\) 幂律彻底折平。</li>
+        <li><strong>小模型数据配比外推失效（M3 · Magnusson et al. DataDecide）</strong>：在极小模型上测出的最优数据混合配比排名，放大后可能发生显著重排，不能直接拿 100M 模型的配比冠军无脑外推。</li>
+        <li><strong>上游平滑但下游背离/反转失效（M5 · Tay et al., 2023）</strong>：验证集交叉熵损失完美服从双对数直线，并不保证具体下游能力（如多选题、逻辑推理、长尾知识）同步提升——不同架构可能呈现上游更优但下游更差、或出现阶跃式涌现与 U 形反转。</li>
+        <li><strong>口径与小尺度超参污染失效（M7 · Porian et al., 2024 &amp; Pearce &amp; Song, 2024）</strong>：扣除词表嵌入/末层 FLOPs 会在小模型段制造局部曲率幻觉（\(0.51 \to 0.78\)）；固定过长 Warmup 或未按 \(\Bcrit\) 调小低算力 Batch Size 会把斜率拉偏至 \(0.73\text{–}0.835\)。</li>
+        <li><strong>非凸拟合残差偏置与不可约熵地板（M2 &amp; M7 · Besiroglu et al., 2024）</strong>：五参数联合拟合若未校验残差归零（如原 Chinchilla Method 3 出现 \(-0.05\) 偏置与虚假窄 CI）会给出错误外推；同时，随着损失逼近自然语言固有熵下界 \(\Eirred\)，幂律曲线必然在最右端趋平，无法靠堆算力击穿物理熵墙。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>6. [首席架构师压轴考题 · 3% 预算先导实验设计] 假设你是一家开源 AI 实验室的技术负责人，获批总算力 \(10^{24}\;\FLOPs\)（约合 1,000 张 H100 跑一个半月）用于打造下一代主打“高性价比推理”的旗舰开源模型。你决定拿出 <strong>3% 预算（\(3\times 10^{22}\;\FLOPs\)）</strong>做先导缩放实验。请设计一份结构清晰、无 Kaplan/Method-3 陷阱的先导实验蓝图，明确说明：① 你如何分配这 \(3\times 10^{22}\;\FLOPs\) 到各先导阶段；② IsoFLOPs 扫描选哪几档算力与口径；③ 最终如何综合 \(\muP\)、\(\Bcrit\)、IsoFLOPs 与推理经济学敲定主训配置。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>总预算分配原则（\(3\times 10^{22}\;\FLOPs\) 精细拆分）</strong>：</p>
+      <ol>
+        <li><strong>阶段 A（~10% 先导预算 \(= 3\times 10^{21}\;\FLOPs\)）：数据筛选、架构与 \(\muP\) 锁定</strong>
+          <ul>
+            <li>在 150M–500M 模型上测试 2–3 套核心架构变体（如 Dense vs 高稀疏 MoE）与优化器，每个变体至少跑 3 档算力以确认斜率无交叉；</li>
+            <li>在窄宽度代理模型（如 \(d=256\)）上执行 \(\muP\) 网格搜索锁定最优初始化尺度、学习率 \(\eta_{\text{base}}\) 与 AdamW \(\beta_2\)，并在 \(d=1024\) 上抽检一次确认最优 LR 零漂移；</li>
+            <li>利用梯度噪声方差估算临界批量 \(\Bcrit(L)\) 随目标损失的缩放曲线。</li>
+          </ul>
+        </li>
+        <li><strong>阶段 B（~75% 先导预算 \(= 2.25\times 10^{22}\;\FLOPs\)）：洁净 IsoFLOPs 主扫描</strong>
+          <ul>
+            <li>设定 5 档等比算力切片：\(10^{19},\; 3\times 10^{19},\; 10^{20},\; 3\times 10^{20},\; 10^{21}\;\FLOPs\)（每档扫 7–9 个模型尺寸，注意大部分算力集中在最高的 \(10^{21}\) 切片，总计恰好落在 \(\sim 2\times 10^{22}\;\FLOPs\) 级别！）；</li>
+            <li><strong>严防 Kaplan 陷阱四军规</strong>：① 全部按包含 Embedding 与 LM Head 的<strong>总参数 \(N_T\) 与总 FLOPs \(C_T\)</strong> 核算；② Warmup 严格设为每轮总步数的 3%（杜绝固定步数）；③ 每档切片按 \(\Bcrit\) 独立设定安全 Batch Size 并用 \(\muP\) 自动迁移 LR；④ 全程采用匹配总步数的 WSD（Warmup-Stable-Decay）或 Cosine 调度；</li>
+            <li>用 <strong>Method 2（抛物线谷底）</strong>拟合 \(N_{\text{opt}}(C)\) 与 \(D_{\text{opt}}(C)\)，同时用修正后的 Method 3 交叉验证并检查残差均值是否严格归零。</li>
+          </ul>
+        </li>
+        <li><strong>阶段 C（~15% 先导预算 \(= 4.5\times 10^{21}\;\FLOPs\)）：推理经济学决断与下游哨兵复核</strong>
+          <ul>
+            <li>若按纯训练最优外推至 \(10^{24}\;\FLOPs\)，Chinchilla 约推荐 <strong>91B 参数 × 1.8T tokens</strong>；但既然主打“高性价比推理”，代入开源预期推理量 \(D_{\text{inf}}\) 求解 \(6ND + 2ND_{\text{inf}}\) 并考虑单机 8 卡部署显存红线，果断将配置向左平移至例如 <strong>32B 稠密 × ~5.2T tokens（162× 过训练）</strong>，或 <strong>100B-A12B MoE × ~13.8T tokens</strong>（同时核查唯一语料 \(U_D\) 满足 \(\le 4\) epochs）；</li>
+            <li>在最高档 \(10^{21}\) 切片的若干检查点上检验下游核心基准（MMLU 连续似然、代码、数学）确认与验证集 Loss 同向改善；</li>
+            <li>最后将预测损失轨迹写入主训监控看板，正式启动 \(9.7\times 10^{23}\;\FLOPs\) 旗舰主训！</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_07.html"><span class="dir">← 上一模块</span>模块 7 · Kaplan vs Chinchilla 悬案侦破与 Method 3 复核</a>
+  <a class="next" href="index.html"><span class="dir">返回总览 →</span>总览与路线</a>
+</div>
+
+</div></main>
+</body>
+</html>

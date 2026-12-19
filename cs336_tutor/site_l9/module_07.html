@@ -1,0 +1,795 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · Kaplan vs Chinchilla 悬案侦破与 Method 3 复核 · CS336 Lecture 9 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L9</a><span>缩放定律基础深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 缩放定律的历史与数据缩放理论</div>
+    <a href="module_01.html">1 · 为何需要缩放定律与历史谱系（1993–2017）</a>
+    <a href="module_02.html">2 · 数据缩放幂律与数学理论（均值估计到本征维度）</a>
+    <a href="module_03.html">3 · 高级数据缩放：配比、分布偏移、重复与数据筛选</a>
+    <div class="nav-group">第二部分 · 模型工程与超参数缩放定律</div>
+    <a href="module_04.html">4 · 架构、优化器与形状超参的缩放定律</a>
+    <a href="module_05.html">5 · 临界批量、μP 学习率迁移与下游缩放警示</a>
+    <div class="nav-group">第三部分 · 算力最优联合缩放与实战全景</div>
+    <a href="module_06.html">6 · 模型-数据联合缩放与 Chinchilla 三大拟合法</a>
+    <a href="module_07.html" class="active">7 · Kaplan vs Chinchilla 悬案侦破与 Method 3 复核</a>
+    <a href="module_08.html">8 · 超越训练最优：推理最优、跨模态 IsoFLOPs 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 9 (Tatsu Hashimoto)<br><a href="../../lecture_09.pdf">原始 PDF · 57 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">MODULE 07 · 第三部分 · 算力最优联合缩放与实战全景</div>
+<h1>Kaplan vs Chinchilla 悬案侦破与 Method 3 复核</h1>
+<p class="lede">在模块 6 的结尾，我们目睹了现代大语言模型史上最具戏剧性的一场学术碰撞：同样是顶级的缩放定律团队，同样在解码器 Transformer 上拟合联合损失函数，OpenAI 的 <strong>Kaplan et al. (2020)</strong> 宣称算力增长时应把绝大部分预算砸向参数量（\(\Nopt \propto C^{0.73},\; \Dopt \propto C^{0.27}\)），直接催生了 GPT-3 175B、Gopher 280B 与 Megatron-Turing NLG 530B 这批“大身躯、少喂食”的巨无霸；两年后 DeepMind 的 <strong>Chinchilla（Hoffmann et al., 2022）</strong> 却得出截然不同的“等比例缩放”（\(\Nopt \propto C^{0.50},\; \Dopt \propto C^{0.50}\)，约 20 tokens/param），用仅 70B 参数在同等算力下碾压了四倍体量的 Gopher。这一分歧究竟从何而来？为什么教科书上流传甚广的“只是因为学习率没做余弦衰减”并不完整？本模块逐页解剖 PDF p.50–53 的三份重磅侦破报告——<strong>Porian et al. (2024)</strong> 的五步控制变量拆解、<strong>Pearce &amp; Song (2024)</strong> 的非嵌入参数局部曲率证明，以及 <strong>Besiroglu et al. (2024)</strong> 对 Chinchilla Method 3 本身发起的数据法医学复核。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-mystery">世纪悬案现场：0.73 / 0.27 与 0.50 / 0.50 的万亿参数分叉（PDF p.50）</a></li>
+    <li><a href="#sec-porian">侦破报告一：Porian et al. (2024) 五步控制变量实验拆解（PDF p.51）</a></li>
+    <li><a href="#sec-pearce">侦破报告二：Pearce &amp; Song (2024) 非嵌入参数代数与局部非线性（PDF p.52）</a></li>
+    <li><a href="#sec-besiroglu">精彩番外：Besiroglu et al. (2024) 复核 Chinchilla Method 3 的拟合缺陷（PDF p.53）</a></li>
+    <li><a href="#sec-lessons">悬案结案陈词：两大解释如何拼合 + 常见认知误区</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-mystery">1 · 世纪悬案现场：0.73 / 0.27 与 0.50 / 0.50 的万亿参数分叉</h2>
+
+<p>翻开幻灯片 p.50（<em>Why do we have this big difference?</em>），Tatsu Hashimoto 把悬案的核心矛盾直白地摊在桌面上：<strong>两项研究都在拟合模型大小 \(N\) 与数据量 \(D\) 的联合缩放定律，为什么外推到前沿算力时给出的推荐参数量竟然能相差 4 倍甚至 10 倍以上？</strong></p>
+
+<div class="formula">\[
+  \text{Kaplan et al. (2020)：}\quad \Nopt \propto C^{0.73},\quad \Dopt \propto C^{0.27}
+  \;\Longrightarrow\;
+  \frac{\Dopt}{\Nopt} \propto C^{0.27 - 0.73} = C^{-0.46}
+\]<small>口径辨析：幻灯片 p.50（以及 p.45）顶部为排版简洁将正比关系口语化简写为 <code>N_opt = C^0.73, D_opt = C^0.27</code>，严格数学写法应为带前置常数的幂律正比 \(\Nopt \propto C^{0.73},\, \Dopt \propto C^{0.27}\)。其最震撼的推论写在括号里：<strong>“tokens per param decreases w/ C”</strong>——算力每放大 100 倍，每参数分配到的最优训练 token 数反而要缩水至原来的 \(100^{-0.46} \approx 0.12\) 倍！</small></div>
+
+<p>对照 Chinchilla（Hoffmann et al., 2022）的等比例结论，两套预言之间的裂痕在双对数坐标系里像一把越张越大的剪刀：</p>
+<ul>
+  <li><strong>Chinchilla（Method 1 &amp; Method 2）</strong>：\(\Nopt \propto C^{0.50},\; \Dopt \propto C^{0.50}\)，因此最优词参比 \(\Dopt/\Nopt \propto C^0 \approx 20\) 是与算力尺度无关的常数。算力翻 100 倍，模型参数和训练数据应该<strong>各自翻 10 倍</strong>。</li>
+  <li><strong>Kaplan et al. (2020)</strong>：算力翻 100 倍，参数量要暴涨 \(100^{0.73} \approx \mathbf{28.8\text{ 倍}}\)，而数据量只需增加 \(100^{0.27} \approx \mathbf{3.47\text{ 倍}}\)！在 Kaplan 的世界观里，大模型的数据利用效率远高于小模型，只要把参数堆大，几乎不需要喂多少数据就能快速降低损失。</li>
+</ul>
+
+<p>仔细观察幻灯片 p.50 中央那张经典的 <strong>Parameters vs FLOPs 双对数外推图</strong>（横轴从 \(10^{17}\) 到 \(10^{25}\;\FLOPs\)，纵轴从 \(10\text{M}\) 到 \(1\text{T}\) 参数），你会立刻看懂 2020–2022 年整个大模型工业界的“集体踩坑史”：</p>
+<ol>
+  <li><strong>小算力交汇区（\(10^{19}\text{–}10^{20}\;\FLOPs\)，约 300M–1B 参数）</strong>：蓝色散点（Chinchilla 实验点）、Approach 1（蓝线）、Approach 2（橙线）、Approach 3（绿线）与 Kaplan 虚线几乎在 \(10^{20}\;\FLOPs\) 附近交汇。换言之，<strong>在 1B 级小模型上，两套理论看似差不多！</strong></li>
+  <li><strong>大算力剪刀差（\(10^{23}\text{–}10^{24}\;\FLOPs\)）</strong>：一旦向外推演 3–4 个数量级，斜率差 \(0.73 - 0.50 = 0.23\) 被指数级放大（\(10^{4 \times 0.23} \approx \mathbf{8.3\text{ 倍}}\)！）。图中四颗五角星生动铭刻了那段历史：
+    <ul>
+      <li><strong>GPT-3（175B，红星）</strong>、<strong>Gopher（280B，橙星）</strong>、<strong>Megatron-Turing NLG（530B，紫星）</strong>三座里程碑巨兽，几乎全部贴着 Kaplan 陡峭的黑色虚线排布——它们把数千万美元级算力砸进了庞大的参数壳子里，却只喂了约 270B–300B tokens（仅 0.5–1.7 tokens/param），处于严重的“饥饿欠训（under-trained）”状态！</li>
+      <li><strong>Chinchilla（70B，青星）</strong>稳稳落在 Approach 1（蓝线）与 Approach 2（橙线）之上：用和 Gopher 280B 完全相同的训练算力（约 \(5.76 \times 10^{23}\;\FLOPs\)），把模型砍到四分之一（70B）、把数据拉长 4.7 倍（1.4T tokens），在几乎所有基准上全面击败 Gopher，且推理成本直降 4 倍！</li>
+    </ul>
+  </li>
+  <li><strong>暗藏的伏笔（绿线 Approach 3）</strong>：细心的读者会发现，p.50 图里绿色的 <strong>Approach 3</strong> 直线明显比蓝橙两线（Approach 1 &amp; 2）更平缓、位置更低（在 Gopher 算力下甚至只预测 40B 参数而非 63B–70B）——这个在 p.46 埋下的伏笔，我们将在本模块 <a href="#sec-besiroglu">§4</a> 用数据法医学彻底掀开盖子！</li>
+</ol>
+
+<!-- 原创高清 SVG 7-1：Kaplan C^0.73 vs Chinchilla C^0.50 剪刀差与四座历史里程碑星图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 380" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Kaplan C^0.73 与 Chinchilla C^0.50 最优参数量随算力外推的双对数分叉图">
+    <rect x="0" y="0" width="820" height="380" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">世纪悬案现场：Kaplan (C^0.73) vs Chinchilla (C^0.50) 双对数剪刀差（PDF p.50）</text>
+    <text x="410" y="43" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#78705d">在 10^20 FLOPs 交汇，外推至 10^24 FLOPs 时相差近一个数量级：斜率差 0.23 带来 8× 以上参数鸿沟</text>
+
+    <!-- 绘图区：x=85..545 (8 个数量级 10^17..10^25, 每格 57.5px), y=62..312 (5 个数量级 10M..1T, 每格 50px) -->
+    <rect x="85" y="62" width="460" height="250" rx="4" fill="#ffffff" stroke="#d5cebd" stroke-width="1.2"/>
+
+    <!-- 网格线 -->
+    <g stroke="#ece7da" stroke-width="1">
+      <!-- 垂直网格 10^19, 10^21, 10^23 -->
+      <line x1="200" y1="62" x2="200" y2="312"/>
+      <line x1="315" y1="62" x2="315" y2="312"/>
+      <line x1="430" y1="62" x2="430" y2="312"/>
+      <!-- 水平网格 100M, 1B, 10B, 100B -->
+      <line x1="85" y1="262" x2="545" y2="262"/>
+      <line x1="85" y1="212" x2="545" y2="212"/>
+      <line x1="85" y1="162" x2="545" y2="162"/>
+      <line x1="85" y1="112" x2="545" y2="112"/>
+    </g>
+
+    <!-- 交汇高亮区 -->
+    <circle cx="258" cy="215" r="24" fill="#9c7a2a" fill-opacity="0.12" stroke="#9c7a2a" stroke-dasharray="3,2" stroke-width="1"/>
+    <text x="258" y="253" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#9c7a2a">小算力交汇区 (~10^20)</text>
+
+    <!-- 经验散点集群 (Chinchilla 实验点，10^18..10^22) -->
+    <g fill="#2b6cb0" fill-opacity="0.55">
+      <circle cx="155" cy="266" r="2.6"/><circle cx="168" cy="260" r="2.6"/><circle cx="182" cy="252" r="2.6"/>
+      <circle cx="195" cy="245" r="2.6"/><circle cx="208" cy="239" r="2.6"/><circle cx="222" cy="233" r="2.6"/>
+      <circle cx="235" cy="227" r="2.6"/><circle cx="246" cy="221" r="2.6"/><circle cx="260" cy="214" r="2.6"/>
+      <circle cx="272" cy="208" r="2.6"/><circle cx="288" cy="201" r="2.6"/><circle cx="302" cy="195" r="2.6"/>
+      <circle cx="318" cy="188" r="2.6"/><circle cx="332" cy="183" r="2.6"/><circle cx="348" cy="174" r="2.6"/>
+      <circle cx="362" cy="166" r="2.6"/><circle cx="175" cy="257" r="2.2"/><circle cx="215" cy="235" r="2.2"/>
+      <circle cx="253" cy="218" r="2.2"/><circle cx="295" cy="198" r="2.2"/><circle cx="340" cy="178" r="2.2"/>
+    </g>
+
+    <!-- Approach 1 (蓝色, a=0.50: 10^17 -> 30M (y=288), 10^25 -> 300B (y=88)) -->
+    <line x1="85" y1="288" x2="545" y2="88" stroke="#2b6cb0" stroke-width="2.4"/>
+    <!-- Approach 2 (橙色, a=0.49: 几乎与 Approach 1 重合) -->
+    <line x1="85" y1="285" x2="545" y2="91" stroke="#d97706" stroke-width="2.2" stroke-opacity="0.9"/>
+    <!-- Approach 3 (绿色, a=0.46: 明显偏低, 10^17 -> 32M (y=286), 10^25 -> 140B (y=104)) -->
+    <line x1="85" y1="286" x2="545" y2="105" stroke="#1f5a4c" stroke-width="2.2"/>
+    <!-- Kaplan et al. 2020 (黑色虚线, a=0.73: 过交汇点(258,215), 每+1 log10 FLOPs (+57.5px), 参数 +0.73 log10 (-36.5px)) -->
+    <!-- x=106 -> y=312; x=499 -> y=62 -->
+    <line x1="106" y1="312" x2="499" y2="62" stroke="#2a251d" stroke-width="2.3" stroke-dasharray="6,4"/>
+
+    <!-- 分叉箭头标示 (在 ~5.7e23 FLOPs, x ≈ 473) -->
+    <line x1="473" y1="122" x2="473" y2="88" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="2,2"/>
+    <text x="466" y="109" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">4× 落差!</text>
+
+    <!-- 四个里程碑模型星标 -->
+    <!-- GPT-3 175B (~3.1e23 -> x=458, y=100) -->
+    <circle cx="458" cy="100" r="5.5" fill="#dc2626" stroke="#ffffff" stroke-width="1.3"/>
+    <!-- Gopher 280B (~5.7e23 -> x=473, y=89) -->
+    <circle cx="473" cy="89" r="5.5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.3"/>
+    <!-- Megatron-Turing NLG 530B (~8.5e23 -> x=484, y=76) -->
+    <circle cx="484" cy="76" r="5.5" fill="#7c3aed" stroke="#ffffff" stroke-width="1.3"/>
+    <!-- Chinchilla 70B (~5.7e23 -> x=473, y=120) -->
+    <circle cx="473" cy="120" r="6" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+
+    <!-- 轴刻度与标签 -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636">
+      <!-- X轴 -->
+      <text x="85" y="328" text-anchor="middle">10^17</text>
+      <text x="200" y="328" text-anchor="middle">10^19</text>
+      <text x="315" y="328" text-anchor="middle">10^21</text>
+      <text x="430" y="328" text-anchor="middle">10^23</text>
+      <text x="545" y="328" text-anchor="middle">10^25</text>
+      <!-- Y轴 -->
+      <text x="77" y="315" text-anchor="end">10M</text>
+      <text x="77" y="265" text-anchor="end">100M</text>
+      <text x="77" y="215" text-anchor="end">1.0B</text>
+      <text x="77" y="165" text-anchor="end">10B</text>
+      <text x="77" y="115" text-anchor="end">100B</text>
+      <text x="77" y="67" text-anchor="end">1T</text>
+    </g>
+    <text x="315" y="350" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">训练算力 FLOPs（对数坐标）</text>
+    <text x="26" y="187" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d" transform="rotate(-90 26 187)">最优参数量 N_opt（对数坐标）</text>
+
+    <!-- 右侧图例面板 -->
+    <rect x="565" y="62" width="235" height="250" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="580" y="84" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#2a251d">拟合外推曲线</text>
+
+    <line x1="580" y1="102" x2="612" y2="102" stroke="#2a251d" stroke-width="2.2" stroke-dasharray="5,3"/>
+    <text x="620" y="106" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#2a251d">Kaplan et al. (2020) · a = 0.73</text>
+
+    <line x1="580" y1="122" x2="612" y2="122" stroke="#2b6cb0" stroke-width="2.4"/>
+    <text x="620" y="126" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#2a251d">Approach 1（包络）· a = 0.50</text>
+
+    <line x1="580" y1="142" x2="612" y2="142" stroke="#d97706" stroke-width="2.2"/>
+    <text x="620" y="146" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#2a251d">Approach 2（IsoFLOPs）· a = 0.49</text>
+
+    <line x1="580" y1="162" x2="612" y2="162" stroke="#1f5a4c" stroke-width="2.2"/>
+    <text x="620" y="166" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#1f5a4c">Approach 3（原拟合）· a = 0.46 ⚠</text>
+
+    <line x1="580" y1="180" x2="785" y2="180" stroke="#ece7da" stroke-width="1"/>
+    <text x="580" y="198" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#2a251d">代表性前沿模型</text>
+
+    <circle cx="590" cy="217" r="5" fill="#7c3aed"/>
+    <text x="604" y="221" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#2a251d">Megatron-Turing NLG (530B)</text>
+
+    <circle cx="590" cy="238" r="5" fill="#f59e0b"/>
+    <text x="604" y="242" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#2a251d">Gopher (280B · ~1.1 tok/param)</text>
+
+    <circle cx="590" cy="259" r="5" fill="#dc2626"/>
+    <text x="604" y="263" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#2a251d">GPT-3 (175B · ~1.7 tok/param)</text>
+
+    <circle cx="590" cy="280" r="5.5" fill="#0891b2"/>
+    <text x="604" y="284" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#0891b2">Chinchilla (70B · 20 tok/param)</text>
+
+    <text x="580" y="303" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">同算力下 Chinchilla 以 1/4 参数击败 Gopher</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 7-1</strong> · 复刻并标注幻灯片 p.50 原图（源出 Hoffmann et al., 2022 Figure 1）。Kaplan 的 \(C^{0.73}\) 虚线与 Chinchilla 的 \(C^{0.50}\) 实线在小算力处交汇，但在 \(10^{23}\text{–}10^{24}\;\FLOPs\) 处分道扬镳；绿色的 Approach 3 线明显偏低，为 §4 的 Besiroglu (2024) 复核埋下关键线索。</div>
+</div>
+
+<p>在 2022 年 Chinchilla 论文刚发表时，Hoffmann 等人曾提出一个广为流传的猜测：Kaplan 之所以高估了参数量指数，主要是因为 Kaplan 使用了<strong>固定步数的学习率余弦衰减（fixed cosine schedule）</strong>，没有针对每个算力预算把学习率衰减到终点。但这个解释真的是全部真相吗？2024 年，两篇重量级侦破论文几乎同时给出了更深刻、更令人拍案叫绝的答案。</p>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=50">PDF p.50</a></div>
+
+<h2 id="sec-porian">2 · 侦破报告一：Porian et al. (2024) 五步控制变量实验拆解</h2>
+
+<p>幻灯片 p.51 展示了第一份重磅侦破报告——由特拉维夫大学、华盛顿大学、Jülich 超算中心等机构合作完成的 <strong>Porian et al. (2024)</strong>。作者没有停留在口头猜测，而是采取了最硬核的科学方法：<strong>先从零精确复现出 Kaplan 的陡峭斜率，然后每次只修改一个实验设定，一步一步观察最优参数指数 \(a\)（\(\Nopt \propto C^a\)）与外推到 Chinchilla 算力 \(C_C\) 时的推荐规模 \(N^*(C_C)\) 如何变化！</strong></p>
+
+<div class="paper-card">
+  <h3>Resolving Discrepancies in Compute-Optimal Scaling of Language Models</h3>
+  <div class="paper-meta">
+    <strong>Tomer Porian</strong>, Mitchell Wortsman, Jenia Jitsev, Ludwig Schmidt, Yair Carmon · <span class="org">Tel Aviv Univ. / UW / LAION / Jülich (NeurIPS 2024)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_09.pdf#page=51">PDF p.51</a>
+  </div>
+  <div class="tldr">核心结论：用严格控制变量的五步消融实验彻底拆解 Kaplan 与 Chinchilla 的鸿沟——三大真凶依次是（1）计入末层/词表投影的 FLOPs 与参数、（2）修正小算力下过长的学习率 Warmup、（3）针对尺度调优优化器（Batch Size / LR / Adam \(\beta_2\)）。令人意外的是，只要优化器调优到位，即使<strong>完全不用余弦衰减（no decay）</strong>也能精准复现 Chinchilla 的 \(a \approx 0.50\)！</div>
+
+  <h4>原图细节注记（证据核对）</h4>
+  <p>对照 <a class="chip" href="../../lecture_09.pdf#page=51">PDF p.51</a> 右上角的论文标题截图：幻灯片裁剪时把作者栏最左侧切掉了半截，画面上只露出 <code>ll Wortsman† Jenia Jitsev‡ Ludwig Schmidt† Yair Carmon*</code>，完整作者列表的首位作者是 <strong>Tomer Porian</strong>，次作者是 <strong>Mitchell Wortsman</strong>。讲义在此忠实补全完整署名。</p>
+
+  <h4>五步控制变量实验全景账本（严格对应 PDF p.51 图 a → b → c → d / e）</h4>
+  <p>在每个子图中，横轴为训练算力 \(C\)（\(\FLOPs\)，约 \(10^{17}\text{–}10^{19}\) 区间），纵轴为算力最优参数量 \(N^*(C)\)，点划线为 Hoffmann（Chinchilla）参考律，虚点线为 Kaplan 参考律，红色虚线及灰带为实测幂律拟合与 95% 置信区间。记 \(C_C\) 为 Chinchilla 70B 的训练总算力（约 \(5.76\times 10^{23}\;\FLOPs\)）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>实验阶段（PDF p.51）</th>
+        <th>单步引入的改动</th>
+        <th>实测指数 \(a\)（95% CI）</th>
+        <th>单步降幅 \(\Delta a\)</th>
+        <th>外推 \(N^*(C_C)\)（95% CI）</th>
+        <th>物理机制剖析</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>(a) Reproducing Kaplan et al.</strong></td>
+        <td>基线：仅计非嵌入参数与 FLOPs、固定长 Warmup、固定大 Batch 与未调优化器</td>
+        <td><strong>0.835</strong><br>(0.82, 0.85)</td>
+        <td>—</td>
+        <td><strong>3T</strong><br>(3T, 4T)</td>
+        <td>在小算力下完全复现出甚至比 Kaplan 0.73 更陡峭的“参数狂热”斜率；外推至 \(C_C\) 竟荒谬地推荐 3 万亿参数！</td>
+      </tr>
+      <tr>
+        <td><strong>(b) Counting last layer FLOPs</strong></td>
+        <td>把末层词表投影（LM Head / Unembedding）与嵌入层算入参数和 FLOPs</td>
+        <td><strong>0.706</strong><br>(0.69, 0.72)</td>
+        <td><strong>&minus;0.129</strong></td>
+        <td><strong>787B</strong><br>(630B, 916B)</td>
+        <td>小模型（如 \(d=256, V=50{,}257\)）末层计算占比极高，剔除它等于严重低报小模型真实算力，强行抬陡曲线！</td>
+      </tr>
+      <tr>
+        <td><strong>(c) Correcting warmup</strong></td>
+        <td>修正小算力预算下严重过长的固定 Warmup 步数（使其随总步数缩放）</td>
+        <td><strong>0.602</strong><br>(0.59, 0.62)</td>
+        <td><strong>&minus;0.104</strong></td>
+        <td><strong>292B</strong><br>(249B, 355B)</td>
+        <td>Kaplan 固定 3,000 步 Warmup，小算力短训模型全程困在极低学习率中根本训不熟，变相惩罚小模型！</td>
+      </tr>
+      <tr>
+        <td><strong>(d) Cosine decay (no tuning)</strong><br>（从 c 分支）</td>
+        <td>仅引入匹配训练长度的余弦学习率衰减，但<strong>不调优</strong> Batch/LR/Adam 超参</td>
+        <td><strong>0.571</strong><br>(0.56, 0.59)</td>
+        <td>&minus;0.031</td>
+        <td><strong>183B</strong><br>(152B, 240B)</td>
+        <td><strong>推翻流行神话！</strong>单靠余弦衰减只让指数微降 0.031，外推规模仍高达 183B（偏离 Chinchilla 70B 超 2.6×）！</td>
+      </tr>
+      <tr>
+        <td><strong>(e) Optimizer tuning (no decay)</strong><br>（从 c 分支）</td>
+        <td><strong>保持恒定学习率（无衰减！）</strong>，但针对尺度仔细调优 Batch Size、LR 与 Adam \(\beta_2\)</td>
+        <td><strong>0.497</strong><br>(0.49, 0.50)</td>
+        <td><strong>&minus;0.105</strong></td>
+        <td><strong>77B</strong><br>(70B, 86B)</td>
+        <td><strong>一击命中靶心！</strong>指数直落 <strong>0.497</strong>，外推 <strong>77B</strong> 与 Chinchilla 70B 误差不足 10%，且与 Hoffmann 点划线完全重合！</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<h3>2.1 深度拆解 Porian 发现的三大物理机制</h3>
+
+<p>请把幻灯片 p.51 底部三行黑字与上面五个面板逐一对应起来，每一个机制背后都有极其扎实的机器学习直觉：</p>
+
+<ol>
+  <li><strong>机制一：为何“剔除末层/词表参数与 FLOPs”会把斜率拉陡？（a → b，\(0.835 \to 0.706\)）</strong>
+    <p>回顾模块 4（<a class="chip" href="../../lecture_09.pdf#page=35">PDF p.35</a>），Kaplan 等人当年认为词表嵌入层是与表征能力无关的“查表开销”，因此在统计参数量 \(N\) 和算力 \(C = 6ND\) 时把嵌入与末层词表投影（\(W_{\text{vocab}} \in \mathbb{R}^{d_{\text{model}} \times V}\)）直接排除在外。让我们算一笔账：对于词表 \(V = 50{,}257\) 的 Transformer，单次前向+反向仅在末层输出投影上就需要 \(6 \cdot d_{\text{model}} \cdot V \approx 3.0\times 10^5\, d_{\text{model}}\) FLOPs/token。</p>
+    <ul>
+      <li>当模型很小（例如 \(L=6, d_{\text{model}}=256\)）时，主体非嵌入参数 \(N_{\setminus E} \approx 12 L d_{\text{model}}^2 \approx 4.7\text{M}\)，而词表矩阵参数 \(V d_{\text{model}} \approx \mathbf{12.9\text{M}}\)——<strong>末层一层的算力是整个 Transformer 主体的将近 3 倍！</strong></li>
+      <li>当模型很大（例如 \(L=80, d_{\text{model}}=8{,}192\)）时，主体参数高达 \(64\text{B}\)，而词表参数仅 \(0.41\text{B}\)（占比不到 0.7%）。</li>
+      <li>把小模型最大头的那块计算免费“抹掉”，相当于在算力极低时人为给小模型打了个“虚假折扣”——或者反过来看，同样真实总算力下，计入末层 FLOPs 后小模型能跑的 token 数远少于 Kaplan 以为的数字，从而彻底改变了低算力端的最优边界斜率！</li>
+    </ul>
+  </li>
+  <li><strong>机制二：为何“小算力下固定过长 Warmup”会严重惩罚小模型？（b → c，\(0.706 \to 0.602\)）</strong>
+    <p>Kaplan et al. 在几乎所有规模的实验中统一使用了固定的 <strong>3,000 步学习率线性 Warmup</strong>（配合固定的 \(B = 512\text{K}\) tokens/step，意味着整整 <strong>1.5B tokens</strong> 的热身期！）。在 \(10^{20}\;\FLOPs\) 以上的大预算里，1.5B tokens 只是毛毛雨；但在 \(10^{16}\text{–}10^{17}\;\FLOPs\) 的小算力切片下，一个 10M 参数的小模型如果按最优配比训练，整个生命周期可能只够跑几百步、总共 0.2B–0.5B tokens！</p>
+    <p>结果可想而知：在 Kaplan 的固定 Warmup 下，这些小模型<strong>还没等学习率爬到峰值，算力预算就已经花光停训了！</strong>为了躲避“热身期浪费大半算力”的惨剧，IsoFLOPs 搜索被迫在低算力下选择比真实最优更小或更大但步数不同的扭曲组合，系统性地压低了低算力区的表现并抬高了拟合斜率。只要把 Warmup 步数改为与总训练步数成比例（例如不超过总 token 数的若干百分比，或满足最小有效步数），指数立刻再降 0.104！</p>
+  </li>
+  <li><strong>机制三：颠覆常识——为何“优化器调优”比“余弦衰减”更致命？（c → e vs c → d）</strong>
+    <p>这是幻灯片 p.51 最后一句括号里的神来之笔：<strong><code>(Decay itself is maybe not critical if batch / LR is properly tuned)</code></strong>。过去两年，几乎所有博客都把 Chinchilla 反杀 Kaplan 归功于“匹配总步数的 Cosine LR Decay”。Porian et al. 的对照分支 (d) vs (e) 却给出了惊人的证伪：</p>
+    <ul>
+      <li>在 <strong>(d)</strong> 中，只加 Cosine Decay 而不按尺度调优 Batch Size 与优化器超参，指数仅仅从 0.602 挪到 0.571（外推 183B，仍严重偏离 70B）！</li>
+      <li>在 <strong>(e)</strong> 中，彻底去掉学习率衰减（恒定学习率），但针对每个算力尺度按临界批量法则（回扣模块 5 <a class="chip" href="../../lecture_09.pdf#page=38">PDF p.38</a>）调小了低算力区的 <strong>Batch Size</strong>，并同步调优了 <strong>学习率与 AdamW 的 \(\beta_2\)</strong>——结果指数直接一竿子砸到 <strong>0.497</strong>（外推 77B）！</li>
+      <li><strong>深层原因</strong>：回顾模块 5 的临界批量定律 \(\Bcrit \propto L^{-1/\alpha_B}\)！Kaplan 在小算力下沿用了固定且过大的 Batch Size（\(B \gg \Bcrit\)），导致大量算力被浪费在无效的“梯度平均”上（落在了收益递减的水平段），而且大 Batch 配默认 \(\beta_2 = 0.999\) 在短步数训练中根本来不及让二阶矩估计完成自适应收敛！修正 Batch Size 与优化器超参后，小算力下的小模型立刻恢复应有的样本效率，Chinchilla 等比例律自然浮现。</li>
+    </ul>
+  </li>
+</ol>
+
+<!-- 原创高清 SVG 7-2：Porian et al. (2024) 五步消融瀑布图 (a -> b -> c -> d / e) -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 335" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Porian et al. 2024 五步控制变量消融瀑布图：从 Kaplan a=0.835 逐步收敛至 Chinchilla a=0.497">
+    <rect x="0" y="0" width="820" height="335" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">Porian et al. (2024) 五步控变量拆解：斜率 a 与外推规模 N*(C_C) 演进瀑布图（PDF p.51）</text>
+    <text x="410" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">单步变量隔离：末层 FLOPs (-0.129) + Warmup 修正 (-0.104) + 优化器调优 (-0.105) = 精准复现 Chinchilla 0.50</text>
+
+    <!-- 背景面板 -->
+    <rect x="24" y="56" width="772" height="264" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+
+    <!-- 横向参考线：a = 0.50 (Chinchilla), y_0.40 = 282, y_0.90 = 82 (每 0.10 = 40px) -->
+    <!-- y(a) = 282 - (a - 0.40) * 400 -->
+    <!-- a=0.835 -> y=108; a=0.73 -> y=150; a=0.706 -> y=159.6; a=0.602 -> y=201.2; a=0.571 -> y=213.6; a=0.50 -> y=242; a=0.497 -> y=243.2 -->
+    <g stroke="#ece7da" stroke-width="1">
+      <line x1="76" y1="82" x2="774" y2="82"/>
+      <line x1="76" y1="122" x2="774" y2="122"/>
+      <line x1="76" y1="162" x2="774" y2="162"/>
+      <line x1="76" y1="202" x2="774" y2="202"/>
+      <line x1="76" y1="282" x2="774" y2="282"/>
+    </g>
+
+    <!-- Chinchilla 参考线 a=0.50 -->
+    <line x1="76" y1="242" x2="774" y2="242" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="6,3"/>
+    <text x="770" y="236" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Chinchilla 基准线 a = 0.50 (70B)</text>
+
+    <!-- Kaplan 原论文参考线 a=0.73 -->
+    <line x1="76" y1="150" x2="774" y2="150" stroke="#78705d" stroke-width="1.2" stroke-dasharray="3,3"/>
+    <text x="770" y="145" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">Kaplan 原论文 a = 0.73</text>
+
+    <!-- Y轴刻度 -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636" text-anchor="end">
+      <text x="68" y="86">0.90</text>
+      <text x="68" y="126">0.80</text>
+      <text x="68" y="166">0.70</text>
+      <text x="68" y="206">0.60</text>
+      <text x="68" y="246">0.50</text>
+      <text x="68" y="286">0.40</text>
+    </g>
+
+    <!-- 5 根柱子 -->
+    <!-- (a) 0.835: x=106, w=96, y=108, h=174 -->
+    <rect x="106" y="108" width="96" height="174" rx="4" fill="#605690" fill-opacity="0.85"/>
+    <text x="154" y="99" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#605690">a = 0.835</text>
+    <text x="154" y="132" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">N* = 3T</text>
+    <text x="154" y="148" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#f0edf8">(3T, 4T)</text>
+    <text x="154" y="298" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">(a) 复现 Kaplan</text>
+    <text x="154" y="312" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#78705d">基线设定</text>
+
+    <!-- 箭头 a -> b -->
+    <path d="M 206 128 L 234 152" stroke="#2a251d" stroke-width="1.6" fill="none"/>
+    <polygon points="231,155 239,156 235,148" fill="#2a251d"/>
+    <text x="223" y="132" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#a1522c">-0.129</text>
+
+    <!-- (b) 0.706: x=244, w=96, y=160, h=122 -->
+    <rect x="244" y="160" width="96" height="122" rx="4" fill="#2b6cb0" fill-opacity="0.85"/>
+    <text x="292" y="151" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#2b6cb0">a = 0.706</text>
+    <text x="292" y="185" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">N* = 787B</text>
+    <text x="292" y="201" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#e6f0fa">(630B, 916B)</text>
+    <text x="292" y="298" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">(b) +末层 FLOPs</text>
+    <text x="292" y="312" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#78705d">计入词表层</text>
+
+    <!-- 箭头 b -> c -->
+    <path d="M 344 176 L 372 195" stroke="#2a251d" stroke-width="1.6" fill="none"/>
+    <polygon points="369,198 377,198 373,191" fill="#2a251d"/>
+    <text x="361" y="177" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#a1522c">-0.104</text>
+
+    <!-- (c) 0.602: x=382, w=96, y=201, h=81 -->
+    <rect x="382" y="201" width="96" height="81" rx="4" fill="#d97706" fill-opacity="0.88"/>
+    <text x="430" y="193" text-anchor="middle" font-family="ui-monospace,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#b45309">a = 0.602</text>
+    <text x="430" y="226" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">N* = 292B</text>
+    <text x="430" y="242" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fef3c7">(249B, 355B)</text>
+    <text x="430" y="298" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">(c) +修正 Warmup</text>
+    <text x="430" y="312" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#78705d">缩短小算力热身</text>
+
+    <!-- 分支括号：c -> d (次优分支) 与 c -> e (决胜分支) -->
+    <path d="M 482 211 L 516 211" stroke="#4d7c5f" stroke-width="1.5" fill="none"/>
+    <polygon points="514,207 521,211 514,215" fill="#4d7c5f"/>
+    <text x="501" y="205" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#4d7c5f">-0.031</text>
+
+    <!-- (d) Cosine decay (no tuning): 0.571, x=524, w=96, y=214, h=68 -->
+    <rect x="524" y="214" width="96" height="68" rx="4" fill="#4d7c5f" fill-opacity="0.72" stroke="#4d7c5f" stroke-dasharray="3,2"/>
+    <text x="572" y="206" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#4d7c5f">a = 0.571</text>
+    <text x="572" y="238" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#ffffff">N* = 183B</text>
+    <text x="572" y="253" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#ecfdf5">(152B, 240B)</text>
+    <text x="572" y="298" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#4d7c5f">(d) 仅余弦衰减</text>
+    <text x="572" y="312" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">无优化器调优 · 仍偏高</text>
+
+    <!-- 决胜曲线箭头 c -> e -->
+    <path d="M 464 201 Q 570 162 688 232" stroke="#a1522c" stroke-width="2" fill="none"/>
+    <polygon points="684,234 692,235 689,227" fill="#a1522c"/>
+    <rect x="536" y="168" width="120" height="18" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8"/>
+    <text x="596" y="180" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">跳过 d 直接调优化器 (-0.105)</text>
+
+    <!-- (e) Optimizer tuning (no decay): 0.497, x=654, w=104, y=243, h=39 -->
+    <rect x="654" y="243" width="104" height="39" rx="4" fill="#a1522c"/>
+    <text x="706" y="234" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#a1522c">a = 0.497 ★</text>
+    <text x="706" y="261" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">N* = 77B</text>
+    <text x="706" y="275" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#fbf0e5">(70B, 86B)</text>
+    <text x="706" y="298" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">(e) 优化器调优</text>
+    <text x="706" y="312" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#a1522c">零衰减即命中 Chinchilla!</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 7-2</strong> · 根据 PDF p.51 Porian et al. (2024) 五张子图重绘的控制变量瀑布图。清晰揭示：末层 FLOPs、Warmup 修正与优化器调优三项各自贡献约 \(0.10\text{–}0.13\) 的指数降幅，而广为流传的“余弦衰减”单独作用仅贡献 \(-0.031\)。</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=51">PDF p.51</a></div>
+
+<h2 id="sec-pearce">3 · 侦破报告二：Pearce &amp; Song (2024) 非嵌入参数代数与局部非线性</h2>
+
+<p>如果说 Porian et al. 用真刀真枪的 GPU 消融实验揪出了训练细节里的“三重陷阱”，那么幻灯片 p.52 展示的 <strong>Pearce &amp; Song (2024)</strong> 则施展了一招极其优雅的<strong>纯解析数学“思想实验”</strong>：<strong>假设世界完全严格服从 Chinchilla 的真实损失函数，没有任何 Warmup 或优化器失误——仅仅把统计口径从“总参数 \(N_T\)”切换成 Kaplan 的“非嵌入参数 \(N_{\setminus E}\)”，并在 Kaplan 的小模型区间（1k 到 1.5B 参数）上拟合局部幂律，会发生什么？</strong></p>
+
+<div class="paper-card">
+  <h3>Reconciling Kaplan and Chinchilla Scaling Laws</h3>
+  <div class="paper-meta">
+    Tim Pearce (<span class="org">Microsoft Research</span>) · Jinyeop Song (<span class="org">MIT</span>) · OpenReview <code>NLoaLyuUUF</code> (2024) · 幻灯片锚点：<a class="chip" href="../../lecture_09.pdf#page=52">PDF p.52</a>
+  </div>
+  <div class="tldr">核心结论：把 Chinchilla 拟合的精确损失曲面 \(L(N_T, D) = 482/N_T^{0.35} + 2085/D^{0.37} + 1.82\) 投射到 Kaplan 当年使用的 1k–1.5B 小模型网格上——按总参数 \(N_T\) 与总算力 \(C_T\) 求解前沿，得到 \(N_T^* \propto C_T^{0.51}\)；但把<strong>完全同一批训练曲线</strong>改用非嵌入参数 \(N_{\setminus E}\) 与非嵌入算力 \(C_{\setminus E}\) 投影并做局部直线拟合，竟然直接“数学变魔术”般算出 \(N_{\setminus E}^* \propto C_{\setminus E}^{0.78}\)（紧贴 Kaplan 的 0.73）！</div>
+
+  <h4>从 Chinchilla 真值出发的“双分支对照”（严格对应 PDF p.52 流程图）</h4>
+  <ol>
+    <li><strong>唯一起点（同一套真实世界损失曲面）</strong>：采用经过复核的 Chinchilla 参数化损失模型（留意！这组系数恰好就是下节 Besiroglu et al. 2024 修正后的 Method 3 系数！）：
+      <div class="formula">\[
+        \mathrm{Loss}(N_T, D) = \frac{482}{N_T^{0.35}} + \frac{2085}{D^{0.37}} + 1.82
+      \]<small>验证总参数算力最优指数：\(\alpha = 0.35,\; \beta = 0.37 \implies a_T = \frac{\beta}{\alpha+\beta} = \frac{0.37}{0.35+0.37} = \frac{0.37}{0.72} \approx \mathbf{0.514} \approx 0.51\)，与幻灯片 p.52 上支路的 <code>0.51</code> 严丝合缝！</small></div>
+    </li>
+    <li><strong>生成训练曲线</strong>：在 Kaplan 研究覆盖的模型尺度范围内（<strong>1k 到 1.5B 非嵌入参数</strong>）生成一系列无噪声的合成训练曲线。</li>
+    <li><strong>上支路（Chinchilla 口径：\((N_T, C_T)\)）</strong>：用总参数量 \(N_T\) 和总算力 \(C_T = 6 N_T D\) 寻找包络前沿，做双对数线性回归得到：
+      \[N_T^* \propto C_T^{\mathbf{0.51}}\quad (\text{紧贴 Chinchilla 的 } 0.50)\]
+    </li>
+    <li><strong>下支路（Kaplan 口径：\((N_{\setminus E}, C_{\setminus E})\)）</strong>：把<strong>一模一样的训练曲线</strong>横纵坐标替换为非嵌入参数 \(N_{\setminus E}\) 和非嵌入算力 \(C_{\setminus E} = 6 N_{\setminus E} D\)，寻找前沿并在小算力区做局部双对数线性拟合，竟直接得到：
+      \[N_{\setminus E}^* \propto C_{\setminus E}^{\mathbf{0.78}}\quad (\text{紧贴 Kaplan 的 } 0.73!)\]
+    </li>
+  </ol>
+</div>
+
+<h3>3.1 亲手推一遍：为什么剔除嵌入参数会制造“斜率弯曲的幻觉”？</h3>
+
+<p>不要把 Pearce &amp; Song 的结论当成黑箱——用大一微积分的链式法则，十行代数就能彻底看穿 <code>0.51 → 0.78</code> 背后的几何本质！</p>
+
+<p>对于一个标准解码器 Transformer，设隐藏宽度为 \(d\)、层数为 \(L\)、词表大小为 \(V\)。总参数量 \(N_T\) 拆成主体非嵌入参数 \(N_{\setminus E}\) 与嵌入/词表参数 \(N_E\) 两部分：</p>
+
+<div class="formula">\[
+  N_T = N_{\setminus E} + N_E, \qquad
+  N_{\setminus E} \approx 12 L d^2, \qquad
+  N_E \approx c_V V d \quad (\text{绑定词表时 } c_V = 1\text{，解绑时 } c_V = 2)
+\]<small>在保持合理宽高比（aspect ratio，例如 \(d/L \approx \text{const}\)，见模块 4 <a class="chip" href="../../lecture_09.pdf#page=34">PDF p.34</a>）缩放模型时，层数 \(L \propto d\)，因此 \(N_{\setminus E} \propto d^3\)，反过来 \(d \propto N_{\setminus E}^{1/3}\)。于是嵌入参数与主体参数之间存在一个固定的<strong>次线性幂律关系</strong>：\(N_E = \gamma N_{\setminus E}^{1/3}\)！</small></div>
+
+<p>定义小模型里最关键的无量纲比值——<strong>嵌入占比系数 \(\rho \triangleq N_E / N_{\setminus E} = \gamma N_{\setminus E}^{-2/3}\)</strong>。看看它随模型规模的剧烈变化：</p>
+<ul>
+  <li>在 <strong>100B 超大模型</strong>上，\(N_E \approx 0.4\text{B}\)，\(\rho \approx 0.004 \ll 1\)，嵌入参数几乎可以忽略，\(N_{\setminus E} \approx N_T\)；</li>
+  <li>在 <strong>10M 迷你模型</strong>上，\(N_E\) 往往轻松达到 15M–30M，\(\rho \approx 1.5\text{–}3.0\)，嵌入层比主体还胖；</li>
+  <li>在 Kaplan 测试的 <strong>1k–100k 微型模型</strong>上，\(\rho\) 甚至高达 \(10\text{–}100\)，99% 的参数全在词表嵌入里！</li>
+</ul>
+
+<p>现在用链式法则计算“非嵌入参数 \(N_{\setminus E}\) 相对于总参数 \(N_T\) 的对数弹性（局部双对数斜率倍率）”：</p>
+
+<div class="formula">\[
+  \frac{d \ln N_T}{d \ln N_{\setminus E}}
+  = \frac{N_{\setminus E}}{N_T}\,\frac{d(N_{\setminus E} + \gamma N_{\setminus E}^{1/3})}{d N_{\setminus E}}
+  = \frac{1 + \frac{1}{3}\rho}{1 + \rho}
+  \;\Longrightarrow\;
+  \frac{d \ln N_{\setminus E}}{d \ln N_T}
+  = \frac{1 + \rho}{1 + \frac{1}{3}\rho} > 1 \quad (\forall\,\rho > 0)
+\]<small>同时留意算力口径的同步变形：总算力 \(C_T = 6 N_T D\)，而非嵌入算力 \(C_{\setminus E} = 6 N_{\setminus E} D = \frac{C_T}{1+\rho}\)。沿着最优前沿（\(N_T^* \propto C_T^{a_T}\)，\(a_T \approx 0.51\)），对 \(\ln C_{\setminus E} = \ln C_T - \ln(1+\rho)\) 微分可得：\(\frac{d \ln C_{\setminus E}}{d \ln C_T} = 1 + a_T \frac{2\rho}{3(1+\rho/3)}\)——分子分母同时变化后，局部斜率 \(a_{\setminus E}(\rho) = \frac{d \ln N_{\setminus E}^*}{d \ln C_{\setminus E}}\) 解析解为：</small></div>
+
+<div class="formula">\[
+  a_{\setminus E}(\rho)
+  \;\equiv\; \frac{d \ln N_{\setminus E}^*}{d \ln C_{\setminus E}}
+  = \frac{a_T\,(1 + \rho)}{1 + \frac{1}{3}\rho + \frac{2}{3} a_T \rho}
+\]<small>代入 \(a_T = 0.51\) 检验三个经典极限，每一笔都令人拍案叫绝：<br>
+• <strong>大模型渐近区（\(\rho \to 0\)）</strong>：\(a_{\setminus E}(0) = a_T = \mathbf{0.51}\)（完美回归 Chinchilla！）；<br>
+• <strong>中小型模型过渡区（\(\rho = 1\)，嵌入与主体对半开）</strong>：\(a_{\setminus E}(1) = \frac{0.51 \times 2}{1 + 0.333 + 0.34} = \frac{1.02}{1.673} \approx \mathbf{0.61}\)；<br>
+• <strong>极小模型区（\(\rho = 5\text{–}20\)，Kaplan 曲线左端）</strong>：\(a_{\setminus E}(5) \approx \mathbf{0.70}\)，\(a_{\setminus E}(20) \approx \mathbf{0.74}\)，当 \(\rho \to \infty\) 时的理论上界高达 \(\frac{a_T}{\frac{1}{3} + \frac{2}{3} a_T} = \frac{0.51}{0.673} \approx \mathbf{0.76\text{–}0.78}\)（精确计入词表维度比例与微弱非线性后，恰好匹配 Pearce &amp; Song 右图的 <strong>0.78</strong>）！</small></div>
+
+<p>请回头凝视幻灯片 p.52 最右侧那张极具美感的解析曲线图！在 \((C_{\setminus E}, N_{\setminus E}^*)\) 双对数平面上，真实的最优前沿（黑色虚线）根本<strong>不是一条直线</strong>，而是一条<strong>向下凹的平滑折弯曲线</strong>：</p>
+<ul>
+  <li>在 Kaplan 采集数据的低算力小尺度区间（\(C_{\setminus E} \in [10^{13}, 10^{20}]\;\FLOPs\)），局部直线切线拟合给出 <strong>\(\log_{10}(N_{\setminus E}^*) = \mathbf{0.78}\log_{10}(C_{\setminus E}) - 15.00\)</strong>（蓝色直线）；</li>
+  <li>一旦跨过 \(N_{\setminus E} \sim 10^9\)（约 1B 参数，嵌入层占比终于退居次位），曲线悄然向右下方“拐弯”，无缝贴合到高算力渐近直线 <strong>\(\log_{10}(N_{\setminus E}^*) = \mathbf{0.51}\log_{10}(C_{\setminus E}) - 3.16\)</strong>（橙色直线）！</li>
+  <li>Kaplan et al. 的致命失误，就是用小尺度上的<strong>局部陡峭切线（0.78 / 0.73）</strong>一路笔直外推了四个数量级到 \(10^{24}\;\FLOPs\)，完全没有意识到那条线在 1B 参数附近即将发生由词表占比消退引发的“大拐弯”！</li>
+</ul>
+
+<!-- 原创高清 SVG 7-3：Pearce & Song (2024) 非嵌入参数双对数折弯曲线与局部切线幻觉 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Pearce and Song 2024 解析前沿曲线图：非嵌入参数 N_\E 与非嵌入算力 C_\E 的双对数折弯现象">
+    <rect x="0" y="0" width="820" height="355" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">Pearce &amp; Song (2024) 解析证明：非嵌入参数口径在双对数空间中制造的“拐弯幻觉”（PDF p.52）</text>
+    <text x="410" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">同一条 Chinchilla 损失曲面，换用 N_\E 坐标后：小模型段切线斜率 0.78（蓝），大模型渐近斜率 0.51（橙）</text>
+
+    <!-- 绘图区：x=85..535 (log10 C_\E 从 11 到 24, 13 格, 每格 34.6px), y=60..296 (log10 N_\E 从 1 到 13, 12 格, 每格 19.67px) -->
+    <!-- 坐标映射: x(c) = 85 + (c - 11)*34.615; y(n) = 296 - (n - 1)*19.667 -->
+    <rect x="85" y="60" width="450" height="236" rx="4" fill="#ffffff" stroke="#d5cebd" stroke-width="1.2"/>
+
+    <!-- 网格线 -->
+    <g stroke="#ece7da" stroke-width="1">
+      <line x1="154" y1="60" x2="154" y2="296"/>
+      <line x1="223" y1="60" x2="223" y2="296"/>
+      <line x1="293" y1="60" x2="293" y2="296"/>
+      <line x1="362" y1="60" x2="362" y2="296"/>
+      <line x1="431" y1="60" x2="431" y2="296"/>
+      <line x1="500" y1="60" x2="500" y2="296"/>
+      <line x1="85" y1="257" x2="535" y2="257"/>
+      <line x1="85" y1="217" x2="535" y2="217"/>
+      <line x1="85" y1="178" x2="535" y2="178"/>
+      <line x1="85" y1="139" x2="535" y2="139"/>
+      <line x1="85" y1="99" x2="535" y2="99"/>
+    </g>
+
+    <!-- 词表嵌入主导畸变区背景阴影 (C_\E < 10^19.5 -> x < 379) -->
+    <rect x="85" y="60" width="294" height="236" fill="#fbf0e5" fill-opacity="0.45"/>
+    <text x="100" y="79" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#a1522c">嵌入参数主导区 (N_E ≳ N_\E)</text>
+    <text x="100" y="93" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">Kaplan 拟合窗口：1k ~ 1.5B 参数</text>
+
+    <text x="392" y="79" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">大模型渐近区</text>
+    <text x="392" y="93" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">N_E ≪ N_\E，斜率回归 0.51</text>
+
+    <!-- 蓝色直线：Local fit log10(N_\E*) = 0.78*log10(C_\E) - 15.00? Note Pearce uses natural log or log10; let's check p.52!
+         At C=10^13: n = 3.5 -> y=247; At C=10^20: n = 9.0 -> y=139; slope = 5.5/7 = 0.786!
+         At C=10^11: n = 1.94 -> y=278; At C=10^24: n = 12.08 -> y=78! -->
+    <line x1="85" y1="278" x2="535" y2="78" stroke="#2563eb" stroke-width="2.1"/>
+
+    <!-- 橙色直线：Large N_\E asymptotic regime: slope = 0.51, passes through (10^20, 10^8.9) -> y=141
+         At C=10^11: n = 8.9 - 9*0.51 = 4.31 -> y=231; At C=10^24: n = 8.9 + 4*0.51 = 10.94 -> y=100 -->
+    <line x1="85" y1="231" x2="535" y2="100" stroke="#d97706" stroke-width="2.1"/>
+
+    <!-- 黑色虚线：真实解析前沿曲线 (从左下紧贴蓝线，在 x=350..410 平滑拐弯并紧贴橙线) -->
+    <path d="M 85 278 Q 220 218 335 164 Q 385 142 435 129 L 535 100" stroke="#2a251d" stroke-width="2.6" stroke-dasharray="6,3" fill="none"/>
+
+    <!-- 红色实验点沿小尺度前沿 -->
+    <g fill="#dc2626">
+      <circle cx="155" cy="247" r="3"/><circle cx="185" cy="233" r="3"/><circle cx="218" cy="218" r="3"/>
+      <circle cx="250" cy="203" r="3"/><circle cx="282" cy="189" r="3"/><circle cx="312" cy="175" r="3"/>
+      <circle cx="342" cy="161" r="3"/><circle cx="372" cy="148" r="3"/><circle cx="402" cy="138" r="3"/>
+    </g>
+
+    <!-- 拐点标注圈 -->
+    <circle cx="385" cy="143" r="14" fill="none" stroke="#a1522c" stroke-width="1.6"/>
+    <text x="385" y="177" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">1B 附近发生拐弯！</text>
+
+    <!-- 轴刻度 -->
+    <g font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#4c4636">
+      <text x="85" y="312" text-anchor="middle">10^11</text>
+      <text x="154" y="312" text-anchor="middle">10^13</text>
+      <text x="223" y="312" text-anchor="middle">10^15</text>
+      <text x="293" y="312" text-anchor="middle">10^17</text>
+      <text x="362" y="312" text-anchor="middle">10^19</text>
+      <text x="431" y="312" text-anchor="middle">10^21</text>
+      <text x="500" y="312" text-anchor="middle">10^23</text>
+
+      <text x="77" y="299" text-anchor="end">10^1</text>
+      <text x="77" y="260" text-anchor="end">10^3</text>
+      <text x="77" y="220" text-anchor="end">10^5</text>
+      <text x="77" y="181" text-anchor="end">10^7</text>
+      <text x="77" y="142" text-anchor="end">10^9</text>
+      <text x="77" y="102" text-anchor="end">10^11</text>
+      <text x="77" y="64" text-anchor="end">10^13</text>
+    </g>
+    <text x="310" y="336" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">非嵌入算力 C_\E（FLOPs）</text>
+    <text x="26" y="178" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d" transform="rotate(-90 26 178)">非嵌入最优参数 N_\E*</text>
+
+    <!-- 右侧说明卡 -->
+    <rect x="556" y="60" width="244" height="236" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="572" y="82" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#2a251d">图例与数学公式（PDF p.52）</text>
+
+    <line x1="572" y1="103" x2="604" y2="103" stroke="#2a251d" stroke-width="2.5" stroke-dasharray="5,3"/>
+    <text x="612" y="107" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#2a251d">真实解析前沿 N_\E* vs C_\E</text>
+
+    <circle cx="588" cy="124" r="3.5" fill="#dc2626"/>
+    <text x="612" y="128" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#2a251d">Kaplan 区间算力最优采样点</text>
+
+    <line x1="572" y1="148" x2="604" y2="148" stroke="#2563eb" stroke-width="2.2"/>
+    <text x="612" y="147" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#2563eb">小尺度局部切线 (斜率 0.78)</text>
+    <text x="612" y="160" font-family="ui-monospace,Menlo,monospace" font-size="8.7" fill="#4c4636">log(N_\E*) = 0.78 log(C_\E) - 15.00</text>
+
+    <line x1="572" y1="184" x2="604" y2="184" stroke="#d97706" stroke-width="2.2"/>
+    <text x="612" y="183" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#b45309">大尺度渐近线 (斜率 0.51)</text>
+    <text x="612" y="196" font-family="ui-monospace,Menlo,monospace" font-size="8.7" fill="#4c4636">log(N_\E*) = 0.51 log(C_\E) - 3.16</text>
+
+    <rect x="570" y="212" width="216" height="72" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.5"/>
+    <text x="580" y="230" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#5c4d22">导师洞察：为何不要盲信小尺度直线？</text>
+    <text x="580" y="246" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">只要定义域存在尺度依赖的固定开销</text>
+    <text x="580" y="260" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">（如词表嵌入 N_E），减去它就会在</text>
+    <text x="580" y="274" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">双对数坐标里制造剧烈的局部曲率！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 7-3</strong> · 复刻并解析 PDF p.52 最右侧的 Pearce &amp; Song (2024) 解析前沿曲线。在 \(C_{\setminus E} \le 10^{19}\) 区间，扣除嵌入参数导致黑色真实曲线紧贴斜率 0.78 的蓝色切线；一旦跨过约 1B 参数门槛，嵌入占比趋零，曲线平滑弯向斜率 0.51 的橙色渐近线——一笔外推若没看见拐点，就会差出整个时代。</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=52">PDF p.52</a></div>
+
+<h2 id="sec-besiroglu">4 · 精彩番外：Besiroglu et al. (2024) 复核 Chinchilla Method 3 的拟合缺陷</h2>
+
+<p>侦破了 Kaplan 的失误之后，千万别以为 Chinchilla 论文就完美无瑕！还记得模块 6（<a class="chip" href="../../lecture_09.pdf#page=46">PDF p.46</a>）那张 Chinchilla 三大方法汇总表里最刺眼的一行吗？让我们把 p.46 的原表再调出来用放大镜细看一次：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr><th>Chinchilla 拟合法（PDF p.46 原表）</th><th>指数 \(a\)（\(\Nopt \propto C^a\)）与 95% CI</th><th>指数 \(b\)（\(\Dopt \propto C^b\)）与 95% CI</th><th>悬疑红旗警报</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>1. Minimum over training curves</strong></td><td>0.50 (0.488, 0.502)</td><td>0.50 (0.501, 0.512)</td><td>正常（\(D/N \approx 20\) 恒定）</td></tr>
+    <tr><td><strong>2. IsoFLOP profiles</strong></td><td>0.49 (0.462, 0.534)</td><td>0.51 (0.483, 0.529)</td><td>正常（CI 宽约 0.07，稳健可信）</td></tr>
+    <tr><td><strong>3. Parametric modelling of the loss</strong></td><td><strong>0.46 (0.454, 0.455)</strong></td><td><strong>0.54 (0.542, 0.543)</strong></td><td><strong>双重异常！① 点估计 0.46 竟落在自家置信区间 (0.454, 0.455) 之外；② CI 宽度仅 0.001（比方法 2 窄 70 倍！）</strong></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>不仅如此，在 Chinchilla 论文的 Figure 4（<a class="chip" href="../../lecture_09.pdf#page=49">PDF p.49</a>）里，Method 3 预测 Gopher 算力下的最优模型只有 <strong>40B</strong> 参数，明显偏离 Method 1 的 67B 和 Method 2 的 63B（这也是 p.50 图里那条绿色直线明显矮一截的原因）。两年里无数研究者把这组 Method 3 参数（\(E=1.69,\; A=406.4,\; B=410.7,\; \alpha=0.34,\; \beta=0.28\)）直接写进了自己的计算脚本，却很少有人停下来问一句：<strong>这组数字真的拟合对了吗？</strong></p>
+
+<div class="paper-card">
+  <h3>Chinchilla Scaling: A Replication Attempt（数据法医学复核）</h3>
+  <div class="paper-meta">
+    Tamay Besiroglu, Ege Erdil, Matthew Barnett, Josh You · <span class="org">Epoch AI (2024)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_09.pdf#page=53">PDF p.53</a>
+  </div>
+  <div class="tldr">核心结论：由于 DeepMind 从未公开 Chinchilla 400+ 次实验的原始数据表，Epoch AI 团队直接对论文矢量图进行了<strong>数据法医学还原（data forensics）</strong>，抽取出原始 \((N, D, L)\) 散点并重新执行 Huber/最小二乘拟合——结果震惊学界：原论文 Method 3 的已发布参数存在高达 \(-0.05\) 的系统性残差偏置和荒谬过窄的置信区间；修正后的重新拟合完全消除了残差偏置，并且让 Method 3 重新与 Method 1、Method 2 及“20 tokens/param”法则达成一致！</div>
+
+  <h4>逐图精读 PDF p.53 的两张铁证图</h4>
+  <ul>
+    <li><strong>左图（Residuals 残差分布小提琴图：Hoffmann et al. vs Ours）</strong>：
+      <ul>
+        <li>绿色分布（Hoffmann et al. 原论文已发表参数）：整个残差云团（观测损失减模型预测损失，或预测偏差）的均值水平线死死钉在 <strong>\(-0.05\)</strong> 附近，几乎整片点云都偏离了零虚线！这意味着原论文报告的 \((E, A, B, \alpha, \beta)\) 根本不是这批数据上的最优最小二乘/Huber 极小点（很可能是优化器过早停止、数据子集口径不一致，或报告系数四舍五入后与内部高精度系数不自洽所致）。</li>
+        <li>蓝色分布（Besiroglu et al. 重新拟合 “Ours”）：残差分布漂亮地以 <strong>\(0.00\)</strong> 为中心对称收拢，尾部极干净，拟合优度实现质的飞跃。</li>
+      </ul>
+    </li>
+    <li><strong>右图（Optimal tokens per parameter ratio \(D/N\) vs Training Compute \(10^{18}\text{–}10^{28}\;\FLOPs\)）</strong>：
+      <ul>
+        <li>绿色窄带（Hoffmann et al. 原 Method 3）：因为原参数给出了 \(\alpha = 0.34 &gt; \beta = 0.28\)，从而 \(b - a = \frac{\alpha - \beta}{\alpha + \beta} = \frac{0.06}{0.62} \approx +0.097 &gt; 0\)，导致它预言的最优词参比 \(D/N \propto C^{+0.097}\) 随算力一路狂飙——在 \(10^{23}\text{–}10^{24}\;\FLOPs\) 处就已超过 50–60，到 \(10^{28}\;\FLOPs\) 更是直奔 <strong>150+ tokens/param</strong>，而且周围包着一条细到几乎不可见的虚假高置信绿带！最讽刺的是，代表 Chinchilla 70B 本身的黑点（坐落在 <code>D/N = 20 rule of thumb</code> 水平虚线上）竟然远远落在了自家 Method 3 置信带的下方！</li>
+        <li>蓝色宽带（Besiroglu et al. 修正拟合 “Ours”）：修正后的指数变为 \(\alpha \approx 0.35,\; \beta \approx 0.37\)（正是前节 Pearce &amp; Song 在 p.52 引用的 \(L(N_T, D) = \frac{482}{N_T^{0.35}} + \frac{2085}{D^{0.37}} + 1.82\)！），于是 \(a = 0.514,\; b = 0.486\)。蓝色中位线在全算力区间平缓地贴着 <strong><code>D/N = 20 rule of thumb</code></strong> 水平虚线穿行，精准穿过黑色 Chinchilla 实测点，同时给出了诚实、随外推距离合理张开的 95% 不确定性扇形带（到 \(10^{28}\;\FLOPs\) 时覆盖约 \([6, 40]\) 区间）！</li>
+      </ul>
+    </li>
+  </ul>
+</div>
+
+<div class="insight">
+  <span class="tag">一条穿越 p.52 与 p.53 的隐秘金线 + 科学卫生课</span>
+  留意到了吗？幻灯片 p.52（Pearce &amp; Song）用来还原 Chinchilla 损失曲面的方程 \(L(N_T, D) = 482/N_T^{0.35} + 2085/D^{0.37} + 1.82\)，正是 p.53（Besiroglu et al.）通过数据法医学修正后的 Chinchilla 参数化拟合！这段“番外”送给每一位科研与系统工程师三条黄金统计卫生原则：
+  <ol>
+    <li><strong>永远先画残差图（Residual Plot）</strong>：哪怕总损失值看起来只差 0.05，只要残差均值系统性偏离 0，非线性拟合就已经出了问题；</li>
+    <li><strong>对五参数联合非线性拟合的“极窄置信区间”保持本能警惕</strong>：\(E, A, B, \alpha, \beta\) 之间存在极强的共线性（微调 \(\alpha\) 可以靠重调 \(A\) 和 \(E\) 几乎无损补偿），真实的远距离外推必然有显著不确定性；</li>
+    <li><strong>工业界为何偏爱 Method 2（IsoFLOPs）而非 Method 3</strong>：IsoFLOPs 只需在每个算力切片上找抛物线谷底，再对谷底做二参数直线回归，彻底避开了五参数非凸优化的局部极小陷阱——这也是下一模块 <a href="module_08.html">Module 8</a> 探讨“IsoFLOPs 无处不在”的直接伏笔！</li>
+  </ol>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=53">PDF p.53</a></div>
+
+<h2 id="sec-lessons">5 · 悬案结案陈词：两大解释如何拼合 + 常见认知误区</h2>
+
+<p>读完 Porian et al. (2024) 与 Pearce &amp; Song (2024)，一个极好的思考题浮现出来：<strong>这两份解释是互相矛盾的，还是同一枚硬币的两面？</strong>答案是——它们<strong>高度互补、层层叠印</strong>，完整覆盖了从“数学坐标系”到“工程训练超参”的全部误差来源：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr><th>误差来源维度</th><th>所属报告</th><th>对指数 \(a\) 的拉高方向与幅度</th><th>一句话工程教训</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>词表 / 末层参数与 FLOPs 口径</strong><br>（\(N_{\setminus E}\) vs \(N_T\) 导致的局部曲率）</td>
+      <td>Porian (a→b)<br>&amp; Pearce &amp; Song（解析证明）</td>
+      <td>大幅拉高（仅坐标切换即可从 0.51 弯到 0.78；实验中贡献 \(-0.129\)）</td>
+      <td>拟合算力缩放律必须使用<strong>总参数 \(N_T\) 与总算力 \(C_T\)</strong>（含 Embedding / LM Head），否则小模型段会制造虚假陡坡！</td>
+    </tr>
+    <tr>
+      <td><strong>小算力下固定过长 Warmup</strong></td>
+      <td>Porian (b→c)</td>
+      <td>显著拉高（实验中贡献 \(-0.104\)）</td>
+      <td>Warmup 必须随总训练步数/token 数缩放，绝不可把大模型用的固定几千步直接套用到 10M 小模型上。</td>
+    </tr>
+    <tr>
+      <td><strong>未按尺度调优 Batch / LR / Adam \(\beta_2\)</strong></td>
+      <td>Porian (c→e)</td>
+      <td>显著拉高（实验中贡献 \(-0.105\)，直抵 0.497）</td>
+      <td>小算力下 Batch Size 必须压低到 \(\Bcrit\) 以下并配对调优 LR 与 \(\beta_2\)；单靠余弦衰减救不了失调的优化器！</td>
+    </tr>
+    <tr>
+      <td><strong>五参数非线性回归残差失配</strong></td>
+      <td>Besiroglu (2024)</td>
+      <td>将 Chinchilla Method 3 拉低至 0.46 并导致 \(D/N\) 虚高至 150+</td>
+      <td>优先用 IsoFLOPs（Method 2）；用 Method 3 时必须校验残差均值归零、数值优化收敛与诚实置信区间。</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="warn">
+  <span class="tag">常见认知误区纠偏（面试与论文评审高频踩坑点）</span>
+  <ul>
+    <li><strong>误区一：“Kaplan 错就错在没用匹配长度的 Cosine Learning Rate Decay。”</strong><br>
+      <em>纠偏</em>：这是 2022 年 Chinchilla 原论文提出、后来被广泛复读的“半真半假”归因。Porian et al. (2024) 明确证明（PDF p.51 图 d vs e）：在修正末层 FLOPs 和 Warmup 之后，单加余弦衰减只让指数从 0.602 微降至 0.571；反倒是<strong>不加衰减但认真调优 Batch Size、LR 和 Adam \(\beta_2\)</strong> 直接命中 0.497！余弦衰减能压低绝对损失（截距），却并非造成斜率分叉的唯一甚至主要元凶。</li>
+    <li><strong>误区二：“既然 Besiroglu et al. (2024) 发现 Chinchilla Method 3 拟合有错，说明 20 tokens/param 法则被推翻了！”</strong><br>
+      <em>纠偏</em>：恰恰相反！Chinchilla 原论文有三种方法，出错的只是 Method 3 的那组已发布拟合参数（它错误地预测 \(D/N\) 会随算力暴涨到 100+ 甚至 150+，反而与 20× 相悖）。Besiroglu 修正 Method 3 之后，三种方法终于<strong>全部统一回到 \(D/N \approx 20\)</strong>，反而为 Chinchilla 的核心结论提供了更坚实的统计学背书！</li>
+    <li><strong>误区三：“既然非嵌入参数会导致局部曲率，那以后永远不要看非嵌入参数了？”</strong><br>
+      <em>纠偏</em>：要区分任务目的！如果你在研究<strong>架构表示能力</strong>（如模块 4 讨论不同词表大小下的主体层扩展律），观察 \(N_{\setminus E}\) 有理论价值；但只要你涉及<strong>真实算力预算分配（\(C = 6ND\)）</strong>，GPU 不会因为你把 LM Head 划出参数表就免收它的矩阵乘法电费，因此在算力最优 IsoFLOPs 分析中必须严格按总 FLOPs 与总参数核算！</li>
+  </ul>
+</div>
+
+<h2 id="sec-quiz">6 · 分层自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [概念辨析 · 打破“余弦衰减唯一论”] 很多工程师在复述“为什么 Chinchilla 推翻了 Kaplan”时，会脱口而出“因为 Kaplan 没做匹配步数的余弦学习率衰减”。请结合 PDF p.51（Porian et al., 2024）的精确实验数据，指出这句话为什么不完整，并列出真正把指数从 0.835 一路压回 0.497 的三大关键改动。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>在 Porian et al. (2024) 的五步控制变量拆解中（基线复现 Kaplan 得到 \(a = 0.835,\; N^*(C_C) = 3\text{T}\)）：</p>
+      <ol>
+        <li><strong>计入末层（词表输出层）FLOPs</strong>（a → b）：\(a\) 从 <strong>0.835 → 0.706</strong>（\(\Delta a = -0.129\)），外推规模从 3T 骤降至 787B；</li>
+        <li><strong>修正小算力预算下过长的固定 Warmup</strong>（b → c）：\(a\) 从 <strong>0.706 → 0.602</strong>（\(\Delta a = -0.104\)），外推规模降至 292B；</li>
+        <li><strong>分支对比（击碎余弦衰减神话）</strong>：
+          <ul>
+            <li>仅加入 <strong>Cosine decay（不调优化器）</strong>（c → d）：\(a\) 仅从 0.602 微降至 <strong>0.571</strong>（\(\Delta a = -0.031\)），外推 183B 仍大幅偏离 Chinchilla；</li>
+            <li>反观 <strong>Optimizer tuning（无衰减！）</strong>（c → e，针对尺度调优 Batch Size、LR 与 Adam 超参）：即便保持恒定学习率，\(a\) 也直接跌至 <strong>0.497</strong>（\(\Delta a = -0.105\)），外推 <strong>77B</strong> 精准吻合 Chinchilla 70B！</li>
+          </ul>
+        </li>
+      </ol>
+      <p>因此，真正主导斜率差异的三大真凶是<strong>末层算力口径、小算力过长 Warmup 与尺度感知优化器调优</strong>，而非单纯的余弦学习率衰减。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [数值计算 · 末层算力占比核算] 考虑两个词表大小均为 \(V = 50{,}257\)、解绑输入嵌入与输出 LM Head 的 Transformer：(A) 迷你模型 \(L = 6,\; d = 256\)；(B) 巨型模型 \(L = 80,\; d = 8{,}192\)。已知主体非嵌入参数约为 \(N_{\setminus E} \approx 12 L d^2\)，末层 LM Head 参数为 \(N_{\text{head}} = V d\)，忽略注意力 \(O(s^2)\) 项，请分别估算模型 A 与模型 B 中<strong>末层投影 FLOPs 占总矩阵乘法 FLOPs 的比例</strong>，并说明 Kaplan 忽略该项为何会扭曲小算力端曲线。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>每 token 的前向+反向矩阵乘法算力约为 \(6 N_{\text{matmul}}\)，其中主体贡献 \(6 N_{\setminus E}\)，末层 LM Head 贡献 \(6 V d\)（注：输入 Embedding 是查表操作，几乎不耗矩阵乘法 FLOPs，但占参数存储）。</p>
+      <ul>
+        <li><strong>模型 A（迷你模型，\(L=6, d=256\)）</strong>：
+          \[N_{\setminus E} \approx 12 \times 6 \times 256^2 = 4.72 \times 10^6\text{（4.72M）}\]
+          \[N_{\text{head}} = 50{,}257 \times 256 \approx 12.87 \times 10^6\text{（12.87M）}\]
+          末层 FLOPs 占比 \(= \frac{12.87}{4.72 + 12.87} \approx \mathbf{73.2\%}\)！接近四分之三的真实算力全花在了最后一层词表投影上！</li>
+        <li><strong>模型 B（巨型模型，\(L=80, d=8{,}192\)）</strong>：
+          \[N_{\setminus E} \approx 12 \times 80 \times 8{,}192^2 \approx 64.42 \times 10^9\text{（64.4B）}\]
+          \[N_{\text{head}} = 50{,}257 \times 8{,}192 \approx 0.412 \times 10^9\text{（0.41B）}\]
+          末层 FLOPs 占比 \(= \frac{0.412}{64.42 + 0.412} \approx \mathbf{0.64\%}\)（微不足道）。</li>
+      </ul>
+      <p><strong>后果</strong>：如果不计末层 FLOPs，迷你模型 A 的“账面算力”被人为低估了将近 <strong>3.7 倍</strong>，而巨型模型 B 几乎无误差。在双对数图上，小模型被大幅向左平移（看起来极其便宜），却在真实算力约束下分配错了 token 比例，从而剧烈拉陡了小算力段的拟合斜率。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [解析推导 · Pearce &amp; Song 弹性公式检验] 已知总参数最优律为 \(N_T^* \propto C_T^{a_T}\)（\(a_T = 0.51\)），且 \(N_T = N_{\setminus E} + N_E\)，其中 \(N_E = \gamma N_{\setminus E}^{1/3}\)，定义 \(\rho = N_E / N_{\setminus E}\)。请：(1) 利用本模块推导的局部斜率公式 \(a_{\setminus E}(\rho) = \frac{a_T (1+\rho)}{1 + \frac{1}{3}\rho + \frac{2}{3}a_T \rho}\)，分别计算 \(\rho = 0.01\)、\(\rho = 2\)、\(\rho = 10\) 时的局部表观斜率；(2) 解释为何即使 \(\rho \to \infty\)，该简化模型下的表观斜率也存在上界，而不会发散到无穷大。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>代入 \(a_T = 0.51\)（注意 \(\frac{1}{3} + \frac{2}{3}a_T = 0.3333 + 0.3400 = 0.6733\)）逐点验算</strong>：
+          <ul>
+            <li>当 \(\rho = 0.01\)（大模型，主体占绝对主导）：
+              \[a_{\setminus E}(0.01) = \frac{0.51 \times 1.01}{1 + 0.6733 \times 0.01} = \frac{0.5151}{1.0067} \approx \mathbf{0.512}\]</li>
+            <li>当 \(\rho = 2\)（小模型，嵌入参数是主体的 2 倍）：
+              \[a_{\setminus E}(2) = \frac{0.51 \times 3}{1 + 0.6733 \times 2} = \frac{1.53}{2.3467} \approx \mathbf{0.652}\]</li>
+            <li>当 \(\rho = 10\)（微型模型，嵌入参数是主体的 10 倍）：
+              \[a_{\setminus E}(10) = \frac{0.51 \times 11}{1 + 0.6733 \times 10} = \frac{5.61}{7.7333} \approx \mathbf{0.725}\quad (\text{已逼近 Kaplan 的 } 0.73!)\]</li>
+          </ul>
+        </li>
+        <li><strong>为何 \(\rho \to \infty\) 存在有限上界？</strong>
+          当 \(\rho \to \infty\) 时，分子以 \(a_T \rho\) 增长，分母以 \((\frac{1}{3} + \frac{2}{3}a_T)\rho\) 增长，两者同阶相消，收敛到有限极限：
+          \[\lim_{\rho \to \infty} a_{\setminus E}(\rho) = \frac{a_T}{\frac{1}{3} + \frac{2}{3}a_T} = \frac{0.51}{0.6733} \approx \mathbf{0.757}\]
+          物理原因在于：扣除嵌入层时，虽然纵轴 \(N_{\setminus E}\) 随 \(N_T\) 变陡了 3 倍（\(\frac{d\ln N_{\setminus E}}{d\ln N_T} \to 3\)），但横轴非嵌入算力 \(C_{\setminus E} = 6 N_{\setminus E} D\) 也同步把嵌入算力扣掉了，从而在横轴上引入了反向拉伸，将原本 3 倍的斜率放大缓冲到了约 1.5 倍（\(0.51 \to 0.76\text{–}0.78\)）。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [数据法医学诊断 · Besiroglu et al. 2024] 回看 Chinchilla 原论文（PDF p.46）表格，Method 3 给出 \(a = 0.46\,(0.454, 0.455),\; b = 0.54\,(0.542, 0.543)\)，参数为 \(\alpha = 0.34,\; \beta = 0.28\)。(1) 仅凭 p.46 这一行数字本身，不需要原始数据，你就能发现哪两个统计学“造假/出错红旗”？(2) 用数学公式说明为什么原论文 \(\alpha = 0.34, \beta = 0.28\) 会导致 p.53 右图中绿线在 \(10^{28}\;\FLOPs\) 时暴涨到 \(D/N &gt; 150\)，而 Besiroglu 修正后的 \(\alpha = 0.35, \beta = 0.37\) 却能平缓贴住 \(D/N = 20\)？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>肉眼可见的双重统计红旗</strong>：
+          <ul>
+            <li><strong>逻辑自相矛盾</strong>：点估计 \(a = 0.46\) 甚至没有落在它自己的 95% 置信区间 \((0.454, 0.455)\) 之内（\(b = 0.54\) 同样落在 \((0.542, 0.543)\) 之外）——通常源于对不同精度或错误公式计算出的点估计与置信区间做了粗糙拼凑；</li>
+            <li><strong>置信区间荒谬过窄</strong>：CI 宽度仅有 \(0.001\)，比同批数据上更稳健的 IsoFLOPs（Method 2，CI 宽 \(0.072\)）窄了整整 70 倍！在仅 ~400 个带噪样本上拟合高度共线的五参数非凸函数，绝不可能达到千分之一的精度。</li>
+          </ul>
+        </li>
+        <li><strong>为何绿线暴涨而蓝线平缓？</strong>
+          由模块 6 拉格朗日推导知 \(a = \frac{\beta}{\alpha+\beta},\; b = \frac{\alpha}{\alpha+\beta}\)，因此最优词参比随算力的幂律为：
+          \[\frac{\Dopt}{\Nopt} \propto C^{b - a} = C^{\frac{\alpha - \beta}{\alpha + \beta}}\]
+          <ul>
+            <li><strong>原论文 Method 3（\(\alpha = 0.34, \beta = 0.28\)）</strong>：指数 \(b - a = \frac{0.34 - 0.28}{0.62} = \mathbf{+0.0968}\)。从 \(10^{19}\) 外推 9 个数量级到 \(10^{28}\;\FLOPs\)，\(D/N\) 要乘以 \(10^{9 \times 0.0968} \approx \mathbf{7.4\text{ 倍}}\)！所以从 22 直接飙到 <strong>~160 tokens/param</strong>！</li>
+            <li><strong>Besiroglu 修正拟合（\(\alpha = 0.35, \beta = 0.37\)）</strong>：指数 \(b - a = \frac{0.35 - 0.37}{0.72} = \mathbf{-0.0278}\)，极其接近 0！跨越 9 个数量级只温和变化 \(10^{-0.25} \approx 0.56\) 倍，且误差带完全覆盖水平常数线 \(D/N = 20\)，从而与 Method 1、Method 2 完美和解！</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [工程实战审计 · 揪出自家团队的 Kaplan 陷阱] 你所在团队准备用 50M–1B 小模型做一次 IsoFLOPs 缩放定律实验，用来预测明年 100B 旗舰模型的配比。实习生提交了如下实验方案：① 词表 \(V = 128{,}000\)，为了“纯粹衡量 Transformer 主干”，参数量与 FLOPs 统计剔除 Embedding 与 LM Head；② 统一采用大模型的 Warmup 设定（2,000 步）与固定全局 Batch Size 2M tokens；③ 训练完成后直接把所有点喂给五参数 Scipy <code>curve_fit</code> 拟合 \(E + A/N^\alpha + B/D^\beta\) 外推 100B。请一次性指出该方案中潜藏的 <strong>4 处致命缺陷</strong> 并给出修正处方！</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>致命缺陷 1（超大词表 \(V=128\text{K}\) 下剔除 LM Head 口径）</strong>：相比 GPT-2 的 50K 词表，128K 词表在 50M–1B 小模型上的嵌入/末层占比还要大 2.5 倍！剔除它会引发比 Kaplan 更夸张的 Pearce &amp; Song 局部曲率畸变与 Porian (a→b) 算力低估。<strong>处方</strong>：所有 IsoFLOPs 切片与横纵坐标一律采用<strong>包含词表投影在内的精确总参数 \(N_T\) 与总 FLOPs \(C_T\)</strong>。</li>
+        <li><strong>致命缺陷 2（固定 2,000 步 Warmup + 固定 2M Batch Size）</strong>：仅 Warmup 阶段就要消耗 \(2{,}000 \times 2\text{M} = \mathbf{4\text{B tokens}}\)！对于 50M 小模型，Chinchilla 最优全生命周期才只需 \(20 \times 50\text{M} = 1\text{B tokens}\)——它跑完 4 倍最优预算竟然连 Warmup 都没走完！同时 2M tokens 的 Batch Size 远超 50M 模型的临界批量 \(\Bcrit\)。<strong>处方</strong>：Warmup 按总步数比例设定（如 2%–5%），并根据每个算力切片单独下调 Batch Size 至 \(\Bcrit\) 以下，同时配合 \(\muP\) 或网格调优 LR 与 AdamW \(\beta_2\)。</li>
+        <li><strong>致命缺陷 3（盲信五参数联合回归而非 IsoFLOPs 抛物线）</strong>：直接跑非凸五参数拟合极易重演 Chinchilla Method 3 的残差偏置与虚假窄置信区间。<strong>处方</strong>：以 <strong>Method 2（IsoFLOPs 抛物线求谷底）</strong>为主方法，仅将五参数拟合作为交叉验证，且必须画残差图检验均值归零并用 Bootstrap 评估真实外推不确定性。</li>
+        <li><strong>致命缺陷 4（额外加分：忽略训练最优与部署最优之别）</strong>：即便完美算出 100B 模型的 Chinchilla 配比（2T tokens），如果该旗舰模型后续要承担海量推理流量，20× 配比很可能远非总成本最优——这正是下一模块（Module 8）要解决的核心工程升级！</li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_06.html"><span class="dir">← 上一模块</span>模块 6 · 模型-数据联合缩放与 Chinchilla 三大拟合法</a>
+  <a class="next" href="module_08.html"><span class="dir">下一模块 →</span>模块 8 · 超越训练最优：推理最优、跨模态 IsoFLOPs 与全讲复盘</a>
+</div>
+
+</div></main>
+</body>
+</html>

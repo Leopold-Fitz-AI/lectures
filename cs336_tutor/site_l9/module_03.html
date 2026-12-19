@@ -1,0 +1,907 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · 高级数据缩放：配比、分布偏移、重复与数据筛选 · CS336 Lecture 9 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L9</a><span>缩放定律基础深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 缩放定律的历史与数据缩放理论</div>
+    <a href="module_01.html">1 · 为何需要缩放定律与历史谱系（1993–2017）</a>
+    <a href="module_02.html">2 · 数据缩放幂律与数学理论（均值估计到本征维度）</a>
+    <a href="module_03.html" class="active">3 · 高级数据缩放：配比、分布偏移、重复与数据筛选</a>
+    <div class="nav-group">第二部分 · 模型工程与超参数缩放定律</div>
+    <a href="module_04.html">4 · 架构、优化器与形状超参的缩放定律</a>
+    <a href="module_05.html">5 · 临界批量、μP 学习率迁移与下游缩放警示</a>
+    <div class="nav-group">第三部分 · 算力最优联合缩放与实战全景</div>
+    <a href="module_06.html">6 · 模型-数据联合缩放与 Chinchilla 三大拟合法</a>
+    <a href="module_07.html">7 · Kaplan vs Chinchilla 悬案侦破与 Method 3 复核</a>
+    <a href="module_08.html">8 · 超越训练最优：推理最优、跨模态 IsoFLOPs 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 9 (Tatsu Hashimoto)<br><a href="../../lecture_09.pdf">原始 PDF · 57 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 3 · 第一部分 · 缩放定律的历史与数据缩放理论</div>
+  <h1>高级数据缩放：配比、分布偏移、重复与数据筛选</h1>
+  <p class="lede">前两个模块我们建立了一个简洁优雅的“理想国”图像：只要训练样本来自同一分布、彼此独立且永不枯竭，测试误差就沿着一条笔直的幂律直线 \(L(n) = L_\infty + c n^{-\alpha}\) 稳步下降。然而现实世界的大模型预训练远没有这么温柔——互联网语料是<strong>多源异质的</strong>（网页、代码、书籍、论文、论坛混杂，怎么配比？），高质量文本是<strong>有限的</strong>（重复训练多轮 epoch 还有效吗？），而且过滤得越狠、语料池就越小（高纯度小池子多刷几遍，还是低纯度大池子少刷几遍？）。这一模块沿着 <a class="chip" href="../../lecture_09.pdf#page=21">PDF p.21</a> 至 <a class="chip" href="../../lecture_09.pdf#page=27">PDF p.27</a>，把现代大模型数据工程最核心的四组高级缩放定律——<strong>分布偏移、配比外推、重复衰减、算力自适应筛选</strong>——连同“无限算力下缩放定律何时失效”的深度反思，一次性拆解到底。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-composition-overview">从“数据规模”走向“数据成分”：三大工程追问</a></li>
+      <li><a href="#sec-distribution-shift">分布偏移与多源配比缩放定律（Hashimoto 2021）</a></li>
+      <li><a href="#sec-mixture-hard">小模型选配比为何如此困难：Data Mixing Laws vs DataDecide</a></li>
+      <li><a href="#sec-repetition">有限数据下的重复缩放定律（Muennighoff et al. 2023）</a></li>
+      <li><a href="#sec-infinite-compute">无限算力极限与缩放定律的“失效边界”（Kim et al. 2025）</a></li>
+      <li><a href="#sec-adaptive-filtering">质量-数量权衡与算力自适应筛选（Goyal et al. 2024）</a></li>
+      <li><a href="#sec-recap-misconceptions">第一部分总复盘（PDF p.27）与三个高频误区</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-composition-overview">1 · 从“数据规模”走向“数据成分”：三大工程追问</h2>
+
+  <p>在 <a class="chip" href="../../lecture_09.pdf#page=21">PDF p.21</a>（<em>Other data scaling laws</em>），Tatsu Hashimoto 清晰地划出了一道分水岭：此前模块 1–2 讨论的数据缩放定律回答的是 <em>“how does dataset size relate to performance?”</em>（数据集<strong>大小</strong>如何决定性能）；而真正决定前沿大模型（如 Llama 3、DCLM、OLMo 2）成败的，往往是紧随其后的第二个问题——<em>“how does dataset <strong>composition</strong> affect performance?”</em>（数据集<strong>成分与结构</strong>如何影响性能）。</p>
+
+  <p>幻灯片将这一核心命题拆成三个环环相扣的实战子问题（注：原幻灯片第三条中的 “<em>Combing</em> the two” 为拼写笔误，实为 <strong>Combining</strong> the two）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>核心工程子问题（PDF p.21）</th>
+          <th>真实预训练痛点</th>
+          <th>理想缩放答案 vs 现实复杂性</th>
+          <th>本模块对应小节与代表论文</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. 用小模型挑选最优数据配比</strong><br>（Picking optimal data mixture using small scale models）</td>
+          <td>有 20 个语料源（CommonCrawl、GitHub、ArXiv、Wikipedia 等），如何用不到 1% 的算力确定 70B 模型的最优混合比例？</td>
+          <td>理论上多源配比主要改变截距而非斜率，但实证中跨尺度排位翻转与噪声极大，简单选最优小模型常与复杂缩放拟合打成平手。</td>
+          <td>第 2–3 节 · Hashimoto (2021)、Ye et al. (2024)、Magnusson et al. (2025)</td>
+        </tr>
+        <tr>
+          <td><strong>2. 决定是否以及重复训练多少轮</strong><br>（Deciding whether to repeat data or not）</td>
+          <td>高质量唯一 Token（Unique Tokens）早已见底，当算力预算远超单遍语料上限时，重复多 epoch 还能继续降 Loss 吗？</td>
+          <td>存在指数衰减的有效数据公式 \(\Deff = D'\)：4 epoch 以内几乎等价于新数据，约 40 epoch 后边际收益归零，极端多轮甚至发生过拟合反弹。</td>
+          <td>第 4–5 节 · Muennighoff et al. (2023)、Kim et al. (2025)</td>
+        </tr>
+        <tr>
+          <td><strong>3. 结合前两者：权衡质量与重复率</strong><br>（Combining the two: balancing quality with repetition rate）</td>
+          <td>严格质量过滤能留出最顶尖的 1% 语料，但训练预算变大时，这 1% 要重复刷几十遍——此时还不如放宽阈值引入次优新数据！</td>
+          <td>数据筛选策略<strong>绝不能与算力无关（cannot be compute-agnostic）</strong>：小算力选激进过滤，大算力必须动态放宽门槛以换取唯一样本量。</td>
+          <td>第 6 节 · Goyal et al. (2024)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师全局观：三个问题其实是同一枚硬币的三面</span>
+    如果把预训练语料想象成一座矿山：<strong>问题 1（数据配比）</strong>决定你在不同矿脉（网页/代码/书籍）各挖多少；<strong>问题 2（数据重复）</strong>告诉你把同一块富矿反复冶炼多遍的收益衰减极限；而<strong>问题 3（自适应筛选）</strong>则是把两者合一的总调度方程——当富矿（高分 Bucket）被冶炼到边际产出低于旁边尚未开采的中等矿脉（次高分 Bucket）时，理性的工程师必须立刻扩采！这三步把“数据工程”从拍脑袋的炼丹，推向了可量化的缩放科学。
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=21">PDF p.21</a>（高级数据缩放三大命题总览，含原稿 “Combing” → “Combining” 笔误勘正）</div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-distribution-shift">2 · 分布偏移与多源配比缩放定律（Hashimoto 2021）</h2>
+
+  <p>先看第一个最干净的理论发现（<a class="chip" href="../../lecture_09.pdf#page=22">PDF p.22</a>）：假设我们的测试目标包含多个领域或群体（或者测试分布与单一训练源存在分布偏移 \(\OOD\)），而训练集由不同数据源按比例 \(q\) 混合而成。改变数据成分 \(q\) 时，双对数坐标下的数据缩放曲线会发生什么变化？是让斜率 \(-\alpha\) 变陡，还是让整条直线上下平移？</p>
+
+  <p>Tatsu 在幻灯片正中给出了一句极具穿透力的结论：</p>
+  <div class="formula-quote">
+    <strong>A: Data composition affects the offset, not the slope.</strong><br>
+    （数据成分改变的是缩放曲线的<strong>截距 / 偏移量</strong>，而不是<strong>斜率</strong>。）
+  </div>
+
+  <p>仔细核对 <a class="chip" href="../../lecture_09.pdf#page=22">PDF p.22</a> 下方的两张实证曲线（来自 Hashimoto 2021）：</p>
+  <ul>
+    <li><strong>左图（Excess error vs Training data size，双对数坐标）</strong>：横轴为训练样本量 \(n\)（从 \(10^2\) 到约 \(5\times 10^3\)），纵轴为超额误差 \(L(n, q) - L_\infty\)（从 \(10^{-3}\) 到 \(10^0\)）。三条曲线分别对应数据源混合比例 \(q = 0.00\)（蓝线，纯单一来源）、\(q = 0.22\)（橙线）和 \(q = 0.56\)（绿线）。肉眼一眼即可看出：<strong>三条直线高度平行</strong>！斜率 \(-\alpha\) 几乎完全不变，但仅仅把第二数据源比例从 \(0.00\) 提高到 \(0.22\)，整条误差曲线就垂直暴跌了接近一个数量级！</li>
+    <li><strong>右图（Expected error intercept \(\log C(q)\) vs Data source proportion \(q\)）</strong>：把左图不同配比 \(q \in [0, 1]\) 拟合出来的截距 \(\log C(q)\) 画成函数，呈现出一口极其对称、陡峭的 <strong>U 形深碗</strong>！在两个极端单源点 \(q = 0.0\) 或 \(q = 1.0\) 处，\(\log C(q) \approx 4.6\)（极差）；只要混入 \(20\%\) 的另一来源（\(q \approx 0.22\)），\(\log C(q)\) 便断崖式下跌到不足 \(1.8\)；在均衡配比 \(q \approx 0.45\text{–}0.55\) 处达到谷底 \(\log C(q) \approx 1.4\)。</li>
+  </ul>
+
+  <h3>2.1 数学形式化与“有效数据倍增效应”推导</h3>
+  <p>把这两张图翻译成严谨的数学表达式，多源混合分布 \(q = (q_1, \dots, q_K)\) 下的广义数据缩放定律可写为：</p>
+
+  <div class="formula">
+    \[L(n, q) = L_\infty + C(q)\, n^{-\alpha} \quad\Longleftrightarrow\quad \log\!\big(L(n, q) - L_\infty\big) = -\alpha \log n + \log C(q)\]
+    <small>关键分离结构：样本量 \(n\) 与数据配比 \(q\) 在对数空间呈<strong>可加分离（Additive Separability）</strong>，在原始空间呈<strong>乘性分离</strong>——斜率 \(\alpha\) 由任务与数据流形的内在几何决定，而数据配比 \(q\) 仅进入前置常数（对数截距）\(C(q)\)。</small>
+  </div>
+
+  <p>千万别小看“只改截距、不改斜率”！恰恰因为神经缩放定律的指数 \(\alpha\) 很小（回忆模块 2：语言建模 \(\alpha \approx 0.095\)），对数截距上的一个温和下降，换算成<strong>等效数据量倍数（Effective Data Multiplier）</strong>会产生极其恐怖的杠杆效应！设两个配比 \(q_0\) 与 \(q^*\) 达到相同的目标超额误差 \(C(q_0) n_0^{-\alpha} = C(q^*) n_*^{-\alpha}\)，解出所需样本量之比：</p>
+
+  <div class="formula">
+    \[\frac{n_0}{n_*} = \left(\frac{C(q_0)}{C(q^*)}\right)^{1/\alpha} = \exp\!\left(\frac{\log C(q_0) - \log C(q^*)}{\alpha}\right)\]
+    <small>代入数字感受一下杠杆有多惊人：即便在 \(\alpha = 0.5\) 时，如果多元化采样让 \(\log C(q)\) 仅下降 \(1.5\)（从单源走向均衡混合），等效数据节省倍数就是 \(e^{1.5/0.5} = e^3 \approx \mathbf{20\times}\)！而在 \(\alpha = 0.1\) 的语言建模领域，只要配比优化把截距常数 \(C(q)\) 压低区区 \(15\%\)（即 \(C(q^*)/C(q_0) = 0.85\)），等效数据量就相当于凭空扩大了 \((1/0.85)^{10} \approx \mathbf{5.1\times}\)！</small>
+  </div>
+
+  <div class="note">
+    <span class="tag">为什么“只改截距”反而对数据工程是天大的好消息？</span>
+    如果配比 \(q\) 会强烈改变斜率 \(\alpha(q)\)，那么两条配比曲线在从小数据外推到大数据时必然会发生交叉，你在小规模上测出的最优配比到大模型必然完全作废；反之，只要“配比只改截距 \(C(q)\)”严格成立，那么在小样本量 \(n_{\text{small}}\) 下最小化 \(L(n_{\text{small}}, q)\) 等价于最小化 \(\log C(q)\)，其最优配比 \(q^*\) 就天然具备<strong>尺度不变性（Scale Invariance）</strong>！这正是人们热衷于用小模型选数据配比的理论根基——也是下一节我们要用实证去检验它究竟在真实 LLM 里成立到什么程度的原因。
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Hashimoto 2021 分布偏移缩放定律：平行斜率与 U 形截距曲线">
+  <defs>
+    <marker id="arr-m3-1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+    <marker id="arr-m3-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="355" rx="8" fill="#faf8f3"/>
+  <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">分布偏移与多源配比缩放定律（Hashimoto 2021 · PDF p.22）</text>
+
+  <!-- Left Panel: Parallel log-log lines -->
+  <g transform="translate(26, 44)">
+    <rect width="376" height="288" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="188" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">① 双对数误差曲线：不同配比 q 严格平行</text>
+
+    <!-- Axes -->
+    <line x1="62" y1="44" x2="62" y2="232" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="62" y1="232" x2="352" y2="232" stroke="#2a251d" stroke-width="1.3"/>
+
+    <!-- Grid -->
+    <line x1="62" y1="90" x2="352" y2="90" stroke="#ede7d9" stroke-width="1"/>
+    <line x1="62" y1="145" x2="352" y2="145" stroke="#ede7d9" stroke-width="1"/>
+    <line x1="62" y1="200" x2="352" y2="200" stroke="#ede7d9" stroke-width="1"/>
+    <line x1="158" y1="44" x2="158" y2="232" stroke="#ede7d9" stroke-width="1"/>
+    <line x1="255" y1="44" x2="255" y2="232" stroke="#ede7d9" stroke-width="1"/>
+
+    <!-- Y labels -->
+    <text x="54" y="60" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">10⁰</text>
+    <text x="54" y="148" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">10⁻²</text>
+    <text x="54" y="228" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">10⁻³</text>
+    <text x="18" y="140" text-anchor="middle" transform="rotate(-90 18 140)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">超额误差 Excess Error</text>
+
+    <!-- X labels -->
+    <text x="80" y="248" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">10²</text>
+    <text x="200" y="248" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">10³</text>
+    <text x="325" y="248" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">5×10³</text>
+    <text x="207" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">训练样本量 n（对数刻度）</text>
+
+    <!-- Parallel lines: slope dy/dx = +0.34 -->
+    <!-- q = 0.00 (blue/rust high error) -->
+    <line x1="78" y1="58" x2="338" y2="146" stroke="#a1522c" stroke-width="2.4"/>
+    <!-- q = 0.22 (amber) -->
+    <line x1="78" y1="128" x2="338" y2="216" stroke="#c08a2b" stroke-width="2.4"/>
+    <!-- q = 0.56 (teal lowest) -->
+    <line x1="78" y1="138" x2="338" y2="226" stroke="#1f5a4c" stroke-width="2.4"/>
+
+    <!-- Vertical offset arrow -->
+    <line x1="168" y1="92" x2="168" y2="164" stroke="#1f5a4c" stroke-width="1.5" stroke-dasharray="3,2" marker-end="url(#arr-m3-1)"/>
+    <rect x="174" y="106" width="134" height="34" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+    <text x="241" y="120" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">仅移动截距 log C(q)</text>
+    <text x="241" y="133" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#2a251d">斜率 −α 几乎完全相同！</text>
+
+    <!-- Legend -->
+    <rect x="260" y="48" width="88" height="54" rx="4" fill="#faf8f3" stroke="#d5cbb6" stroke-width="0.9"/>
+    <line x1="268" y1="62" x2="286" y2="62" stroke="#a1522c" stroke-width="2.4"/>
+    <text x="292" y="65" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">q = 0.00</text>
+    <line x1="268" y1="77" x2="286" y2="77" stroke="#c08a2b" stroke-width="2.4"/>
+    <text x="292" y="80" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">q = 0.22</text>
+    <line x1="268" y1="92" x2="286" y2="92" stroke="#1f5a4c" stroke-width="2.4"/>
+    <text x="292" y="95" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">q = 0.56</text>
+  </g>
+
+  <!-- Right Panel: U-shaped log C(q) -->
+  <g transform="translate(418, 44)">
+    <rect width="376" height="288" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="188" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">② 截距 log C(q) 随配比 q 呈陡峭 U 形碗</text>
+
+    <!-- Axes -->
+    <line x1="60" y1="44" x2="60" y2="232" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="60" y1="232" x2="352" y2="232" stroke="#2a251d" stroke-width="1.3"/>
+
+    <!-- Grid -->
+    <line x1="60" y1="88" x2="352" y2="88" stroke="#ede7d9" stroke-width="1"/>
+    <line x1="60" y1="150" x2="352" y2="150" stroke="#ede7d9" stroke-width="1"/>
+    <line x1="60" y1="212" x2="352" y2="212" stroke="#ede7d9" stroke-width="1"/>
+
+    <!-- Y labels -->
+    <text x="52" y="64" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">4.5</text>
+    <text x="52" y="138" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">3.0</text>
+    <text x="52" y="214" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">1.5</text>
+    <text x="20" y="140" text-anchor="middle" transform="rotate(-90 20 140)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">期望误差截距 log C(q)</text>
+
+    <!-- X labels: 0.0 to 1.0 => x from 78 to 334 (span 256) -->
+    <text x="78" y="248" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0.0</text>
+    <text x="129" y="248" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0.2</text>
+    <text x="180" y="248" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0.4</text>
+    <text x="232" y="248" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0.6</text>
+    <text x="283" y="248" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0.8</text>
+    <text x="334" y="248" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">1.0</text>
+    <text x="206" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">数据源比例 q（Data source proportion）</text>
+
+    <!-- Shaded sweet spot -->
+    <rect x="148" y="48" width="116" height="184" fill="#e9f2ee" opacity="0.5"/>
+
+    <!-- U-shaped curve -->
+    <path d="M 78 58 L 106 168 L 135 198 L 168 212 L 206 216 L 244 212 L 277 198 L 306 168 L 334 58" fill="none" stroke="#1f5a4c" stroke-width="2.6" stroke-linejoin="round"/>
+
+    <!-- Points on curve -->
+    <circle cx="78" cy="58" r="4.5" fill="#a1522c"/>
+    <circle cx="135" cy="198" r="4.5" fill="#c08a2b"/>
+    <circle cx="206" cy="216" r="5" fill="#1f5a4c"/>
+    <circle cx="334" cy="58" r="4.5" fill="#a1522c"/>
+
+    <!-- Annotations -->
+    <text x="108" y="64" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">单源极端：偏移极大</text>
+    <text x="206" y="138" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">多元化混合安全区</text>
+    <text x="206" y="154" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">即便仅加入 ~20% 多样数据，</text>
+    <text x="206" y="168" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">截距 log C(q) 也能断崖式骤降</text>
+    <line x1="206" y1="176" x2="206" y2="207" stroke="#1f5a4c" stroke-width="1.3" marker-end="url(#arr-m3-1)"/>
+  </g>
+</svg>
+    <div class="diagram-cap">图 3-1：对照 <a class="chip" href="../../lecture_09.pdf#page=22">PDF p.22</a>（Hashimoto 2021）还原的多源分布偏移缩放定律。左图展示不同混合比例 \(q\) 仅移动双对数直线截距而不改变斜率；右图揭示 \(\log C(q)\) 的深 U 形结构——从单源（\(q=0\) 或 \(1\)）走向适度多样混合，能够以极低成本换取巨大的有效数据倍增。</div>
+  </div>
+
+  <div class="paper-card" id="paper-hashimoto-2021">
+    <h3>Model Performance Scaling with Multiple Data Sources</h3>
+    <div class="paper-meta"><span class="org">Stanford University</span> · Tatsunori Hashimoto · ICML 2021 (PMLR 139) · <a href="https://proceedings.mlr.press/v139/hashimoto21a.html">PMLR 139:4107–4116</a></div>
+    <div class="tldr">一句话定位：首次系统形式化“多源混合数据的缩放定律”，证明在广泛的数据组成变化下，混合比例主要改变误差曲线的截距 \(C(q)\) 而非幂律斜率 \(\alpha\)，从而给出了最优数据采集配比的凸优化框架。</div>
+
+    <h4>背景与核心模型</h4>
+    <p>传统数据缩放定律假设测试与训练同分布（i.i.d.），但在现实中我们必须从多个不同分布来源（例如不同网站、不同子群体、不同任务领域）收集数据，且目标常常是在多个测试分布上同时取得低损失。Hashimoto (2021) 将单源幂律推广为多源组合形式：对于由 \(K\) 个来源按权重 \(q \in \Delta^{K-1}\) 混合而成的 \(n\) 条样本，模型在目标测试分布上的超额风险可高精度地近似为与规模解耦的截距函数 \(C(q) \cdot n^{-\alpha}\)（或更一般的多源加权和形式）。</p>
+
+    <h4>工程启示与局限</h4>
+    <ul>
+      <li><strong>为什么多样性如此划算</strong>：U 形截距函数说明“完全缺失某类数据”会造成巨大的分布偏移惩罚（\(\log C(q)\) 在边界急剧翘起），而即使补充少量（10%–25%）该来源数据也能消解绝大部分惩罚。</li>
+      <li><strong>理论前提边界</strong>：当模型容量远未饱和、且各来源的本征维度相近时，“斜率不变”近似极佳；但一旦跨入真实超大词表 LLM、多领域难度悬殊（如纯网页 vs 形式化数学/代码）且存在有限容量竞争时，不同配比在小模型与大模型间的相对排位仍可能出现漂移——这直接引出了 <a class="chip" href="../../lecture_09.pdf#page=23">PDF p.23</a> 的现实挑战。</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=22">PDF p.22</a>（Hashimoto 2021：多源分布偏移截距效应与 U 形 \(\log C(q)\) 曲线）</div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-mixture-hard">3 · 小模型选配比为何如此困难：Data Mixing Laws vs DataDecide</h2>
+
+  <p>既然理论上“数据配比只改截距、不改斜率”，那么在真实预训练工程里，我们是不是只要跑一批几十兆（M）的小模型、拟合一条“数据配比缩放定律”，就能万无一失地预测出百亿（B）大模型的最佳语料配方呢？</p>
+  <p>幻灯片 <a class="chip" href="../../lecture_09.pdf#page=23">PDF p.23</a> 的标题直接敲响警钟：<strong>“In practice: data mixture selection via scaling is hard”</strong>（在实践中，通过缩放定律选择数据配比非常困难）。Tatsu 把两条极具代表性的前沿工作并排摆上擂台：左边是“自然而优雅的缩放外推派”，右边是“冷酷扎心的实证基准派”。</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>对比维度</th>
+          <th>左路：建构数据配比缩放定律（Natural idea）</th>
+          <th>右路：大规模实证评测（Empirical eval）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>代表论文（p.23 原图）</strong></td>
+          <td><strong>Data Mixing Laws</strong>（Ye et al., 2024 / ICLR 2025）</td>
+          <td><strong>DataDecide</strong>（Magnusson et al., 2025, AI2 / UW）</td>
+        </tr>
+        <tr>
+          <td><strong>核心方法</strong></td>
+          <td>三步级联外推管线：① Training Step Laws（小步数→大步数）→ ② Model Size Laws（小模型→大模型）→ ③ Data Mixing Laws（已见配比→未见配比曲面求极小值）</td>
+          <td>横跨 <strong>25 个真实预训练语料库</strong>（如 Dolma、DCLM 等）、从 <strong>4M 到 1B</strong> 共 14 个模型尺度做系统对照，对比“单尺度直接取最优”与“多尺度缩放定律外推（Multi-Scale Fit）”</td>
+        </tr>
+        <tr>
+          <td><strong>核心实证发现</strong></td>
+          <td>在受控多领域（如 RedPajama 子域）验证损失预测上，三步外推能够光滑拟合配比-损失曲面，找到比默认配比更优的新配比。</td>
+          <td><strong>反直觉冲击</strong>：① 用 150M 模型（约 1% 目标算力）预训练 25 个语料去预测 1B 尺度两两优劣，决策准确率仅约 <strong>80%</strong>；② 在相同总代理算力预算下，<strong>直接取单一大一点的小模型最优数据集，往往持平甚至打败复杂的多尺度缩放定律拟合！</strong></td>
+        </tr>
+        <tr>
+          <td><strong>核心痛点</strong></td>
+          <td>三级级联外推会放大每一步的拟合误差；对验证集损失（perplexity）准，不代表对下游问答/推理基准同样准。</td>
+          <td>小模型（4M–20M）上大量下游基准处于随机猜测底噪附近，决策准确率仅 0.45–0.65，且多尺度拟合容易被极小尺度的噪声点带偏。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>3.1 拆解为什么小模型选语料容易“排位翻转（Rank Flips）”？</h3>
+  <p>结合 p.23 两张图里的实验机制，我们可以从四个技术根源理解“为什么纸面完美的截距缩放，一落到真实 LLM 语料筛选就变得棘手”：</p>
+  <ol>
+    <li><strong>目标函数错位（Loss vs 下游评测）</strong>：Hashimoto (2021) 与 Ye et al. (2024) 的平滑规律主要建立在<strong>交叉熵验证损失（Perplexity）</strong>上，且要求训练源与验证集分布定义清晰；而 DataDecide 面对的是真实多任务下游评测集（MMLU、ARC、HellaSwag 等），小模型在许多任务上尚未跨越涌现阈值，评测信号被随机种子与离散正确率噪声淹没。</li>
+    <li><strong>能力依赖型数据红利（Capacity-Dependent Gains）</strong>：某些高难度高质量数据（如复杂代码库、数学证明、长链条推理文档）在小模型（4M–60M）眼里几乎等价于高熵噪声，反而拖累小模型早期 Loss；只有当模型参数跨过一定门槛（如 300M–1B+）具备了抽象表征能力后，这些语料的巨大正收益才会释放出来——这就导致小模型偏好“简单干净、模式重复的语料”，大模型偏好“信息密度高、结构复杂的语料”，从而发生排位翻转。</li>
+    <li><strong>多源交互的非线性项</strong>：真实预训练语料中，代码、百科、网页并非彼此独立，跨领域存在迁移与干扰效应（例如加入代码会提升自然语言的逻辑推理能力），这使得联合曲面比单源独立叠加更难靠少量小实验精确外推。</li>
+    <li><strong>“算力拆分悖论”</strong>：给你固定的代理实验预算（比如 1% 目标 FLOPs），你要做多尺度缩放拟合（Multi-Scale Fit），就必须把预算切碎去跑 4M、10M、20M、60M、90M 一串小模型；而 DataDecide 发现，把同样这笔预算<strong>全部集中压到尽可能大的单个代理尺度</strong>（例如直接跑 150M 模型对比各候选数据集），避开了极小尺度的严重失真，往往能拿到更高的决策准确率（~80%）。</li>
+  </ol>
+
+  <div class="paper-card" id="paper-data-mixing-laws">
+    <h3>Data Mixing Laws: Optimizing Data Mixtures by Predicting Language Modeling Performance</h3>
+    <div class="paper-meta"><span class="org">Fudan University · Shanghai AI Laboratory</span> · Jiasheng Ye*, Peiju Liu*, Tianxiang Sun, Jun Zhan, Yunhua Zhou†, Xipeng Qiu† · arXiv:2403.16952 (2024) · ICLR 2025</div>
+    <div class="tldr">一句话定位：提出“训练步数定律 → 模型规模定律 → 数据配比定律”三步级联外推框架，试图通过小步数、小模型上的少量已见配比实验，解析预测目标大模型在任意未见配比上的验证损失并求全局最优配比。</div>
+    <h4>三步管线与函数形式（对照 p.23 左图）</h4>
+    <p>如图示左侧所示，作者把极端昂贵的四维联合搜索拆解为三步串联：① 先对每个已测配比拟合 <em>Training Step Laws</em>，把小步数外推到目标大步数；② 再拟合 <em>Model Size Laws</em>，把小模型外推到目标大模型；③ 最后在目标（大步数、大模型）切片上拟合 <em>Data Mixing Laws</em>（指数加权形式 \(L(r) = c + k \exp\!\big(\sum_{i=1}^m t_i r_i\big)\) 对各域损失建模，其中 \(r_i\) 为第 \(i\) 个领域占比），在配比单纯形上直接寻找最小损失点。</p>
+    <h4>价值与局限</h4>
+    <p>在同分布验证集损失（如 Pile / RedPajama 各子域 Loss）上拟合度极高，比手工启发式配比或 DoReMi 具有更好的可预测性；但其精度高度依赖每一步外推的无偏性，且面对分布差异巨大的 25 种异构全网清洗管线与下游任务时，会受到 DataDecide 所揭示的信噪比瓶颈制约。</p>
+  </div>
+
+  <div class="paper-card" id="paper-datadecide">
+    <h3>DataDecide: How to Predict Best Pretraining Data with Small Experiments</h3>
+    <div class="paper-meta"><span class="org">Allen Institute for AI (AI2) · University of Washington</span> · Ian Magnusson, Nguyen Tai, Ben Bogin, David Heineman, Jena Hwang, Luca Soldaini, Akshita Bhagia, Jiacheng Liu, Dirk Groeneveld, Oyvind Tafjord, Noah A. Smith, Pang Wei Koh, Jesse Dodge · arXiv:2504.11393 (2025)</div>
+    <div class="tldr">一句话定位：对“小实验选预训练数据”进行了迄今最严苛的受控基准审计（25 套语料 × 14 个尺度 4M–1B），发现仅需 ~1% 目标算力的单尺度 150M 模型即可达到约 80% 两两决策准确率，且直接取最佳小模型通常不逊于复杂的多尺度缩放定律外推。</div>
+    <h4>核心实验结论（对照 p.23 右图）</h4>
+    <ul>
+      <li><strong>决策准确率随代理算力单调爬升</strong>：在 p.23 右图中，横轴为代理算力占目标 1B 训练算力的比例（从 \(10^{-5}\) 到 \(10^0\)，对应 \(7\times 10^{15}\) 到 \(7\times 10^{20}\;\FLOPs\)），纵轴为 25 个语料两两比较的决策准确率（Decision Accuracy）。在 \(10^{-4}\) 算力（4M–10M 模型）处准确率仅 ~55%，接近抛硬币；到 \(10^{-2}\) 算力（150M 模型）跃升至 <strong>~80%</strong>；要达到 90% 以上则需要接近目标算力的 30%–100%。</li>
+      <li><strong>简单基线意外抗打</strong>：图中绿色星号标记的 <code>Multi-Scale Fit</code>（多尺度拟合）并不系统性高于同算力下的单尺度实测点。工程启示非常务实：<strong>在选数据时，优先把预算花在更干净的连续代理指标（如正确选项的负对数似然 / 比特每字节 BPB，而非离散 0/1 准确率）与尽可能大的单个代理尺度上，不要迷信在小模型噪声上强行拟合高自由度缩放方程。</strong></li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=23">PDF p.23</a>（Ye et al. Data Mixing Laws 三步外推 vs Magnusson et al. DataDecide 实证评测）</div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-repetition">4 · 有限数据下的重复缩放定律（Muennighoff et al. 2023）</h2>
+
+  <p>前面我们一直默认“只要你想要更多样本 \(D\)，世界就源源不断地给你全新、不重复的 Token”。但回到现实：全人类公开互联网上经过去重、清洗后的高质量文本总量大约只有 \(10\text{–}30\text{T}\) tokens，而今天的万卡集群几个月就能扫过数十万亿 tokens！当算力充沛而唯一数据见底时，幻灯片 <a class="chip" href="../../lecture_09.pdf#page=24">PDF p.24</a> 抛出了大模型预训练进入“数据受限时代（Data-Constrained Era）”后的头号问题：<strong>“In practice, we have finite data – how does repeating examples affect scaling?”</strong>（数据有限时，重复样本会如何改写缩放定律？）</p>
+
+  <h3>4.1 有效数据量 \(D'\) 的精确指数衰减公式与渐近剖析</h3>
+  <p>Muennighoff et al. (2023) 在 <em>Scaling Data-Constrained Language Models</em> 中，没有推倒重写 Chinchilla 联合缩放公式（模块 6 精讲），而是做了一个极具物理美感的替换：<strong>把总训练 Token 数 \(D\) 替换成“有效数据量（Effective Data）” \(D'\)（记作 \(\Deff\)）</strong>！幻灯片 p.24 底部给出了原论文最核心的公式：</p>
+
+  <div class="formula">
+    \[D' = U_D + U_D R_D^*\!\left(1 - e^{-\frac{R_D}{R_D^*}}\right)\]
+    <small>变量严格定义（对照 p.24 右下角图例与原论文）：\(U_D\) 为<strong>唯一 Token 数（Unique tokens）</strong>；\(R_D = \dfrac{D}{U_D} - 1\) 为<strong>超出首遍之后的重复轮数（Number of repetitions）</strong>，因此总训练轮数 \(\text{Epochs} = R_D + 1 = D / U_D\)；\(R_D^*\) 为拟合得到的<strong>衰减特征常数</strong>（原论文在大规模实验上拟合得 \(R_D^* \approx 15.387\)，即约 15 轮特征尺度）。</small>
+  </div>
+
+  <p>让我们像物理学家一样，对这个公式做三次极限与展开解剖，彻底看透它的数学灵魂：</p>
+  <ol>
+    <li><strong>零重复极限（\(R_D = 0\)，即 1 Epoch）</strong>：\(1 - e^0 = 0 \implies D' = U_D = D\)。自然退化回标准 Chinchilla 无重复情形，严丝合缝。</li>
+    <li><strong>小重复泰勒展开（\(R_D \ll R_D^*\)，即前几个 Epoch）</strong>：利用 \(1 - e^{-x} = x - \frac{x^2}{2} + \frac{x^3}{6} - \cdots\)，代入 \(x = R_D / R_D^*\)：
+      <div class="formula">
+        \[D' = U_D + U_D R_D^* \!\left(\frac{R_D}{R_D^*} - \frac{R_D^2}{2 (R_D^*)^2} + \cdots\right) = \underbrace{U_D(1 + R_D)}_{=\, D\;\text{（原始总 Token）}} - \frac{U_D R_D^2}{2 R_D^*} + O\!\left(\frac{R_D^3}{(R_D^*)^2}\right)\]
+        <small>代入 \(R_D^* \approx 15.4\) 算一笔精确账：在 <strong>4 Epochs</strong>（\(R_D = 3\)）时，\(D'/U_D = 1 + 15.4(1 - e^{-3/15.4}) \approx 1 + 2.728 = \mathbf{3.73}\)，相当于原始 4 倍 Token 仍保留了 <strong>93.2% 的新鲜数据价值</strong>！这就是 p.24 左图著名经验律 <em>“Up to ≈ 4 epochs, repeating is almost as good as new data”</em> 的数学由来！</small>
+      </div>
+    </li>
+    <li><strong>无穷重复饱和极限（\(R_D \to \infty\)）</strong>：指数项 \(e^{-R_D / R_D^*} \to 0\)，有效数据量收敛到一个<strong>硬天花板（Hard Ceiling）</strong>：
+      <div class="formula">
+        \[\lim_{R_D \to \infty} D' = U_D\big(1 + R_D^*\big) \approx 16.4\, U_D\]
+        <small>再检查 <strong>40 Epochs</strong>（\(R_D = 39\)）：\(e^{-39/15.4} \approx 0.079\)，已经吃掉了上限的 92.1%；第 41 轮重复的边际增量 \(\dfrac{\partial D'}{\partial D} = e^{-R_D/R_D^*} \approx 0.079\)，即刷一整遍新 epoch 的价值连新鲜数据的 8% 都不到——难怪 p.24 左图直言 <em>“At ≈ 40 epochs, repeating is worthless”</em>！</small>
+      </div>
+    </li>
+  </ol>
+
+  <h3>4.2 读懂 p.24 两张原图：尤其是右图那个极易看错的反直觉细节！</h3>
+  <p>仔细对照 <a class="chip" href="../../lecture_09.pdf#page=24">PDF p.24</a> 的左右两张原图（来自 Muennighoff et al. 2023 Figure 1）：</p>
+  <ul>
+    <li><strong>左图（Return on compute when repeating）</strong>：假设唯一语料池大小固定为 \(U_D = 12\text{B}\) tokens，横轴是总消费 Token 数与对应 Epoch 数：<code>12B (1)</code> → <code>48B (4)</code> → <code>120B (10)</code> → <code>480B (40)</code> → <code>1.2T (100)</code>，纵轴是最终测试损失（Final test loss，2.0 到 3.4）。
+      <ul>
+        <li>黄色虚线代表“假设重复数据等价于新数据”（即按新鲜数据持续下降到 \(\lt 2.2\)）；</li>
+        <li>橙色实线代表数据受限缩放定律预测（与空心圆实测模型精准吻合）：在 48B（4 epochs）之前紧贴虚线；4–40 epochs 迅速拉开差距、收益急剧递减；到 480B（40 epochs）后彻底躺平在 Loss \(\approx 2.42\) 的水平渐近线上。</li>
+      </ul>
+    </li>
+    <li><strong>右图（Allocating compute when repeating，固定 \(10^{22}\;\FLOPs\) 等算力线）</strong>：这里藏着一个极容易靠直觉猜反的精妙发现！很多同学会想：“既然重复数据贬值了，那固定算力下我就该把算力挪去建更大的模型、少刷几轮 epoch 吧？”——<strong>停下来看看原图上的两颗星！</strong>
+      <ul>
+        <li><strong>黄色星（黑线，假设重复数据 = 新数据的朴素 Chinchilla 前沿）</strong>：在 \(10^{22}\;\FLOPs\) 蓝色虚线上选择了 <strong>8.67B 参数 × 178B tokens（7.1 epochs）</strong>，测得 <strong>Loss = 2.376</strong>；</li>
+        <li><strong>红色星（红橙曲线，数据受限缩放定律最优前沿）</strong>：在同样的 \(10^{22}\;\FLOPs\) 预算下，反而选择了<strong>更小的 6.34B 参数 × 更多的 242B tokens（9.7 epochs）</strong>，实测拿到了更低的 <strong>Loss = 2.359</strong>！</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">为什么在中等数据受限区，最优策略反而要“多刷几轮、模型略小”？</span>
+    这背后有两层严谨的数学原因（在 Muennighoff et al. 原论文的对称公式里一目了然）：<br>
+    1. <strong>有效数据需要更多原始 Token 来补足</strong>：当每一轮重复 Token 的“含金量”打折（\(D' &lt; D\)）时，为了维持损失函数 \(L(N', D') = E + A/(N')^\alpha + B/(D')^\beta\) 中模型项与数据项的边际平衡，你必须投入比无重复时更多的原始重复 Token \(D\)，才能换来足够大的有效数据 \(D'\)；<br>
+    2. <strong>参数过度扩容同样会“重复消耗唯一数据”（双重衰减不对称性）</strong>：Muennighoff et al. 发现，当你把模型参数 \(N\) 扩得超过该唯一数据池的 Chinchilla 匹配规模 \(U_N\)（即数据不够撑起这么大的模型）时，多余参数也在“过拟合/记忆同一批有限样本”，同样服从指数衰减 \(N' = U_N + U_N R_N^*(1 - e^{-R_N/R_N^*})\)！关键在于实证拟合显示<strong>数据的重复耐受常数 \(R_D^* \approx 15.4\) 明显大于参数的超配耐受常数 \(R_N^* \approx 5.3\)</strong>——也就是说，在 4–15 epoch 的中等数据受限区间里，“多重复几轮数据”的贬值速度比“把模型做得远超唯一数据匹配规模”更慢！于是最优前沿从 8.67B/7.1ep 偏移到了 6.34B/9.7ep，实打实省下了 0.017 的 Loss！
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Muennighoff 2023 数据重复有效数据量饱和曲线与测试损失三阶段分叉">
+  <defs>
+    <marker id="arr-m3-2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+    </marker>
+  </defs>
+  <rect width="820" height="360" rx="8" fill="#faf8f3"/>
+  <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">数据重复的边际衰减：有效数据量 D' 饱和曲线与三阶段分叉（Muennighoff et al. 2023 · PDF p.24）</text>
+
+  <!-- Left panel: D'/U_D vs Epochs (log-ish or linear up to 60 epochs) -->
+  <g transform="translate(24, 44)">
+    <rect width="378" height="292" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="189" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">① 有效数据倍数 D'/U_D 随总轮数（Epochs）饱和</text>
+
+    <!-- Axes: x in [58, 352] maps Epochs 1..60 linearly (scale 4.9px/epoch), y in [50, 234] maps D'/U_D 0..20 (9.2px/unit) -->
+    <line x1="58" y1="48" x2="58" y2="234" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="58" y1="234" x2="356" y2="234" stroke="#2a251d" stroke-width="1.3"/>
+
+    <!-- Horizontal asymptote at D'/U_D = 16.4 => y = 234 - 16.4*9.2 = 83.1 -->
+    <line x1="58" y1="83" x2="356" y2="83" stroke="#605690" stroke-width="1.4" stroke-dasharray="5,3"/>
+    <text x="350" y="75" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#605690">理论上限 U_D(1 + R_D*) ≈ 16.4× U_D</text>
+
+    <!-- Grid Y -->
+    <text x="51" y="237" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">0</text>
+    <text x="51" y="191" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">5</text>
+    <text x="51" y="145" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">10</text>
+    <text x="51" y="99" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">15</text>
+    <text x="51" y="55" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">20</text>
+    <text x="18" y="142" text-anchor="middle" transform="rotate(-90 18 142)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">有效数据倍数 D' / U_D</text>
+
+    <!-- Grid X: Epochs = 1(x=63), 4(x=78), 10(x=107), 20(x=156), 40(x=254), 60(x=352) -->
+    <text x="63" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">1</text>
+    <text x="107" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">10</text>
+    <text x="156" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">20</text>
+    <text x="254" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">40</text>
+    <text x="352" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">60</text>
+    <text x="207" y="268" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">总训练轮数 Epochs = R_D + 1</text>
+
+    <!-- Ideal fresh-data line y = Epochs (hits y=50 at Epochs=20 => x=156) -->
+    <line x1="63" y1="225" x2="156" y2="50" stroke="#c08a2b" stroke-width="1.8" stroke-dasharray="4,3"/>
+    <text x="158" y="61" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#9c7a2a">理想新鲜数据 D' = D</text>
+
+    <!-- Exact curve D'/U_D = 1 + 15.4*(1 - exp(-(E-1)/15.4)) -->
+    <!-- E=1:1.0(225), E=4:3.73(200), E=10:7.81(162), E=15:10.19(140), E=20:11.92(124), E=30:14.06(105), E=40:15.18(94), E=50:15.76(89), E=60:16.07(86) -->
+    <path d="M 63 225 L 78 200 L 107 162 L 131 140 L 156 124 L 205 105 L 254 94 L 303 89 L 352 86" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+
+    <!-- Highlight 4 epochs and 40 epochs -->
+    <line x1="78" y1="200" x2="78" y2="234" stroke="#a1522c" stroke-width="1.2" stroke-dasharray="3,2"/>
+    <circle cx="78" cy="200" r="4" fill="#a1522c"/>
+    <text x="86" y="218" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">4 ep: 3.73× (保值 93%)</text>
+
+    <line x1="254" y1="94" x2="254" y2="234" stroke="#a1522c" stroke-width="1.2" stroke-dasharray="3,2"/>
+    <circle cx="254" cy="94" r="4" fill="#a1522c"/>
+    <text x="254" y="130" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">40 ep: 15.2×</text>
+    <text x="254" y="143" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#4d4736">边际价值 &lt; 8%</text>
+  </g>
+
+  <!-- Right panel: Test Loss divergence (log epochs 1..100) -->
+  <g transform="translate(418, 44)">
+    <rect width="378" height="292" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="189" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">② 实测测试损失三阶段（U_D = 12B tokens）</text>
+
+    <!-- Zone backgrounds: x in [58, 354] maps log10(Epochs) from 0 (1ep) to 2 (100ep): scale 148px/decade -->
+    <!-- 1ep=58, 4ep=58+0.602*148=147, 10ep=206, 40ep=58+1.602*148=295, 100ep=354 -->
+    <rect x="58" y="46" width="89" height="188" fill="#e9f2ee" opacity="0.55"/>
+    <rect x="147" y="46" width="148" height="188" fill="#faf4e1" opacity="0.55"/>
+    <rect x="295" y="46" width="59" height="188" fill="#fbf0e5" opacity="0.65"/>
+
+    <!-- Zone dividers -->
+    <line x1="147" y1="46" x2="147" y2="234" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="4,3"/>
+    <line x1="295" y1="46" x2="295" y2="234" stroke="#c08a2b" stroke-width="1.3" stroke-dasharray="4,3"/>
+
+    <!-- Axes -->
+    <line x1="58" y1="46" x2="58" y2="234" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="58" y1="234" x2="354" y2="234" stroke="#2a251d" stroke-width="1.3"/>
+
+    <!-- Y labels: Loss 2.0 (y=230) to 3.4 (y=55) => 125px per unit -->
+    <text x="51" y="60" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">3.4</text>
+    <text x="51" y="110" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">3.0</text>
+    <text x="51" y="160" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2.6</text>
+    <text x="51" y="210" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">2.2</text>
+    <text x="18" y="142" text-anchor="middle" transform="rotate(-90 18 142)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">测试损失 Test Loss</text>
+
+    <!-- X labels -->
+    <text x="58" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#78705d">12B(1)</text>
+    <text x="147" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#a1522c" font-weight="700">48B(4)</text>
+    <text x="206" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#78705d">120B(10)</text>
+    <text x="295" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#a1522c" font-weight="700">480B(40)</text>
+    <text x="350" y="249" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#78705d">1.2T</text>
+    <text x="206" y="268" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">总消费 Token 数（Epochs，对数刻度）</text>
+
+    <!-- Fresh data dashed curve: 1ep=2.86(127), 4ep=2.57(164), 10ep=2.42(182), 40ep=2.26(202), 100ep=2.17(214) -->
+    <path d="M 58 127 Q 105 150 147 164 T 295 202 L 354 214" fill="none" stroke="#c08a2b" stroke-width="2.2" stroke-dasharray="4,3"/>
+
+    <!-- Repeated data solid curve: 1ep=2.86(127), 4ep=2.60(160), 10ep=2.51(171), 40ep=2.43(181), 100ep=2.42(182) -->
+    <path d="M 58 127 Q 105 148 147 160 Q 210 174 295 181 L 354 182" fill="none" stroke="#a1522c" stroke-width="2.6"/>
+
+    <!-- Zone labels -->
+    <text x="102" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">≤ 4 Epochs</text>
+    <text x="102" y="77" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#2a251d">近乎等价新数据</text>
+
+    <text x="221" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">4–40 Epochs</text>
+    <text x="221" y="77" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#2a251d">收益急剧递减</text>
+
+    <text x="325" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">≥ 40 ep</text>
+    <text x="325" y="77" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#2a251d">重复无效</text>
+
+    <!-- Legend bottom-left -->
+    <line x1="68" y1="210" x2="88" y2="210" stroke="#a1522c" stroke-width="2.6"/>
+    <text x="94" y="213" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#2a251d">重复数据实际预测</text>
+    <line x1="68" y1="224" x2="88" y2="224" stroke="#c08a2b" stroke-width="2.2" stroke-dasharray="4,3"/>
+    <text x="94" y="227" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#2a251d">假设每次都是新数据</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 3-2：左图按精确公式 \(D'/U_D = 1 + R_D^*(1 - e^{-R_D/R_D^*})\)（\(R_D^* = 15.4\)）绘制有效数据倍数随训练轮数的指数饱和曲线；右图还原 <a class="chip" href="../../lecture_09.pdf#page=24">PDF p.24</a> 左图在 \(U_D = 12\text{B}\) 唯一 Token 下的三阶段损失分叉——4 epoch 内几乎无损，40 epoch 后彻底触底停滞。</div>
+  </div>
+
+  <div class="paper-card" id="paper-muennighoff-2023">
+    <h3>Scaling Data-Constrained Language Models</h3>
+    <div class="paper-meta"><span class="org">Hugging Face · Harvard University · University of Turku</span> · Niklas Muennighoff, Alexander M. Rush, Boaz Barak, Teven Le Scao, Aleksandra Piktus, Nouamane Tazi, Sampo Pyysalo, Thomas Wolf, Colin Raffel · NeurIPS 2023 · <a href="https://arxiv.org/abs/2305.16264">arXiv:2305.16264</a></div>
+    <div class="tldr">一句话定位：将 Chinchilla 算力最优缩放定律推广到“唯一语料有限”的现实场景，提出有效数据 \(D'\) 与有效参数 \(N'\) 的指数衰减替代模型，确立工业界广为流传的“4-Epoch 黄金法则”。</div>
+    <h4>核心贡献与关键常数</h4>
+    <ul>
+      <li><strong>实验规模</strong>：在 C4 / OSCAR 等语料上跨越 400+ 次训练，参数从 10M 到 9B，重复轮数最高达 100+ epochs，系统测量数据受限条件下的验证损失。</li>
+      <li><strong>对称有效容量公式</strong>：在 Chinchilla 函数 \(L(N, D) = E + A / N^\alpha + B / D^\beta\) 中，分别用有效数据 \(D' = U_D + U_D R_D^*(1 - e^{-R_D/R_D^*})\)（\(R_D^* \approx 15.387\)）与有效参数 \(N' = U_N + U_N R_N^*(1 - e^{-R_N/R_N^*})\)（\(R_N^* \approx 5.309\)，其中 \(U_N\) 是与 \(U_D\) 匹配的 Chinchilla 最优模型大小）替代原始 \(D, N\)。</li>
+      <li><strong>代码数据与去重补充</strong>：作者还对比了用高比例代码补足数据、以及多轮重复期间加入 Dropout / 权重衰减缓解记忆化的效果，并指出：<strong>在唯一数据耗尽时，与其无限重复同一语料超过 4–10 轮，不如转向高质量跨领域补充（如代码）或改进正则化配方</strong>——这恰恰无缝衔接到下一张幻灯片（p.25）的深度探索！</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=24">PDF p.24</a>（Muennighoff et al. 2023：有效数据公式 \(D'\)、4/40 epoch 界标与 \(10^{22}\;\FLOPs\) 等算力重分配）</div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-infinite-compute">5 · 无限算力极限与缩放定律的“失效边界”（Kim et al. 2025）</h2>
+
+  <p>刚刚我们在 p.24 看到，Muennighoff 的公式预测随着重复轮数趋于无穷，测试损失会平滑地逼近一条水平渐近线（不再下降，但也不恶化）。那么问题来了：<strong>如果真的给你“无限算力（Compute Unbounded）”，去死磕一份固定大小的种子语料 \(D\)，缩放定律的预测还靠谱吗？我们还能把有限数据的潜能压榨到比标准缩放定律更低吗？</strong></p>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_09.pdf#page=25">PDF p.25</a> 展示了斯坦福团队 Kim, Kotha, Liang, Hashimoto（Tatsu 本人课题组！）的论文 <em>Pre-training under infinite compute</em>，开宗明义写下两条每个研究者都该刻在墙上的铁律：</p>
+  <ol>
+    <li><strong>Scaling laws can ‘break’ if you blindly apply it</strong>（盲目外推缩放定律会直接“崩溃/失效”）；</li>
+    <li><strong>Scaling laws are <em>lower bounds</em> so you can always potentially do better</strong>（缩放定律只是可达成性能的“下界”——你永远有机会通过更好的算法超越它）。</li>
+  </ol>
+
+  <div class="note">
+    <span class="tag">严格口径辨析：为什么幻灯片称缩放定律为 “lower bounds”？</span>
+    很多细心的同学读到 p.25 第二条会顿一下：“等等，Loss 不是越低越好吗？如果我们能做出比标准缩放定律更低的 Loss，那标准缩放定律对 Loss 而言不应该是<strong>上界（upper bound）</strong>吗？”<br>
+    <strong>你的数学直觉完全正确！</strong> 原幻灯片里的 “<em>lower bounds</em>” 是从<strong>模型质量 / 性能（Performance / Achievable Quality）</strong>的口语视角说的——“标准配方测出的缩放定律，只是我们在给定数据/算力下<strong>保底能做到的性能下界</strong>（等价于<strong>测试损失的上界</strong>），而不是信息论意义上不可逾越的物理极限！”只要你换上更强的正则化、集成学习、合成数据或新架构，就能把 Loss 压到标准缩放定律曲线的<strong>严格下方</strong>。
+  </div>
+
+  <h3>5.1 逐图拆解 p.25 三张核心实验图</h3>
+  <p>对照 <a class="chip" href="../../lecture_09.pdf#page=25">PDF p.25</a> 下方并排的三张实证图，每一个数字都在精准印证上述两条铁律：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>实验图（PDF p.25）</th>
+          <th>自变量扫描范围与调优超参 \(H\)</th>
+          <th>实测 Loss 轨迹</th>
+          <th>击碎了什么盲目外推？</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>左图：增加训练轮数</strong><br>（Increasing epoch count）</td>
+          <td>Epochs \(= 1, 2, 4, 8, 16, 32, 64, 128\)；调优 LR（1 ep 与 8 ep 为 \(10^{-3}\)，128 ep 为 \(3\times 10^{-3}\)）</td>
+          <td>从 1 epoch 的 <strong>~4.98</strong> 骤降至 4 ep（~3.81）并在 8 ep 触底（<strong>~3.78</strong>），随后急剧 <strong>U 形反弹</strong>：16 ep（~3.95）→ 32 ep（~4.31）→ 64 ep（~4.66）→ 128 ep 飙回 <strong>~4.96</strong>！</td>
+          <td><strong>击碎单调饱和假设</strong>：在数据极其有限、缺乏专门强正则化时，多轮重复根本不会温和“躺平”，而是会发生严重的<strong>经典过拟合（Overfitting）</strong>，练 128 轮甚至退回只练 1 轮的水平！</td>
+        </tr>
+        <tr>
+          <td><strong>中图：增加模型参数量</strong><br>（Increasing parameter count）</td>
+          <td>\(150\text{M} \to 300\text{M} \to 600\text{M} \to 1.4\text{B}\)；调优 LR（\(3\text{e-}3 \to 1\text{e-}3 \to 1\text{e-}3 \to 3\text{e-}4\)）与最佳 epoch（8, 8, 4, 4）</td>
+          <td>几乎是一条纹丝不动的水平线：<strong>~3.84 → ~3.79 → ~3.76 → ~3.77</strong>（从 600M 扩到 1.4B 甚至微幅回升）。</td>
+          <td><strong>击碎盲目做大模型幻想</strong>：固定种子语料下，单纯堆参数（即使配合无限算力和最优早停 epoch）在几百 M 参数处就已撞上信息瓶颈，10× 扩容几乎换不来任何收益。</td>
+        </tr>
+        <tr>
+          <td><strong>右图：改变种子数据量 \(D\) 下的三条渐近线</strong><br>（Varying seed token count \(D\)）</td>
+          <td>种子唯一 Token 数 \(D = 209\text{M}, 419\text{M}, 839\text{M}, 1.67\text{B}\)</td>
+          <td>
+            • <strong>标准配方（红虚线）</strong>：\(L(D) = 1.30 / D^{0.23} + 1.89\)（3.75 → 3.05）<br>
+            • <strong>强正则渐近线（紫虚线）</strong>：\(L(D) = 1.03 / D^{0.23} + 1.96\)（3.43 → 2.88）<br>
+            • <strong>模型集成渐近线（金虚线）</strong>：\(L(D) = 0.88 / D^{0.24} + 1.90\)（3.17 → 2.68）
+          </td>
+          <td><strong>打破“标准配方宿命论”</strong>：同样的种子数据，只要利用充裕算力做<strong>强正则化（Regularization）</strong>与<strong>多模型集成（Ensembling）</strong>，整条幂律曲线就整体大幅下移！</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>让我们算一笔令人拍案叫绝的<strong>等效数据倍率账</strong>！看右图的三条拟合公式（单位 \(D\) 以十亿 / 标准化刻度计，且三条曲线的斜率指数几乎相同 \(\alpha \approx 0.23\text{–}0.24\)、不可约底噪 \(L_\infty \approx 1.89\text{–}1.96\) 相近）：</p>
+  <div class="formula">
+    \[\text{强正则化等效数据倍数} \approx \left(\frac{1.30}{1.03}\right)^{1/0.23} \approx (1.262)^{4.35} \approx \mathbf{2.75\times}\]
+    \[\text{模型集成等效数据倍数} \approx \left(\frac{1.30}{0.88}\right)^{1/0.235} \approx (1.477)^{4.26} \approx \mathbf{5.2\times}\]
+    <small>从右图直接目测读数也能印证：金线（Ensemble）在仅使用 <strong>209M</strong> 种子 Token 时拿到的 Loss（\(\approx 3.17\)），红线（Standard recipe）要用到超过 <strong>1.0B–1.2B</strong> 种子 Token（约 <strong>5–6 倍数据量</strong>）才能追上！换言之，在算力充裕但唯一数据稀缺的“后数据时代”，把算力砸向<strong>更强的正则化（如精细调节 Dropout / Weight Decay / 数据增强）与集成学习</strong>，能够把每 1B 唯一数据的信息榨取效率提升整整 5 倍以上！</small>
+  </div>
+
+  <div class="paper-card" id="paper-kim-2025">
+    <h3>Pre-training under infinite compute</h3>
+    <div class="paper-meta"><span class="org">Stanford University</span> · Konwoo Kim*, Suhas Kotha*, Percy Liang, Tatsunori Hashimoto · arXiv:2509.14786 (2025)</div>
+    <div class="tldr">一句话定位：研究当算力不再是瓶颈、唯一预训练数据成为硬约束时的极限行为，揭示标准配方在多 epoch 下会严重过拟合失效，并证明强正则化与集成学习能将给定数据的极限损失整体下压，换取超过 5× 的等效数据倍率。</div>
+    <h4>核心发现与方法论意义</h4>
+    <p>以往的缩放定律几乎都聚焦在“算力受限（Compute-Constrained）”区域，假设算法配方固定（标准 AdamW + 轻度正则化 + 单模型）。当算力持续指数增长而高质量人类文本增长缓慢时，范式必然转向“数据受限、算力充裕”。该文系统扫描了 epoch、模型规模、正则化强度（weight decay / dropout）与集成规模，指出：<strong>传统缩放定律描述的只是“标准训练配方”的表现下界，而非数据的香农信息极限</strong>；利用多余算力对抗过拟合（正则化）与消减估计方差（集成），能以接近常数的乘法因子成倍放大有限语料的价值。</p>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=25">PDF p.25</a>（Kim, Kotha, Liang, Hashimoto：无限算力下的过拟合失效、参数饱和与正则/集成下压曲线）</div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-adaptive-filtering">6 · 质量-数量权衡与算力自适应筛选（Goyal et al. 2024）</h2>
+
+  <p>现在，把前面两节的武器合二为一，回到 p.21 的第三个终极问题（<a class="chip" href="../../lecture_09.pdf#page=26">PDF p.26</a>）：<strong>现实中的网页语料池质量极不均匀（Non-Homogeneous），同时又面临重复衰减。我们究竟应该“只留最顶尖的 5% 语料反复训”，还是“把中等质量的数据也留下来减少重复”？</strong></p>
+
+  <p>幻灯片 p.26 上方两行逻辑干净利落，直击要害：</p>
+  <div class="formula-quote">
+    Given that repeated data is less valuable..<br>
+    <strong>Data selection should then be adaptive to scale !</strong><br>
+    （既然重复数据的价值会衰减……那么<strong>数据筛选策略就必须随训练规模自适应调整！</strong>）
+  </div>
+
+  <h3>6.1 质量-数量权衡（QQT）矩阵：为什么“第 3 遍精品”打不过“第 1 遍良品”？</h3>
+  <p>仔细拆解 <a class="chip" href="../../lecture_09.pdf#page=26">PDF p.26</a> 左侧的三联示意图（源自 Goyal, Maini, Lipton, Raghunathan, Kolter 2024 <em>Scaling Laws for Data Filtering—Data Curation cannot be Compute Agnostic</em>）：</p>
+  <ol>
+    <li><strong>网页数据是非均匀的质量阶梯（Web Data is Non-Homogenous）</strong>：假设我们用分类器或启发式过滤器把原始全网语料切分成质量由高到低的若干分桶（Buckets），图中用深绿到浅绿排序为：<strong><code>E</code>（最高质量） &gt; <code>D</code> &gt; <code>C</code> &gt; <code>A</code> &gt; <code>B</code> &gt; <code>F</code>（最低质量）</strong>。</li>
+    <li><strong>二维效用矩阵（Quality-Quantity Tradeoff, QQT）</strong>：把“数据池质量（纵轴：E → D → C）”与“重复轮数（横轴：Epoch 1 → Epoch 2 → Epoch 3）”排成一张二维网格，每个格子的颜色深浅代表这批样本此刻的<strong>真实边际效用（Utility）</strong>：
+      <ul>
+        <li>纵向往下走，样本初始质量下降（E 比 D 好，D 比 C 好）；</li>
+        <li>横向往右走，由于重复衰减（Muennighoff 效应），同一分桶第 2 遍、第 3 遍的颜色迅速变浅！</li>
+        <li>于是奇迹发生了：看图中蓝色虚框 <strong>Pool 1（E+D 刷 3 轮，共 6 份样本预算）</strong> 与红色虚框 <strong>Pool 2（E+D+C 刷 2 轮，同样共 6 份样本预算）</strong> 的对比——两者都包含了 <code>E(ep1), E(ep2), D(ep1), D(ep2)</code> 这四块核心；真正的胜负手在于剩下的两块预算：是拿去刷 <code>E(ep3) + D(ep3)</code>（已经衰减发白的第三遍旧数据），还是拿去吃 <code>C(ep1) + C(ep2)</code>（新鲜的中高质量数据）？<strong>当重复次数足够多时，第 3 遍的精品 E/D 价值已经低于第 1 遍的良品 C！</strong></li>
+      </ul>
+    </li>
+    <li><strong>最优数据池随总算力动态扩张（Best Data Pool Changes with Total Compute）</strong>：
+      <ul>
+        <li><strong>小算力（Small Compute，例如 <code>&lt; 80M</code> 样本）</strong>：只用 <code>Bucket E</code> 跑 1–2 轮就够花完算力，完全没必要引入低分数据——<strong>高度激进过滤（Highly aggressive filtering）胜出</strong>！</li>
+        <li><strong>中等算力（Medium Compute，约 <code>80M–400M</code> 样本）</strong>：只靠 <code>Bucket E</code> 已经被刷烂、曲线提前平躺（ImageNet-1k 误差卡死在 ~0.69），此时放宽到 <strong><code>E + D</code>（Pool 1）</strong> 跃居最优——<strong>温和过滤（Mildly aggressive filtering）胜出</strong>！</li>
+        <li><strong>大算力（Large Compute，<code>&gt; 400M–1000M+</code> 样本）</strong>：连 <code>E + D</code> 也开始出现明显重复衰减（误差在 ~0.60 趋平），此时进一步放宽到 <strong><code>E + D + C</code>（Pool 2）</strong> 发生交叉反超（误差下探至 ~0.57），而在更大算力下连初始最差的 <code>E + D + C + A</code>（黄线）也会陆续反超绿线和蓝线！——<strong>较宽松过滤（Less aggressive filtering）胜出</strong>！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 385" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Goyal et al. 2024 质量-数量权衡 QQT 矩阵与算力自适应筛选交叉曲线">
+  <defs>
+    <marker id="arr-qqt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+    </marker>
+  </defs>
+  <rect width="820" height="385" rx="8" fill="#faf8f3"/>
+  <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">算力自适应数据筛选：质量-数量权衡（QQT）与规模交叉曲线（Goyal et al. 2024 · PDF p.26）</text>
+
+  <!-- Left panel: QQT 3x3 Utility Matrix -->
+  <g transform="translate(22, 44)">
+    <rect width="332" height="318" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="166" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">① 效用衰减矩阵：横看重复，纵看质量</text>
+
+    <!-- Top arrow: Lower utility of repeated data -->
+    <line x1="68" y1="44" x2="298" y2="44" stroke="#2a251d" stroke-width="1.3" marker-end="url(#arr-qqt)"/>
+    <text x="183" y="39" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">重复轮数增加 → 边际效用衰减</text>
+
+    <!-- Left arrow: Lower quality pools -->
+    <line x1="36" y1="68" x2="36" y2="232" stroke="#2a251d" stroke-width="1.3" marker-end="url(#arr-qqt)"/>
+    <text x="20" y="150" text-anchor="middle" transform="rotate(-90 20 150)" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">语料桶初始质量递减</text>
+
+    <!-- Column headers -->
+    <text x="108" y="62" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#2a251d">Epoch 1</text>
+    <text x="186" y="62" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#2a251d">Epoch 2</text>
+    <text x="264" y="62" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#2a251d">Epoch 3</text>
+
+    <!-- Row E -->
+    <rect x="74" y="70" width="68" height="44" rx="5" fill="#185245" stroke="#185245"/>
+    <text x="108" y="96" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">E (极优)</text>
+    <rect x="152" y="70" width="68" height="44" rx="5" fill="#4f8d7c" stroke="#1f5a4c"/>
+    <text x="186" y="96" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">E</text>
+    <rect x="230" y="70" width="68" height="44" rx="5" fill="#b7d7cc" stroke="#4f8d7c"/>
+    <text x="264" y="96" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">E (变淡)</text>
+
+    <!-- Row D -->
+    <rect x="74" y="124" width="68" height="44" rx="5" fill="#2c7563" stroke="#1f5a4c"/>
+    <text x="108" y="150" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">D (优质)</text>
+    <rect x="152" y="124" width="68" height="44" rx="5" fill="#77ae9e" stroke="#2c7563"/>
+    <text x="186" y="150" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">D</text>
+    <rect x="230" y="124" width="68" height="44" rx="5" fill="#d8ece5" stroke="#77ae9e"/>
+    <text x="264" y="150" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#4d4736">D (衰减)</text>
+
+    <!-- Row C -->
+    <rect x="74" y="178" width="68" height="44" rx="5" fill="#529584" stroke="#2c7563"/>
+    <text x="108" y="204" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">C (良品)</text>
+    <rect x="152" y="178" width="68" height="44" rx="5" fill="#9bc7b9" stroke="#529584"/>
+    <text x="186" y="204" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">C</text>
+
+    <!-- Pool 1 dashed box: E+D x 3 epochs -->
+    <rect x="68" y="65" width="236" height="108" rx="7" fill="none" stroke="#2d6396" stroke-width="2" stroke-dasharray="6,3"/>
+    <!-- Pool 2 dashed box: E+D+C x 2 epochs -->
+    <rect x="66" y="67" width="160" height="160" rx="7" fill="none" stroke="#a1522c" stroke-width="2" stroke-dasharray="6,3"/>
+
+    <!-- Comparison summary box -->
+    <rect x="18" y="242" width="296" height="62" rx="5" fill="#faf8f3" stroke="#d5cbb6" stroke-width="1"/>
+    <text x="28" y="260" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#2d6396">蓝框 Pool 1（E+D 刷 3 轮）</text>
+    <text x="172" y="260" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#4d4736">vs</text>
+    <text x="190" y="260" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">红框 Pool 2（E+D+C 刷 2 轮）</text>
+    <text x="28" y="278" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">总算力同为 6 份样本：当 E/D 第 3 遍衰减得比新鲜 C 还弱时，</text>
+    <text x="28" y="294" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">放宽过滤纳入 C 池（Pool 2）彻底反超！</text>
+  </g>
+
+  <!-- Right panel: Crossing Scaling Curves across 3 compute regimes -->
+  <g transform="translate(370, 44)">
+    <rect width="428" height="318" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="214" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">② 不同过滤严苛度在三段算力区间的交叉反转（ImageNet-1k）</text>
+
+    <!-- Regime zones: x in [58, 404], log10(M samples) from 1.2 (~16M) to 3.2 (~1600M) => scale 173px/decade -->
+    <!-- 80M (log=1.90) => x=179; 400M (log=2.60) => x=300 -->
+    <rect x="58" y="42" width="121" height="202" fill="#e9f2ee" opacity="0.48"/>
+    <rect x="179" y="42" width="121" height="202" fill="#edf4fa" opacity="0.55"/>
+    <rect x="300" y="42" width="104" height="202" fill="#fbf0e5" opacity="0.55"/>
+
+    <line x1="179" y1="42" x2="179" y2="244" stroke="#78705d" stroke-width="1.2" stroke-dasharray="3,3"/>
+    <line x1="300" y1="42" x2="300" y2="244" stroke="#78705d" stroke-width="1.2" stroke-dasharray="3,3"/>
+
+    <!-- Axes -->
+    <line x1="58" y1="42" x2="58" y2="244" stroke="#2a251d" stroke-width="1.3"/>
+    <line x1="58" y1="244" x2="404" y2="244" stroke="#2a251d" stroke-width="1.3"/>
+
+    <!-- Y labels: Error 0.55 (y=238) to 0.95 (y=48) => 475px/unit => 0.10 = 47.5px -->
+    <text x="51" y="52" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">0.95</text>
+    <text x="51" y="100" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">0.85</text>
+    <text x="51" y="147" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">0.75</text>
+    <text x="51" y="195" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">0.65</text>
+    <text x="51" y="242" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">0.55</text>
+    <text x="17" y="145" text-anchor="middle" transform="rotate(-90 17 145)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">估计测试误差（越低越好）</text>
+
+    <!-- X labels: 10^2 (log=2.0 -> x=196), 10^3 (log=3.0 -> x=369) -->
+    <text x="196" y="259" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">10² (100M)</text>
+    <text x="369" y="259" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">10³ (1B)</text>
+    <text x="231" y="276" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4d4736">累计可见训练样本量（Millions，对数刻度）</text>
+
+    <!-- Regime titles -->
+    <text x="118" y="57" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">小算力区间</text>
+    <text x="118" y="70" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#1f5a4c">最严苛过滤最优</text>
+
+    <text x="240" y="57" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#2d6396">中等算力区间</text>
+    <text x="240" y="70" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#2d6396">温和过滤最优</text>
+
+    <text x="352" y="57" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">大算力区间</text>
+    <text x="352" y="70" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#a1522c">宽松过滤最优</text>
+
+    <!-- Curve 1: Bucket E only (green) - lowest at start (0.90 -> y=72), saturates early at ~0.69 (y=172) -->
+    <path d="M 70 72 Q 130 132 179 158 Q 225 171 290 172 L 396 172" fill="none" stroke="#1f5a4c" stroke-width="2.5"/>
+
+    <!-- Curve 2: E+D Pool 1 (blue) - starts 0.915(65), crosses E around x=175, curves near 0.60(214) -->
+    <path d="M 70 65 Q 145 138 220 178 Q 300 208 396 216" fill="none" stroke="#2d6396" stroke-width="2.5"/>
+
+    <!-- Curve 3: E+D+C Pool 2 (red) - starts 0.925(60), crosses E+D around x=295, drops to 0.57(229) -->
+    <path d="M 70 60 Q 155 142 250 190 Q 325 220 396 231" fill="none" stroke="#a1522c" stroke-width="2.5"/>
+
+    <!-- Curve 4: E+D+C+A (gold) - starts worst 0.94(53), steeper at end, passes green & blue -->
+    <path d="M 70 53 Q 170 134 275 186 Q 340 212 396 224" fill="none" stroke="#c08a2b" stroke-width="2.2"/>
+
+    <!-- Crossover dots -->
+    <circle cx="177" cy="157" r="4" fill="#2d6396" stroke="#ffffff" stroke-width="1"/>
+    <circle cx="294" cy="208" r="4" fill="#a1522c" stroke="#ffffff" stroke-width="1"/>
+
+    <!-- Legend bottom-left -->
+    <rect x="64" y="182" width="118" height="58" rx="4" fill="#faf8f3" stroke="#d5cbb6" stroke-width="0.9"/>
+    <line x1="70" y1="194" x2="86" y2="194" stroke="#1f5a4c" stroke-width="2.4"/>
+    <text x="91" y="197" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#2a251d">仅 Bucket E</text>
+    <line x1="70" y1="207" x2="86" y2="207" stroke="#2d6396" stroke-width="2.4"/>
+    <text x="91" y="210" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#2a251d">E+D（Pool 1）</text>
+    <line x1="70" y1="220" x2="86" y2="220" stroke="#a1522c" stroke-width="2.4"/>
+    <text x="91" y="223" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#2a251d">E+D+C（Pool 2）</text>
+    <line x1="70" y1="233" x2="86" y2="233" stroke="#c08a2b" stroke-width="2.2"/>
+    <text x="91" y="236" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#2a251d">E+D+C+A</text>
+
+    <!-- Bottom takeaway -->
+    <text x="214" y="303" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">小算力下的“黄金过滤池 E”，在大算力下反而沦为最差选择！</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 3-3：对照 <a class="chip" href="../../lecture_09.pdf#page=26">PDF p.26</a>（Goyal et al. 2024）绘制的质量-数量权衡矩阵与交叉缩放曲线。任何“与算力无关”的静态过滤阈值都会在规模跃升时失效：激进过滤在小算力胜出却在大算力因重复过度而提前饱和，必须按总计算预算动态选择最佳数据池。</div>
+  </div>
+
+  <div class="paper-card" id="paper-goyal-2024">
+    <h3>Scaling Laws for Data Filtering—Data Curation cannot be Compute Agnostic</h3>
+    <div class="paper-meta"><span class="org">Carnegie Mellon University · Bosch Center for AI</span> · Sachin Goyal*, Pratyush Maini*, Zachary C. Lipton, Aditi Raghunathan, J. Zico Kolter · CVPR 2024 · <a href="https://arxiv.org/abs/2404.07177">arXiv:2404.07177</a></div>
+    <div class="tldr">一句话定位：把“数据质量分级”与“重复价值衰减”写进同一套统一缩放模型，证明最优数据过滤比例本质上是总训练算力的函数——绝不能在小算力上选定一个过滤阈值就直接套用到大模型预训练。</div>
+    <h4>统一数学直觉与工程方法</h4>
+    <p>如果对每个质量分桶 \(j\) 赋予不同的初始数据效用（或不同的截距常数 \(b_j\)），同时令第 \(k\) 遍重复的样本效用按指数率 \(\tau\) 衰减，那么一个由多个分桶混合、并重复 \(R\) 轮的训练方案，其总有效信息量可由各分桶在各轮次的衰减效用加和精确预测（如图 3-3 右图实线与实测圆点高度吻合）。这套框架把现代数据管线（如 DCLM、FineWeb-Edu、DataComp）中最棘手的问题彻底说透了：<strong>在小算力（例如 DataComp-Small / 1B 模型）上大放异彩的激进 top-10% 过滤器，搬到超大算力（15T tokens 预训练）上可能会因为唯一样本枯竭而惨败给 top-30% 甚至 top-50% 的温和过滤器！</strong></p>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=26">PDF p.26</a>（Goyal et al. 2024：非均匀语料桶、QQT 权衡矩阵与算力自适应交叉曲线）</div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-recap-misconceptions">7 · 第一部分总复盘（PDF p.27）与三个高频误区</h2>
+
+  <p>走到 <a class="chip" href="../../lecture_09.pdf#page=27">PDF p.27</a>（<em>Recap: data scaling laws</em>），整个 Lecture 9 的第一大部分——<strong>数据缩放定律</strong>（模块 1 至模块 3，PDF p.1–27）画上圆满句号。幻灯片用四条凝练的要点收束了前三模块的全部脉络，下表将其展开为一张可以直接拿来复习的总图谱：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>p.27 收束要点（原文）</th>
+          <th>核心数学与实证精髓</th>
+          <th>跨模块索引</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. Remarkably linear relationship between log-data size and log-error</strong></td>
+          <td>在双对数坐标下，超额误差服从 \(\log(L - L_\infty) = -\alpha \log n + \log c\)，从 1993 年 Cortes/Vapnik 到 2020 年 Kaplan 跨越近 30 年反复验证。</td>
+          <td>模块 1（p.7–11）、模块 2（p.13–15）</td>
+        </tr>
+        <tr>
+          <td><strong>2. Holds across domains and models</strong></td>
+          <td>机器翻译（\(\alpha \approx 0.13\)）、语音识别（\(\alpha \approx 0.30\)）、语言建模（\(\alpha \approx 0.095\)）、图像与多模态均呈现普适幂律，仅斜率与不可约误差因任务而异。</td>
+          <td>模块 1（p.10）、模块 2（p.13, 18）</td>
+        </tr>
+        <tr>
+          <td><strong>3. Theory understanding: similar to generalization bounds: mean estimation example</strong></td>
+          <td>高斯均值估计给出经典参数速率 \(1/n\)；推广到 \(d\) 维非参数局部盒估计得到维度依赖速率 \(n^{-1/d}\)（严格极小极大 \(n^{-2/(d+2)}\)），进而启发了“数据流形本征维度 \(\dint\) 决定小指数 \(\alpha\)”的理论假说（Bahri et al. 2021）。</td>
+          <td>模块 2（p.16–20）</td>
+        </tr>
+        <tr>
+          <td><strong>4. Applications: data collection / curation</strong></td>
+          <td>① 分布偏移/多源混合主要降截距 \(C(q)\) 而非改斜率（Hashimoto 2021）；② 实际小模型选配比存在噪声与翻盘（DataDecide）；③ 有限数据重复服从 \(D'\) 指数饱和，4 epoch 黄金线与 40 epoch 归零线（Muennighoff 2023）；④ 算力无界时盲目多轮会过拟合，强正则/集成可下压整条曲线（Kim 2025）；⑤ 数据筛选必须随算力动态放宽（Goyal 2024）。</td>
+          <td>本模块（p.21–26）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>三个高频工程误区辨析</h3>
+
+  <div class="warn">
+    <span class="tag">误区一：“因为 Data Mixing Laws 在小模型上拟合出了漂亮的 Loss 曲面，用 10M 小模型就能 100% 锁死 70B 大模型的最佳语料配比？”</span>
+    <strong>危险的乐观主义！</strong> <a class="chip" href="../../lecture_09.pdf#page=23">PDF p.23</a> 的 DataDecide 实证无情地展示了现实：在 \(10^{-4}\) 算力（10M 级别）上，两两语料决策准确率仅 55%–60%，离可靠决策相去甚远；即便把代理模型放大到 150M（1% 算力），预测 1B 模型跨 25 套语料的准确率也仅约 80%。更稳妥的工程策略是：用 100M–1B 级较大代理模型配合连续 BPB/NLL 指标筛掉明显差池，保留 2–3 套候选方案在更大尺度上做复核，而非迷信极小尺度上的多步外推。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“根据 Muennighoff 2023，只要算力够，重复 50 轮顶多是没收益（躺平），反正不会把模型训坏？”</span>
+    <strong>完全错误！</strong> <a class="chip" href="../../lecture_09.pdf#page=25">PDF p.25</a> 左图（Kim et al. 2025）直接打脸了这种盲目外推：在固定种子数据上把 epoch 从 8 推到 128，验证损失不仅没有停留在 3.78 的平台，反而猛烈反弹回 <strong>4.96</strong>（彻底退化回 1 epoch 水平）！Muennighoff 的渐近曲线只在标准早停或适度正则化、且未步入深度记忆区时成立；一旦无节制重复，模型会死记硬背训练集并丧失泛化能力。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“我在 1B 模型（100B tokens）上发现把 CommonCrawl 过滤到最严苛的 top-5% 效果最好，那我训 70B 模型（15T tokens）时也要坚持同样的 top-5% 阈值！”</span>
+    <strong>典型的“算力无关（compute-agnostic）”陷阱！</strong> 按 <a class="chip" href="../../lecture_09.pdf#page=26">PDF p.26</a> 的 Goyal et al. (2024) 规律：假设全网原始池有 10T tokens，top-5% 只剩 500B 唯一 tokens。训 100B tokens 时连 1 epoch 都没刷完（0.2 epoch），top-5% 当然无敌；但拿它去训 15T tokens，你得把这 500B 反复刷上 <strong>30 epochs</strong>！此时每条重复样本的边际效用早已跌穿地板，远不如放宽到 top-30%（3T 唯一 tokens，只刷 5 epochs）甚至 top-50%（5T 唯一 tokens，只刷 3 epochs）！数据清洗阈值必须跟着目标训练总 Token 数同步扩张。
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_09.pdf#page=27">PDF p.27</a>（第一部分数据缩放定律四点总结）</div>
+
+  <!-- ==================== 8 Quiz ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念与杠杆计算】在 Hashimoto (2021) 的多源分布偏移缩放定律 \(L(n, q) = L_\infty + C(q)\, n^{-\alpha}\) 中，假设某语言建模任务的缩放指数 \(\alpha = 0.10\)。将训练集从单一网页源（配比 \(q_0\)）改为多元混合语料（配比 \(q^*\)）后，截距项 \(\log C(q)\) 下降了 \(0.25\)（自然对数底，即 \(C(q^*)/C(q_0) = e^{-0.25} \approx 0.779\)）。请问：为了达到相同的超额误差，新配比相当于把有效训练数据量放大了多少倍？为什么 \(\alpha\) 越小，数据多样性带来的数据倍数红利反而越惊人？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        令两配比达到相同超额误差 \(C(q_0) n_0^{-\alpha} = C(q^*) n_*^{-\alpha}\)，两边取对数解得等效数据倍数：
+        \[\frac{n_0}{n_*} = \exp\!\left(\frac{\log C(q_0) - \log C(q^*)}{\alpha}\right) = \exp\!\left(\frac{0.25}{0.10}\right) = e^{2.5} \approx \mathbf{12.18\times}.\]
+        <strong>直觉原因</strong>：当缩放斜率 \(\alpha\) 很小时（如语言建模 \(\alpha \approx 0.1\)），单纯靠堆数据量来把误差拉低一点点非常费力（数据翻 10 倍，超额误差才降 \(10^{-0.1} \approx 20.6\%\)）。因此，反过来，只要通过改善数据组成把截距常数拉低 22%，就能省下相当于把原始数据扩容 12 倍的巨大开销！
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【公式精确核算】使用 Muennighoff et al. (2023) 的有效数据公式 \(D' = U_D + U_D R_D^*(1 - e^{-R_D/R_D^*})\)，取 \(R_D^* = 15\)，唯一语料池 \(U_D = 100\text{B}\) tokens。请计算：(a) 训练 4 个 epoch（总计 \(D = 400\text{B}\)）时的有效数据量 \(D'\) 及“保值率” \(D'/D\)；(b) 训练 40 个 epoch（总计 \(D = 4\text{T}\)）时的 \(D'\) 及第 40 轮时的瞬时边际效用 \(\frac{\partial D'}{\partial D}\)；(c) 理论上无论重复多少轮，该语料池的有效数据量上限是多少？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        注意 \(R_D = D/U_D - 1 = \text{Epochs} - 1\)：<br>
+        (a) 4 epochs 时 \(R_D = 3\)：
+        \[D' = 100 + 100 \times 15 \times (1 - e^{-3/15}) = 100 + 1500 \times (1 - e^{-0.2}) \approx 100 + 1500 \times 0.1813 = \mathbf{371.9\text{B}}\;\text{tokens}.\]
+        保值率 \(D'/D = 371.9 / 400 \approx \mathbf{93.0\%}\)，与“4 epoch 内几乎等价于新数据”的经验完全一致。<br>
+        (b) 40 epochs 时 \(R_D = 39\)：
+        \[D' = 100 + 1500 \times (1 - e^{-39/15}) = 100 + 1500 \times (1 - e^{-2.6}) \approx 100 + 1500 \times 0.9257 = \mathbf{1{,}488.6\text{B}}\;\text{tokens}.\]
+        （花掉 4000B 算力，只换回不到 1489B 有效数据，整体保值率跌到 37.2%。）对其求导得瞬时边际效用：
+        \[\frac{\partial D'}{\partial D} = \frac{\partial D'}{\partial R_D}\cdot \frac{1}{U_D} = e^{-R_D/R_D^*} = e^{-2.6} \approx \mathbf{0.0743}\;(\text{仅约 } 7.4\%).\]
+        (c) 当 \(R_D \to \infty\) 时，\(D'_{\max} = U_D(1 + R_D^*) = 100 \times 16 = \mathbf{1{,}600\text{B}}\;(\mathbf{1.6\text{T}})\;\text{tokens}\)。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【反直觉机制辨析】在 PDF p.24 右图（固定 \(10^{22}\;\FLOPs\) 等算力线）中，考虑数据重复衰减之后，最优配置反而从朴素 Chinchilla 的 8.67B 参数 × 178B tokens（7.1 epochs, Loss 2.376）变成了 6.34B 参数 × 242B tokens（9.7 epochs, Loss 2.359）。请解释为什么不是“缩小训练轮数、把省下的算力去做更大的模型”？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        原因在于<strong>“有效容量衰减”同时作用在数据与参数两端，且参数超配的衰减比数据重复更早发生</strong>：<br>
+        1. 若保持数据有限（例如本图中 \(U_D = 25\text{B}\) tokens），强行把模型做得远超唯一数据池所能支撑的规模（8.67B），多余参数缺乏新信息去学习，同样遭遇有效参数衰减 \(N' = U_N + U_N R_N^*(1 - e^{-R_N/R_N^*})\)；<br>
+        2. 实证拟合发现 \(R_D^* \approx 15.4 &gt; R_N^* \approx 5.3\)，因此在 7–10 epochs 这个中等数据受限区间，多重复几轮数据（从 7.1 ep 到 9.7 ep）的边际贬值比继续扩大参数规模（从 6.34B 到 8.67B）更温和；<br>
+        3. 从优化平衡角度看，既然单个重复 Token 含金量不足 1，为了维持有效数据项 \(B/(D')^\beta\) 与有效模型项 \(A/(N')^\alpha\) 的边际贡献均衡，就需要在该区间向数据侧多分配原始 Token（同时适度收缩参数量），从而在完全相同的 \(10^{22}\;\FLOPs\) 下将 Loss 从 2.376 压低到 2.359。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【文献定量分析】在 PDF p.25 右图（Kim, Kotha, Liang, Hashimoto 2025）中，面对有限种子语料 \(D\)，标准配方的渐近损失拟合为 \(L_{\text{std}}(D) = 1.30 / D^{0.23} + 1.89\)，而集成学习（Ensemble）的渐近损失拟合为 \(L_{\text{ens}}(D) = 0.88 / D^{0.24} + 1.90\)。若近似认为两者的不可约项均约 \(1.90\)、指数均约 \(0.235\)，请：(a) 估算模型集成带来的等效数据量倍增因子；(b) 说明为什么 p.25 既强调“缩放定律会失效（break）”，又强调“缩放定律只是下界（lower bounds）”？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) 令超额损失相等：\(1.30\, D_{\text{std}}^{-0.235} = 0.88\, D_{\text{ens}}^{-0.235}\)，解得：
+        \[\frac{D_{\text{std}}}{D_{\text{ens}}} = \left(\frac{1.30}{0.88}\right)^{1/0.235} \approx (1.4773)^{4.255} \approx \mathbf{5.26\times}.\]
+        （用原公式精确代入 \(D_{\text{ens}} = 0.209\text{B}\) 验证：\(L_{\text{ens}} \approx 3.17\)，令 \(1.30/D_{\text{std}}^{0.23} + 1.89 = 3.17\) 亦可解得需约 \(5\text{–}6\times\) 的种子数据。）<br>
+        (b) 两条命题指向硬币的两面：<strong>“会失效”</strong>警告我们不要把基于有限范围、标准配方拟合出的公式外推到极端区域（例如盲目刷到 64–128 epochs 会触发剧烈过拟合反弹，而非温和渐近）；<strong>“只是下界（性能下界 / Loss 上界）”</strong>提醒我们不要把标准配方的饱和墙当成物理死刑——通过强正则化、多模型集成等算法改进，依然可以把有限数据的极限性能整体抬高一个台阶。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程决策设计】你手头有一套 10T tokens 的原始网页语料，质量分类器将其划分为 4 个等质阶梯：A 级（最精良，0.5T）、B 级（优质，1.5T）、C 级（中等，3.0T）、D 级（普通，5.0T）。现在团队先后要做两次独立预训练：任务一训练总预算为 1.5T tokens（小规模实验）；任务二训练总预算为 15T tokens（旗舰大模型）。请综合 Muennighoff（4-epoch 法则）与 Goyal（QQT 算力自适应筛选），分别设计两次任务的语料池选择策略，并给出定量理由。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        • <strong>任务一（总预算 1.5T tokens — 小算力区间）</strong>：推荐<strong>激进过滤，优先采用 <code>A 级（0.5T）</code> 重复 3 epochs</strong>（或 <code>A + 部分顶尖 B</code> 重复 1.5–2 epochs）。定量理由：A 级池仅重复 3 epochs（\(R_D = 2\)），按 Muennighoff 公式其有效数据保值率高达 \(\approx 95\%\)，几乎无损且全程享有最高数据质量，没必要为了凑“1 epoch 不重复”而把大量 C/D 级低质网页掺进来拉高截距 \(C(q)\)。<br>
+        • <strong>任务二（总预算 15T tokens — 大算力区间）</strong>：若仍沿用任务一的纯 A 级池（0.5T），将不得不重复 <strong>30 epochs</strong>，按 \(D'\) 公式有效数据上限仅 ~8T 且后期边际效用跌破 15%（甚至面临过拟合风险）！因此必须<strong>随算力自适应放宽过滤</strong>：启用 <strong><code>A + B + C</code> 共 5.0T 唯一语料池</strong>（全池平均仅重复 <strong>3 epochs</strong>，恰好稳稳落在 4-epoch 黄金保值区内！），并在配比上对高质池做适度上采样（例如 A 级刷 4–5 轮、B 级刷 3–4 轮、C 级刷 2–3 轮，D 级剔除或仅作极低比例补充）。这完美体现了 Goyal et al. (2024) 的核心信条：<strong>数据筛选必须与总计算预算协同求解，而非一成不变！</strong>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_02.html"><span class="dir">← 上一模块</span>模块 2 · 数据缩放幂律与数学理论（均值估计到本征维度）</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>模块 4 · 架构、优化器与形状超参的缩放定律</a>
+  </div>
+</div></main>
+</body>
+</html>

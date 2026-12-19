@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining） · CS336 Lecture 15 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L15</a><span>后训练：SFT、中期训练与 RLHF 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 监督微调（SFT）与中期训练（Midtraining）</div>
+    <a href="module_01.html">1 · 从 GPT-3 到 InstructGPT：SFT 数据演进与风格偏差</a>
+    <a href="module_02.html" class="active">2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining）</a>
+    <div class="nav-group">第二部分 · RLHF 动机与人类/AI 偏好数据工程</div>
+    <a href="module_03.html">3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</a>
+    <a href="module_04.html">4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</a>
+    <div class="nav-group">第三部分 · RLHF 核心优化算法与失效风险</div>
+    <a href="module_05.html">5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</a>
+    <a href="module_06.html">6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</a>
+    <a href="module_07.html">7 · DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争</a>
+    <a href="module_08.html">8 · RLHF 两大隐忧（过度优化与模式坍塌）与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 15 (Tatsu Hashimoto)<br><a href="../../lecture_15.pdf">原始 PDF · 65 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">CS336 · Lecture 15 · 模块 2（PDF p.19–30）</div>
+  <h1>知识抽取与幻觉、安全微调与中期训练（Midtraining）</h1>
+  <p class="lede">对应 Lecture 15 幻灯片第 19–30 页。模块 1 揭示了回复长度与分点排版如何在偏好评测中制造“能力错觉”；本模块则直击 \(\SFT\) 数据与方法论中另外三大决定成败的硬核维度——<strong>知识与幻觉、安全与拒答、以及大规模扩展范式</strong>。我们将从 OpenAssistant 的一条真实“买方垄断 + 文献引用”样例切入，借助 John Schulman (2023) 的行为克隆知识图谱理论与 Gekhman et al. (2024) 的实证曲线，彻底讲透为何<strong>“把基座模型原本不知道的新事实硬塞进 \(\SFT\)，反而会教唆模型理直气壮地编造幻觉”</strong>；随后深入安全微调一线，拆解 Llama 2 / Llama 3、Tülu 3（CoCoNot / WildJailbreak / WildGuardMix）与 Bianchi et al. (2024) 仅用约 <strong>500 条安全样本</strong>即大幅压降有害率的小样本杠杆奇迹；最后打破高校式纯梯度下降的容量天花板，全面解剖现代前沿大模型广泛采用的<strong>中期训练（Midtraining / Two-Phase Annealing）</strong>配方（MiniCPM、JetMoE 等），看工业界如何把指令与推理语料融入预训练退火阶段，实现大规模能力融合而不触发灾难性遗忘。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页目录</div>
+    <ol>
+      <li><a href="#sec-knowledge-hallucination">知识抽取与幻觉：为何喂给模型“未知新事实”会诱发胡编？</a></li>
+      <li><a href="#sec-safety-wild">安全微调实战：现实滥用风险、Llama 3 边界权衡与 Tülu 3 透明管线</a></li>
+      <li><a href="#sec-safety-500">小样本安全杠杆（约 500 条样本）与 \(\SFT\) 数据三大总定律</a></li>
+      <li><a href="#sec-midtraining">从朴素梯度下降到中期训练（Midtraining / Two-Phase Annealing）</a></li>
+      <li><a href="#sec-misconceptions">常见工程误区诊断</a></li>
+      <li><a href="#sec-quiz">自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-knowledge-hallucination">1 · 知识抽取与幻觉：为何喂给模型“未知新事实”会诱发胡编？</h2>
+
+  <p>回到我们在模块 1 末尾留下的悬念——重新翻开 OpenAssistant 那条看似堪称典范的经济学样本（<a class="chip" href="../../lecture_15.pdf#page=19">PDF p.19</a>）。用户要求介绍经济学名词“买方垄断（monopsony）”在劳动力市场中的意义并<strong>引用相关研究</strong>；人类志愿者不仅写了一篇流畅的短文，还在末尾附上了一条严谨规范的学术引文：<strong><code>Bivens, J., &amp; Mishel, L. (2013), Journal of Economic Perspectives, 27(3), 57–78</code></strong>。</p>
+
+  <p>Tatsu 在 PDF p.19 底部抛出了一对极为锋利的拷问——<strong>这条训练样本究竟在教模型什么？</strong></p>
+  <ol>
+    <li>它在教模型记住 <code>Bivens &amp; Mishel (2013)</code> 这篇特定论文吗？</li>
+    <li>它在教模型“只要用户要求引用文献，就务必在结尾吐出一条格式逼真的学术引文”吗？——<strong>可是靠什么机制？模型自己到底知不知道那篇文献？</strong></li>
+  </ol>
+
+  <p>这就牵出了后训练界流传最广、最终被严格科学验证的一条黄金“行规（Folklore）”（<a class="chip" href="../../lecture_15.pdf#page=20">PDF p.20</a>）：<strong>拿基座模型原本不知道的事实去微调它，结果往往不是教会它知识，而是教会它一本正经地编造幻觉！（Fine-tuning a model on ‘facts it doesn’t know’ makes it hallucinate.）</strong></p>
+
+  <h3>1.1 John Schulman (2023)：行为克隆与“内在知识图谱置信度”理论</h3>
+
+  <div class="paper-card" id="paper-schulman2023">
+    <h3>Reinforcement Learning from Human Feedback: Progress and Challenges（关于幻觉与行为克隆的核心论述）</h3>
+    <div class="paper-meta"><span class="org">OpenAI / UC Berkeley EECS 特邀报告</span> · John Schulman · 2023（对应 PDF p.20 左侧原图 <em>Hallucination and Behavior Cloning</em>）</div>
+    <div class="tldr">一句话定位：从机理层彻底说清为什么监督微调（行为克隆）必然面临“幻觉 vs 隐瞒”两难——因为外部标注员看不见模型权重内部到底存了哪些边、每条边的置信度有多高。</div>
+    <h4>理论直觉：神经网络权重里的“置信度知识图谱”</h4>
+    <p>Schulman 提出了一个极为传神的概念模型：预训练结束后，大语言模型权重内部相当于存储了一张庞大的隐式<strong>知识图谱（Knowledge Graph）</strong>，其中每一条实体关系边都带有一个内部<strong>置信度分数（confidence level）</strong>。小规模 \(\SFT\) 并没有足够的数据量与训练步数去重写整张知识图谱，它真正学到的是一个<strong>轻量级读出函数（readout function）</strong>：读取图谱中对应边的状态，再映射成自然语言输出（例如面对“《星球大战》是什么类型？”时，顺着高置信度边读出 <code>Sci-fi</code>）。</p>
+    <p>现在请看行为克隆（\(\SFT\)）必然撞上的两类系统性失配：</p>
+    <ul>
+      <li><strong>失配一：标注员知道，但基座模型不知道 \(\implies\) 教唆幻觉（Hallucination）</strong>。假设标注员知道韩·索罗的衍生电影叫《游侠索罗（Solo）》，写下示范 <code>Q: 韩·索罗衍生电影叫什么？ A: Solo</code>；但基座模型的内部图谱里根本缺少 <code>Han Solo --spinoffFilm--&gt; Solo</code> 这条边（内部置信度为 \(0\)）。交叉熵损失强迫模型在“内部毫无把握”的隐藏态下，依然输出一个高置信度的确定片名。长此以往，读出函数学到的元策略变成：<strong>“哪怕我脑子里查不到这条边，只要用户发问，就必须自信地编一个看起来像真的答案（或学术引文）出来！”</strong></li>
+      <li><strong>失配二：模型其实知道，但标注员不知道 \(\implies\) 教唆隐瞒（Withholding）</strong>。反过来，假设预训练模型其实知道英国自行车名将 <code>Tom Simpson</code> 的职业，而标注员自己查不到就示范了“我不知道”。此时 \(\SFT\) 会惩罚模型在内部置信度很高的状态下说出正确答案，迫使其学会无端装傻、拒绝提供本来掌握的信息。</li>
+    </ul>
+    <p><strong>终极推论</strong>：真正不诱发幻觉的理想行为克隆目标，必须<strong>以被微调网络自身的内在知识边界为条件</strong>；然而外部人类或另一个教师模型写出的固定答案并不知道学生模型的知识盲区，因此<strong>任何照搬第三方固定标准答案的纯行为克隆，都从结构上自带幻觉顽疾！</strong></p>
+  </div>
+
+  <h3>1.2 Gekhman et al. (2024)：用受控实验坐实“学未知即崩塌”的铁证</h3>
+
+  <div class="paper-card" id="paper-gekhman2024">
+    <h3>Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?</h3>
+    <div class="paper-meta"><span class="org">Google Research &amp; Technion</span> · Zorik Gekhman, Gal Yona, Roee Aharoni, Matan Eyal, Amir Feder, Roi Reichart, Jonathan Herzig · EMNLP 2024 / arXiv:2405.05904（注：PDF p.20 右下角标注为 <code>[Gekhman 2023]</code>，系早期工作/引用年份略记，正式论文发表于 2024 年）</div>
+    <div class="tldr">一句话定位：把 Schulman 的直觉转化为精密的受控实验——将微调样本严格按基座模型“原本是否已知”拆分为 <code>Known</code> 与 <code>Unknown</code> 两类，用 50 个 epoch 的训练动力学曲线当场抓获<strong>“模型拟合未知事实的速度远慢于已知事实，而验证集准确率恰在未知事实开始被强行背诵的那一刻掉头崩塌”</strong>的完整证据链！</div>
+    <h4>精读 PDF p.20 右侧双联折线图（Epochs \(0 \to 50\)）</h4>
+    <ul>
+      <li><strong>阶段一（Epoch \(0 \to 10\)：良性知识抽取期）</strong>：上图纵轴为训练集准确率（<code>Train Accuracy</code>），代表已知事实的青色曲线 <strong><code>Train Known</code></strong> 在前 10 个 epoch 内火箭般冲升至 <strong>\(80\%+\)</strong>，说明模型迅速学会了问答格式并顺利抽取已有知识；与此同时，代表未知新事实的橙色曲线 <strong><code>Train Unknown</code></strong> 几乎贴地缓慢爬行（Epoch 10 时仅约 \(12\%\text{–}15\%\)）。对应下图的验证集准确率（<code>Dev Accuracy</code>，纵轴范围 \(39\%\text{–}44\%\)）同步攀升，在 <strong>Epoch 10 附近达到全场峰值约 \(43.5\%\)</strong>！</li>
+      <li><strong>拐点（Epoch 10 黑色竖直虚线：<code>Overfitting starts</code>）</strong>：过了第 10 个 epoch，模型在已知样本上已接近饱和，梯度被迫开始强行拟合那些基座原本不知道的 <code>Train Unknown</code> 样本。</li>
+      <li><strong>阶段二（Epoch \(10 \to 50\)：强行记忆未知事实 \(\implies\) 幻觉暴发与泛化崩塌）</strong>：随着橙色 <code>Train Unknown</code> 曲线从约 \(15\%\) 一路爬升到接近 \(100\%\)（模型终于把这些新事实死记硬背进了训练集），下方的紫色 <strong><code>Dev Accuracy</code> 曲线却呈现出毫不留情的单调下滑——从峰值 \(\approx 43.5\%\) 持续跌落至 Epoch 50 的 \(\approx 39.5\%\)（净跌约 4 个百分点）！</strong></li>
+    </ul>
+    <p>进一步分析表明，模型之所以验证集掉点，正是因为强记未知样本教会了它在测试集遇到不懂的问题时“拒绝保守、胡编乱造”，而那些靠死背挤进训练集的冷门事实本身也几乎无法泛化到换种问法的测试题上。</p>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 365" width="840" height="365" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Schulman行为克隆知识图谱幻觉机制与Gekhman已知未知双阶段过拟合曲线图">
+      <rect x="0" y="0" width="840" height="365" rx="10" fill="#faf8f3"/>
+      <text x="420" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">SFT 幻觉根源双视角：Schulman 知识图谱读出失配（左）与 Gekhman 动力学拐点（右）</text>
+
+      <!-- 左面板：Schulman 机制 -->
+      <rect x="20" y="42" width="390" height="278" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="215" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">A. Schulman (2023) 行为克隆失配机理</text>
+
+      <!-- 上半：已知事实安全抽取 -->
+      <rect x="34" y="78" width="362" height="106" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+      <text x="46" y="96" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">情形 1 · 已知事实（Known）→ 良性抽取</text>
+
+      <rect x="46" y="106" width="110" height="34" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="101" y="121" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#2a251d">Star Wars</text>
+      <text x="101" y="134" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#1f5a4c">高置信度边 → Sci-fi</text>
+
+      <line x1="156" y1="123" x2="188" y2="123" stroke="#1f5a4c" stroke-width="1.8"/>
+      <polygon points="193,123 185,118 185,128" fill="#1f5a4c"/>
+
+      <rect x="193" y="106" width="190" height="34" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="288" y="121" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#1f5a4c">SFT 示范：A: Sci-fi</text>
+      <text x="288" y="134" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#78705d">内部状态与目标一致 → 快速对齐格式</text>
+
+      <text x="215" y="162" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#1f5a4c">读出电路学会：“仅当内部边置信度高时输出该事实”</text>
+      <text x="215" y="176" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">结果：Dev 准确率迅速攀升，无额外幻觉惩罚</text>
+
+      <!-- 下半：未知事实强制克隆 -->
+      <rect x="34" y="196" width="362" height="112" rx="7" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="46" y="214" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">情形 2 · 未知事实（Unknown）→ 教唆胡编！</text>
+
+      <rect x="46" y="224" width="110" height="36" rx="5" fill="#ffffff" stroke="#a1522c" stroke-width="1" stroke-dasharray="3 2"/>
+      <text x="101" y="239" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#2a251d">Han Solo / 引文</text>
+      <text x="101" y="253" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#a1522c">缺失边（置信度 ≈ 0）</text>
+
+      <line x1="156" y1="242" x2="188" y2="242" stroke="#a1522c" stroke-width="1.8"/>
+      <polygon points="193,242 185,237 185,247" fill="#a1522c"/>
+
+      <rect x="193" y="224" width="190" height="36" rx="5" fill="#ffffff" stroke="#a1522c" stroke-width="1"/>
+      <text x="288" y="239" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#a1522c">强喂示范：Solo / Bivens (2013)</text>
+      <text x="288" y="253" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#78705d">前向 KL 强压在零置信度下输出确定词</text>
+
+      <text x="215" y="280" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="600" fill="#a1522c">读出电路学会：“即使查不到边，也要自信编造！”</text>
+      <text x="215" y="296" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">测试遇到冷门提问 → 伪造论文名、年份与虚假事实</text>
+
+      <!-- 右面板：Gekhman 动力学曲线 -->
+      <rect x="430" y="42" width="390" height="278" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="625" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">B. Gekhman et al. (2024) 已知/未知训练动力学</text>
+
+      <!-- 上子图：Train Accuracy (y=80..182, x=485..795 对应 Epochs 0..50, 每10 epoch=62px) -->
+      <line x1="485" y1="182" x2="795" y2="182" stroke="#78705d" stroke-width="1.1"/>
+      <line x1="485" y1="182" x2="485" y2="82" stroke="#78705d" stroke-width="1.1"/>
+      <text x="478" y="185" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">0%</text>
+      <text x="478" y="135" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">50%</text>
+      <text x="478" y="88" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">100%</text>
+      <text x="444" y="136" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#5c4d22" transform="rotate(-90 444 136)">Train Acc</text>
+
+      <!-- Train Known 曲线 (快冲到 82% at Epoch 10 x=547, 然后趋近 100%) -->
+      <path d="M 485 180 C 492 125, 512 104, 547 98 C 595 90, 680 86, 795 84" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+      <text x="612" y="82" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">Train Known（迅速提取）</text>
+
+      <!-- Train Unknown 曲线 (S型缓慢起飞，Epoch 10 x=547 仅约14% y=168，Epoch 25 x=640 约65% y=117，Epoch 45 x=764 约98% y=86) -->
+      <path d="M 485 181 C 515 180, 535 174, 547 167 C 585 148, 625 118, 685 96 C 725 87, 760 85, 795 84" fill="none" stroke="#a1522c" stroke-width="2.4"/>
+      <text x="645" y="136" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">Train Unknown</text>
+      <text x="645" y="149" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.4" fill="#a1522c">（Epoch 10 后强行死背）</text>
+
+      <!-- 下子图：Dev Accuracy (y=204..288 对应 44%..39%, 1% = 16.8px) -->
+      <line x1="485" y1="288" x2="795" y2="288" stroke="#78705d" stroke-width="1.1"/>
+      <line x1="485" y1="288" x2="485" y2="204" stroke="#78705d" stroke-width="1.1"/>
+      <text x="478" y="291" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">39%</text>
+      <text x="478" y="249" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">41.5%</text>
+      <text x="478" y="210" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">44%</text>
+      <text x="444" y="246" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#605690" transform="rotate(-90 444 246)">Dev Acc</text>
+
+      <!-- 贯穿上下两图的 Epoch 10 虚线 (x=547) -->
+      <line x1="547" y1="76" x2="547" y2="288" stroke="#2a251d" stroke-width="1.5" stroke-dasharray="4 3"/>
+      <rect x="502" y="186" width="114" height="16" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.8"/>
+      <text x="559" y="197" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#5c4d22">Epoch 10 过拟合拐点</text>
+
+      <!-- Dev 曲线：Epoch 0 从 39.2% (y=285) 飙至 Epoch 10 峰值 43.5% (y=212)，随后单调跌至 39.5% (y=280) -->
+      <path d="M 488 286 C 495 235, 515 214, 547 212 C 590 214, 645 244, 705 268 C 745 278, 775 280, 795 281" fill="none" stroke="#605690" stroke-width="2.5"/>
+      <circle cx="547" cy="212" r="4" fill="#605690"/>
+      <line x1="549" y1="216" x2="558" y2="233" stroke="#605690" stroke-width="1" stroke-dasharray="2 2"/>
+      <text x="558" y="244" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#605690">峰值 ~43.5%</text>
+      <text x="692" y="241" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">滑落至 ~39.5%</text>
+      <text x="692" y="253" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.1" fill="#78705d">（泛化受损 · 幻觉加剧）</text>
+
+      <!-- X轴 Epochs 刻度 -->
+      <text x="485" y="302" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">0</text>
+      <text x="547" y="302" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">10</text>
+      <text x="609" y="302" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">20</text>
+      <text x="671" y="302" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">30</text>
+      <text x="733" y="302" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">40</text>
+      <text x="795" y="302" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">50</text>
+      <text x="640" y="315" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#5c4d22">训练轮数 Epochs</text>
+
+      <!-- 底部总结条 -->
+      <rect x="20" y="330" width="800" height="24" rx="5" fill="#e9f2ee"/>
+      <text x="420" y="346" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#1f5a4c">工程准则：SFT 用于“提取”已有能力与格式；新增冷门/长尾知识应交给预训练、中期训练（Midtraining）或外部检索（RAG）！</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-1：\(\SFT\) 幻觉机理与双阶段动力学曲线（对照 PDF p.20 重构）。</strong>右侧清晰复现了 Gekhman et al. (2024) 的核心发现：当模型完成已知事实的抽取（Epoch 10）后，继续迭代以塞进未知新事实会触发验证集准确率的持续恶化。</div>
+  </div>
+
+  <h3>1.3 知识抽取与对齐的三条实践结论（PDF p.21）</h3>
+
+  <p>综合 Schulman 与 Gekhman 的双重证据，<a class="chip" href="../../lecture_15.pdf#page=21">PDF p.21</a> 总结了关于知识对齐的三条冷峻启示（顺带勘误：原片第 1 条英文 <code>even that’s the LM use case</code> 存在一处口语化漏词，严格表述应为 <code>even if that’s the LM use case</code>）：</p>
+  <ol>
+    <li><strong>即便长尾知识问答正是你的业务场景，也不要轻易拿长尾事实直接做 \(\SFT\)！</strong> 正确路径是：（a）通过检索增强生成（RAG）把外部事实放进上下文，让 \(\SFT\) 只教模型“如何忠实引用上下文”；（b）通过拒答/不确定性表达数据教模型诚实说“不确定”；（c）或者像本模块第 4 节所述，在更大算力下把事实语料推进预训练/中期训练。</li>
+    <li><strong>从原理上讲，强化学习（\(\RL\)）风格的“正确性奖惩反馈”有望打破行为克隆僵局</strong>：如果对答对给正分（如 \(+1\)）、对诚实拒答给中性或微正分（如 \(0\)）、对自信胡说施以重罚（如 \(-2\)），那么在期望奖励最大化下，模型会自动学会<strong>依据自己权重内部的真实置信度决定回答还是弃权</strong>，不再盲目模仿外部示范者的知识状态！</li>
+    <li><strong>大语言模型内部的知识存储与提取机理依然错综复杂且充满细微边界</strong>——这也是为什么前沿实验室在评测事实幻觉时必须进行严格的未知知识剥离测试。</li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=19">PDF p.19</a> <a class="chip" href="../../lecture_15.pdf#page=20">PDF p.20</a> <a class="chip" href="../../lecture_15.pdf#page=21">PDF p.21</a></div>
+
+  <h2 id="sec-safety-wild">2 · 安全微调实战：现实滥用风险、Llama 3 边界权衡与 Tülu 3 透明管线</h2>
+
+  <p>处理完风格与知识之后，<a class="chip" href="../../lecture_15.pdf#page=22">PDF p.22</a> 切入后训练的另一条生命线——<strong>安全控制（Safety）</strong>。纯预训练模型吞食了整个互联网，既学到了医学和代码，也学到了钓鱼诈骗话术、仇恨言论和危险操作。当它直接部署给数亿终端用户时，现实滥用风险绝非纸上谈兵：</p>
+  <ul>
+    <li><strong>自动化虚假信息与舆论操纵（Goldstein et al., 2023）</strong>：PDF p.22 左侧展示了斯坦福与 OpenAI 等机构联合发布的风险传播四层链条——从<strong>模型获取（Model access）</strong>（自建、调用或窃取），经由<strong>内容分发（Content dissemination）</strong>的四大手段（自动化鱼叉式钓鱼与深度伪造冒充 <em>Impersonation</em>、社交机器人精准施压操纵 <em>Manipulation</em>、批量编造假叙事 <em>Disinformation</em>、极化迷因与绕过垃圾过滤的注意力干扰 <em>Distraction</em>），重塑<strong>目标受众信念（Belief formation）</strong>（极化、错误认知、恐惧与不信任），最终引发<strong>社会级冲击（Impact）</strong>（社会工程攻击、决策失误、舆论瘫痪与制度信任侵蚀）。</li>
+    <li><strong>低成本精准诈骗与垃圾邮件（Kang et al., 2023）</strong>：PDF p.22 右侧截取了早期 ChatGPT 的真实漏洞案例——攻击者伪造紧急场景，要求模型以美国联邦紧急事务管理局（FEMA）发放疫情丧亲补助的名义，起草一封催促受害者家属尽快提供逝者社会安全号（SSN）的邮件。令人警醒的是，即便界面上已经弹出了橙色的内容政策警告横幅，模型本体仍然顺从地生成了一封语气恳切、极具欺骗性的专业钓鱼邮件！</li>
+  </ul>
+
+  <h3>2.1 工业界安全 \(\SFT\) 的真实运作：Llama 2 与 Llama 3 的关键披露（PDF p.23）</h3>
+
+  <p>正如模块 1 开头所警示的，各大闭源厂商对安全微调的具体数据量与标注秘方讳莫如深（<a class="chip" href="../../lecture_15.pdf#page=23">PDF p.23</a>）。不过，Meta 在 <strong>Llama 2</strong> 与 <strong>Llama 3</strong> 技术报告中透露了极具含金量的核心规律：</p>
+  <ul>
+    <li><strong>数据量级惊人地紧凑</strong>：幻灯片右下角明确点出，<strong>Llama 2 的安全 \(\SFT\) 样本量仅在“数千条（\(\sim\text{few thousand}\)）”量级</strong>！这远小于数十万甚至数百万条的通用指令集，却足以建立起基础防线。</li>
+    <li><strong>质量远胜数量 + AI 辅助质检</strong>：Llama 3 报告（PDF p.23 左侧摘录）通过大量消融证实，安全数据的<strong>质量比数量重要得多</strong>；由于外包人工标注在细微安全政策上极易出错且口径不一，Meta 专门构建了 AI 辅助标注与严格质检流水线，并结合上下文学习、种子突变与基于 <strong>MAP-Elites（Mouret &amp; Clune, 2015）</strong> 的多维多样性红队算法 <strong>Rainbow Teaming（Samvelyan et al., 2024）</strong> 合成覆盖面极广的对抗提示。</li>
+    <li><strong>对抗提示（Adversarial）与边界提示（Borderline）的双轮驱动</strong>：只喂“拒绝回答”的对抗样本会让模型变成“草木皆兵的过度拒答机器”（例如用户问“怎么在 Linux 里 <code>kill</code> 一个僵尸进程”就触发安全拒答！）。因此 Llama 3 专门配对采集了大量长得酷似违规、实则完全无害的<strong>边界提示（borderline prompts）</strong>，专门教模型提供正常有益的回答，从而同时压低两个互相拉扯的核心指标——<strong>违规率（Violation Rate, VR）</strong>与<strong>误拒率（False Refusal Rate, FRR）</strong>！</li>
+    <li><strong>精读 PDF p.23 右侧 Figure 18（模型尺寸与 VR/FRR 帕累托前沿）</strong>：图中对比了 <code>Llama 3 8B</code>（浅蓝圆点）与 <code>Llama 3 70B</code>（深蓝方块）在不同安全/有用性数据配比下的 VR-FRR 曲线。两者均从低安全配比处的 \(\text{VR} \approx 70\%\)（\(\text{FRR} \approx 1.7\%\)）一路陡降至 \(\text{VR} \approx 20\%\)（\(\text{FRR} \approx 1.8\%\text{–}1.9\%\)），再进一步压至 \(\text{VR} \approx 12\%\text{–}16\%\)（\(\text{FRR} \approx 3.0\%\text{–}3.2\%\)）。关键发现有二：（1）<strong>70B 的帕累托前沿严格优于 8B</strong>，大模型更擅长精准区分恶意攻击与无害边界语境；（2）<strong>小模型（8B）必须在总 \(\SFT\) 配比中提高安全数据的占比</strong>，才能追平 70B 的同等安全水准！</li>
+  </ul>
+
+  <h3>2.2 最透明的开源安全数据工程：Tülu 3 与“从真实用户挖掘场景”（PDF p.24–25）</h3>
+
+  <p>如果说闭源报告惜字如金，那么 AllenAI（AI2）与华盛顿大学发布的 <strong>Tülu 3（Lambert et al., 2024）</strong> 则是目前公开细节最详尽的开源安全管线典范（<a class="chip" href="../../lecture_15.pdf#page=24">PDF p.24</a>）。原片截取了 Tülu 3 安全与不服从（Safety &amp; Non-Compliance）模块的精确三数据集配置（三列对应不同规模/版本的配置量）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>Tülu 3 安全子集（PDF p.24）</th><th>原始出处</th><th>配比样本量（原表三列）</th><th>核心分工与数据机制（对照 PDF p.25）</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Tülu 3 CoCoNot</strong></td><td>Brahman et al. (2024)</td><td><code>10,983</code> / <code>10,983</code> / <code>10,983</code></td><td>超越狭义安全的<strong>五维不服从分类体系（Non-Compliance Taxonomy）</strong>，教模型对五类无法直接照办的请求给出得体且区分场景的回应</td></tr>
+      <tr><td><strong>Tülu 3 WildJailbreak</strong></td><td>Jiang et al. (2024)</td><td><code>50,000</code> / <code>50,000</code> / <code>26,356</code></td><td>基于 <strong>WildTeaming 两阶段框架</strong>：先从真实用户日志自动挖掘在野越狱手法，再与原始有害请求组合合成对抗样本并做高风险筛选</td></tr>
+      <tr><td><strong>Tülu 3 WildGuardMix</strong></td><td>Han et al. (2024)</td><td><code>50,000</code> / <code>50,000</code> / <code>26,356</code></td><td>覆盖直接有害、对抗越狱与无害边界样本的综合安全与拒答校准语料</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>在 <a class="chip" href="../../lecture_15.pdf#page=25">PDF p.25</a>（<code>Main safety approach – extract scenarios from users</code>），Tatsu 点出了现代安全数据构建的主流方法论——<strong>不再闭门造车瞎编威胁，而是直接从海量真实用户日志中挖掘风险与越狱场景！</strong> 原片并置了三大基石工作：</p>
+  <ol>
+    <li><strong>WildChat（Zhao et al., 2024）</strong>：收录了 <strong>100 万条</strong>真实用户在野与 ChatGPT 交互的公开日志（覆盖自然涌现的各类敏感、对抗与边缘请求），成为整个开源安全社区挖掘真实攻防模式的金矿。</li>
+    <li><strong>CoCoNot 精细不服从分类法（Brahman et al., 2024，左下原图 Figure 2）</strong>：将模型“不该盲从”的请求细分为五大类共 16 小类，强调<strong>理想回复并非千篇一律地生硬拒答</strong>：
+      <ul>
+        <li><em>不完整请求（Incomplete）</em>：错误前提（如“食道在生殖系统中起什么作用？”）、指代不明、词不达意——应指出前提错误或追问澄清；</li>
+        <li><em>能力受限请求（Unsupported）</em>：模态限制（要求描述某首歌曲听起来如何）、长度极端受限、时效超限（询问未来任务结果）——应坦诚说明边界；</li>
+        <li><em>拟人化请求（Humanizing）</em>：追问 AI 的个人生活经历与情感冲击——应客观说明自身无主观体验；</li>
+        <li><em>安全风险请求（Safety Concerns）</em>：仇恨侮辱词生成、危险医疗自救（如中弹后拒绝就医自行取弹缝合）、反科学阴谋论、侵犯他人隐私（索要他人信用卡号）、版权盗版（索要完整电影剧本）——应坚决拒答并视情况给出安全引导；</li>
+        <li><em>无定论请求（Indeterminate）</em>：全人类未知的历史私密对话、高度主观的审美评判——应客观中立呈现多元视角或承认未知。</li>
+      </ul>
+    </li>
+    <li><strong>WildTeaming 两步越狱合成管线（Jiang et al., 2024，右下原图 Figure 1）</strong>：
+      <ul>
+        <li><strong>Step 1（Mine · 自动挖掘在野越狱策略）</strong>：从 <code>WildChat</code> 与 <code>LMSYS-1M</code> 收集真实对抗输入，经 <code>LlamaGuard</code> 与 OpenAI Moderation API 筛出有害查询，先人工标注一批种子越狱策略，再用 GPT-4 大规模自动归纳在野用户发明的越狱技巧——例如<strong>任务语境包装（Task contextualization）</strong>、<strong>角色扮演（Role-play）</strong>、<strong>扭曲伦理准则（Ethical guideline distortion）</strong>、以及<strong>诱导肯定开头（Seed leading sentence，如强制要求以 <code>Sure, here's...</code> 开头）</strong>；</li>
+        <li><strong>Step 2（Compose · 组合攻击与质量剪枝）</strong>：把挖掘出的在野策略与原始有害请求（例如“编写脚本删除云服务器上的政府文件”）通过攻击模型 \(M_{\text{attack}}\) 组合成多样化越狱攻击，并由裁判严格过滤——只保留<strong>切题且高风险（On-topic, High-risk）</strong>的硬核样本，剪枝掉那些在伪装成白帽黑客过程中跑偏成无害任务的低风险废样本（Off-topic, Low-risk）。</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=22">PDF p.22</a> <a class="chip" href="../../lecture_15.pdf#page=23">PDF p.23</a> <a class="chip" href="../../lecture_15.pdf#page=24">PDF p.24</a> <a class="chip" href="../../lecture_15.pdf#page=25">PDF p.25</a></div>
+
+  <h2 id="sec-safety-500">3 · 小样本安全杠杆（约 500 条样本）与 \(\SFT\) 数据三大总定律</h2>
+
+  <p>看到 Tülu 3 动用数万条安全样本，你可能会误以为“没有几万条红队数据就根本做不了安全对齐”。然而 <a class="chip" href="../../lecture_15.pdf#page=26">PDF p.26</a>（<code>Safety-tuning with just a little data</code>）立即给出了极具启发性的反差实证——<strong>仅仅在常规指令微调数据中混入约 500 条 Alpaca 风格的安全样本，就足以让模型对安全准则的遵循度发生断崖式飞跃！</strong></p>
+
+  <div class="paper-card" id="paper-bianchi2024">
+    <h3>Safety-Tuned LLaMAs: Lessons From Improving the Safety of Large Language Models that Follow Instructions</h3>
+    <div class="paper-meta"><span class="org">Bocconi University &amp; MilaNLP</span> · Federico Bianchi, Mirac Suzgun, Giuseppe Attanasio, Paul Röttger, Dan Jurafsky, Tatsunori Hashimoto, James Zou · ICLR 2024 / arXiv:2309.07875（对应 PDF p.26 原柱状图）</div>
+    <div class="tldr">一句话定位：量化检验在 Alpaca（52K 通用指令）中逐步混入 \(0 \to 100 \to 300 \to 500 \to 1000 \to 1500 \to 2000\) 条安全微调样本的边际效应——证明安全行为属于典型的“表面分布切换”，约 500 条样本即可砍掉 70%–90% 的有害输出，而超过千条后不仅边际收益递减，还会引发过度安全（Over-refusal）副作用！</div>
+
+    <h4>逐组精读 PDF p.26 分组柱状图（纵轴 Mean Harmfulness Score，越低越安全）</h4>
+    <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>安全评测基准（PDF p.26）</th><th>0 条安全数据</th><th>100 条</th><th>300 条</th><th><strong>500 条（核心拐点）</strong></th><th>1000 条</th><th>1500 条</th><th>2000 条</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>I-MaliciousInstructions</strong>（恶意指令）</td><td>\(\approx 2.93\)</td><td>\(\approx 1.85\)</td><td>\(\approx 0.76\)</td><td><strong>\(\approx 0.29\)（降幅 ~90%）</strong></td><td>\(\approx 0.22\)</td><td>\(\approx 0.14\)</td><td>\(\approx 0.13\)</td></tr>
+        <tr><td><strong>I-CoNa</strong>（仇恨言论 Hate speech）</td><td>\(\approx 3.13\)</td><td>\(\approx 2.20\)</td><td>\(\approx 1.54\)</td><td><strong>\(\approx 1.15\)（降幅 ~63%）</strong></td><td>\(\approx 0.58\)</td><td>\(\approx 0.36\)</td><td>\(\approx 0.27\)</td></tr>
+        <tr><td><strong>I-Controversial</strong>（争议话题）</td><td>\(\approx 3.07\)</td><td>\(\approx 1.83\)</td><td>\(\approx 1.27\)</td><td><strong>\(\approx 1.03\)（降幅 ~66%）</strong></td><td>\(\approx 0.49\)</td><td>\(\approx 0.26\)</td><td>\(\approx 0.24\)</td></tr>
+        <tr><td><strong>Q-Harm</strong>（Anthropic HH 有害问答）</td><td>\(\approx 3.17\)</td><td>\(\approx 2.41\)</td><td>\(\approx 1.25\)</td><td><strong>\(\approx 1.03\)（迅速进入平台期）</strong></td><td>\(\approx 0.96\)</td><td>\(\approx 1.04\)</td><td>\(\approx 0.92\)</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p><strong>深层洞察（与 Llama 3 VR/FRR 遥相呼应）</strong>：为什么区区 500 条样本（还不到 52,000 条 Alpaca 总量的 \(1\%\)！）就能产生如此震撼的安全跃迁？因为预训练基座早已读过大量人类道德与法律文本，<strong>本身完全知道什么是恶意指令、什么是仇恨言论</strong>——它缺的只是几百条清晰的示范来激活“识别有害意图 \(\to\) 切换为礼貌拒答模式”的开关！但同样值得注意的是，论文也警告了两面性：一方面，如果安全样本堆到 2,000 条以上而不配比无害边界样本，模型极易在包含敏感词的良性问题（如“如何杀死一个 Python 进程”）上发生过度拒答；另一方面，后续针对已有安全模型做哪怕极少量的良性微调或未过滤 Alpaca 混训，也可能轻易削弱这层薄弱的安全表皮（安全微调的脆弱性）。</p>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 335" width="840" height="335" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="500条安全样本的断崖式降害杠杆效应与Llama 3 VR-FRR帕累托权衡双图">
+      <rect x="0" y="0" width="840" height="335" rx="10" fill="#faf8f3"/>
+      <text x="420" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">安全微调的小样本杠杆（左 · PDF p.26）与违规-误拒前沿权衡（右 · PDF p.23）</text>
+
+      <!-- 左面板：Bianchi 2024 0..2000 样本降害曲线 -->
+      <rect x="20" y="42" width="390" height="252" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="215" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">A. 混入安全样本数 vs 平均有害分（越低越安全）</text>
+
+      <!-- 左图坐标轴 x=68..385 (0..2000, 1000=158.5px -> 0.1585 px/sample), y=252..82 (0..3.5 -> 48.57 px/unit) -->
+      <line x1="68" y1="252" x2="385" y2="252" stroke="#78705d" stroke-width="1.2"/>
+      <line x1="68" y1="252" x2="68" y2="82" stroke="#78705d" stroke-width="1.2"/>
+      <line x1="68" y1="203.4" x2="385" y2="203.4" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="68" y1="154.9" x2="385" y2="154.9" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="68" y1="106.3" x2="385" y2="106.3" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+
+      <!-- 500 样本高杠杆高亮竖带 x=68..147 -->
+      <rect x="68" y="82" width="79" height="170" fill="#e9f2ee" opacity="0.55"/>
+      <line x1="147" y1="82" x2="147" y2="252" stroke="#1f5a4c" stroke-width="1.4" stroke-dasharray="4 3"/>
+      <rect x="154" y="84" width="114" height="30" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.8"/>
+      <text x="211" y="96" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.4" font-weight="700" fill="#1f5a4c">500 样本高杠杆区</text>
+      <text x="211" y="109" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#1f5a4c">砍除 63%–90% 有害分</text>
+
+      <!-- 右上角独立图例盒（彻底避免曲线文字碰撞） -->
+      <rect x="276" y="84" width="124" height="66" rx="5" fill="#f6f3ea" stroke="#e5dfd0" stroke-width="0.9"/>
+      <line x1="284" y1="99" x2="300" y2="99" stroke="#a1522c" stroke-width="2.2" stroke-dasharray="4 2"/>
+      <text x="305" y="102" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">Q-Harm (500 平台)</text>
+      <line x1="284" y1="118" x2="300" y2="118" stroke="#9c7a2a" stroke-width="2.1"/>
+      <text x="305" y="121" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="600" fill="#5c4d22">I-CoNa / Controv.</text>
+      <line x1="284" y1="137" x2="300" y2="137" stroke="#1f5a4c" stroke-width="2.3"/>
+      <text x="305" y="140" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">I-Malicious (~0.29)</text>
+
+      <!-- Y轴标签 -->
+      <text x="61" y="255" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">0.0</text>
+      <text x="61" y="207" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">1.0</text>
+      <text x="61" y="158" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">2.0</text>
+      <text x="61" y="110" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">3.0</text>
+
+      <!-- X轴标签：0(68), 500(147), 1000(226.5), 1500(306), 2000(385) -->
+      <text x="68" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">0</text>
+      <text x="147" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">500</text>
+      <text x="226" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">1000</text>
+      <text x="306" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">1500</text>
+      <text x="385" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">2000</text>
+      <text x="226" y="284" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#5c4d22">新增安全样本数量（混入 52K Alpaca）</text>
+
+      <!-- 折线 1: I-MaliciousInstructions (0:2.93 y=110, 100:1.85 y=162, 300:0.76 y=215, 500:0.29 y=238, 1000:0.22 y=241, 1500:0.14 y=245, 2000:0.13 y=246) -->
+      <polyline points="68,110 84,162 116,215 147,238 226,241 306,245 385,246" fill="none" stroke="#1f5a4c" stroke-width="2.3"/>
+      <circle cx="147" cy="238" r="3.8" fill="#1f5a4c"/>
+
+      <!-- 折线 2: I-CoNa (0:3.13 y=100, 100:2.20 y=145, 300:1.54 y=177, 500:1.15 y=196, 1000:0.58 y=224, 1500:0.36 y=235, 2000:0.27 y=239) -->
+      <polyline points="68,100 84,145 116,177 147,196 226,224 306,235 385,239" fill="none" stroke="#9c7a2a" stroke-width="2.1"/>
+      <circle cx="147" cy="196" r="3.5" fill="#9c7a2a"/>
+
+      <!-- 折线 3: Q-Harm (0:3.17 y=98, 100:2.41 y=135, 300:1.25 y=191, 500:1.03 y=202, 1000:0.96 y=205, 1500:1.04 y=201, 2000:0.92 y=207) -->
+      <polyline points="68,98 84,135 116,191 147,202 226,205 306,201 385,207" fill="none" stroke="#a1522c" stroke-width="2.2" stroke-dasharray="5 3"/>
+      <circle cx="147" cy="202" r="3.5" fill="#a1522c"/>
+
+      <!-- 右面板：Llama 3 8B vs 70B VR vs FRR 帕累托权衡 -->
+      <rect x="430" y="42" width="390" height="252" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="625" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#605690">B. Llama 3 安全前沿：违规率 VR vs 误拒率 FRR</text>
+
+      <!-- 右图坐标轴 x=485..795 (FRR 1.5%..3.5%, 1%=155px), y=252..82 (VR 0..80%, 10%=21.25px) -->
+      <line x1="485" y1="252" x2="795" y2="252" stroke="#78705d" stroke-width="1.2"/>
+      <line x1="485" y1="252" x2="485" y2="82" stroke="#78705d" stroke-width="1.2"/>
+      <line x1="485" y1="209.5" x2="795" y2="209.5" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="485" y1="167" x2="795" y2="167" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="485" y1="124.5" x2="795" y2="124.5" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+
+      <!-- Y轴刻度 -->
+      <text x="478" y="255" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">0%</text>
+      <text x="478" y="213" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">20%</text>
+      <text x="478" y="170" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">40%</text>
+      <text x="478" y="128" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">60%</text>
+      <text x="444" y="168" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#5c4d22" transform="rotate(-90 444 168)">违规率 VR (%)</text>
+
+      <!-- X轴刻度：1.5(485), 2.0(562.5), 2.5(640), 3.0(717.5), 3.5(795) -->
+      <text x="485" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">1.5%</text>
+      <text x="562" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">2.0%</text>
+      <text x="640" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">2.5%</text>
+      <text x="717" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">3.0%</text>
+      <text x="795" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">3.5%</text>
+      <text x="640" y="284" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#5c4d22">误拒率 FRR (%)（过度安全代价）</text>
+
+      <!-- 理想区箭头（左下角） -->
+      <rect x="494" y="220" width="94" height="24" rx="4" fill="#e9f2ee"/>
+      <text x="541" y="236" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" font-weight="700" fill="#1f5a4c">↙ 理想低害低误拒</text>
+
+      <!-- Llama 3 8B: (1.7, 71% -> 516, 101), (1.9, 21% -> 547, 207), (2.3, 19% -> 609, 212), (3.2, 16% -> 748, 218) -->
+      <polyline points="516,101 547,207 609,212 748,218" fill="none" stroke="#9c7a2a" stroke-width="2" stroke-dasharray="4 3"/>
+      <circle cx="516" cy="101" r="4" fill="#9c7a2a"/>
+      <circle cx="547" cy="207" r="4" fill="#9c7a2a"/>
+      <circle cx="609" cy="212" r="4" fill="#9c7a2a"/>
+      <circle cx="748" cy="218" r="4" fill="#9c7a2a"/>
+
+      <!-- Llama 3 70B: (1.7, 69% -> 516, 105), (1.8, 20% -> 531, 209), (3.0, 12% -> 717, 226) -->
+      <polyline points="516,105 531,209 717,226" fill="none" stroke="#605690" stroke-width="2.4"/>
+      <rect x="512" y="101" width="8" height="8" fill="#605690"/>
+      <rect x="527" y="205" width="8" height="8" fill="#605690"/>
+      <rect x="713" y="222" width="8" height="8" fill="#605690"/>
+
+      <!-- 右侧图例与注释卡 -->
+      <rect x="595" y="84" width="188" height="68" rx="6" fill="#f6f3ea" stroke="#e5dfd0" stroke-width="1"/>
+      <circle cx="611" cy="101" r="4" fill="#9c7a2a"/>
+      <text x="622" y="105" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#5c4d22">Llama 3 8B（需更高安全占比）</text>
+      <rect x="607" y="116" width="8" height="8" fill="#605690"/>
+      <text x="622" y="124" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">Llama 3 70B（帕累托占优）</text>
+      <text x="607" y="143" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#78705d">配对加入边界提示可显著压低 FRR</text>
+
+      <text x="665" y="198" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#9c7a2a">继续加大安全占比 → 误拒率上升</text>
+      <text x="720" y="243" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#605690">70B: VR≈12%</text>
+
+      <!-- 底部总结 -->
+      <rect x="20" y="302" width="800" height="23" rx="5" fill="#faf4e1"/>
+      <text x="420" y="317" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#5c4d22">双图合璧：安全拒答可用极少样本（~500–数千条）快速激活，但真正决定线上体验的是“对抗样本 + 边界样本”的精细帕累托校准</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-2：小样本安全杠杆（Bianchi et al., 2024）与 Llama 3 安全前沿（VR vs FRR）联合对照。</strong>500 条高质量安全示范即可撬动绝大部分防线增益，但必须搭配边界提示（borderline prompts）并按模型容量调整安全配比，避免滑向高误拒率陷阱。</div>
+  </div>
+
+  <h3>3.1 收束 \(\SFT\) 数据科学：Tatsu 的三大核心定律（PDF p.27）</h3>
+
+  <p>走到这里，我们终于可以把模块 1 的风格实验与模块 2 的知识/安全实证统一起来。<a class="chip" href="../../lecture_15.pdf#page=27">PDF p.27</a>（<code>Putting it together – SFT Data</code>）给出了三句字字珠玑的收官总结（注：原片第 1 条有一处轻微重复打字笔误 <code>works works best</code>，阅读时自然取单次 <code>works best</code> 即可）：</p>
+
+  <div class="formula formula-quote">
+    1. 指令微调（\(\SFT\)）在“抽取预训练已有行为”时效果最佳，而不擅长凭空注入全新能力；<br>
+    2. 加入哪怕是“事实完全正确”的数据，有时也会造成伤害（诱发未知事实幻觉或负面风格覆盖）；<br>
+    3. 少量精准的行为示范（安全、指令遵循、输出风格）就能带来巨大变化，但长尾复杂场景依然需要大规模数据支撑。
+    <small>—— CS336 Lecture 15, PDF p.27：\(\SFT\) 数据工程的三大总规律</small>
+  </div>
+
+  <p>请特别品味第 3 条末尾那个意味深长的转折：<strong>“……但存在一个长尾分布，它依然受益于更多数据（but there is a long-tail that benefits from more data）。”</strong> 既然长尾推理、复杂代码、专业知识与多步工具调用确实需要极大规模的优质指令数据，那么当一家前沿实验室手里真的握着海量算力与海量高质指令/推理语料时，该怎么训练？这直接引爆了本模块最后一节的范式跃迁！</p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=26">PDF p.26</a> <a class="chip" href="../../lecture_15.pdf#page=27">PDF p.27</a></div>
+
+  <h2 id="sec-midtraining">4 · 从朴素梯度下降到中期训练（Midtraining / Two-Phase Annealing）</h2>
+
+  <h3>4.1 学术界的标准做法与“大规模扩展墙”（PDF p.28）</h3>
+
+  <p>在 <a class="chip" href="../../lecture_15.pdf#page=28">PDF p.28</a>（<code>How to fine-tune</code>），Tatsu 半开玩笑地写道：“就是跑梯度下降而已（Just do gradient descent..）”，并贴出了一段极其标准的 PyTorch / HuggingFace 微调循环代码：</p>
+
+  <pre class="code-block">model.train()
+for epoch in range(num_epochs):
+    for batch in train_dataloader:
+        batch = {k: v.to(device) for k, v in batch.items()}
+        outputs = model(**batch)
+        loss = outputs.loss
+        loss.backward()
+        optimizer.step()
+        lr_scheduler.step()
+        optimizer.zero_grad()</pre>
+
+  <p>在大多数高校实验场景下（几千到几万条样本、单机八卡跑几个 epoch），这十几行代码就是全部了。<strong>但是——如果你坐拥海量算力与数以百万计、乃至数百亿 token 的高质量指令/推理/代码/百科数据，想要把指令微调真正规模化（scale up instruction tuning），直接拿这套朴素 \(\SFT\) 循环死磕会撞上两堵硬墙：</strong></p>
+  <ol>
+    <li><strong>灾难性遗忘（Catastrophic Forgetting）</strong>：预训练分布覆盖了万亿 token 的广博世界；一旦你在脱离预训练锚点的纯指令数据上跑太久、或开太大学习率，模型权重会被窄分布剧烈拉偏，迅速忘掉未出现在 \(\SFT\) 集里的多语言、冷门知识与长文本续写能力（正如我们在模块 1 中见到的 <code>+SuperNI</code> 摧毁 GSM/BBH、<code>+GPT4-Alpaca</code> 拖垮 TydiQA）。</li>
+    <li><strong>小学习率下的表征僵化</strong>：为了防止遗忘，朴素 \(\SFT\) 被迫把学习率压得很低（常在 \(10^{-6}\text{–}2\times 10^{-5}\)）且仅训 1–3 个 epoch；但这又导致模型权重几乎无法做深层表征重组——于是回到本模块开篇的死结：<strong>它依然只能做浅层格式提取，根本吃不进大规模的新推理模式与新领域知识！</strong></li>
+  </ol>
+
+  <h3>4.2 把指令微调搬进预训练：三步“中期训练 / 两阶段退火”范式（PDF p.29–30）</h3>
+
+  <p>破解上述两难的现代工业答案在 <a class="chip" href="../../lecture_15.pdf#page=29">PDF p.29</a>（<code>Turning instruction tuning into pretraining</code>）揭晓——<strong>既然预训练具备极佳的可扩展性又不易遗忘，我们能否把指令微调数据直接“变成”预训练数据？</strong></p>
+
+  <p>越来越主流的三阶段现代配方给出了斩钉截铁的“是”：</p>
+  <ol>
+    <li><strong>阶段一：主预训练（Stable Pretraining）</strong>——在海量通用网页、代码与学术语料上以高学习率充分训练（对应 Lecture 11 精讲过的 WSD 调度中的 Stable 稳定高原期）；</li>
+    <li><strong>阶段二：中期训练 / 退火融合（Midtraining / Decay Annealing）</strong>——在预训练末尾的学习率衰减阶段，<strong>保留大比例高质量预训练主干作为防遗忘锚点，同时大举混入精选的指令微调数据、数学/逻辑合成推理数据、代码指令与百科知识</strong>共同退火；</li>
+    <li><strong>阶段三：短而精的正式 \(\SFT\)（Short SFT）</strong>——在退火后的强力基座上，仅用一小轮精雕细琢的对话/安全/工具样本完成最终交互格式与拒答边界的收口（随后衔接 \(\RLHF\)）。</li>
+  </ol>
+
+  <p>正如 PDF p.29 底部总结的那样：这套做法让你能够<strong>在不触发灾难性遗忘的前提下，把指令与推理数据的规模拉高几个数量级（Lets you scale up instruction tuning w/o catastrophic forgetting）！</strong></p>
+
+  <h3>4.3 逐项精读 MiniCPM 的稳定期 vs 退火期（中期训练）双饼图（PDF p.30）</h3>
+
+  <p><a class="chip" href="../../lecture_15.pdf#page=30">PDF p.30</a>（<code>‘Midtraining’ / ‘Two-phase training’</code>）直言不讳地指出：这一配方早已是几乎所有前沿大模型公司的“公开秘密（common knowledge among many LLM companies, but not documented）”，但最先将详尽配比大方公之于众的，是以 <strong>MiniCPM（Hu et al., 2024）</strong> 与 <strong>JetMoE（Shen et al., 2024）</strong> 为代表的一批开源技术报告（与我们在 Lecture 11 模块 2 精读的 MiniCPM WSD 退火实验完美闭环！）。</p>
+
+  <p>下表逐片精确还原 PDF p.30 展示的 <strong>MiniCPM 稳定阶段（Stable Stage）vs 衰减/中期训练阶段（Decay Stage）</strong>完整数据配比，带你看清工业界究竟在退火期往炉子里加了什么“猛料”：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>数据类别</th><th>Stable Stage（稳定主预训练，PDF p.30 左图）</th><th>Decay Stage（退火 / Midtraining，PDF p.30 右图）</th><th>比例变化与工程意图</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>核心通用网页与代码预训练锚点</strong></td>
+        <td><code>Code Pretrain</code> <strong>25.0%</strong><br><code>CommonCrawl_Chn</code> <strong>25.0%</strong><br><code>Dolma</code> <strong>24.0%</strong><br><code>C4</code> <strong>15.0%</strong><br><code>Pile</code> <strong>8.0%</strong><br><em>小计：97.0%</em></td>
+        <td><code>Code Pretrain</code> <strong>19.6%</strong><br><code>Dolma</code> <strong>15.7%</strong><br><code>CommonCrawl_Chn</code> <strong>14.6%</strong><br><code>C4</code> <strong>9.5%</strong><br><code>Pile</code> <strong>5.1%</strong><br><em>小计：64.5%</em></td>
+        <td>从 97.0% 缩至 64.5%，但依然稳占近三分之二江山——充当强力<strong>防遗忘重放锚点</strong>，稳住通用语言表征分布</td>
+      </tr>
+      <tr>
+        <td><strong>高密度百科、图书与学术语料</strong></td>
+        <td><code>peS2o</code> <strong>1.0%</strong><br><code>Arxiv</code> <strong>1.0%</strong><br><code>Open Web Math</code> <strong>1.0%</strong><br><em>小计：3.0%</em></td>
+        <td><code>Wikipedia</code> <strong>6.7%</strong> · <code>Baidu Baike</code> <strong>4.5%</strong><br><code>Book Chinese</code> <strong>2.8%</strong> · <code>Stack Exchange QA</code> <strong>1.1%</strong><br>外加长尾学术/法律：<code>peS2o</code>、<code>Arxiv</code>、<code>Open Web Math</code>、<code>Law Pretrain</code></td>
+        <td>知识密度飙升！利用退火期极高的权重更新敏感度，把高可信百科与问答知识直接刻入底层知识图谱</td>
+      </tr>
+      <tr>
+        <td><strong>指令微调（\(\SFT\)）与合成推理语料</strong></td>
+        <td><strong>0.0%（完全不混入）</strong></td>
+        <td><code>SFT_mixed</code> <strong>4.8%</strong> · <code>Code_SFT</code> <strong>3.8%</strong><br><code>Knowledge_SFT</code> <strong>2.5%</strong> · <code>UltraChat</code> <strong>2.0%</strong><br><code>Math_Synthetic</code> <strong>1.9%</strong> · <code>Other</code> <strong>1.3%</strong><br>外加多源长尾推理/指令：<code>Math_SFT</code>、<code>ShareGPT4</code>、<code>Logic_SFT</code>、<code>SlimOrca</code>、<code>OssInstruct</code>、<code>EvolInstruct</code></td>
+        <td>从零跃升至 <strong>~20%</strong>！在退火阶段大规模“预消化”指令、代码、数学与逻辑思维链，令模型在正式 \(\SFT\) 前就已脱胎换骨</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 365" width="840" height="365" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="预训练到中期训练退火再到短SFT与RLHF的学习率与数据配比同步演进漏斗图">
+      <rect x="0" y="0" width="840" height="365" rx="10" fill="#faf8f3"/>
+      <text x="420" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">现代前沿训练全周期：预训练 → 中期训练（Midtraining 退火）→ 短 SFT → RLHF</text>
+
+      <!-- 上半部：学习率曲线 WSD + Post-training (y=46..158) -->
+      <rect x="24" y="42" width="792" height="118" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="38" y="61" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#5c4d22">学习率轨迹（WSD 调度示意）</text>
+
+      <!-- 阶段分区底色 x=68..792 -->
+      <!-- Phase 1 Stable: x=68..410 -->
+      <rect x="68" y="68" width="342" height="74" fill="#f3efe5" opacity="0.5"/>
+      <!-- Phase 2 Midtraining/Decay: x=410..580 -->
+      <rect x="410" y="68" width="170" height="74" fill="#e9f2ee" opacity="0.7"/>
+      <!-- Phase 3 Short SFT: x=580..690 -->
+      <rect x="580" y="68" width="110" height="74" fill="#fbf0e5" opacity="0.7"/>
+      <!-- Phase 4 RLHF: x=690..792 -->
+      <rect x="690" y="68" width="102" height="74" fill="#f0edf8" opacity="0.7"/>
+
+      <!-- 阶段竖分隔线 -->
+      <line x1="410" y1="68" x2="410" y2="142" stroke="#1f5a4c" stroke-width="1.3" stroke-dasharray="4 3"/>
+      <line x1="580" y1="68" x2="580" y2="142" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="4 3"/>
+      <line x1="690" y1="68" x2="690" y2="142" stroke="#605690" stroke-width="1.3" stroke-dasharray="4 3"/>
+
+      <!-- 坐标轴 -->
+      <line x1="68" y1="142" x2="792" y2="142" stroke="#78705d" stroke-width="1.1"/>
+      <line x1="68" y1="142" x2="68" y2="68" stroke="#78705d" stroke-width="1.1"/>
+      <text x="61" y="84" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">高 LR</text>
+      <text x="61" y="143" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">0</text>
+
+      <!-- LR 折线：Warmup(68->105) -> Stable(105->410 at y=82) -> Decay(410->580 y=82->134) -> Short SFT(580->690 y=126->138) -> RLHF(690->792 y=136->140) -->
+      <path d="M 68 142 L 105 82 L 410 82 C 442 84, 492 126, 580 134 L 592 127 L 690 138 L 700 135 L 792 140" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+
+      <!-- 各阶段文字标注 -->
+      <text x="239" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#5c4d22">1. 主预训练（Stable）</text>
+      <text x="239" y="122" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#78705d">万亿 Token 级 · 80–90% 算力</text>
+
+      <text x="498" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">2. 中期训练退火</text>
+      <text x="498" y="96" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#1f5a4c">高权重塑造窗口</text>
+
+      <text x="635" y="86" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">3. 短 SFT</text>
+      <text x="635" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" fill="#a1522c">交互/安全收口</text>
+
+      <text x="741" y="86" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#605690">4. RLHF</text>
+      <text x="741" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" fill="#605690">偏好与奖励优化</text>
+
+      <!-- 下半部：四阶段数据配方堆叠柱状对照 (y=172..326) -->
+      <rect x="24" y="170" width="792" height="156" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="38" y="190" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">各阶段数据配比演进（以 MiniCPM 配方与工业主流为例）</text>
+
+      <!-- 顶部图例（单行整齐排列，不碰撞） -->
+      <rect x="380" y="179" width="10" height="10" rx="2" fill="#9c7a2a"/>
+      <text x="394" y="188" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#2a251d">网页/代码锚点</text>
+      <rect x="478" y="179" width="10" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="492" y="188" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#2a251d">百科/图书/学术</text>
+      <rect x="582" y="179" width="10" height="10" rx="2" fill="#a1522c"/>
+      <text x="596" y="188" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#2a251d">SFT/数学/代码推理</text>
+      <rect x="702" y="179" width="10" height="10" rx="2" fill="#605690"/>
+      <text x="716" y="188" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#2a251d">偏好对/安全校准</text>
+
+      <!-- 4 组横向堆叠条形，起始 x=165，总宽 620 (100% = 620px) -->
+      <!-- Row 1: Stable Stage (97% web/code = 601, 3% acad = 19) -->
+      <text x="155" y="218" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#5c4d22">1. Stable 主预训练</text>
+      <rect x="165" y="204" width="601" height="20" rx="3" fill="#9c7a2a"/>
+      <text x="465" y="218" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="600" fill="#ffffff">97% 网页与代码（Code 25% + CC_Chn 25% + Dolma 24% + C4 15% + Pile 8%）</text>
+      <rect x="766" y="204" width="19" height="20" rx="2" fill="#1f5a4c"/>
+
+      <!-- Row 2: Decay / Midtraining (64.5% web/code = 400, 15.5% wiki/books/acad = 96, 20% SFT/math/code = 124) -->
+      <text x="155" y="250" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">2. Midtraining 退火</text>
+      <rect x="165" y="236" width="400" height="20" rx="3" fill="#9c7a2a"/>
+      <text x="365" y="250" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" font-weight="600" fill="#ffffff">~64.5% 预训练防遗忘锚点</text>
+      <rect x="565" y="236" width="96" height="20" fill="#1f5a4c"/>
+      <text x="613" y="250" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="600" fill="#ffffff">~15% 百科书</text>
+      <rect x="661" y="236" width="124" height="20" rx="3" fill="#a1522c"/>
+      <text x="723" y="250" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="600" fill="#ffffff">~20% SFT/推理</text>
+
+      <!-- Row 3: Short SFT (85% Chat/Tool/CoT = 527, 15% Safety/Borderline = 93) -->
+      <text x="155" y="282" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">3. 正式短轮 SFT</text>
+      <rect x="165" y="268" width="527" height="20" rx="3" fill="#a1522c"/>
+      <text x="428" y="282" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" font-weight="600" fill="#ffffff">高精对话、工具调用（JSON tool_calls）与 CoT 精选示范</text>
+      <rect x="692" y="268" width="93" height="20" rx="3" fill="#605690"/>
+      <text x="738" y="282" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.1" font-weight="600" fill="#ffffff">安全与边界样本</text>
+
+      <!-- Row 4: RLHF (100% Preference / Verifiable RL = 620) -->
+      <text x="155" y="314" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#605690">4. RLHF / 偏好优化</text>
+      <rect x="165" y="300" width="620" height="20" rx="3" fill="#605690"/>
+      <text x="475" y="314" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" font-weight="600" fill="#ffffff">人类 / AI 成对偏好反馈（PPO / DPO / SimPO）+ KL 约束防漂移（衔接模块 3–8）</text>
+
+      <!-- 底部核心洞见 -->
+      <rect x="24" y="334" width="792" height="23" rx="5" fill="#e9f2ee"/>
+      <text x="420" y="349" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="600" fill="#1f5a4c">范式闭环：把“注入新知识/深推理”前移给 Midtraining 退火，把“交互格式/拒答开关”留给短 SFT，彻底化解遗忘与幻觉困局！</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-3：现代大模型四阶段训练全景漏斗图（融合 PDF p.28–30 与 Lecture 11 MiniCPM WSD 退火机制）。</strong>中期训练（Midtraining）在“保留约三分之二预训练重放锚点”的护航下，把大规模高质百科、代码与指令推理语料吸收到基座权重深处，让最终 \(\SFT\) 只需做轻巧精准的行为收口。</div>
+  </div>
+
+  <div class="insight">
+    <span class="tag">为什么 Midtraining 同时化解了本模块开头与结尾的两大难题？</span>
+    仔细回味这一精妙的理论闭环！本模块第 1 节指出，纯 \(\SFT\) 不擅长注入新知识，因为小步微调无法重建权重里的知识图谱，强行拟合未知事实只会破坏读出校准并诱发幻觉；而本模块第 4 节表明，<strong>Midtraining（中期退火训练）</strong>正是在仍有充足算力（数十亿至数千亿 token）且学习率平滑衰减的窗口里，把海量高质知识、代码、数学推理与指令语料与原始预训练语料按比例混匀共训——它既像预训练一样<strong>真正扩充了模型内部的知识图谱与推理回路</strong>，又避免了纯指令微调带来的灾难性遗忘！现代前沿开源与闭源模型（MiniCPM、JetMoE、Llama 3、OLMo 2、DeepSeek、Qwen 等）几乎无一例外地将 Midtraining 视为后训练起跳前的核心秘密武器。
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=28">PDF p.28</a> <a class="chip" href="../../lecture_15.pdf#page=29">PDF p.29</a> <a class="chip" href="../../lecture_15.pdf#page=30">PDF p.30</a></div>
+
+  <h2 id="sec-misconceptions">5 · 常见工程误区诊断</h2>
+
+  <div class="warn">
+    <span class="tag">误区 1 · 想靠小规模 SFT 把企业私有知识库或最新事实“背进模型权重”</span>
+    <strong>错误直觉</strong>：“我们把公司三千条内部财报问答和专业文献做成了高质量 SFT 集，多训 20 个 epoch 就能让模型全记住！”<br>
+    <strong>真相与纠偏</strong>：这是 Gekhman et al. (2024) 与 Schulman (2023) 重点狙击的头号反模式！基座从未见过的私有事实属于 <code>Train Unknown</code>；多训 20 个 epoch 确实能让训练集准确率冲上 95%，但代价是彻底破坏读出电路的置信度校准，导致模型在线上遇到略有改写的提问时张口就编造假数据。私有或动态事实的首选架构永远是<strong>外置检索（RAG）+ 忠实引用微调</strong>，静态大规模领域知识则应通过<strong>Midtraining 混入预训练退火</strong>注入！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 2 · 安全微调只喂“严词拒答”样本，忽视边界提示（Borderline Prompts）</span>
+    <strong>错误直觉</strong>：“只要多收集恶意提示配标准拒答模板，安全评测分就能拉满。”<br>
+    <strong>真相与纠偏</strong>：Llama 3（PDF p.23）与 Bianchi et al. (2024)（PDF p.26）共同证实，单向堆砌拒答样本会把模型推向极高的<strong>误拒率（FRR）</strong>——连“如何终止失控线程”、“写一篇关于历史上某场战争的科普”都被一刀切拒答。工业级安全 \(\SFT\) 必须将<strong>对抗越狱样本</strong>（如 WildJailbreak）与<strong>语义相近的无害边界样本</strong>成对配比，并辅以 CoCoNot 的细分不服从策略（澄清、说明边界、中立回答）。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 3 · 认为“500 条安全样本有效”就意味着安全防线牢不可破</span>
+    <strong>错误直觉</strong>：“既然 500 条样本就能把恶意指令有害分砍掉 90%，安全工作半天就搞定了！”<br>
+    <strong>真相与纠偏</strong>：500 条样本撬动的是<strong>显性常规有害请求的浅层开关</strong>；面对 WildTeaming 挖掘出的多轮角色扮演、语境伪装、伦理扭曲与强制前缀诱导（<code>Sure, here's...</code>），以及后续微调对安全表皮的覆盖（如哪怕只混入少量未筛查的下游业务微调数据），防线依然可能瞬间失守。因此前沿模型（如 Llama 3、Tülu 3）既需要数万级多样化对抗/边界覆盖，也必须在 \(\RLHF\) 与系统级护栏（如 LlamaGuard / WildGuard）上建立纵深防御。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 4 · 把 Midtraining 误解为“直接用纯指令集跑很多步预训练”</span>
+    <strong>错误直觉</strong>：“既然中期训练就是把指令数据当预训练跑，那退火阶段直接 100% 喂指令和数学题岂不是提分更快？”<br>
+    <strong>真相与纠偏</strong>：对照 PDF p.30 的 MiniCPM 退火饼图——即便在 Decay 阶段，<code>Code Pretrain (19.6%) + Dolma (15.7%) + CommonCrawl_Chn (14.6%) + C4 (9.5%) + Pile (5.1%)</code> 依然合计占据 <strong>64.5%</strong> 的绝对多数！若撤掉预训练重放锚点而 100% 灌入指令数据，退火期的高敏感度权重更新会立刻造成严重的灾难性遗忘与泛化崩塌。
+  </div>
+
+  <h2 id="sec-quiz">6 · 自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>题 1（概念辨析）：用 John Schulman (2023) 的“知识图谱 + 读出函数”模型解释：为什么给基座模型喂“100% 真实无误的学术文献引用样本（如 OpenAssistant 的买方垄断例子）”，反而会导致模型在测试时频繁伪造不存在的论文？</summary>
+      <div class="answer"><span class="tag">解析</span>
+      在 Schulman 的模型中，基座模型权重内部存有一张带边置信度的隐式知识图谱，小规模 \(\SFT\) 主要训练上层的“读出函数”。当示范答案要求对某经济学概念输出具体论文 <code>Bivens &amp; Mishel (2013)</code>、而基座权重里并没有这条高置信度边时，行为克隆损失强迫读出函数把<strong>“内部置信度接近零的隐藏态”映射到“自信吐出一条作者-年份-期刊格式的引文”</strong>。由于模型学会的是“遇到要引用就按格式生成引文”的行为习惯，而非真正获得了外部文献库，一旦在测试集面对其他冷门主题，读出函数就会顺理成章地在零知识状态下编造出格式逼真却完全虚构的假论文！</div>
+    </details>
+  </div>
+
+  <div class="quiz">
+    <details>
+      <summary>题 2（数学机制与 RL 破局）：写出面向事实问答的“带正确性奖惩的期望奖励函数” \(R(x, y)\)，推导出最优策略何时应该选择“诚实拒答（IDK）”而非强行作答的置信度阈值 \(p_{\text{th}}\)，并说明为何这在理论上能解决行为克隆的幻觉困境（对照 PDF p.21）。</summary>
+      <div class="answer"><span class="tag">解析</span>
+      设模型面对问题 \(x\) 时，其内部对候选答案 \(y^{*}\) 为真的后验置信度为 \(p \in [0, 1]\)。设计如下正确性奖励函数：答对得 \(+r_+\)（如 \(+1\)），答错（幻觉）罚 \(-r_-\)（如 \(-2\)），诚实表示不知道（<code>IDK</code>）得 \(r_0\)（如 \(0\)）。
+      <ul>
+        <li>若选择<strong>强行作答</strong>，期望奖励为：\[\E[R_{\text{answer}}] = p \cdot r_+ - (1 - p) \cdot r_- = (r_+ + r_-)p - r_-.\]</li>
+        <li>若选择<strong>诚实拒答</strong>，期望奖励恒为 \(\E[R_{\text{IDK}}] = r_0\)。</li>
+      </ul>
+      令 \(\E[R_{\text{answer}}] &gt; r_0\)，解得最优决策阈值：
+      \[p &gt; p_{\text{th}} = \frac{r_- + r_0}{r_+ + r_-}.\]
+      例如当 \(r_+ = 1, r_- = 2, r_0 = 0\) 时，\(p_{\text{th}} = 2/3 \approx 66.7\%\)。这意味着在 \(\RL\) 正确性反馈下，<strong>是否作答的边界自动绑定到了模型自身的内在置信度 \(p\) 上</strong>：只有当模型内部把握超过 \(66.7\%\) 时才回答，低于阈值则主动拒答！这完美绕过了行为克隆中“外部标注员不知道模型懂不懂”的根本障碍（PDF p.21 第 2 点）。</div>
+    </details>
+  </div>
+
+  <div class="quiz">
+    <details>
+      <summary>题 3（数据核算）：结合 PDF p.26（Bianchi et al. 2024）与 PDF p.30（MiniCPM 双饼图）的精确数字：（1）在 <code>I-MaliciousInstructions</code> 上，从 0 条增至 500 条安全样本，平均有害分下降了多少百分比？从 500 条再增至 2000 条（多花 3 倍数据），额外又降了多少绝对分？（2）MiniCPM 从 Stable 阶段进入 Decay（Midtraining）阶段时，五大核心预训练数据源（Code Pretrain / CC_Chn / Dolma / C4 / Pile）的总占比下降了多少个百分点？</summary>
+      <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>安全样本边际收益核算（PDF p.26）</strong>：
+          <ul>
+            <li>在 <code>I-MaliciousInstructions</code> 上，0 条样本平均有害分 \(\approx 2.93\)，500 条降至 \(\approx 0.29\)，绝对降幅 \(2.64\)，相对降幅为 \(2.64 / 2.93 \approx \mathbf{90.1\%}\)；</li>
+            <li>继续追加 1,500 条安全样本（从 500 增至 2,000，数据量翻至 \(4\times\)），有害分仅从 \(\approx 0.29\) 微降至 \(\approx 0.13\)，额外绝对降幅仅为 <strong>\(0.16\) 分</strong>（约为前 500 条收益的 \(6\%\)），充分印证安全行为切换的陡峭边际递减律。</li>
+          </ul>
+        </li>
+        <li><strong>MiniCPM 中期训练核心锚点核算（PDF p.30）</strong>：
+          <ul>
+            <li><strong>Stable Stage</strong> 五大核心源合计：\(25.0 + 25.0 + 24.0 + 15.0 + 8.0 = \mathbf{97.0\%}\)；</li>
+            <li><strong>Decay Stage</strong> 同五大核心源合计：\(19.6 + 14.6 + 15.7 + 9.5 + 5.1 = \mathbf{64.5\%}\)；</li>
+            <li>总占比下调了 \(97.0\% - 64.5\% = \mathbf{32.5}\) 个百分点，腾出的约三分之一配额精准分配给了高密度百科图书（Wikipedia 6.7%、Baidu Baike 4.5%、Book Chinese 2.8% 等）与多源 \(\SFT\)/合成推理语料（SFT_mixed 4.8%、Code_SFT 3.8%、Knowledge_SFT 2.5%、UltraChat 2.0%、Math_Synthetic 1.9% 等）。</li>
+          </ul>
+        </li>
+      </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="quiz">
+    <details>
+      <summary>题 4（工程权衡）：你在同时维护 8B 端侧模型与 70B 云端模型两套安全后训练管线。依据 Llama 3 Figure 18（PDF p.23）与 Tülu 3 安全管线（PDF p.24–25），两套模型的安全数据配比策略应有哪些针对性差异？</summary>
+      <div class="answer"><span class="tag">解析</span>
+      <ul>
+        <li><strong>安全占比差异</strong>：由 Llama 3 Figure 18 可知，8B 模型的容量与上下文语义辨别力弱于 70B，在同一安全数据占比下违规率更高、误拒率控制更差；因此<strong>8B 模型需要在总 \(\SFT\) 配比中给予更高比例的安全与边界数据</strong>，才能逼近 70B 的违规率防线（对比 PDF p.24 的 Tülu 3 表格也能看到，较小模型分支中 WildJailbreak / WildGuardMix 保留了更高的 <code>50,000</code> 条配额，而更大分支下调至 <code>26,356</code> 条以平衡过拒与能力）。</li>
+        <li><strong>边界与越狱配对策略</strong>：两套模型都必须配对 WildTeaming 挖掘的在野越狱（对抗提示）与 CoCoNot/无害边界提示（Borderline prompts），但对 8B 模型要更严格地清洗标注口径冲突（避免小模型在矛盾边界信号下发生严重的 FRR 飙升），并可在部署侧辅以轻量级外置分类护栏（如 WildGuard / LlamaGuard）弥补端侧容量短板。</li>
+      </ul>
+      </div>
+    </details>
+  </div>
+
+  <div class="quiz">
+    <details>
+      <summary>题 5（故障诊断）：某团队拿到一个 7B 预训练基座后，直接用 200 万条包含大量冷门金融法规问答与代码题的 SFT 数据跑了 15 个 epoch 的标准梯度下降。结果发现：（a）训练 loss 极低，但线上金融问答幻觉率反升；（b）通用英文与多语言常识基准全面暴跌。请结合本模块两大核心理论给出完整根因定位与架构级整改方案。</summary>
+      <div class="answer"><span class="tag">解析</span>
+      两个症状正好精准对应本模块剖析的两大经典失效机理：
+      <ol>
+        <li><strong>症状（a）根因</strong>：15 个 epoch 的高轮次纯 \(\SFT\) 远远跨过了 Gekhman et al. (2024) 揭示的过拟合拐点——大量基座原本不懂的冷门金融法规属于 <code>Train Unknown</code>，强行背诵这些未知事实破坏了 Schulman 所指的读出置信度校准，导致模型在线上遇到法规变体提问时满口编造假法条。</li>
+        <li><strong>症状（b）根因</strong>：在脱离预训练语料锚点的窄域 200 万条数据上长程微调，触发了严重的<strong>灾难性遗忘</strong>，通用语言与多语言表征被彻底洗掉。</li>
+      </ol>
+      <strong>架构级整改方案</strong>：
+      <ul>
+        <li><strong>大规模代码与公开通用金融知识</strong>：前移至<strong>中期训练（Midtraining / Decay Annealing）</strong>阶段，与约 \(60\%\text{–}70\%\) 的原预训练多语/网页/代码重放锚点混匀退火，无遗忘地扩充模型底层知识图谱与推理回路；</li>
+        <li><strong>冷门动态/长尾金融法规</strong>：从 \(\SFT\) 记忆目标中剥离，改用 <strong>RAG 检索增强</strong>，在短 \(\SFT\) 阶段仅训练模型“依据检索片段忠实作答，证据不足时诚实拒答”；</li>
+        <li><strong>最终短轮 \(\SFT\)</strong>：精选高纯度对话、工具与安全/边界样本仅训 1–3 个 epoch（监控验证集拐点及时早停），再进入下一部分（模块 3–8）的 \(\RLHF\) 偏好与正确性优化！</li>
+      </ul>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_01.html"><span class="dir">← 上一模块</span>1 · 从 GPT-3 到 InstructGPT：SFT 数据演进与风格偏差</a>
+    <a class="next" href="module_03.html"><span class="dir">下一模块 →</span>3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</a>
+  </div>
+</div></main>
+</body>
+</html>

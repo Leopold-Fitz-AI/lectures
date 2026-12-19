@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT） · CS336 Lecture 15 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L15</a><span>后训练：SFT、中期训练与 RLHF 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 监督微调（SFT）与中期训练（Midtraining）</div>
+    <a href="module_01.html">1 · 从 GPT-3 到 InstructGPT：SFT 数据演进与风格偏差</a>
+    <a href="module_02.html">2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining）</a>
+    <div class="nav-group">第二部分 · RLHF 动机与人类/AI 偏好数据工程</div>
+    <a href="module_03.html">3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</a>
+    <a href="module_04.html">4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</a>
+    <div class="nav-group">第三部分 · RLHF 核心优化算法与失效风险</div>
+    <a href="module_05.html" class="active">5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</a>
+    <a href="module_06.html">6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</a>
+    <a href="module_07.html">7 · DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争</a>
+    <a href="module_08.html">8 · RLHF 两大隐忧（过度优化与模式坍塌）与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 15 (Tatsu Hashimoto)<br><a href="../../lecture_15.pdf">原始 PDF · 65 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 15 · 模块 5（PDF p.49–53）</div>
+<h1>奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</h1>
+<p class="lede">经过模块 3 与模块 4 的艰苦数据工程，我们手里终于握有了一批高质量（或至少精心清洗过）的成对偏好三元组 \((x, \yw, \yl)\)——对于同一个提示词 \(x\)，人类或裁判模型明确指出回复 \(\yw\) 优于 \(\yl\)。现在，Lecture 15 正式切入第三部分的核心算法问题（<a class="chip" href="../../lecture_15.pdf#page=49">PDF p.49</a>）：<strong>手里拿着一堆两两比较的偏好数据，究竟该怎样更新语言模型的参数？</strong>本模块系统解剖经典两阶段 \(\RLHF\) 的完整数学与系统底座：先从 <strong>Stiennon et al. (2020)</strong> 与 <strong>Ouyang et al. (2022, InstructGPT)</strong> 两篇奠基论文切入，推导 Bradley–Terry 成对偏好模型、标量奖励模型（\(\RM\)）的负对数似然损失与 \(K\) 路多对比批处理技巧；再拆解 InstructGPT 那个被 Tatsu Hashimoto 调侃为“看似人畜无害（<em>very innocuous looking</em>）”的 \(\KL\) 正则化目标与 <code>PPO-ptx</code> 防对齐税项；随后沿 <strong>REINFORCE → 基线与 Critic/GAE → \(\TRPO\) 信任域 → \(\PPO\) 裁剪代理目标</strong> 的严格数学阶梯，逐行推导每一步为何诞生、解决了哪一个致命缺陷；最后直面 LLM 场景下 \(\PPO\) 的残酷系统现实——<strong>四份同规模大模型同时驻留显存</strong>与在线自回归采样瓶颈，为下一模块 \(\DPO\) 的横空出世埋下最硬核的伏笔。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-paradigm">从模仿到优化：偏好数据为何倒逼范式切换与符号对照（PDF p.49–50）</a></li>
+    <li><a href="#sec-reward-model">从成对偏好到标量奖励模型：Bradley–Terry 与 Stiennon / InstructGPT（PDF p.51–52）</a></li>
+    <li><a href="#sec-kl-objective">解剖“看似无害”的 KL 正则化 RLHF 目标与 PPO-ptx（PDF p.51–52）</a></li>
+    <li><a href="#sec-ppo-ladder">PPO 概念阶梯：从 REINFORCE、Critic/GAE 到 TRPO 与裁剪代理目标（PDF p.53）</a></li>
+    <li><a href="#sec-ppo-systems">LLM 场景下 PPO 的系统工程现实：四模型驻留与 PyTorch 实现</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-paradigm">1 · 从模仿到优化：偏好数据为何倒逼范式切换与符号对照</h2>
+
+<p>翻开 <a class="chip" href="../../lecture_15.pdf#page=49">PDF p.49</a>（<em>How do we RLHF?</em>），Tatsu Hashimoto 开门见山给出了第三部分的两大算法主线：</p>
+<ul>
+  <li><strong>Part 1 · \(\PPO\)（本模块焦点）</strong>：原文注记为 <em>“the original and very finicky approach (the brief version)”</em>——最早把 GPT-3 变成 InstructGPT 与 ChatGPT 的元老级在线强化学习算法，效果极强，但工程实现极其娇气脆弱（finicky）。</li>
+  <li><strong>Part 2 · \(\DPO\)（模块 6 焦点）</strong>：原文注记为 <em>“the new, very accessible approach”</em>——用闭式数学变换干掉独立奖励模型与在线采样的现代离线偏好优化范式。</li>
+</ul>
+
+<p>在直接跳进公式之前，<a class="chip" href="../../lecture_15.pdf#page=50">PDF p.50</a>（<em>From imitation to optimization</em>）特意把模块 3 出现过的核心对比框架重新推回聚光灯下，并把上半部分的“模仿（\(\SFT\)）”灰显淡出、把下半部分的“优化（\(\RLHF\)）”高亮锁定。这一视觉排布暗藏着理解整个后训练算法家族的总开关：</p>
+
+<div class="formula">\[
+  \begin{aligned}
+    \textbf{模仿（\(\SFT\)）：} &\quad \text{拟合 } \hat{p}(y \mid x) \approx p^{*}(y \mid x) \quad \text{（纯生成建模视角，需要来自参考分布的示范样本）} \\
+    \textbf{优化（\(\RLHF\)）：} &\quad \text{寻找策略 } \hat{p}(y \mid x) \text{ 使得 } \max_{p} \; \E_{y \sim p(\cdot \mid x)}\!\bigl[R(y, x)\bigr] \quad \text{（把语言模型视为策略而非分布模型）}
+  \end{aligned}
+\]<small>对应 <a class="chip" href="../../lecture_15.pdf#page=50">PDF p.50</a> 原文核心句：<em>“Maximize some reward function that we can measure. LMs are policies, not a model of some distribution.”</em></small></div>
+
+<p>为什么仅仅改变这一行目标函数，一切就天翻地覆？从概率建模与优化的底层视角看，存在三条根本差异：</p>
+<ol>
+  <li><strong>训练信号形态变了</strong>：\(\SFT\) 需要“完美答案” \(y^{*} \sim p^{*}(\cdot \mid x)\)，然后做最大似然估计（\(\MLE\)）把 \(y^{*}\) 的概率拉高；而偏好数据只告诉你“\(\yw\) 比 \(\yl\) 好”，很可能 <strong>\(\yw\) 本身也并不完美，而 \(\yl\) 包含了极具教学价值的错误模式</strong>。标准交叉熵既不知道如何利用负样本 \(\yl\)，也无法突破示范者自身的能力上限。</li>
+  <li><strong>语言模型从“概率密度估计器”变成了“决策策略（Policy）”</strong>：在生成建模视角下，如果一个问题有十种同样合理的答法，\(\SFT\) 模型理应给这十种答法分配接近真实的概率质量（保持校准与多样性）；而在优化视角下，只要某一种回答的期望奖励 \(R(y, x)\) 比其余九种高出哪怕 \(0.01\) 分，纯粹的 \(\max_p \E_p[R(y, x)]\) 就会把全部概率质量压到那唯一一个最高分输出上！这既是 \(\RLHF\) 能借助 <strong>生成–验证鸿沟（G-V Gap）</strong> 超越人类标注者平均水准的根源，也是模块 8 即将揭晓的<strong>模式坍塌（Mode Collapse）与校准破坏</strong>的数学种子。</li>
+  <li><strong>梯度传播路径断了</strong>：在 \(\SFT\) 里，损失 \(-\log \pitheta(y^{*} \mid x)\) 关于参数 \(\theta\) 处处平滑可微，直接反向传播即可。但在 \(\RLHF\) 里，期望 \(\E_{y \sim \pitheta(\cdot \mid x)}[R(y, x)]\) 的<strong>采样分布本身依赖于待优化参数 \(\theta\)</strong>，而且生成离散词元序列 \(y = (y_1, \dots, y_T)\) 的自回归采样过程不可微！你无法对“离散采样出来的文本再送进奖励模型打分”直接求导——这正是为什么经典 \(\RLHF\) 必须请出强化学习（策略梯度 / \(\PPO\)）来绕过离散采样求导障碍。</li>
+</ol>
+
+<div class="note">
+  <span class="tag">防混淆必读 · 原论文符号对照表（\(\theta\) 与 \(\phi\) 的历史互换！）</span>
+  精读 <a class="chip" href="../../lecture_15.pdf#page=51">PDF p.51</a>、<a class="chip" href="../../lecture_15.pdf#page=52">PDF p.52</a> 与 <a class="chip" href="../../lecture_15.pdf#page=56">PDF p.56</a> 时，细心的同学会立刻发现一个极其容易看晕的符号“历史反转”：<strong>Stiennon et al. (2020) 与 InstructGPT (2022) 用 \(\theta\) 记奖励模型参数（\(r_{\theta}\)）、用 \(\phi\) 记策略模型参数（\(\pi_{\phi}^{\RL}\)）；而 Rafailov et al. (2023, DPO) 与当今绝大多数教科书反过来，用 \(\phi\) 记奖励模型参数（\(\rphi\)）、用 \(\theta\) 记策略模型参数（\(\pitheta\)）！</strong>为了既忠实于原幻灯片截图、又与模块 6 的 \(\DPO\) 推导无缝衔接，请随时对照下表：
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>数学对象</th>
+        <th>Stiennon (2020) &amp; InstructGPT (2022)<br>（PDF p.51–52 原图记号）</th>
+        <th>DPO (2023) &amp; 现代统一记号<br>（PDF p.56–58 与本讲义通用）</th>
+        <th>工程角色</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>待优化策略（Actor）</strong></td>
+        <td>\(\pi_{\phi}^{\RL}(y \mid x)\)</td>
+        <td>\(\pitheta(y \mid x)\)</td>
+        <td>正在接受强化学习更新的语言模型</td>
+      </tr>
+      <tr>
+        <td><strong>参考策略（Frozen Ref）</strong></td>
+        <td>\(\pi^{\SFT}(y \mid x)\)</td>
+        <td>\(\piref(y \mid x)\)</td>
+        <td>冻结的 \(\SFT\) 初始检查点，用作 \(\KL\) 锚点</td>
+      </tr>
+      <tr>
+        <td><strong>奖励模型（Reward Model）</strong></td>
+        <td>\(r_{\theta}(x, y)\)</td>
+        <td>\(\rphi(x, y)\)</td>
+        <td>输出标量偏好分数的打分器</td>
+      </tr>
+      <tr>
+        <td><strong>价值模型（Critic）</strong></td>
+        <td>\(V(s_t)\)（独立 Transformer）</td>
+        <td>\(V_{\psi}(s_t)\)</td>
+        <td>估计从当前前缀出发的期望未来回报</td>
+      </tr>
+      <tr>
+        <td><strong>胜出 / 落败回复</strong></td>
+        <td>\(y_i\)（胜）与 \(y_{1-i}\)（负），或 \(y_w, y_l\)</td>
+        <td>\(\yw\)（chosen）与 \(\yl\)（rejected）</td>
+        <td>同一提示词 \(x\) 下的人类或 AI 偏好对</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+  下文在直接引述 Stiennon / InstructGPT 原图公式时会忠实保留原论文下标并加注说明，而在统一推导 \(\PPO\) 与后续模块时采用现代统一记号（\(\pitheta, \piref, \rphi, V_{\psi}\)）。
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=49">PDF p.49</a> <a class="chip" href="../../lecture_15.pdf#page=50">PDF p.50</a></div>
+
+<h2 id="sec-reward-model">2 · 从成对偏好到标量奖励模型：Bradley–Terry 与 Stiennon / InstructGPT</h2>
+
+<p>两阶段 \(\RLHF\) 的第一道关卡非常直白：人类标注员给的是<strong>离散的相对比较</strong>（“摘要 A 比摘要 B 更准确”），而强化学习算法需要的是<strong>连续的标量奖励函数</strong> \(r(x, y) \in \mathbb{R}\)，能够对策略在训练中途实时采样出来的任何一条全新回复 \(y\) 瞬间打分。怎样把成对比较转化为一个可训练的标量神经网络？答案来自 1952 年统计学经典——<strong>Bradley–Terry 成对比较模型</strong>，并由 OpenAI 在两篇里程碑论文中确立为大模型工业标准。</p>
+
+<div class="paper-card" id="paper-stiennon">
+  <h3>Learning to Summarize from Human Feedback</h3>
+  <div class="paper-meta">
+    Nisan Stiennon, Long Ouyang, Jeff Wu, Daniel M. Ziegler, Ryan Lowe, Chelsea Voss, Alec Radford, Dario Amodei, Paul Christiano · <span class="org">OpenAI (NeurIPS 2020)</span> · arXiv:2009.01325 · 幻灯片锚点：<a class="chip" href="../../lecture_15.pdf#page=52">PDF p.52</a>
+  </div>
+  <div class="tldr">现代 LLM-RLHF 的“蓝图母本”：在 Reddit TL;DR 摘要任务上，首次系统跑通并公开了“\(\SFT\) 初始化 → 标量头 Bradley–Terry 奖励模型 → 零均值归一化 → 独立参数 Critic + 逐 token \(\KL\) 惩罚的 \(\PPO\)”完整配方。其 6.7B \(\RLHF\) 模型在人类评估中显著击败 10 倍大的纯监督微调模型，甚至超越原始人类参考摘要！</div>
+
+  <h4>逐句精读 PDF p.52 原文节选的四大工程细节</h4>
+  <ol>
+    <li><strong>奖励模型架构改造</strong>：从同一个监督微调基座（\(\SFT\) baseline）出发，去掉末尾映射到词表维度 \(V\) 的语言建模解码头（unembedding head），换上一个<strong>随机初始化的线性投影头（linear head）</strong>，将序列末尾（EOS 词元位置）的隐藏状态 \(h_T \in \mathbb{R}^{d}\) 映射为单个标量 \(r_{\theta}(x, y) \in \mathbb{R}\)。</li>
+    <li><strong>成对负对数似然损失（Stiennon Loss）</strong>：给定帖子 \(x\) 与两条候选摘要 \(\{y_0, y_1\}\)，若人类偏好的是 \(y_i\)（\(i \in \{0, 1\}\)），奖励模型训练损失严格写为：
+      <div class="formula">\[
+        \operatorname{loss}(r_{\theta}) \;=\; -\E_{(x, y_0, y_1, i) \sim D}\!\Bigl[\log\!\bigl(\sigma\bigl(r_{\theta}(x, y_i) - r_{\theta}(x, y_{1-i})\bigr)\bigr)\Bigr]
+      \]<small>对应 <a class="chip" href="../../lecture_15.pdf#page=52">PDF p.52</a> 原文公式（以及模块 6 <a class="chip" href="../../lecture_15.pdf#page=57">PDF p.57</a> 推导 \(\DPO\) 时直接引用的 Stiennon objective！）。其中 \(\sigma(z) = \frac{1}{1 + e^{-z}}\) 为 Sigmoid 函数。</small></div>
+    </li>
+    <li><strong>训练结束后的零均值校准（Reward Normalization）</strong>：原文专门强调——<em>“At the end of training, we normalize the reward model outputs such that the reference summaries from our dataset achieve a mean score of 0.”</em> 为什么必须加这一步？因为 Bradley–Terry 损失只看<strong>差值</strong> \(r(x, y_i) - r(x, y_{1-i})\)，给所有分数同时加上任意常数 \(+1000\) 对损失值毫无影响！如果不把参考摘要的平均分拉回 \(0\)，后续 \(\PPO\) 的价值函数 \(V_{\psi}\) 在起步阶段就会遭遇巨大的常数偏移，导致优势估计与梯度尺度剧烈震荡。</li>
+    <li><strong>独立参数的价值网络（Separate Value Function Transformer）</strong>：这是 Stiennon et al. 在附录 G.1 用消融实验踩出来的血泪经验！原文写道：<em>“For the PPO value function, we use a Transformer with completely separate parameters from the policy. This prevents updates to the value function from partially destroying the pretrained policy early in training. We initialize the value function to the parameters of the reward model. In our experiments, the reward model, policy, and value function are the same size.”</em> ——在 Atari 游戏等传统 \(\RL\) 里，Actor 和 Critic 通常共享骨干网络以省显存；但在语言模型里，训练初期 Critic 的价值回归误差极大，共享骨干会把剧烈的 Critic 梯度直接倒灌进预训练 Transformer，瞬间冲毁语言能力！因此必须彻底拆分为<strong>独立 Transformer，且用训好的奖励模型权重初始化 Critic</strong>（因为奖励模型已经学会了评价文本好坏，是预测最终回报的最佳起点！）。</li>
+  </ol>
+</div>
+
+<div class="paper-card" id="paper-instructgpt">
+  <h3>Training Language Models to Follow Instructions with Human Feedback（InstructGPT）</h3>
+  <div class="paper-meta">
+    Long Ouyang, Jeff Wu, Xu Jiang, Diogo Almeida, Carroll L. Wainwright, Pamela Mishkin, Chong Zhang, Sandhini Agarwal, Katarina Slama, Alex Ray, John Schulman, Jacob Hilton, Fraser Kelton, Luke Miller, Maddie Simens, Amanda Askell, Peter Welinder, Paul Christiano, Jan Leike, Ryan Lowe · <span class="org">OpenAI (NeurIPS 2022)</span> · arXiv:2203.02155 · 幻灯片锚点：<a class="chip" href="../../lecture_15.pdf#page=51">PDF p.51</a>
+  </div>
+  <div class="tldr">将 Stiennon 的单一摘要配方推向开放域通用指令遵循的里程碑：1.3B 参数的 InstructGPT 在真实用户提示词上的人类偏好度反超 100 倍大的 175B GPT-3！它在奖励建模上引入高效的 <strong>\(K\) 路排序多对比损失</strong>，在策略优化上引入 <strong><code>PPO-ptx</code> 预训练梯度混合</strong> 以对抗“对齐税”。</div>
+
+  <h4>核心增量创新一：从成对比较升级到 \(K\) 路排序与 \(\binom{K}{2}\) 批处理损失</h4>
+  <p>在真实开放域标注中，如果每次只让标注员看 2 条回复（\(K=2\)），标注员读懂长提示词 \(x\) 的固定阅读开销只能换来 1 个比较对。InstructGPT 改为向标注员一次性展示同一提示词 \(x\) 下的 <strong>\(K = 4\) 至 \(K = 9\) 条候选回复</strong>，要求排定从优到劣的序次。由此可一次性展开出 \(\binom{K}{2} = \frac{K(K-1)}{2}\) 个胜负对 \((y_w, y_l)\)（当 \(K=9\) 时高达 <strong>36 个偏好对</strong>！），并定义多对比奖励损失（Ouyang et al. 2022 Eq. 1）：</p>
+  <div class="formula">\[
+    \mathcal{L}_{\RM}(\phi) \;=\; -\frac{1}{\binom{K}{2}} \E_{(x, y_w, y_l) \sim \mathcal{D}}\!\Bigl[\log \sigma\!\bigl(\rphi(x, y_w) - \rphi(x, y_l)\bigr)\Bigr]
+  \]<small>工程神来之笔（Ouyang et al. §3.5 实证细节）：InstructGPT 把同一提示词 \(x\) 产生的全部 \(\binom{K}{2}\) 个偏好对<strong>打包放进同一个批次样本（single batch element）</strong>！这带来双重红利：（1）<strong>算力省 \(4\times\)</strong>——9 条回复只需做 9 次前向传播，而不是 36 对共 72 次前向传播；（2）<strong>大幅缓解过拟合</strong>——如果把 36 个高度相关的成对样本打散到不同 mini-batch，同一条提示词和回复会在单 epoch 内被反复更新几十次，模型在不到 1 epoch 内就会过拟合验证集；而按提示词打包并除以 \(\binom{K}{2}\) 归一化，使每条提示词贡献恰好一份均衡梯度！</small></div>
+
+  <h4>核心增量创新二：为什么 6B 奖励模型比 175B 奖励模型更好用？</h4>
+  <p>InstructGPT 团队发现，用 175B 模型当奖励模型不仅显存与计算开销巨大，而且训练极其不稳定（容易迅速过拟合仅约 3.3 万条提示词的偏好数据）；相反，<strong>6B 参数的奖励模型</strong>既稳定又省算力，足以作为 175B 策略模型的裁判，同时还能把 6B 权重直接用来初始化 \(\PPO\) 的 Critic 价值网络（注：在 175B PPO 实验中，Actor 是 175B，而 RM 与 Critic 可以采用更轻量的 6B 模型以大幅缓解四模型显存压力）。</p>
+</div>
+
+<h3>2.1 Bradley–Terry 模型的潜效用推导与“移位不变性”</h3>
+
+<p>为什么 Stiennon 和 InstructGPT 不约而同地选用了 \(\sigma(r(x, \yw) - r(x, \yl))\)？这并非拍脑袋凑出来的激活函数，而是概率选择理论中 <strong>Bradley–Terry (1952) 模型</strong>（又称 Plackett–Luce 模型在 \(K=2\) 时的特例）的严格推论。假设每个回复在人类心中存在一个真实潜在效用 \(r^{*}(x, y)\)，而标注员在某次评判时的瞬时感知分数受到独立同分布的标准 Gumbel 噪声 \(\varepsilon_w, \varepsilon_l \stackrel{\text{i.i.d.}}{\sim} \operatorname{Gumbel}(0, 1)\) 扰动：</p>
+
+<div class="formula">\[
+  P^{*}(y_w \succ y_l \mid x)
+  \;=\; P\!\bigl(r^{*}(x, y_w) + \varepsilon_w &gt; r^{*}(x, y_l) + \varepsilon_l\bigr)
+  \;=\; P\!\bigl(\varepsilon_l - \varepsilon_w &lt; r^{*}(x, y_w) - r^{*}(x, y_l)\bigr)
+  \;=\; \sigma\!\bigl(r^{*}(x, y_w) - r^{*}(x, y_l)\bigr)
+\]<small>数学事实：两个独立标准 Gumbel 随机变量之差 \(\varepsilon_l - \varepsilon_w\) 严格服从标准 Logistic 分布，其累积分布函数（CDF）恰好是 Sigmoid 函数 \(\sigma(z) = (1 + e^{-z})^{-1}\)！这就把“带随机主观噪声的人类排序行为”与“神经网络二元交叉熵损失”严丝合缝地统一起来了。</small></div>
+
+<p>请立刻记住 Bradley–Terry 模型的一条极其重要的代数对称性——<strong>提示词级平移不变性（Prompt-Level Shift Invariance）</strong>：对于任意只依赖提示词 \(x\) 而不依赖回复 \(y\) 的函数 \(c(x)\)，构造新奖励函数 \(\tilde{r}(x, y) = r(x, y) + c(x)\)，那么：</p>
+
+<div class="formula">\[
+  \tilde{r}(x, \yw) - \tilde{r}(x, \yl) \;=\; \bigl(r(x, \yw) + c(x)\bigr) - \bigl(r(x, \yl) + c(x)\bigr) \;=\; r(x, \yw) - r(x, \yl)
+\]<small>双重深远影响：（1）在 \(\PPO\) 里，不同提示词之间的绝对奖励基准无法仅靠成对比较唯一确定，所以 Stiennon 必须在训完 RM 后手动把参考摘要均分归零；（2）到了<strong>模块 6 的 \(\DPO\) 推导</strong>中，正是这个看似不起眼的“只依赖 \(x\) 的项在作差时精确抵消”的性质，一举消除了整个强化学习理论里最令人头疼的不可计算配分函数 \(\beta \log Z(x)\)！</small></div>
+
+<h3>2.2 手算演练：一次 \(K=4\) 排序批处理的奖励模型损失与梯度</h3>
+
+<p>为了把公式变成直觉，我们来手算一个真实微缩样例。假设某条提示词 \(x\) 下标注员排定了 4 条回复的优劣顺序 \(y_1 \succ y_2 \succ y_3 \succ y_4\)，共产生 \(\binom{4}{2} = 6\) 个有序对。当前奖励模型给出四个标量打分：\(r(y_1) = 2.0,\; r(y_2) = 0.5,\; r(y_3) = 1.5,\; r(y_4) = -1.0\)（注意模型把 \(y_2\) 和 \(y_3\) 排反了！）：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>偏好对 \((y_w, y_l)\)</th>
+      <th>当前分差 \(\Delta = r(y_w) - r(y_l)\)</th>
+      <th>预测胜率 \(\sigma(\Delta)\)</th>
+      <th>单对损失 \(-\log \sigma(\Delta)\)</th>
+      <th>梯度权重 \(1 - \sigma(\Delta) = \sigma(-\Delta)\)</th>
+      <th>学习信号诊断</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>\((y_1, y_2)\)</td>
+      <td>\(+1.5\)</td>
+      <td>\(0.818\)</td>
+      <td>\(0.201\)</td>
+      <td>\(0.182\)</td>
+      <td>排序正确，温和拉大间距</td>
+    </tr>
+    <tr>
+      <td>\((y_1, y_3)\)</td>
+      <td>\(+0.5\)</td>
+      <td>\(0.622\)</td>
+      <td>\(0.474\)</td>
+      <td>\(0.378\)</td>
+      <td>排序正确但信心不足，继续推高</td>
+    </tr>
+    <tr>
+      <td>\((y_1, y_4)\)</td>
+      <td>\(+3.0\)</td>
+      <td>\(0.953\)</td>
+      <td>\(0.049\)</td>
+      <td>\(0.047\)</td>
+      <td>几乎饱和，梯度自动静音</td>
+    </tr>
+    <tr>
+      <td><strong>\((y_2, y_3)\)（判反！）</strong></td>
+      <td><strong>\(-1.0\)</strong></td>
+      <td><strong>\(0.269\)</strong></td>
+      <td><strong>\(1.313\)</strong></td>
+      <td><strong>\(0.731\)</strong></td>
+      <td><strong>最大惩罚火力集中点！猛拉 \(y_2\)、猛压 \(y_3\)</strong></td>
+    </tr>
+    <tr>
+      <td>\((y_2, y_4)\)</td>
+      <td>\(+1.5\)</td>
+      <td>\(0.818\)</td>
+      <td>\(0.201\)</td>
+      <td>\(0.182\)</td>
+      <td>排序正确，温和拉大间距</td>
+    </tr>
+    <tr>
+      <td>\((y_3, y_4)\)</td>
+      <td>\(+2.5\)</td>
+      <td>\(0.924\)</td>
+      <td>\(0.079\)</td>
+      <td>\(0.076\)</td>
+      <td>接近饱和，微弱调整</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>汇总 6 个偏好对并除以 \(\binom{4}{2} = 6\)，该提示词的批量平均损失为 \(\mathcal{L}_{\RM} = (0.201 + 0.474 + 0.049 + 1.313 + 0.201 + 0.079) / 6 \approx \mathbf{0.386}\)。请注意梯度权重那一列：利用 \(\frac{d}{d\Delta}[-\log \sigma(\Delta)] = -(1 - \sigma(\Delta)) = -\sigma(-\Delta)\)，误判对 \((y_2, y_3)\) 的梯度权重高达 \(0.731\)，是已学稳对 \((y_1, y_4)\)（\(0.047\)）的 <strong>15.6 倍</strong>！这正是交叉熵 + Sigmoid 损失的自动难例聚焦特性——也是模块 6 里 \(\DPO\) 梯度自带“预测错误率加权”的直接血亲。</p>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=51">PDF p.51</a> <a class="chip" href="../../lecture_15.pdf#page=52">PDF p.52</a></div>
+
+<h2 id="sec-kl-objective">3 · 解剖“看似无害”的 KL 正则化 RLHF 目标与 PPO-ptx</h2>
+
+<p>训好了奖励模型 \(r_{\theta}(x, y)\)（或统一记号 \(\rphi(x, y)\)）之后，我们终于进入两阶段 \(\RLHF\) 的第二阶段：用强化学习优化策略模型。请把目光锁定在 <a class="chip" href="../../lecture_15.pdf#page=51">PDF p.51</a>（<em>PPO in language modeling — From InstructGPT</em>）中央那条看似只有两行的核心目标函数，以及 Tatsu Hashimoto 写在右下角的一句极富深意的冷幽默评注——<strong><code>..this is very innocuous looking</code>（“……这公式看起来人畜无害极了”）</strong>：</p>
+
+<div class="formula">\[
+  \operatorname{objective}(\phi) \;=\; \underbrace{\E_{(x, y) \sim D_{\pi_{\phi}^{\RL}}}\!\left[\, r_{\theta}(x, y) \;-\; \beta \log \frac{\pi_{\phi}^{\RL}(y \mid x)}{\pi^{\SFT}(y \mid x)} \,\right]}_{\text{核心 KL 正则化奖励最大化（\(\PPO\) 项）}} \;+\; \underbrace{\gamma \, \E_{x \sim D_{\text{pretrain}}}\!\Bigl[\,\log \pi_{\phi}^{\RL}(x)\,\Bigr]}_{\text{预训练梯度混合（\(\text{PPO-ptx}\) 项）}}
+\]<small>严格忠实于 <a class="chip" href="../../lecture_15.pdf#page=51">PDF p.51</a>（InstructGPT Eq. 2）：\(\pi_{\phi}^{\RL}\) 为待学习的 RL 策略，\(\pi^{\SFT}\) 为冻结的监督微调参考模型，\(D_{\text{pretrain}}\) 为预训练语料分布；\(\beta\) 控制 \(\KL\) 惩罚强度，\(\gamma\) 控制预训练梯度混合强度。当 \(\gamma = 0\) 时称为 <strong>PPO</strong> 模型；当 \(\gamma &gt; 0\) 时称为 <strong>PPO-ptx</strong> 模型（InstructGPT 论文中如无特别说明，默认指代 <strong>PPO-ptx</strong>）。</small></div>
+
+<p>为什么 Tatsu 偏偏说它“看似人畜无害”？因为在这两行清秀得像教科书习题一样的公式背后，藏着<strong>三个在真实工程里足以让人脱掉三层皮的深层机制</strong>。让我们逐一剖开：</p>
+
+<h3>3.1 悬念一：Bandit 环境 vs 逐词元 MDP，序列级 \(\KL\) 怎么拆到每个 token？</h3>
+
+<p>细读 <a class="chip" href="../../lecture_15.pdf#page=51">PDF p.51</a> 截图第一段文字：<em>“The environment is a bandit environment which presents a random customer prompt and expects a response to the prompt. Given the prompt and response, it produces a reward determined by the reward model and ends the episode. In addition, we add a per-token KL penalty from the SFT model at each token to mitigate over-optimization of the reward model.”</em></p>
+
+<p>这里有一个精妙的双层视图转换：</p>
+<ul>
+  <li><strong>宏观视角（上下文多臂老虎机 Contextual Bandit）</strong>：环境给出一个提示词 \(x\)，策略输出一整条完整回复 \(y = (y_1, y_2, \dots, y_T)\)，奖励模型只在整条回复写完时给出<strong>唯一一个终端标量分 \(\rphi(x, y)\)</strong>，回合立刻结束（没有外部环境状态转移，也没有中间步骤的人工打分）。</li>
+  <li><strong>微观视角（逐 BPE 词元 MDP，见 Stiennon <a class="chip" href="../../lecture_15.pdf#page=52">PDF p.52</a>）</strong>：在 \(\PPO\) 的内部实现里，每生成一个 BPE 词元就是一个时间步 \(t \in \{1, \dots, T\}\)！当前状态 \(s_t = (x, y_{&lt;t})\) 是提示词加已生成前缀，动作 \(a_t = y_t \in \mathcal{V}\) 是从词表采样出的下一个词元，状态转移完全确定（把 \(y_t\) 拼到前缀末尾）。那么，如何把公式里的序列级对数概率比 \(\log \frac{\pitheta(y \mid x)}{\piref(y \mid x)}\) 分配到每一步？利用自回归链式法则 \(\pi(y \mid x) = \prod_{t=1}^{T} \pi(y_t \mid x, y_{&lt;t})\)，对数之比自然裂解为逐词元之和！于是每个时间步 \(t\) 的<strong>实际塑造奖励（shaped per-token reward）</strong>精确定义为：
+    <div class="formula">\[
+      R_t \;=\;
+      \begin{cases}
+        -\beta \log \dfrac{\pitheta(y_t \mid x, y_{&lt;t})}{\piref(y_t \mid x, y_{&lt;t})}, &amp; t = 1, 2, \dots, T-1 \\[10pt]
+        \rphi(x, y) \;-\; \beta \log \dfrac{\pitheta(y_T \mid x, y_{&lt;T})}{\piref(y_T \mid x, y_{&lt;T})}, &amp; t = T\text{（EOS 终止词元）}
+      \end{cases}
+    \]<small>累加验算：整条轨迹的总回报为 \(\sum_{t=1}^{T} R_t = \rphi(x, y) - \beta \sum_{t=1}^{T} \log \frac{\pitheta(y_t \mid x, y_{&lt;t})}{\piref(y_t \mid x, y_{&lt;t})} = \rphi(x, y) - \beta \log \frac{\pitheta(y \mid x)}{\piref(y \mid x)}\)。再对 \(y \sim \pitheta(\cdot \mid x)\) 取期望，恰好严格还原为 \(\E_{y \sim \pitheta}[\rphi(x, y)] - \beta\, \DKL\!\bigl(\pitheta(\cdot \mid x) \,\|\, \piref(\cdot \mid x)\bigr)\)！</small></div>
+  </li>
+</ul>
+
+<div class="insight">
+  <span class="tag">导师工程提示 · Per-Token KL 的三大估计器（k1 vs k3）</span>
+  注意：对于单条采样出来的 token \(y_t\)，点态对数比 \(k_1 = \log \frac{\pitheta(y_t \mid s_t)}{\piref(y_t \mid s_t)}\) 虽然在期望意义下严格等于 \(\DKL(\pitheta \| \piref)\)，但对单个样本它<strong>可能是负数</strong>（当 \(\pitheta(y_t) &lt; \piref(y_t)\) 时），方差较大。在 InstructGPT / Stiennon 时代直接使用 \(k_1\)（因为恰好与序列对数比严格对应）；而在现代 RLHF 库（如 GRPO、verl、OpenRLHF）中，常采用 John Schulman 著名的非负低方差无偏估计器 \(k_3 = \frac{\piref(y_t \mid s_t)}{\pitheta(y_t \mid s_t)} - 1 - \log \frac{\piref(y_t \mid s_t)}{\pitheta(y_t \mid s_t)} \ge 0\)——利用 \(e^u - 1 - u \ge 0\) 保证每个 token 的惩罚永远非负且大幅降低方差！（不过请注意：模块 6 推导 \(\DPO\) 闭式解时，用的依然是精确的解析 \(\DKL\) 期望，与 \(k_1\) 的期望完全等价。）
+</div>
+
+<h3>3.2 悬念二：\(\KL\) 惩罚项的双重使命（Stiennon PDF p.52 原文拆解）</h3>
+
+<p>为什么不能干脆去掉 \(-\beta \log \frac{\pitheta(y \mid x)}{\piref(y \mid x)}\)，纯粹最大化 \(\E[\rphi(x, y)]\)？Stiennon et al. 在 <a class="chip" href="../../lecture_15.pdf#page=52">PDF p.52</a> 清晰写下了 \(\KL\) 项不可替代的<strong>双重使命</strong>：</p>
+<ol>
+  <li><strong>防分布外奖励劫持（Preventing OOD Reward Hacking / Over-optimization）</strong>：奖励模型 \(\rphi\) 只是一个有限容量神经网络，它仅仅在 \(\pi^{\SFT}\) 附近分布的成对样本上训练过。一旦 RL 策略不受约束地偏离 \(\pi^{\SFT}\) 太远，就会迅速钻进奖励模型的“分布外盲区（adversarial pockets）”——生成一堆人类看来狗屁不通、重复套话、甚至胡言乱语的文本，却能骗出极高的奖励分！（这就是模块 8 要用 Gao et al. 2023 缩放律精确量化的 <strong>Reward Overoptimization / 古德哈特定律</strong>！）把策略用 \(\beta \DKL\) 拴在 \(\piref\) 周围，强迫它只在奖励模型可信的邻域内做优化。</li>
+  <li><strong>充当熵奖励，抑制单模式坍塌（Entropy Bonus against Mode Collapse）</strong>：展开 \(\KL\) 散度的定义：
+    <div class="formula">\[
+      -\beta\, \DKL\!\bigl(\pitheta(y \mid x) \,\|\, \piref(y \mid x)\bigr) \;=\; \underbrace{\beta\, H\!\bigl(\pitheta(\cdot \mid x)\bigr)}_{\text{策略熵奖励（鼓励探索、防坍塌）}} \;+\; \underbrace{\beta\, \E_{y \sim \pitheta}\!\bigl[\log \piref(y \mid x)\bigr]}_{\text{语言流利度与先验锚定}}
+    \]<small>把 \(\KL\) 拆开成“熵 + 交叉熵”两项后一目了然：第一项 \(\beta H(\pitheta)\) 直接奖励输出多样性，防止策略过早坍缩到某一句固定套话；第二项强迫生成的句子在原始语言模型 \(\piref\) 眼里依然保有高概率，防止语法崩坏！</small></div>
+  </li>
+</ol>
+
+<h3>3.3 悬念三：什么是“对齐税（Alignment Tax）”？为什么 InstructGPT 必须用 <code>PPO-ptx</code>？</h3>
+
+<p>再看 <a class="chip" href="../../lecture_15.pdf#page=51">PDF p.51</a> 的第二段：<em>“We also experiment with mixing the pretraining gradients into the PPO gradients, in order to fix the performance regressions on public NLP datasets. We call these models ‘PPO-ptx.’”</em></p>
+
+<p>OpenAI 在训练纯 <strong>PPO</strong>（\(\gamma = 0\)）时，撞上了一个令人不安的工业现象——后来被整个领域命名为<strong>对齐税（Alignment Tax）</strong>：虽然 175B PPO 模型在真实用户开放对话的人类偏好胜率上遥遥领先 GPT-3，但一旦拿它去测传统公开 NLP 基准（如 SQuAD 抽取式问答、HellaSwag 常识推理、WMT 翻译、DROP 数值推理），它的分数反而比未对齐的基座模型<strong>明显倒退（performance regressions）</strong>！原因在于纯 PPO 把模型过度特化到了“对话助手的偏好风格”上，局部覆写了预训练阶段积累的通用知识与标准任务格式。</p>
+
+<p>解法就是公式右侧那项看似不起眼的 <code>+ \gamma E_{x \sim D_{\text{pretrain}}}[\log \pi_\phi^{\RL}(x)]</code>（在 InstructGPT 实验中取 \(\gamma = 27.8\)）：在每一个 PPO 参数更新步中，同时从原始预训练语料分布 \(D_{\text{pretrain}}\) 采样一批文档，计算标准 Next-Token Prediction 的对数似然梯度，按权重 \(\gamma\) 混入 PPO 梯度中联合更新！实验证明，<strong><code>PPO-ptx</code> 几乎完全消除了公共 NLP 基准上的性能回退，同时基本不损失人类偏好胜率</strong>——这也与模块 2 讨论的“中期训练（Midtraining）在衰减阶段混入预训练数据防灾难性遗忘”形成了跨越半个讲座的完美思想共鸣。</p>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=51">PDF p.51</a> <a class="chip" href="../../lecture_15.pdf#page=52">PDF p.52</a></div>
+
+<h2 id="sec-ppo-ladder">4 · PPO 概念阶梯：从 REINFORCE、Critic/GAE 到 TRPO 与裁剪代理目标</h2>
+
+<p>现在，我们正面攻克 <a class="chip" href="../../lecture_15.pdf#page=53">PDF p.53</a>（<em>PPO – at a conceptual level</em>）——为什么不能把上面那条“看似无害”的目标直接扔进 PyTorch 的 <code>loss.backward()</code>？Tatsu 用三级演化阶梯（<strong>Attempt 1: Policy Gradients → Attempt 2: TRPO → Attempt 3: PPO</strong>）勾勒出了策略梯度家族十年的算法演进史。下面我们补齐中间衔接的<strong>基线方差削减与 GAE 优势估计</strong>，把这四步演进做成一条零跳步的数学锁链。</p>
+
+<h3>4.1 第一阶（Attempt 1）：朴素策略梯度（REINFORCE）与高方差诅咒</h3>
+
+<p>记一条完整生成轨迹为 \(z = (x, y)\)，轨迹由策略 \(p_{\theta}(z)\) 采样，获得总回报 \(R(z)\)（即带 \(\KL\) 惩罚的奖励）。怎么对期望 \(J(\theta) = \E_{z \sim p_{\theta}}[R(z)]\) 关于参数 \(\theta\) 求梯度？虽然采样动作不可微，但<strong>生成该轨迹的概率值 \(p_{\theta}(z)\) 关于 \(\theta\) 完全可微</strong>！利用微积分里极其优雅的 <strong>对数导数恒等式（Log-Derivative Trick / Score Function Estimator）</strong>，即 \(\nabla_{\theta} p_{\theta}(z) = p_{\theta}(z) \nabla_{\theta} \log p_{\theta}(z)\)：</p>
+
+<div class="formula">\[
+  \nabla_{\theta} \E_{p_{\theta}}\!\bigl[R(z)\bigr]
+  \;=\; \nabla_{\theta} \sum_{z} p_{\theta}(z)\, R(z)
+  \;=\; \sum_{z} R(z)\, \nabla_{\theta} p_{\theta}(z)
+  \;=\; \sum_{z} p_{\theta}(z)\, R(z)\, \nabla_{\theta} \log p_{\theta}(z)
+  \;=\; \E_{p_{\theta}}\!\Bigl[R(z)\, \nabla_{\theta} \log p_{\theta}(z)\Bigr]
+\]<small>严格对应 <a class="chip" href="../../lecture_15.pdf#page=53">PDF p.53</a> Attempt 1：\(\nabla_{\theta} \E_{p_{\theta}}[R(z)] = \E_{p_{\theta}}[R(z)\nabla_{\theta} \log p_{\theta}(z)]\)。把轨迹展开为自回归词元序列，就是 \(\E\!\left[R(x, y) \sum_{t=1}^{T} \nabla_{\theta} \log \pitheta(y_t \mid x, y_{&lt;t})\right]\)。</small></div>
+
+<p>这条 REINFORCE 公式直觉好懂到令人拍案叫绝：如果一条完整回复拿到了正回报 \(R(z) &gt; 0\)，就顺着梯度方向把这条回复里所有词元的对数概率拉高；如果拿到负回报，就压低。它还是<strong>数学上严格无偏</strong>的！可为什么 Tatsu 在旁边干脆利落地写着 <strong><code>(variances are too high)</code></strong>？因为把 REINFORCE 直接扔到 LLM 上会遭遇三重灾难：</p>
+<ul>
+  <li><strong>信用分配灾难（Credit Assignment）</strong>：模型写了一篇 500 个词元的回复，只有最后两句出现了一个事实错误导致终端奖励偏低。REINFORCE 把同一个标量 \(R(z)\) 粗暴地乘到全部 500 个词元上，把前面 480 个精彩词元也一并冤杀，梯度噪声呈长度 \(T\) 线性放大！</li>
+  <li><strong>尺度平移敏感灾难</strong>：假设所有回复的奖励恰好都是正数（比如好回复得 \(+101\) 分，差回复得 \(+99\) 分）。虽然我们只想鼓励 \(+101\)、抑制 \(+99\)，但 REINFORCE 看到两者都是大正数，会拼命把差回复的概率也往上推，只能靠极其微弱的相对差值在海量噪声中慢慢拉扯，梯度方差暴涨成百上千倍！</li>
+  <li><strong>纯在线单次消费（Strict On-Policy Sample Inefficiency）</strong>：因为期望必须是在<strong>当前最新策略 \(p_{\theta}\)</strong> 下采样的，每做完<strong>一次</strong>梯度更新，策略参数 \(\theta\) 就变了，刚才辛辛苦苦用自回归解码采样出来的一整批长回复立刻作废，必须全部扔掉重新采样！对 175B 大模型而言，这简直是算力焚烧炉。</li>
+</ul>
+
+<h3>4.2 关键桥梁：基线（Baseline）、价值网络（Critic \(V_{\psi}\)）与广义优势估计（GAE）</h3>
+
+<p>在跨入 TRPO / PPO 之前，必须先解决前两个灾难（尺度敏感与信用分配），把公式里的粗犷回报 \(R(z)\) 升级为 <a class="chip" href="../../lecture_15.pdf#page=53">PDF p.53</a> Attempt 2/3 中出现的 <strong>优势函数 \(\hat{A}_t\)</strong>！核心定理只有三行，却堪称强化学习方差削减的定海神针：</p>
+
+<div class="formula">\[
+  \E_{a_t \sim \pitheta(\cdot \mid s_t)}\!\Bigl[b(s_t)\, \nabla_{\theta} \log \pitheta(a_t \mid s_t)\Bigr]
+  \;=\; b(s_t) \sum_{a_t \in \mathcal{V}} \pitheta(a_t \mid s_t)\, \frac{\nabla_{\theta} \pitheta(a_t \mid s_t)}{\pitheta(a_t \mid s_t)}
+  \;=\; b(s_t)\, \nabla_{\theta} \underbrace{\sum_{a_t \in \mathcal{V}} \pitheta(a_t \mid s_t)}_{=\,1}
+  \;=\; b(s_t) \cdot 0 \;=\; 0
+\]<small><strong>无偏基线定理（Baseline Unbiasedness Theorem）</strong>：只要基线函数 \(b(s_t)\) <strong>只依赖当前状态前缀 \(s_t = (x, y_{&lt;t})\)，而不依赖当前所选动作（词元）\(a_t = y_t\)</strong>，把它从回报中减去后，策略梯度的期望值<strong>分毫不差、严格保持无偏</strong>，却可以把梯度方差猛砍数个数量级！</small></div>
+
+<p>那么，选什么函数当基线 \(b(s_t)\) 最能把方差压到最低？直觉与变分分析都指向同一个答案——<strong>状态价值函数（State Value Function / Critic）\(V_{\psi}(s_t) \approx \E[\sum_{k=t}^{T} R_k \mid s_t]\)</strong>，即“站在已写完的前缀 \(s_t\) 处，模型按当前策略继续写完，平均能拿多少分？”</p>
+<ul>
+  <li>如果选了词元 \(a_t\) 后，实际走向带来的期望总回报 \(Q(s_t, a_t)\) <strong>高于</strong>前缀平均预期 \(V_{\psi}(s_t)\)，则<strong>优势（Advantage）</strong> \(A(s_t, a_t) = Q(s_t, a_t) - V_{\psi}(s_t) &gt; 0\)——说明这个词元选得比平均水平妙，拉高它！</li>
+  <li>反之若 \(A(s_t, a_t) &lt; 0\)，即使整条回复最终总分依然是正的，但这个具体词元把预期拉低了，就该精准压低它！这就把前面那个“\(+101\) vs \(+99\)”的问题瞬间居中变成了“\(+1\) vs \(-1\)”！</li>
+</ul>
+
+<p>在真实 LLM-PPO 中，我们用独立的 Critic Transformer \(V_{\psi}(s_t)\)（还记得 Stiennon p.52 吗？用训好的 RM 权重初始化，独立参数！）为每个词元位置 \(t\) 预测状态价值，再通过 <strong>广义优势估计（GAE, Schulman et al. 2016）</strong> 在偏差与方差之间做指数平滑权衡：</p>
+
+<div class="formula">\[
+  \delta_t \;=\; R_t + \gamma_{\text{disc}}\, V_{\psi}(s_{t+1}) - V_{\psi}(s_t),
+  \qquad
+  \hat{A}_t \;=\; \sum_{l=0}^{T-t} (\gamma_{\text{disc}} \lambda)^{l}\, \delta_{t+l}
+  \;=\; \delta_t + (\gamma_{\text{disc}} \lambda)\, \hat{A}_{t+1}
+\]<small>LLM-RLHF 典型配置：因为回复长度有限（数百至数千 token）且终局奖励最重要，折扣因子通常取 \(\gamma_{\text{disc}} = 1.0\)（不折扣未来回报），平滑系数 \(\lambda \in [0.95, 1.0]\)；终点之后 \(V_{\psi}(s_{T+1}) \equiv 0\)。当 \(\lambda = 1, \gamma_{\text{disc}} = 1\) 时，\(\hat{A}_t\) 化简为干净的蒙特卡洛残差 \(\bigl(\sum_{k=t}^{T} R_k\bigr) - V_{\psi}(s_t)\)；当 \(\lambda = 0\) 时退化为单步时序差分残差 \(\delta_t\)。同时，Critic 自身以回归目标 \(\mathcal{L}_{\text{value}}(\psi) = \frac{1}{2}\E[(V_{\psi}(s_t) - \hat{R}_t)^2]\) 同步更新，其中目标回报 \(\hat{R}_t = \hat{A}_t + V_{\psi_{\text{old}}}(s_t)\)。</small></div>
+
+<h3>4.3 第二阶（Attempt 2）：重要性采样与 TRPO 信任域（Trust Region Policy Optimization）</h3>
+
+<p>有了低方差的逐词元优势 \(\hat{A}_t\)，接下来解决第三个致命痛点：<strong>怎么把辛辛苦苦采样出来的一批轨迹重复利用多轮梯度更新（multi-epoch mini-batch SGD），同时又不让策略一步迈得太大而彻底崩盘？</strong></p>
+
+<p>答案分两半。第一半是<strong>重要性采样（Importance Sampling）</strong>：设采样这批回复时使用的旧策略参数为 \(\theta_{\text{old}}\)（或第 \(k\) 轮的 \(\theta_k\)）。即使当前参数 \(\theta\) 已经更新了几步，只要乘上新旧策略在每个词元上的概率比（重要性权重）\(\rho_t(\theta) = \frac{\pitheta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}\)，我们就可以用旧策略采出的样本来估计新策略的期望收益：</p>
+
+<div class="formula">\[
+  \E_{a_t \sim \pitheta}\!\bigl[\hat{A}_t\bigr] \;=\; \E_{a_t \sim \pi_{\theta_{\text{old}}}}\!\left[\frac{\pitheta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}\, \hat{A}_t\right]
+\]<small>求导验算：在刚启动更新的第一步 \(\theta = \theta_{\text{old}}\) 时，\(\rho_t(\theta_{\text{old}}) = 1\)，且 \(\nabla_{\theta} \rho_t(\theta)\big|_{\theta=\theta_{\text{old}}} = \frac{\nabla_{\theta} \pitheta}{\pi_{\theta_{\text{old}}}} = \nabla_{\theta} \log \pitheta(a_t \mid s_t)\)，所以其一阶梯度与精确策略梯度 \(\E[\hat{A}_t \nabla_{\theta} \log \pitheta]\) <strong>完全重合</strong>！</small></div>
+
+<p>但第二半问题立刻爆发：如果我们在同一批旧样本上反复最大化 \(\rho_t(\theta) \hat{A}_t\)，对于 \(\hat{A}_t &gt; 0\) 的词元，优化器会疯狂把概率比 \(\rho_t(\theta)\) 拉向 \(+\infty\)，导致新策略瞬间飞离旧策略的有效近似邻域——而此时旧样本的 \(\hat{A}_t\) 早已失效，策略性能直接断崖式雪崩（在 RL 中一次坏更新足以把整场训练彻底打死，因为坏策略随后采出的全是垃圾数据，形成不可逆的恶性循环！）。</p>
+
+<p>为此，Schulman et al. (2015) 提出了 <strong>TRPO（<a class="chip" href="../../lecture_15.pdf#page=53">PDF p.53</a> Attempt 2：<em>Linearize the problem around the current policy</em>）</strong>——在当前策略周围套上一道硬性的 <strong>\(\KL\) 信任域护栏</strong>：</p>
+
+<div class="formula">\[
+  \begin{aligned}
+    \operatorname*{maximize}_{\theta} &\quad \hat{\E}_t\!\left[\frac{\pitheta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}\, \hat{A}_t\right] \\
+    \text{subject to} &\quad \hat{\E}_t\!\Bigl[\KL\!\bigl[\pi_{\theta_{\text{old}}}(\cdot \mid s_t),\, \pitheta(\cdot \mid s_t)\bigr]\Bigr] \le \delta
+  \end{aligned}
+\]<small>严格对应 <a class="chip" href="../../lecture_15.pdf#page=53">PDF p.53</a> Attempt 2 公式。注意区分这里的两个完全不同的 \(\KL\)！<strong>外层目标里的 \(\beta \DKL(\pitheta \| \piref)\)</strong> 是把策略拴在永久冻结的 \(\SFT\) 起点附近（防奖励劫持）；而 <strong>TRPO 里的 \(\KL[\pi_{\theta_{\text{old}}}, \pitheta] \le \delta\)</strong> 是把<strong>单次迭代步</strong>的新策略拴在“刚刚采样这批数据时的上一轮策略 \(\pi_{\theta_{\text{old}}}\)”附近（防步子迈太大导致训练崩溃）！</small></div>
+
+<p>TRPO 理论上极其漂亮（拥有单调策略改进下界保证），为什么大模型不用它？因为求解带二次 \(\KL\) 约束的最优化问题，需要对目标做一阶线性化、对 \(\KL\) 约束做二阶泰勒展开（构造 Fisher 信息矩阵 \(F\)），再跑<strong>共轭梯度（Conjugate Gradient）</strong>迭代计算海森向量积 \(F^{-1} g\) 与回溯线搜索——对拥有数十亿乃至千亿参数的 LLM Transformer 而言，不仅二阶计算与显存开销高到不可接受，而且与 AdamW、Dropout、混合精度等现代深度学习基础设施格格不入。</p>
+
+<h3>4.4 第三阶（Attempt 3）：PPO 裁剪代理目标（Clipped Surrogate Objective）</h3>
+
+<p>2017 年，John Schulman 等人提出了一个天才般简洁的一阶替代方案——<strong>PPO（Proximal Policy Optimization，<a class="chip" href="../../lecture_15.pdf#page=53">PDF p.53</a> Attempt 3：<em>Clip the ratios at some eps</em>）</strong>！既然我们不想费劲求解二阶约束，那干脆直接把概率比 \(\rho_t(\theta) = \frac{\pitheta(a \mid s)}{\pi_{\theta_k}(a \mid s)}\) <strong>硬裁剪（clip）</strong>在 \([1 - \epsilon,\, 1 + \epsilon]\) 区间内（典型值 \(\epsilon = 0.2\)），再取未裁剪项与裁剪项的<strong>悲观最小值（pessimistic lower bound）</strong>：</p>
+
+<div class="formula">\[
+  L(s, a, \theta_k, \theta) \;=\; \min\!\left(\, \frac{\pitheta(a \mid s)}{\pi_{\theta_k}(a \mid s)}\, A^{\pi_{\theta_k}}(s, a),\;\; \clip\!\left(\frac{\pitheta(a \mid s)}{\pi_{\theta_k}(a \mid s)},\, 1 - \epsilon,\, 1 + \epsilon\right) A^{\pi_{\theta_k}}(s, a) \,\right)
+\]<small>严格对应 <a class="chip" href="../../lecture_15.pdf#page=53">PDF p.53</a> Attempt 3 原图公式。只需纯一阶自动微分（直接丢给 AdamW），无需 Fisher 矩阵、无需共轭梯度，即可把单步策略更新牢牢锁在信任域内！</small></div>
+
+<p><strong>初学者最容易一知半解的地方：外面那个 \(\min(\cdot, \cdot)\) 到底在干什么？</strong>如果不取 \(\min\)，只写 \(\clip(\rho_t, 1-\epsilon, 1+\epsilon)\hat{A}_t\) 会出什么大祸？让我们分 \(\hat{A}_t &gt; 0\)（好动作）与 \(\hat{A}_t &lt; 0\)（坏动作）两种情况做彻底的分段几何拆解：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>情形</th>
+      <th>比值区间</th>
+      <th>\(\min(\rho A,\, \clip(\rho, 1-\epsilon, 1+\epsilon)A)\) 精确取值</th>
+      <th>关于 \(\rho\) 的梯度</th>
+      <th>物理机制解读（为何必须取 \(\min\)！）</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="3"><strong>好词元<br>\(A &gt; 0\)</strong><br>（想拉高 \(\rho\)）</td>
+      <td>\(\rho &gt; 1 + \epsilon\)</td>
+      <td><strong>\((1 + \epsilon) A\)</strong>（常数平台！）</td>
+      <td><strong>\(0\)（截断停手！）</strong></td>
+      <td>概率已经比旧策略拉高了 \(+20\%\)，激励封顶，不再给任何继续猛拉的梯度，防止贪婪过冲！</td>
+    </tr>
+    <tr>
+      <td>\(1 - \epsilon \le \rho \le 1 + \epsilon\)</td>
+      <td>\(\rho A\)</td>
+      <td>\(+A &gt; 0\)</td>
+      <td>信任域内正常向上推进策略概率。</td>
+    </tr>
+    <tr>
+      <td><strong>\(\rho &lt; 1 - \epsilon\)</strong></td>
+      <td><strong>\(\rho A\)（不截断！）</strong></td>
+      <td><strong>\(+A &gt; 0\)（强力拉回！）</strong></td>
+      <td><strong>取 \(\min\) 的精髓！</strong>万一由于其他样本干扰把好词元压低到了 \(1-\epsilon\) 以下，不能截断梯度——必须保留满额正梯度把它迅速拉回信任域！</td>
+    </tr>
+    <tr>
+      <td rowspan="3"><strong>坏词元<br>\(A &lt; 0\)</strong><br>（想压低 \(\rho\)）</td>
+      <td>\(\rho &lt; 1 - \epsilon\)</td>
+      <td><strong>\((1 - \epsilon) A\)</strong>（常数平台！）</td>
+      <td><strong>\(0\)（截断停手！）</strong></td>
+      <td>坏词元概率已经比旧策略砍掉 \(-20\%\)，惩罚封顶，防止把正常词元打到概率归零而毁掉语言分布！</td>
+    </tr>
+    <tr>
+      <td>\(1 - \epsilon \le \rho \le 1 + \epsilon\)</td>
+      <td>\(\rho A\)</td>
+      <td>\(A &lt; 0\)</td>
+      <td>信任域内正常向下压低策略概率。</td>
+    </tr>
+    <tr>
+      <td><strong>\(\rho &gt; 1 + \epsilon\)</strong></td>
+      <td><strong>\(\rho A\)（不截断！）</strong></td>
+      <td><strong>\(A &lt; 0\)（强力打回！）</strong></td>
+      <td><strong>取 \(\min\) 的精髓！</strong>如果坏词元概率反而飙升到了 \(1+\epsilon\) 以上，\(\rho A &lt; (1+\epsilon)A\)（更负），\(\min\) 会立刻选出更负的未裁剪分支，保留强负梯度把它狠狠压回去！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>一句话总结 <strong>\(\PPO\) 的不对称悲观美学</strong>：<strong>“对有利方向的过度贪婪果断踩刹车（梯度归零），对不利方向的意外失控绝不封顶（梯度全开拉回）！”</strong> 把这幅几何图像刻在脑子里，下面这张原创双子图就是整个 \(\PPO\) 算法的灵魂写真：</p>
+
+<!-- 原创高清 SVG 5-1：PPO 裁剪代理目标曲线（A > 0 vs A < 0） -->
+<div class="diagram-box">
+  <svg viewBox="0 0 860 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="PPO 裁剪代理目标函数几何图像：左侧展示优势 A 大于 0 时的上限封顶与下侧不截断拉回，右侧展示优势 A 小于 0 时的下限封顶与上侧不截断打回">
+    <rect x="0" y="0" width="860" height="390" rx="10" fill="#faf8f3"/>
+    <text x="430" y="28" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">PPO 裁剪代理目标几何解析：L(ρ, A) = min(ρ·A, clip(ρ, 1−ε, 1+ε)·A)（PDF p.53）</text>
+    <text x="430" y="48" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#78705d">灰色阴影 = 信任域 [1−ε, 1+ε]（典型 ε = 0.2） · 虚线 = 未裁剪线性项 ρ·A · 粗实线 = PPO 悲观下界 min(...)</text>
+
+    <!-- ============ 左面板：A > 0 ============ -->
+    <rect x="24" y="64" width="394" height="296" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.4"/>
+    <rect x="24" y="64" width="394" height="32" rx="8" fill="#1f5a4c"/>
+    <text x="221" y="85" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#ffffff">情形一：好词元（优势 A &gt; 0，目标：拉高比值 ρ）</text>
+
+    <!-- 信任域底纹 [1-eps, 1+eps]: x from 170 to 274 -->
+    <rect x="170" y="112" width="104" height="192" fill="#e9f2ee" fill-opacity="0.72"/>
+    <!-- 坐标轴 -->
+    <line x1="68" y1="304" x2="392" y2="304" stroke="#4c4636" stroke-width="1.5"/>
+    <polygon points="390,300 398,304 390,308" fill="#4c4636"/>
+    <line x1="68" y1="304" x2="68" y2="112" stroke="#4c4636" stroke-width="1.5"/>
+    <polygon points="64,114 68,106 72,114" fill="#4c4636"/>
+    <text x="388" y="324" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="10.5" fill="#4c4636">ρ = πθ / πold</text>
+    <text x="58" y="122" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#4c4636">L</text>
+
+    <!-- 关键刻度垂直虚线: x(0.8)=170, x(1.0)=222, x(1.2)=274 -->
+    <line x1="170" y1="114" x2="170" y2="304" stroke="#78705d" stroke-width="1" stroke-dasharray="4,3"/>
+    <line x1="222" y1="114" x2="222" y2="304" stroke="#9c7a2a" stroke-width="1.1" stroke-dasharray="3,3"/>
+    <line x1="274" y1="114" x2="274" y2="304" stroke="#78705d" stroke-width="1" stroke-dasharray="4,3"/>
+    <text x="170" y="320" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636">1−ε</text>
+    <text x="222" y="320" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#9c7a2a">1.0</text>
+    <text x="274" y="320" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636">1+ε</text>
+
+    <!-- 未裁剪线性项 ρA (虚线): 从 (90, 290) 穿过 (222, 200) 到 (370, 100) -->
+    <line x1="88" y1="292" x2="368" y2="108" stroke="#a49a83" stroke-width="1.6" stroke-dasharray="5,4"/>
+    <text x="352" y="138" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">未裁剪 ρ·A</text>
+
+    <!-- PPO 悲观实线 L: (88, 292) -> (274, 170) -> (382, 170) -->
+    <polyline points="88,292 274,170 382,170" fill="none" stroke="#1f5a4c" stroke-width="3.2" stroke-linejoin="round"/>
+    <!-- 关键点标记 -->
+    <circle cx="222" cy="204" r="4.5" fill="#9c7a2a"/>
+    <circle cx="274" cy="170" r="4.5" fill="#1f5a4c"/>
+    <!-- 水平虚线标注 (1+eps)A -->
+    <line x1="68" y1="170" x2="274" y2="170" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="3,3" stroke-opacity="0.5"/>
+    <text x="115" y="164" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">(1+ε)·A 上限</text>
+
+    <!-- 语义注释框 -->
+    <rect x="282" y="182" width="124" height="46" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+    <text x="344" y="200" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" font-weight="700" fill="#a1522c">梯度 = 0（封顶停手）</text>
+    <text x="344" y="218" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">禁止贪婪猛拉 ρ &gt; 1+ε</text>
+
+    <rect x="74" y="110" width="134" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="141" y="128" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" font-weight="700" fill="#1f5a4c">不截断！梯度 = +A</text>
+    <text x="141" y="145" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">跌破 1−ε 立刻强力拉回</text>
+    <line x1="126" y1="154" x2="126" y2="258" stroke="#1f5a4c" stroke-width="1.1" stroke-dasharray="3,2"/>
+    <circle cx="126" cy="267" r="3.5" fill="#1f5a4c"/>
+
+    <text x="221" y="346" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">起点 ρ=1 处向右推，到达 1+ε 即平稳刹车</text>
+
+    <!-- ============ 右面板：A < 0 ============ -->
+    <rect x="442" y="64" width="394" height="296" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.4"/>
+    <rect x="442" y="64" width="394" height="32" rx="8" fill="#a1522c"/>
+    <text x="639" y="85" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#ffffff">情形二：坏词元（优势 A &lt; 0，目标：压低比值 ρ）</text>
+
+    <!-- 信任域底纹 [1-eps, 1+eps]: x from 588 to 692 -->
+    <rect x="588" y="112" width="104" height="192" fill="#fbf0e5" fill-opacity="0.72"/>
+    <!-- 坐标轴（纵轴 L ≤ 0，横轴画在顶部 y=132 作为 L=0 基准线！） -->
+    <line x1="486" y1="132" x2="810" y2="132" stroke="#4c4636" stroke-width="1.5"/>
+    <polygon points="808,128 816,132 808,136" fill="#4c4636"/>
+    <line x1="486" y1="306" x2="486" y2="114" stroke="#4c4636" stroke-width="1.5"/>
+    <polygon points="482,116 486,108 490,116" fill="#4c4636"/>
+    <text x="806" y="124" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="10.2" fill="#4c4636">ρ (L=0 轴)</text>
+    <text x="476" y="122" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#4c4636">L</text>
+
+    <!-- 关键刻度垂直虚线: x(0.8)=588, x(1.0)=640, x(1.2)=692 -->
+    <line x1="588" y1="132" x2="588" y2="306" stroke="#78705d" stroke-width="1" stroke-dasharray="4,3"/>
+    <line x1="640" y1="132" x2="640" y2="306" stroke="#9c7a2a" stroke-width="1.1" stroke-dasharray="3,3"/>
+    <line x1="692" y1="132" x2="692" y2="306" stroke="#78705d" stroke-width="1" stroke-dasharray="4,3"/>
+    <text x="588" y="322" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636">1−ε</text>
+    <text x="640" y="322" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.5" font-weight="700" fill="#9c7a2a">1.0</text>
+    <text x="692" y="322" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636">1+ε</text>
+
+    <!-- 未裁剪线性项 ρA (斜向下，因为 A < 0): 从 (506, 145) 经 (588, 194) (640, 226) 到 (786, 304) -->
+    <line x1="506" y1="145" x2="780" y2="302" stroke="#a49a83" stroke-width="1.6" stroke-dasharray="5,4"/>
+    <text x="560" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#78705d">未裁剪 ρ·A</text>
+
+    <!-- PPO 悲观实线 L: 左侧平台 (496, 194) -> (588, 194)，右侧不截断继续下探 -> (780, 302) -->
+    <polyline points="496,194 588,194 780,302" fill="none" stroke="#a1522c" stroke-width="3.2" stroke-linejoin="round"/>
+    <!-- 关键点标记 -->
+    <circle cx="588" cy="194" r="4.5" fill="#a1522c"/>
+    <circle cx="640" cy="224" r="4.5" fill="#9c7a2a"/>
+    <text x="540" y="185" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" font-weight="700" fill="#a1522c">(1−ε)·A 上限</text>
+
+    <!-- 语义注释框 -->
+    <rect x="492" y="232" width="122" height="46" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="553" y="250" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" font-weight="700" fill="#1f5a4c">梯度 = 0（封顶停手）</text>
+    <text x="553" y="268" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">防止压死 ρ &lt; 1−ε 崩坏</text>
+
+    <rect x="692" y="186" width="134" height="46" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+    <text x="759" y="204" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" font-weight="700" fill="#a1522c">不截断！梯度 = A &lt; 0</text>
+    <text x="759" y="222" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">若涨超 1+ε 立刻狠狠打回</text>
+
+    <text x="639" y="346" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">起点 ρ=1 处向左压，到达 1−ε 即平稳刹车</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 5-1</strong> · \(\PPO\) 裁剪代理目标函数 \(L(\rho, A) = \min\!\bigl(\rho A,\, \clip(\rho, 1-\epsilon, 1+\epsilon)A\bigr)\) 的完整几何剖析（对照 <a class="chip" href="../../lecture_15.pdf#page=53">PDF p.53</a>）。两幅图共同体现“悲观下界（pessimistic bound）”的核心设计：无论 \(A &gt; 0\) 还是 \(A &lt; 0\)，目标只在<strong>获益过猛的一侧</strong>拍平截断（梯度归零），而在<strong>恶化失控的一侧</strong>完全敞开（保留全额纠偏梯度）。</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=53">PDF p.53</a></div>
+
+<h2 id="sec-ppo-systems">5 · LLM 场景下 PPO 的系统工程现实：四模型驻留与 PyTorch 实现</h2>
+
+<p>数学上推导完 \(\PPO\)，你可能觉得：“就一个 <code>min</code> 加一个 <code>clip</code>，怎么 Tatsu 在 <a class="chip" href="../../lecture_15.pdf#page=49">PDF p.49</a> 会把 \(\PPO\) 形容为 <em>very finicky（极其娇气难伺候）</em>？”只要把目光从黑板移到真实的 GPU 集群上，你瞬间就能体会到工业界工程师的痛苦！</p>
+
+<h3>5.1 恐怖的“四模型同堂”显存账本与在线采样瓶颈</h3>
+
+<p>跑一次标准的同规模 LLM-PPO 训练（即 Stiennon p.52 描述的“奖励模型、策略模型、价值模型同尺寸”设定），你的 GPU 显存里必须同时供养<strong>四尊大佛</strong>：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>模型组件</th>
+      <th>参数状态</th>
+      <th>显存构成（每参数字节数 · 混合精度 bf16 + AdamW fp32）</th>
+      <th>以 70B 模型估算显存</th>
+      <th>训练循环中的职责</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>1. 策略模型 Actor \(\pitheta\)</strong></td>
+      <td>可训练（Trainable）</td>
+      <td>\(2\)（bf16 权重）\(+ 2\)（梯度）\(+ 4\)（fp32 主权重）\(+ 8\)（Adam \(m, v\)）\(= \mathbf{16\text{ B/param}}\)</td>
+      <td><strong>\(\approx 1{,}120\text{ GB}\)</strong></td>
+      <td>在线自回归生成回复 + 执行 \(\PPO\) 裁剪更新（及可选 <code>ptx</code> 更新）</td>
+    </tr>
+    <tr>
+      <td><strong>2. 价值模型 Critic \(V_{\psi}\)</strong></td>
+      <td>可训练（Trainable）</td>
+      <td>同上（独立 Transformer，由 RM 初始化）\(= \mathbf{16\text{ B/param}}\)</td>
+      <td><strong>\(\approx 1{,}120\text{ GB}\)</strong></td>
+      <td>预测每个 token 前缀的状态价值 \(V_{\psi}(s_t)\)，用于计算 GAE 优势</td>
+    </tr>
+    <tr>
+      <td><strong>3. 参考模型 Ref \(\piref\)</strong></td>
+      <td>冻结（Frozen）</td>
+      <td>仅需 bf16 推理权重 \(= \mathbf{2\text{ B/param}}\)</td>
+      <td><strong>\(\approx 140\text{ GB}\)</strong></td>
+      <td>前向计算 \(\log \piref(y_t \mid s_t)\)，构造逐词元 \(\KL\) 惩罚锚点</td>
+    </tr>
+    <tr>
+      <td><strong>4. 奖励模型 RM \(\rphi\)</strong></td>
+      <td>冻结（Frozen）</td>
+      <td>仅需 bf16 推理权重 \(= \mathbf{2\text{ B/param}}\)</td>
+      <td><strong>\(\approx 140\text{ GB}\)</strong></td>
+      <td>对整条回复末尾输出终端标量分 \(\rphi(x, y)\)</td>
+    </tr>
+    <tr>
+      <td><strong>四模型合计（不含激活与 KV Cache）</strong></td>
+      <td>2 训 + 2 冻</td>
+      <td><strong>\(36\text{ B/param}\)（是纯 \(\SFT\) 的 \(2.25\times\)，且还没算海量推理 KV Cache！）</strong></td>
+      <td><strong>\(\approx 2{,}520\text{ GB}\)</strong><br>（至少 32+ 张 80GB H100 才刚够放权重！）</td>
+      <td>若采用轻量 RM/Critic（如 InstructGPT 用 6B 陪跑 175B）可缓解，但会牺牲价值估计精度</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>除了恐怖的显存墙，\(\PPO\) 还有两大让系统工程师彻夜难眠的结构性瓶颈：</p>
+<ul>
+  <li><strong>在线自回归生成的严重算力空泡（Online Rollout Bottleneck）</strong>：每一个外循环都必须先让 Actor 在推理模式下逐词元自回归生成一大批长回复（Rollout 阶段，属于 <strong>Memory-Bandwidth Bound</strong>），然后停下来由 Ref、RM、Critic 做并行前向打分（Scoring 阶段），最后才进入 Actor/Critic 的多轮反向传播训练（Training 阶段，属于 <strong>Compute Bound</strong>）。实测中，<strong>超过 70%–80% 的墙钟时间（wall-clock time）消耗在慢吞吞的自回归采样阶段</strong>！而且同一批次内回复长度参差不齐（一条 50 token，另一条 2048 token），若不引入 vLLM / SGLang 连续批处理与异步权重同步框架，大批 GPU 会白白空转等最后一条长尾序列吐完 EOS。</li>
+  <li><strong>超参数与实现细节极端脆弱（Finicky Implementation Sensitivity）</strong>：一个微小的工程 bug 就足以让 \(\PPO\) 悄悄失效或原地炸毁——例如：
+    <ol>
+      <li><em>优势白化（Advantage Whitening）</em>：必须在每个 mini-batch 上对 \(\hat{A}_t\) 做零均值、单位方差标准化，否则奖励尺度漂移会瞬间撑爆学习率；</li>
+      <li><em>Critic 预热（Critic Warmup）</em>：哪怕用 RM 初始化了 Critic，RM 只见过完整回复的 EOS 位置，从未学过给中间半截前缀打分！因此在训练最初几十步常冻结 Actor、先单独热身 Critic，防止早期乱七八糟的 \(\hat{A}_t\) 把 Actor 带偏；</li>
+      <li><em>自适应 \(\KL\) 系数 \(\beta\) 与 Value Clipping</em>：固定 \(\beta\) 太小会奖励劫持，太大又寸步难行；同时 Actor 学习率通常比 Critic 小 \(3\text{–}10\times\)（例如 Actor <code>1e-6</code>，Critic <code>5e-6</code>）。</li>
+    </ol>
+  </li>
+</ul>
+
+<!-- 原创高清 SVG 5-2：LLM 场景下 PPO 四模型训练架构与数据流图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 860 450" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LLM 场景下四模型 PPO-ptx 训练架构与数据流图：展示提示词采样、Actor 自回归生成、冻结 Ref 与 RM 与 Critic 并行打分、GAE 优势计算，以及裁剪 PPO 与预训练梯度混合更新回环">
+    <rect x="0" y="0" width="860" height="450" rx="10" fill="#faf8f3"/>
+    <text x="430" y="26" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">LLM 场景下 PPO / PPO-ptx 四模型训练架构与在线数据流（Stiennon 2020 &amp; InstructGPT 2022）</text>
+    <text x="430" y="45" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">深绿 = 可训练模型（Actor / Critic） · 灰蓝 = 冻结模型（Ref / RM） · 橙红 = 在线采样与 GAE 核心环路 · 金色 = PPO-ptx 防对齐税支路</text>
+
+    <!-- 阶段 1：提示词批次 -->
+    <rect x="20" y="72" width="118" height="86" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.6"/>
+    <text x="79" y="98" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#5c4d22">① 提示词批次</text>
+    <text x="79" y="118" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" fill="#4c4636">x ~ D_prompt</text>
+    <text x="79" y="138" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#78705d">用户真实查询</text>
+
+    <!-- 箭头 ① -> ② -->
+    <line x1="138" y1="115" x2="164" y2="115" stroke="#4c4636" stroke-width="1.8"/>
+    <polygon points="162,110 170,115 162,120" fill="#4c4636"/>
+
+    <!-- 阶段 2：Actor 在线自回归 Rollout -->
+    <rect x="172" y="64" width="194" height="106" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+    <rect x="172" y="64" width="194" height="28" rx="8" fill="#1f5a4c"/>
+    <text x="269" y="83" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">② 模型 1：Actor πθ（可训练）</text>
+    <text x="269" y="111" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">在线自回归采样 Rollout</text>
+    <text x="269" y="129" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.6" fill="#4c4636">y = (y1..yT) ~ π_old(·|x)</text>
+    <text x="269" y="147" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#a1522c">耗时占 70%+ · 记录 log π_old</text>
+    <text x="269" y="162" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#78705d">（初始拷贝自 SFT 检查点）</text>
+
+    <!-- 从 ② 向下分叉到三个打分模型 -->
+    <line x1="366" y1="115" x2="404" y2="115" stroke="#4c4636" stroke-width="1.8"/>
+    <line x1="404" y1="96" x2="404" y2="278" stroke="#4c4636" stroke-width="1.8"/>
+    <!-- 分叉箭头到 Ref -->
+    <line x1="404" y1="96" x2="428" y2="96" stroke="#4c4636" stroke-width="1.6"/>
+    <polygon points="426,91 434,96 426,101" fill="#4c4636"/>
+    <!-- 分叉箭头到 RM -->
+    <line x1="404" y1="186" x2="428" y2="186" stroke="#4c4636" stroke-width="1.6"/>
+    <polygon points="426,181 434,186 426,191" fill="#4c4636"/>
+    <!-- 分叉箭头到 Critic -->
+    <line x1="404" y1="278" x2="428" y2="278" stroke="#4c4636" stroke-width="1.6"/>
+    <polygon points="426,273 434,278 426,283" fill="#4c4636"/>
+
+    <!-- 模型 2：Frozen Ref -->
+    <rect x="436" y="62" width="186" height="72" rx="8" fill="#ffffff" stroke="#5b7a9d" stroke-width="1.6"/>
+    <rect x="436" y="62" width="186" height="24" rx="8" fill="#5b7a9d"/>
+    <text x="529" y="78" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#ffffff">模型 2：Ref π_ref（冻结）</text>
+    <text x="529" y="103" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" fill="#2a251d">输出逐 token log π_ref(yt|st)</text>
+    <text x="529" y="121" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">计算 −β·log(π_old / π_ref)</text>
+
+    <!-- 模型 3：Frozen RM -->
+    <rect x="436" y="150" width="186" height="72" rx="8" fill="#ffffff" stroke="#5b7a9d" stroke-width="1.6"/>
+    <rect x="436" y="150" width="186" height="24" rx="8" fill="#5b7a9d"/>
+    <text x="529" y="166" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#ffffff">模型 3：RM r_φ（冻结）</text>
+    <text x="529" y="191" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" fill="#2a251d">仅在 EOS 输出标量 r_φ(x, y)</text>
+    <text x="529" y="209" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">已做零均值校准（Stiennon）</text>
+
+    <!-- 模型 4：Trainable Critic -->
+    <rect x="436" y="240" width="186" height="78" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+    <rect x="436" y="240" width="186" height="24" rx="8" fill="#1f5a4c"/>
+    <text x="529" y="256" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#ffffff">模型 4：Critic V_ψ（可训练）</text>
+    <text x="529" y="281" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" fill="#2a251d">输出每步前缀价值 V_ψ(s_t)</text>
+    <text x="529" y="299" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#1f5a4c">独立参数，由 RM 权重初始化！</text>
+
+    <!-- 汇合到 ③ GAE 与塑造奖励 -->
+    <line x1="622" y1="98" x2="652" y2="98" stroke="#4c4636" stroke-width="1.6"/>
+    <line x1="622" y1="186" x2="652" y2="186" stroke="#4c4636" stroke-width="1.6"/>
+    <line x1="622" y1="278" x2="652" y2="278" stroke="#4c4636" stroke-width="1.6"/>
+    <line x1="652" y1="98" x2="652" y2="278" stroke="#4c4636" stroke-width="1.6"/>
+    <line x1="652" y1="186" x2="674" y2="186" stroke="#4c4636" stroke-width="1.8"/>
+    <polygon points="672,181 680,186 672,191" fill="#4c4636"/>
+
+    <!-- ③ GAE 计算盒 -->
+    <rect x="682" y="106" width="158" height="162" rx="8" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.6"/>
+    <text x="761" y="129" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#a1522c">③ 奖励塑造与 GAE</text>
+    <line x1="696" y1="140" x2="826" y2="140" stroke="#e5dfd0" stroke-width="1"/>
+    <text x="761" y="160" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#2a251d">R_t = −β·KL_t</text>
+    <text x="761" y="177" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#2a251d">R_T = r_φ − β·KL_T</text>
+    <text x="761" y="201" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#a1522c">δ_t = R_t+V(s_t+1)−V(s_t)</text>
+    <text x="761" y="220" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" font-weight="700" fill="#a1522c">Â_t = Σ(γλ)^l · δ_{t+l}</text>
+    <text x="761" y="246" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">+ 批内白化 (mean 0, std 1)</text>
+    <text x="761" y="261" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">回报目标 R̂_t = Â_t + V_old</text>
+
+    <!-- ④ 底部多轮 PPO 更新框 -->
+    <path d="M 761 268 L 761 362 L 486 362" fill="none" stroke="#a1522c" stroke-width="1.8"/>
+    <polygon points="488,357 480,362 488,367" fill="#a1522c"/>
+
+    <rect x="172" y="330" width="306" height="96" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.8"/>
+    <text x="325" y="352" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#1f5a4c">④ 多轮 Mini-Batch PPO 参数更新（2–4 Epochs）</text>
+    <text x="325" y="373" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" fill="#2a251d">Actor 损失：−min(ρ·Â, clip(ρ, 1−ε, 1+ε)·Â)</text>
+    <text x="325" y="392" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" fill="#2a251d">Critic 损失：0.5 · (V_ψ(s_t) − R̂_t)²</text>
+    <text x="325" y="412" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#9c7a2a">若启用 PPO-ptx：额外叠加 −γ · log πθ(x_pretrain)</text>
+
+    <!-- 左侧 PPO-ptx 预训练语料支路 -->
+    <rect x="20" y="338" width="118" height="80" rx="8" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+    <text x="79" y="362" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.4" font-weight="700" fill="#5c4d22">预训练语料批</text>
+    <text x="79" y="381" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" fill="#4c4636">x ~ D_pretrain</text>
+    <text x="79" y="401" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#9c7a2a">防对齐税（γ &gt; 0）</text>
+    <line x1="138" y1="378" x2="164" y2="378" stroke="#9c7a2a" stroke-width="1.6" stroke-dasharray="4,2"/>
+    <polygon points="162,373 170,378 162,383" fill="#9c7a2a"/>
+
+    <!-- 更新箭头回到 Actor (②) 和 Critic (模型 4) -->
+    <path d="M 269 330 L 269 178" fill="none" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="5,3"/>
+    <polygon points="264,180 269,172 274,180" fill="#1f5a4c"/>
+    <text x="234" y="256" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">更新 πθ</text>
+    <text x="234" y="271" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#78705d">进入下轮采样</text>
+
+    <path d="M 478 348 L 529 348 L 529 326" fill="none" stroke="#1f5a4c" stroke-width="1.6" stroke-dasharray="5,3"/>
+    <polygon points="524,328 529,320 534,328" fill="#1f5a4c"/>
+    <text x="556" y="344" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">更新 V_ψ</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 5-2</strong> · LLM 场景下经典四模型 \(\PPO\) / <code>PPO-ptx</code> 训练闭环全景图。每一轮外循环必须串行经历“在线自回归采样 → Ref/RM/Critic 三路前向打分 → 逐 token \(\KL\) 奖励塑造与 GAE → 多轮裁剪更新”，显存占用高达纯 \(\SFT\) 的 \(2.25\times\) 以上且推理–训练异构切换开销巨大。</div>
+</div>
+
+<h3>5.2 教学级 PyTorch 核心实现：逐词元 KL 塑造、GAE 与 PPO-ptx 单步更新</h3>
+
+<p>读完几十行数学不如亲眼看一遍清晰的代码骨架。下面这份 50 行教学级 PyTorch 实现将本模块的全部核心公式——<strong>逐词元 \(\KL\) 惩罚塑造、反向递推 GAE、优势白化、PPO 裁剪代理损失、Critic 价值损失与 <code>PPO-ptx</code> 预训练混合</strong>——一一映射为可执行张量运算：</p>
+
+<pre class="code-block"><code>import torch
+import torch.nn.functional as F
+
+@torch.no_grad()
+def compute_kl_rewards_and_gae(
+    rm_scores: torch.Tensor,         # [B]      冻结 RM 在 EOS 处输出的标量奖励 r_phi(x, y)
+    logp_old: torch.Tensor,          # [B, T]   采样时旧策略的逐 token 对数概率
+    logp_ref: torch.Tensor,          # [B, T]   冻结参考模型 SFT 的逐 token 对数概率
+    values_old: torch.Tensor,        # [B, T]   旧 Critic 预测的逐 token 状态价值 V_psi(s_t)
+    response_mask: torch.Tensor,     # [B, T]   1 表示回复 token，0 表示提示词或 padding
+    beta: float = 0.02,              # KL 惩罚系数 beta
+    gamma_disc: float = 1.0,         # GAE 折扣因子 (LLM-RLHF 通常取 1.0)
+    lam: float = 0.95,               # GAE 平滑系数 lambda
+):
+    """对应 PDF p.51-52: 构造逐 token KL 塑造奖励并递推计算 GAE 优势"""
+    # 1) 逐 token KL 惩罚项: -beta * (log pi_old - log pi_ref)
+    rewards = -beta * (logp_old - logp_ref) * response_mask
+
+    # 2) 将终端标量奖励 r_phi(x, y) 精确加到每条回复的最后一个有效 token (EOS) 位置
+    last_idx = response_mask.cumsum(dim=1).argmax(dim=1)          # [B]
+    rewards[torch.arange(rewards.size(0), device=rewards.device), last_idx] += rm_scores
+
+    # 3) 从后向前递推计算 GAE: delta_t = R_t + gamma * V(s_{t+1}) - V(s_t)
+    B, T = rewards.shape
+    advantages = torch.zeros_like(rewards)
+    last_gae = torch.zeros(B, device=rewards.device)
+    for t in reversed(range(T)):
+        next_val = values_old[:, t + 1] if t + 1 &lt; T else torch.zeros(B, device=rewards.device)
+        mask_t = response_mask[:, t]
+        delta = rewards[:, t] + gamma_disc * next_val * mask_t - values_old[:, t]
+        last_gae = (delta + gamma_disc * lam * last_gae) * mask_t
+        advantages[:, t] = last_gae
+
+    returns = advantages + values_old                              # Critic 回归目标 R_hat_t
+
+    # 4) 仅在有效回复 token 上做优势白化 (Advantage Whitening)，大幅稳定训练
+    valid_adv = advantages[response_mask.bool()]
+    adv_norm = (advantages - valid_adv.mean()) / (valid_adv.std() + 1e-8)
+    return adv_norm * response_mask, returns * response_mask
+
+
+def ppo_ptx_loss(
+    logp_new: torch.Tensor,          # [B, T]   当前可训练 Actor 的逐 token 对数概率
+    logp_old: torch.Tensor,          # [B, T]   采样时冻结的旧策略对数概率
+    values_new: torch.Tensor,        # [B, T]   当前可训练 Critic 的价值预测
+    advantages: torch.Tensor,        # [B, T]   已白化的 GAE 优势 Â_t
+    returns: torch.Tensor,           # [B, T]   价值回归目标 R_hat_t
+    response_mask: torch.Tensor,     # [B, T]   回复有效掩码
+    ptx_nll_loss: torch.Tensor = None,  # 可选：预训练语料批的交叉熵损失 -log pi_theta(x_pretrain)
+    clip_eps: float = 0.2,           # PPO 裁剪半径 epsilon (PDF p.53)
+    vf_coef: float = 0.5,            # Critic 价值损失权重
+    gamma_ptx: float = 0.0,          # InstructGPT PPO-ptx 系数 (0 为纯 PPO, &gt;0 为 PPO-ptx)
+):
+    """对应 PDF p.51 &amp; p.53: 计算 PPO 裁剪代理目标 + Critic 损失 + 可选 PPO-ptx 项"""
+    # 重要性采样比值 rho_t = pi_theta(a_t|s_t) / pi_old(a_t|s_t)
+    ratio = torch.exp(logp_new - logp_old)
+    surr1 = ratio * advantages
+    surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * advantages
+
+    # 取悲观下界 min，加负号转为最小化损失
+    mask_sum = response_mask.sum().clamp_min(1.0)
+    policy_loss = -(torch.minimum(surr1, surr2) * response_mask).sum() / mask_sum
+    value_loss = 0.5 * (((values_new - returns) ** 2) * response_mask).sum() / mask_sum
+
+    total_loss = policy_loss + vf_coef * value_loss
+    if ptx_nll_loss is not None and gamma_ptx &gt; 0.0:
+        # 最大化 +gamma * E[log pi(x)] 等价于最小化 +gamma * NLL(x)
+        total_loss = total_loss + gamma_ptx * ptx_nll_loss
+    return total_loss, policy_loss.detach(), value_loss.detach()</code></pre>
+
+<div class="warn">
+  <span class="tag">学习奖励建模与 PPO 时最容易踩中的 4 个高频认知误区</span>
+  <ul>
+    <li><strong>误区一：“PPO 目标函数里已经有 <code>clip(ρ, 1−ε, 1+ε)</code> 限制策略更新幅度了，为什么还要在奖励里额外加一项 <code>−β·KL(π || π_ref)</code>？两者是不是重复了？”</strong><br>
+      <em>纠偏</em>：完全不重复！两者的<strong>锚点对象截然不同</strong>。<code>clip</code>（或 TRPO 的 \(\KL[\pi_{\text{old}}, \pitheta] \le \delta\)）约束的是<strong>相邻两轮迭代之间</strong>的步长（防止第 \(k+1\) 步相对第 \(k\) 步迈得太大而崩盘）；但哪怕每一步只迈 \(0.05\)，走上 5000 步依然可以离初始 \(\SFT\) 模型十万八千里！而 <code>−β·KL(π || π_ref)</code> 是把策略牢牢拴在<strong>永久冻结的初始锚点 \(\piref = \pi^{\SFT}\)</strong> 附近，防止模型跑进奖励模型的分布外盲区发生奖励劫持。一个是“单步限速器”，一个是“全局安全绳”！</li>
+    <li><strong>误区二：“Bradley–Terry 奖励模型输出 <code>r(x, y) = +5.0</code> 就说明这条回复绝对质量极高，<code>r(x, y) = -1.0</code> 就说明是垃圾回复。”</strong><br>
+      <em>纠偏</em>：绝对分值在不同提示词之间<strong>不可直接跨题比较</strong>！因为 Bradley–Terry 损失只监督同一提示词 \(x\) 下的差值 \(r(x, \yw) - r(x, \yl)\)，给难题统一加 \(-5\)、给简单题统一加 \(+5\) 对训练损失零影响。这也是为什么 Stiennon 必须在训完 RM 后做参考摘要零均值归一化，且在做 Best-of-N 或多轮筛选时只能在同一提示词 \(x\) 内部比大小。</li>
+    <li><strong>误区三：“既然 PPO 的 Critic 网络 \(V_{\psi}\) 只是用来减基线降方差的，为了省显存直接和 Actor \(\pitheta\) 共享 Transformer 主干不就行了？”</strong><br>
+      <em>纠偏</em>：在 LLM 上这是著名大坑！正如 Stiennon (<a class="chip" href="../../lecture_15.pdf#page=52">PDF p.52</a>) 与附录 G.1 明确警示的：训练初期 Critic 价值回归误差巨大，共享主干会把暴力波动的价值梯度直接灌入预训练注意力层，提前破坏 Actor 的语言生成能力。所以经典 LLM-PPO 坚持 Actor 与 Critic 彻底分离参数，并用 RM 权重初始化 Critic。（当然，到了 Lecture 16 要讲的 <strong>GRPO</strong> 中，人们通过“对同一提示词采样一组回复，直接用组内均值当基线”彻底免掉了整个 Critic 网络——这是后话！）</li>
+    <li><strong>误区四：“只要把奖励模型训到验证集准确率很高，再把 PPO 的 reward 曲线一路推高，模型就一定越来越强。”</strong><br>
+      <em>纠偏</em>：这是 \(\RLHF\) 最危险的幻觉！一旦策略偏离 \(\piref\) 超过临界点，代理奖励 \(\rphi\) 会继续一路飙升，而真实人类评价却会先升后降甚至崩塌——这就是模块 8 将要深挖的 <strong>Reward Overoptimization（古德哈特定律）</strong>。在此之前，下一模块（模块 6）先回答工程师们最迫切的心声：<strong>面对如此臃肿娇气的四模型 \(\PPO\)，我们能不能把奖励模型、Critic 和在线采样统统扔进垃圾桶？</strong></li>
+  </ul>
+</div>
+
+<h2 id="sec-quiz">6 · 分层自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [概念与对称性 · 模仿 vs 优化及 Bradley–Terry 平移不变性] 结合 PDF p.50–52 回答：(1) 为什么说“语言模型在 \(\RLHF\) 中是策略（Policy）而非分布模型”？这与 \(\SFT\) 的本质区别是什么？(2) 证明若将奖励函数变换为 \(\tilde{r}(x, y) = r(x, y) + c(x)\)（其中 \(c(x)\) 仅依赖提示词 \(x\)），Bradley–Terry 成对偏好概率与 Stiennon 损失值严格不变；并说明这为何要求 Stiennon 在训完奖励模型后对参考摘要输出做零均值归一化。</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>分布模型 vs 策略模型</strong>：\(\SFT\) 的目标是拟合参考分布 \(\hat{p}(y \mid x) \approx p^{*}(y \mid x)\)，忠实复现训练样本的概率分布与多样性，但能力受限于示范数据本身且难以利用负样本；\(\RLHF\) 的目标是最大化期望奖励 \(\max_p \E_p[R(y, x)]\)，把每个词元选择视作追求高分的序贯决策动作——它允许模型借助生成–验证鸿沟超越示范者平均水平，但也会在缺乏约束时倾向于把概率质量集中到少数高分模式（埋下模式坍塌隐患）。</li>
+        <li><strong>平移不变性证明与归一化的必要性</strong>：
+          \[
+            \sigma\!\bigl(\tilde{r}(x, \yw) - \tilde{r}(x, \yl)\bigr)
+            = \sigma\!\bigl((r(x, \yw) + c(x)) - (r(x, \yl) + c(x))\bigr)
+            = \sigma\!\bigl(r(x, \yw) - r(x, \yl)\bigr)
+          \]
+          因此加任意只与 \(x\) 有关的偏移量 \(c(x)\) 都不改变训练损失，这意味着 RM 学出的绝对零点是未约束的（可能漂移到 \(+10\) 或 \(-20\)）。如果不做零均值归一化，进入 \(\PPO\) 阶段后初始回报带有巨大的系统性偏置，会导致 Critic 价值回归和优势估计在起步期剧烈震荡。将参考摘要均分归零，确保 \(\SFT\) 基线的初始期望奖励落在 \(0\) 附近，大幅提升 \(\PPO\) 初期稳定性。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [数学证明 · 基线无偏性与 Critic 独立初始化] (1) 从定义出发，严格证明在策略梯度中减去任意仅依赖状态 \(s_t\) 的基线函数 \(b(s_t)\) 后，梯度估计 \(\E[\bigl(Q(s_t, a_t) - b(s_t)\bigr)\nabla_{\theta} \log \pitheta(a_t \mid s_t)]\) 依然与原始策略梯度完全无偏等价。(2) 依据 Stiennon (PDF p.52)，说明为什么 LLM-PPO 的 Critic 网络 \(V_{\psi}\) 必须使用与 Actor 完全分离的 Transformer 参数，并且用奖励模型而非随机权重初始化。</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>基线无偏性证明</strong>：只需证明被减去的基线项期望恒为零：
+          \[
+            \E_{a_t \sim \pitheta(\cdot \mid s_t)}\!\bigl[b(s_t)\nabla_{\theta} \log \pitheta(a_t \mid s_t)\bigr]
+            = b(s_t) \sum_{a_t} \pitheta(a_t \mid s_t) \frac{\nabla_{\theta} \pitheta(a_t \mid s_t)}{\pitheta(a_t \mid s_t)}
+            = b(s_t)\nabla_{\theta}\!\left(\sum_{a_t} \pitheta(a_t \mid s_t)\right)
+            = b(s_t)\nabla_{\theta}(1) = 0
+          \]
+          因此减去 \(b(s_t)\) 不引入任何偏差，却能把回报居中到零附近、显著压缩梯度方差。</li>
+        <li><strong>独立参数 + RM 初始化的工程理由</strong>：
+          <ul>
+            <li><em>为何独立参数</em>：训练早期 Critic 尚未学会准确估计中间前缀的价值，价值回归损失的梯度大且噪；若与 Actor 共享骨干网络，这些剧烈梯度会直接破坏预训练好的语言模型表征，引发语言能力退化。</li>
+            <li><em>为何用 RM 初始化</em>：RM 已经学会了理解指令与回复质量之间的映射，只是尚未校准中间前缀的期望值；从 RM 参数起步比从零随机初始化收敛快得多，能尽早向 Actor 提供高质量的优势信号 \(\hat{A}_t\)。</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [数值验算 · PPO 裁剪代理目标的不对称悲观机制] 设 PPO 裁剪超参 \(\epsilon = 0.2\)（即信任域为 \([0.8, 1.2]\)）。对以下四个词元状态，请分别计算未裁剪项 \(\rho A\)、裁剪项 \(\clip(\rho, 0.8, 1.2)A\)、最终 PPO 目标 \(L = \min(\cdot, \cdot)\)，以及关于 \(\rho\) 的导数 \(\frac{\partial L}{\partial \rho}\)（是活跃还是归零？）：<br>(a) \(\hat{A} = +2.0,\; \rho = 1.35\)；(b) \(\hat{A} = +2.0,\; \rho = 0.65\)；(c) \(\hat{A} = -2.0,\; \rho = 0.65\)；(d) \(\hat{A} = -2.0,\; \rho = 1.35\)。</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ul>
+        <li><strong>(a) 好词元过冲（\(A = +2.0, \rho = 1.35\)）</strong>：\(\rho A = +2.70\)；\(\clip(1.35) A = 1.2 \times 2.0 = +2.40\)。取 \(\min\) 得 <strong>\(L = +2.40\)</strong>（选中裁剪项），<strong>梯度 \(\frac{\partial L}{\partial \rho} = 0\)</strong>（刹车停手，不再继续猛拉）。</li>
+        <li><strong>(b) 好词元意外跌出（\(A = +2.0, \rho = 0.65\)）</strong>：\(\rho A = +1.30\)；\(\clip(0.65) A = 0.8 \times 2.0 = +1.60\)。取 \(\min\) 得 <strong>\(L = +1.30\)</strong>（选中未裁剪项！），<strong>梯度 \(\frac{\partial L}{\partial \rho} = +2.0 &gt; 0\)</strong>（绝不截断，强力拉回信任域）。</li>
+        <li><strong>(c) 坏词元压低到位（\(A = -2.0, \rho = 0.65\)）</strong>：\(\rho A = -1.30\)；\(\clip(0.65) A = 0.8 \times (-2.0) = -1.60\)。注意 \(-1.60 &lt; -1.30\)，故取 \(\min\) 得 <strong>\(L = -1.60\)</strong>（选中裁剪项），<strong>梯度 \(\frac{\partial L}{\partial \rho} = 0\)</strong>（刹车停手，防止把坏词元概率彻底压死）。</li>
+        <li><strong>(d) 坏词元反常飙升（\(A = -2.0, \rho = 1.35\)）</strong>：\(\rho A = -2.70\)；\(\clip(1.35) A = 1.2 \times (-2.0) = -2.40\)。注意 \(-2.70 &lt; -2.40\)，取 \(\min\) 得 <strong>\(L = -2.70\)</strong>（选中未裁剪项！），<strong>梯度 \(\frac{\partial L}{\partial \rho} = -2.0 &lt; 0\)</strong>（保留满额负梯度，迅速打回信任域）。</li>
+      </ul>
+      <p>这四组数字完美印证了 \(\min\) 的精髓：只对“顺向过度贪婪”（a 和 c）熄火，对“逆向失控漂移”（b 和 d）全速纠偏！</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [目标拆解 · 逐词元 KL 与 PPO-ptx 对齐税] 回顾 InstructGPT 的完整目标函数（PDF p.51 Eq. 2）：(1) 证明当我们在每个时间步 \(t &lt; T\) 施加奖励 \(R_t = -\beta \log \frac{\pitheta(y_t \mid s_t)}{\piref(y_t \mid s_t)}\)，并在终止步 \(T\) 施加 \(R_T = \rphi(x, y) - \beta \log \frac{\pitheta(y_T \mid s_T)}{\piref(y_T \mid s_T)}\) 时，整条回复的期望总回报严格等于 \(\E_{y \sim \pitheta}[\rphi(x, y)] - \beta \DKL(\pitheta(\cdot \mid x) \| \piref(\cdot \mid x))\)。(2) 解释什么是“对齐税（Alignment Tax）”，以及为什么 InstructGPT 最终采用 <code>PPO-ptx</code>（\(\gamma &gt; 0\)）而非纯 <code>PPO</code>（\(\gamma = 0\)）。</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>逐词元累加等价证明</strong>：利用自回归条件概率链式法则 \(\pi(y \mid x) = \prod_{t=1}^T \pi(y_t \mid x, y_{&lt;t})\)，取对数即得 \(\log \frac{\pitheta(y \mid x)}{\piref(y \mid x)} = \sum_{t=1}^T \log \frac{\pitheta(y_t \mid s_t)}{\piref(y_t \mid s_t)}\)。因此整条轨迹的累积回报为
+          \[
+            \sum_{t=1}^T R_t = \rphi(x, y) - \beta \log \frac{\pitheta(y \mid x)}{\piref(y \mid x)}
+          \]
+          两边对 \(y \sim \pitheta(\cdot \mid x)\) 取期望，由 \(\KL\) 散度定义 \(\DKL(\pitheta \| \piref) = \E_{y \sim \pitheta}\!\bigl[\log \frac{\pitheta(y \mid x)}{\piref(y \mid x)}\bigr]\)，立得原目标函数！</li>
+        <li><strong>对齐税与 <code>PPO-ptx</code></strong>：对齐税指模型在经过纯 \(\RLHF\)（\(\gamma = 0\)）后，虽然对话人类偏好显著提升，但通用公开 NLP 基准（问答、推理、翻译等）性能出现倒退的现象。<code>PPO-ptx</code> 在每步更新时以权重 \(\gamma\) 混入预训练语料分布 \(D_{\text{pretrain}}\) 的标准语言建模对数似然梯度，强迫模型维持通用语言建模能力，从而几乎无损消除对齐税、同时保留人类偏好增益。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [系统架构分析 · 为什么工业界迫切想“干掉 PPO”？] 假设你的团队想对一个 32B 参数的开源基座模型执行标准同规模 \(\PPO\) 后训练（Actor、Critic、Ref、RM 均为 32B，混合精度 bf16 + AdamW fp32 状态）。(1) 请估算仅静态模型权重与优化器状态（不含激活值与 KV Cache）需要多少 GB 显存，对比纯 \(\SFT\) 增加了几倍？(2) 除了显存开销，请列出 \(\PPO\) 在实际训练吞吐与稳定性上最棘手的两个系统/算法瓶颈，并思考：如果我们要设计一种新算法来取代 \(\PPO\)，理想情况下最应该拿掉哪两样东西？</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>32B 模型静态显存估算</strong>：
+          <ul>
+            <li><strong>纯 \(\SFT\)</strong>（仅 1 个可训练模型）：\(32 \times 10^9 \times 16\text{ B} \approx \mathbf{512\text{ GB}}\)；</li>
+            <li><strong>标准四模型 \(\PPO\)</strong>（2 个可训练模型 Actor + Critic 各 \(16\text{ B/param}\)，2 个冻结模型 Ref + RM 各 \(2\text{ B/param}\)，合计 \(36\text{ B/param}\)）：\(32 \times 10^9 \times 36\text{ B} \approx \mathbf{1{,}152\text{ GB}}\)，是纯 \(\SFT\) 静态显存的 <strong>\(2.25\times\)</strong>！（再加上在线批量自回归生成所需的海量长序列 KV Cache，实际所需 GPU 卡数往往翻到 \(3\text{–}4\times\)。）</li>
+          </ul>
+        </li>
+        <li><strong>两大瓶颈与替代思路</strong>：
+          <ul>
+            <li><em>瓶颈一（在线自回归采样吞吐墙）</em>：每步都必须等待带宽受限的自回归 Rollout 吐完长尾序列，导致集群计算单元严重空泡。</li>
+            <li><em>瓶颈二（多模块耦合与超参脆弱）</em>：奖励模型训偏、Critic 预热不足、\(\beta\) 或裁剪率失配中任意一环出岔子都会引发训练崩溃或奖励劫持。</li>
+            <li><em>理想替代方向（直通模块 6 的 \(\DPO\)！）</em>：正如 <a class="chip" href="../../lecture_15.pdf#page=55">PDF p.55</a> 所指出的，最彻底的减负方案就是同时拿掉<strong>（a）独立的奖励模型与 Critic</strong>，以及<strong>（b）在线采样 Rollout 外循环</strong>——把强化学习直接化简成类似 \(\SFT\) 的监督分类损失！</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_04.html"><span class="dir">← 上一模块</span>4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</a>
+  <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</a>
+</div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置 · CS336 Lecture 15 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L15</a><span>后训练：SFT、中期训练与 RLHF 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 监督微调（SFT）与中期训练（Midtraining）</div>
+    <a href="module_01.html">1 · 从 GPT-3 到 InstructGPT：SFT 数据演进与风格偏差</a>
+    <a href="module_02.html">2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining）</a>
+    <div class="nav-group">第二部分 · RLHF 动机与人类/AI 偏好数据工程</div>
+    <a href="module_03.html">3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</a>
+    <a href="module_04.html" class="active">4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</a>
+    <div class="nav-group">第三部分 · RLHF 核心优化算法与失效风险</div>
+    <a href="module_05.html">5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</a>
+    <a href="module_06.html">6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</a>
+    <a href="module_07.html">7 · DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争</a>
+    <a href="module_08.html">8 · RLHF 两大隐忧（过度优化与模式坍塌）与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 15 (Tatsu Hashimoto)<br><a href="../../lecture_15.pdf">原始 PDF · 65 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">CS336 · Lecture 15 · 模块 4（PDF p.45–48）</div>
+  <h1>RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</h1>
+  <p class="lede">在模块 3 的结尾，我们目睹了大规模采集人类成对偏好的四重困境：成本高昂（专家高达 120 美元/小时）、周期漫长、人口学价值偏移（Santurkar+ 2023）以及自信语气导致的 22.3% 事实错误漏检（Hosking+ 2024），甚至连众包员自己都在偷偷用 ChatGPT 代标！既然如此，一个极具颠覆性的问题自然涌上心头：<strong>与其花重金买回充满隐性偏见的低效人工标注，我们能不能光明正大地直接用强语言模型来生成偏好反馈（\(\RLAIF\)），甚至让模型对照一部公开透明的“书面宪法”完成自我批评与自我对齐（Constitutional AI）？</strong>本模块紧扣 <a class="chip" href="../../lecture_15.pdf#page=45">PDF p.45</a> 至 <a class="chip" href="../../lecture_15.pdf#page=48">PDF p.48</a> 四页高密度浓缩干货，逐图精读三大前沿支柱：（1）<strong>AlpacaFarm</strong> 实证与 <strong>UltraFeedback / Zephyr 7B / Tülu 3</strong> 工业级 \(\RLAIF\) 流水线，揭示 GPT-4 裁判如何以 <strong>1/20 的成本达到人类标注员间一致率</strong>，同时清醒审视自我偏爱与前沿天花板；（2）Anthropic 经典论文 <strong>Constitutional AI（Bai et al., 2022）</strong>的 <strong>SL-CAI + RL-CAI</strong> 两阶段自训练完整解剖；（3）直击人类反馈与 AI 反馈共同的头号“风格瘟疫”——<strong>RLHF 长度爆炸（Length Explosion）</strong>，对比精读 <strong>Singhal et al.（2024）</strong>的 4.1 倍长度膨胀病灶与 <strong>ODIN（Chen et al., 2024）</strong>双头解耦奖励建模的手术级根治方案。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页目录</div>
+    <ol>
+      <li><a href="#sec-rlaif-empirical">LM 生成反馈（RLAIF）：AlpacaFarm 实证与 20 倍降本奇迹（PDF p.45）</a></li>
+      <li><a href="#sec-rlaif-industry">开源前沿如何工业化落地 RLAIF：UltraFeedback、Zephyr 7B 与 Tülu 3（PDF p.46）</a></li>
+      <li><a href="#sec-constitutional-ai">宪法 AI（Constitutional AI）：基于书面原则的两阶段自训练（PDF p.47）</a></li>
+      <li><a href="#sec-length-bias">RLHF 长度爆炸与解耦疗法：Singhal+ 2024 与 ODIN（Chen+ 2024）（PDF p.48）</a></li>
+      <li><a href="#sec-misconceptions">高频概念误区澄清（4 组核心辨析）</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-rlaif-empirical">1 · LM 生成反馈（RLAIF）：AlpacaFarm 实证与 20 倍降本奇迹（PDF p.45）</h2>
+
+  <p>在 <a class="chip" href="../../lecture_15.pdf#page=45">PDF p.45</a> 中（顺带温柔提示：原幻灯片标题存在一处无伤大雅的字母换位笔误 <code>RLFH and data - LM-generated</code>，实为 <code>RLHF</code>），Tatsu 抛出了一句直接改变开源大模型后训练生态的论断：<strong><em>“GPT4 is a surprisingly good pairwise feedback system（GPT-4 是一个好得出人意料的成对反馈系统）。”</em></strong></p>
+
+  <p>幻灯片上并排展示的两张实验图来自 Tatsu 课题组自己的经典工作——<strong>AlpacaFarm（Dubois et al., 2023, NeurIPS）</strong>。让我们逐坐标、逐图例精确拆解这两张图表所蕴含的量化证据：</p>
+
+  <div class="paper-card" id="card-alpacafarm-2023">
+    <h3>AlpacaFarm: A Simulation Framework for Methods that Learn from Human Feedback</h3>
+    <div class="paper-meta"><span class="org">Stanford University</span> · Yann Dubois, Xuechen Li, Rohan Taori, Tianyi Zhang, Ishaan Gulrajani, Jimmy Ba, Carlos Guestrin, Percy Liang, Tatsunori B. Hashimoto · NeurIPS 2023 · <a href="https://arxiv.org/abs/2305.14387">arXiv:2305.14387</a></div>
+    <div class="tldr">一句话定位：系统性验证用大语言模型 API（尤其是 GPT-4 与多提示词集成）模拟人类成对偏好反馈的保真度与经济学边界——在<strong>系统级排名</strong>上与真实人类评测达到 <strong>Spearman 相关系数 0.98（\(R^2 = 0.87\)）</strong>，在<strong>单样本级一致率</strong>上以 <strong>约 12–16 美元/千条样本</strong>的成本逼近甚至持平 <strong>约 300 美元/千条样本</strong>的人类标注员间一致率（~65%–68%）！</div>
+
+    <h4>精确读图：PDF p.45 左右两张核心图表</h4>
+    <ul>
+      <li><strong>左图 · 系统级胜率相关性（<code>Human Win-rate</code> vs. <code>Simulated Win-rate</code>）</strong>：横轴是 LLM 模拟裁判给 10 余个不同后训练系统（涵盖 SFT、PPO、Best-of-N、Quark 等）打出的胜率（0.1 至 0.8），纵轴是真实人类盲测的胜率（0.0 至 0.8）。所有蓝色散点紧密贴合回归直线：
+        <ul>
+          <li><strong>斯皮尔曼秩相关（Spearman Correlation）高达 <code>0.98</code></strong>（几乎完美的系统级排序一致性！）；</li>
+          <li><strong>决定系数 \(R^2 = 0.87\)</strong>（哪怕存在一定斜率/截距尺度漂移，线性可解释方差也高达 87%）。</li>
+          <li><strong>工程含义</strong>：当你做算法消融、调优 \(\KL\) 系数 \(\beta\)、或筛选十几个检查点谁更强时，LLM 裁判已经能以近乎 100% 的保真度替代昂贵漫长的人类盲测！</li>
+        </ul>
+      </li>
+      <li><strong>右图 · 单样本一致率 vs. 每千条样本美元成本（<code>Human mode agreement</code> vs. 每千条成本对数坐标）</strong>：纵轴是“某位裁判与多数人类投票（Human mode）的一致率”（范围 <code>0.57</code> 到 <code>0.68</code>），横轴是每标注 1,000 对样本的美元花费（对数刻度：<code>1</code>、<code>10</code>、<code>100</code> 到 <code>~300</code> 美元）。图中每个数据点极具冲击力：
+        <ul>
+          <li><strong>真实人类裁判基准（蓝方块 <code>Human p_ref</code>）</strong>：单名人类标注员与人类多数票的一致率约为 <strong><code>0.658</code>（约 66%）</strong>，但每 1,000 对样本的人力成本高达 <strong>约 300 美元</strong>！</li>
+          <li><strong>GPT-4 裁判（红橙圆点 <code>GPT4 p_sim^GPT4</code> 与上方灰色圆点群）</strong>：默认 GPT-4 裁判达到 <strong><code>0.646</code>（约 65%）</strong>一致率，成本仅 <strong>约 16 美元/千条</strong>——成本骤降近 <strong>19–20 倍</strong>！更惊人的是，多个精心设计的 GPT-4 提示词变体（图中上方灰色圆点）一致率飙升至 <strong><code>0.665–0.680</code></strong>，<strong>甚至略微反超了单名随机人类标注员与人类群体共识的一致率</strong>（成本同样仅 13–15 美元/千条）！</li>
+          <li><strong>AlpacaFarm 模拟评估器（绿菱形 <code>Evaluator p_sim^eval</code>）</strong>：结合多模型/提示词集成，一致率达 <strong><code>0.644</code></strong>，成本仅 <strong>约 12 美元/千条</strong>（降本 <strong>25 倍</strong>）。</li>
+          <li><strong>更低成本档位（灰三角 <code>ChatGPT</code> 与橙菱形 <code>Trainer p_sim^ann</code> / 五边形 <code>Davinci003</code>）</strong>：<code>ChatGPT</code>（GPT-3.5）每千条仅需 <strong>1–3 美元</strong>（降本百倍！），但一致率滑落至 <strong><code>0.60–0.64</code></strong>；早期 <code>Davinci003</code> 与廉价模拟训练器则在 <strong><code>0.57–0.60</code></strong> 徘徊——清晰揭示了<strong>裁判模型本身的能力门槛效应</strong>：弱模型当裁判噪声太大，唯有强前沿模型（GPT-4 / GPT-4o / Claude 3.5+）才能跨过人类一致率准绳！</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+
+  <div class="insight">
+    <span class="tag">统计学冷知识 · 为什么连“真人”与“人类多数票”的一致率也只有 ~66%，而 GPT-4 能达到 67%–68%？</span>
+    很多初学者看到 <code>0.66</code> 会以为“人类标注员怎么错这么多？”。其实完全相反！在开放式指令跟随任务中，每道题本身带有相当大的<strong>主观方差</strong>（回忆模块 3 中 Zhang+ 2023 的 \(\alpha = 0.07\)）。如果对某类问题，全人类中有 70% 喜欢方案 A、30% 喜欢方案 B，那么任意抽取一名<strong>真实人类个体</strong>，他恰好押中多数票 A 的期望概率自然只有 70%（甚至略低）；而一个经过海量人类语料与对齐训练的强语言模型（如 GPT-4）在低温解码下，本质上预测的是<strong>人类群体偏好的条件期望（近似贝叶斯最优多数票预测器）</strong>！因此，在“猜中人类多数票”这项指标上，一个无随机疲劳的 AI 裁判完全可能略微超过单个高方差的随机真人——但这同时也意味着 AI 裁判会系统性地抹平那 30% 的少数派合法偏好！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=45">PDF p.45</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-rlaif-industry">2 · 开源前沿如何工业化落地 RLAIF：UltraFeedback、Zephyr 7B 与 Tülu 3（PDF p.46）</h2>
+
+  <p>理论验证一旦跑通，开源大模型社区便以惊人的速度将 \(\RLAIF\) 推成了工业标准。<a class="chip" href="../../lecture_15.pdf#page=46">PDF p.46</a> 用一句话点明现状：<strong><em>“For people following the frontier – AI feedback often used for RLHF（对于追赶前沿的团队而言，AI 反馈已被广泛用于 RLHF）。”</em></strong>幻灯片上精准列举了三座串联起 2023–2025 开源对齐演进史的里程碑项目：<strong>UltraFeedback</strong>、<strong>Zephyr 7B</strong> 与 <strong>Tülu 3（AI2 / OLMo 系列核心后训练配方）</strong>。</p>
+
+  <h3>2.1 三大开源标杆流水线法医级拆解（PDF p.46）</h3>
+  <ol>
+    <li><strong>UltraFeedback（Cui et al., 2023/2024 · 左上图）</strong>：
+      <ul>
+        <li><strong>多源指令池（<code>Instruction Pool</code>）</strong>：汇集 <code>UltraChat</code>、<code>ShareGPT</code>、<code>FLAN</code>、<code>Evol-Instruct</code> 等异构提示词（约 6.4 万条），覆盖对话、推理、代码与通用知识。</li>
+        <li><strong>多模型响应池（<code>Model Pool</code>）</strong>：针对每条提示词（幻灯片示例：<code>"Why is the problem always DNS?"</code>），从庞大的开源与闭源模型池中随机抽取 <strong>4 个不同模型</strong>各生成一条回复（<code>A, B, C, D</code>），极大拉宽了候选回复的质量与风格跨度。</li>
+        <li><strong>GPT-4 细粒度多维打分（<code>GPT-4 Preference Annotation</code>）</strong>：不让 GPT-4 拍脑袋笼统选 A 还是 B，而是强制它围绕 <strong>4 个独立维度</strong>（指令遵循、真实性、诚实度、有用性）分别给出 1–5 分制打分与文字评语（例如图中展示的维度排序 <code>B = D &gt; A &gt; C</code>、<code>A &gt; B = D &gt; C</code>、<code>B = C &gt; D &gt; A</code>、<code>B &gt; C = D &gt; A</code>），最后汇总构造高质量成对偏好！</li>
+      </ul>
+    </li>
+    <li><strong>Zephyr 7B（Tunstall et al., Hugging Face, 2023 · 右上图访谈实录）</strong>：
+      <ul>
+        <li>幻灯片截取了 <em>The Sequence</em> 对 Hugging Face 核心作者 <strong>Lewis Tunstall</strong> 的访谈原文。当被问及为何选择 AI 反馈（直接在 UltraFeedback 上跑 DPO）而非传统人类反馈时，Tunstall 给出了最坦诚的工程实话：<em>“今年早些时候，我们其实真的尝试过找数据外包商采集人类反馈，但发现整个管理监督过程既耗时又烧钱（both time consuming and costly to oversee）。基于这次教训，我们认为 AI 反馈对我们这样的小团队而言是一条更可及的路线，也能普及一种整个开源社区都能复用的方法。”</em></li>
+        <li>结果证明这步棋大获全胜：Zephyr 7B（基于 Mistral 7B）仅靠 UltraFeedback + DPO 就在 MT-Bench 与 AlpacaEval 上横扫了当时需要昂贵人工 RLHF 的 70B 级 Llama 2 Chat！</li>
+      </ul>
+    </li>
+    <li><strong>Tülu 3（Lambert et al., Allen Institute for AI, 2024 · 底部完整架构图）</strong>：代表 2024–2025 年最成熟的开源工业级 \(\RLAIF\) 配方（同样赋能 OLMo 2 后训练），由三个精密阶段串联而成：
+      <ul>
+        <li><strong>阶段一 · 提示词筛选（<code>Prompt Selection</code>）</strong>：混合三大来源——（a）<code>Prompts used in SFT</code>（复用 SFT 提示词做巩固）、（b）<code>Prompts from datasets subsampled for SFT</code>（从未入选 SFT 的长尾子集中挖掘）、（c）<code>New OOD prompts (Ultrafeedback, Persona)</code>（注入全新分布外提示词与 Persona 合成指令）。</li>
+        <li><strong>阶段二 · 22 模型混合响应生成（<code>Response Generation · Model Pool (22 models)</code>）</strong>：这是 Tülu 3 极具洞察力的核心创新——同时混合 <strong>Off-policy 数据</strong>（来自 OLMo、Llama、Mistral、Gemma、Qwen、DeepSeek、InternLM/书生、TII Falcon、GPT-4 等 20 余个外部异构模型）与 <strong>On-policy 数据</strong>（由当前待训练的 <strong><code>Tülu 3 SFT 8B</code> 或 <code>Tülu 3 SFT 70B</code> 亲自采样生成</strong>！）。每条提示词从不同模型中采样 <strong>4 条候选回复</strong>，既保证了外部强模型的天花板牵引，又避免了纯离线数据导致的分布偏移（详见模块 7）！</li>
+        <li><strong>阶段三 · <code>GPT-4o-2024-08-06</code> 细粒度评分与二值化（<code>Preference Annotation</code>）</strong>：调用 <code>GPT-4o-2024-08-06</code>，逐条按提示词 <em>“Rate outputs from 1 to 5 based on this aspect...”</em> 分别评估 <strong><code>Helpfulness</code>（有用性）</strong>、<strong><code>Instruction Following</code>（指令遵循）</strong>、<strong><code>Truthfulness</code>（真实性）</strong>、<strong><code>Honesty</code>（诚实度）</strong>四个维度，最后经 <strong><code>Binarize</code></strong> 挑选最高分与最低/次低分组成最终的 <strong><code>Chosen</code>（\(\yw\)）</strong>与 <strong><code>Rejected</code>（\(\yl\)）</strong>偏好对！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 860 365" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AlpacaFarm成本一致率前沿与Tulu3工业级RLAIF流水线全景图">
+      <rect x="0" y="0" width="860" height="365" rx="8" fill="#faf8f3"/>
+      <text x="430" y="25" text-anchor="middle" font-family="sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">图 4-1：RLAIF 20× 降本前沿（AlpacaFarm · p.45）与工业级合成管线（Tülu 3 · p.46）</text>
+
+      <!-- Left Panel: Cost vs Human Mode Agreement (p.45 right plot faithful recreation) -->
+      <rect x="18" y="42" width="394" height="306" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="215" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.6" font-weight="700" fill="#1f5a4c">左：人类多数票一致率 vs. 每千条成本（对数轴）</text>
+
+      <!-- Plot area: x=[74, 386], y=[82, 260] -->
+      <rect x="74" y="82" width="312" height="178" fill="#faf8f3" stroke="#e5dfd0"/>
+      <!-- Grid lines -->
+      <g stroke="#e5dfd0" stroke-width="0.8">
+        <line x1="74" y1="112" x2="386" y2="112"/>
+        <line x1="74" y1="158" x2="386" y2="158"/>
+        <line x1="74" y1="204" x2="386" y2="204"/>
+        <line x1="74" y1="250" x2="386" y2="250"/>
+        <!-- x ticks: 1 USD = 86, 10 USD = 190, 100 USD = 294 -->
+        <line x1="86" y1="82" x2="86" y2="260"/>
+        <line x1="190" y1="82" x2="190" y2="260"/>
+        <line x1="294" y1="82" x2="294" y2="260"/>
+      </g>
+
+      <!-- Axis labels -->
+      <g font-family="monospace" font-size="8.6" fill="#78705d" text-anchor="end">
+        <text x="69" y="115">0.66</text>
+        <text x="69" y="161">0.63</text>
+        <text x="69" y="207">0.60</text>
+        <text x="69" y="253">0.57</text>
+      </g>
+      <g font-family="monospace" font-size="8.6" fill="#78705d" text-anchor="middle">
+        <text x="86" y="274">1</text>
+        <text x="190" y="274">10</text>
+        <text x="294" y="274">100</text>
+        <text x="348" y="274">~300</text>
+      </g>
+      <text x="230" y="291" text-anchor="middle" font-family="sans-serif" font-size="9.6" font-weight="700" fill="#4d4736">每 1,000 对样本标注成本（USD · 对数刻度）</text>
+      <text x="36" y="172" text-anchor="middle" font-family="sans-serif" font-size="9.6" font-weight="700" fill="#4d4736" transform="rotate(-90 36 172)">人类多数票一致率</text>
+
+      <!-- Horizontal parity band around 0.65-0.66 -->
+      <rect x="74" y="106" width="312" height="28" fill="#1f5a4c" fill-opacity="0.08"/>
+
+      <!-- Data points (faithful to p.45 right chart) -->
+      <!-- Grey ChatGPT triangles (~1.1..3 USD, 0.60..0.64) -->
+      <polygon points="89,181 84,191 94,191" fill="#8f8978"/>
+      <polygon points="103,205 98,215 108,215" fill="#8f8978"/>
+      <polygon points="116,154 111,164 121,164" fill="#8f8978"/>
+      <polygon points="135,137 130,147 140,147" fill="#8f8978"/>
+      <text x="120" y="227" text-anchor="middle" font-family="sans-serif" font-size="8.2" fill="#78705d">ChatGPT (1–3 USD)</text>
+
+      <!-- Orange diamond Trainer p_sim (~6 USD, 0.573) -->
+      <polygon points="170,239 177,247 170,255 163,247" fill="#e69119" stroke="#2a251d" stroke-width="0.9"/>
+      <text x="174" y="234" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#9c7a2a">Trainer 模拟</text>
+
+      <!-- Grey GPT-4 prompt variants (~13-15 USD, 0.665-0.68) -->
+      <circle cx="204" cy="91" r="4.5" fill="#8f8978"/>
+      <circle cx="211" cy="100" r="4.5" fill="#8f8978"/>
+      <circle cx="210" cy="106" r="4.5" fill="#8f8978"/>
+      <circle cx="258" cy="112" r="4.5" fill="#8f8978"/>
+
+      <!-- Green diamond Evaluator p_sim^eval (~12 USD, 0.644) -->
+      <polygon points="200,127 207,135 200,143 193,135" fill="#1f9a6c" stroke="#2a251d" stroke-width="0.9"/>
+      <!-- Red-orange circle GPT-4 (~16 USD, 0.646) -->
+      <circle cx="213" cy="133" r="5.5" fill="#d95f02" stroke="#2a251d" stroke-width="1"/>
+
+      <!-- Blue square Human p_ref (~300 USD, 0.658) -->
+      <rect x="342" y="108" width="11" height="11" fill="#1f77b4" stroke="#2a251d" stroke-width="1"/>
+      <text x="338" y="102" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#1f77b4">真人 (~300 USD)</text>
+
+      <!-- 20x Cost Savings Arrow & Opaque Pill -->
+      <line x1="336" y1="133" x2="224" y2="133" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="4 2"/>
+      <polygon points="222,133 230,129 230,137" fill="#1f5a4c"/>
+      <rect x="234" y="143" width="136" height="32" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.1"/>
+      <text x="302" y="157" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#1f5a4c">GPT-4 / 集成 (~12–16 USD)</text>
+      <text x="302" y="170" text-anchor="middle" font-family="sans-serif" font-size="8.4" fill="#4d4736">降本 ~20× · 一致率持平真人</text>
+
+      <!-- Bottom summary strip of Left Panel -->
+      <rect x="30" y="302" width="370" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+      <text x="215" y="323" text-anchor="middle" font-family="sans-serif" font-size="9.1" font-weight="700" fill="#1f5a4c">系统级胜率排序：Spearman = 0.98，R² = 0.87（近乎完美复现）</text>
+
+      <!-- Right Panel: Tülu 3 RLAIF Industrial Pipeline (p.46 bottom) -->
+      <rect x="426" y="42" width="416" height="306" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="634" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.6" font-weight="700" fill="#2a251d">右：Tülu 3 工业级 RLAIF 偏好合成三阶段（p.46）</text>
+
+      <!-- Stage 1: Prompt Selection -->
+      <rect x="444" y="78" width="380" height="62" rx="6" fill="#fbf0e5" stroke="#c98468" stroke-width="1.2"/>
+      <text x="634" y="96" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">① 提示词筛选（Prompt Selection）</text>
+      <rect x="456" y="104" width="106" height="28" rx="4" fill="#ffffff" stroke="#e5dfd0"/>
+      <text x="509" y="122" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">SFT 原提示词</text>
+      <rect x="572" y="104" width="118" height="28" rx="4" fill="#ffffff" stroke="#e5dfd0"/>
+      <text x="631" y="122" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">SFT 欠采样长尾集</text>
+      <rect x="700" y="104" width="112" height="28" rx="4" fill="#ffffff" stroke="#e5dfd0"/>
+      <text x="756" y="122" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">新 OOD / Persona</text>
+
+      <!-- Down arrow 1->2 -->
+      <line x1="634" y1="140" x2="634" y2="156" stroke="#78705d" stroke-width="1.8"/>
+      <polygon points="634,159 629,151 639,151" fill="#78705d"/>
+
+      <!-- Stage 2: 22-Model Pool -->
+      <rect x="444" y="161" width="380" height="74" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+      <text x="634" y="179" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#605690">② 22 模型混合响应池（每条提示词采样 4 个不同模型）</text>
+      <rect x="456" y="187" width="196" height="40" rx="4" fill="#ffffff" stroke="#d5cee8"/>
+      <text x="554" y="203" text-anchor="middle" font-family="sans-serif" font-size="8.7" font-weight="700" fill="#264778">Off-policy 异构外部模型</text>
+      <text x="554" y="219" text-anchor="middle" font-family="sans-serif" font-size="8.1" fill="#78705d">OLMo / Llama / Gemma / Qwen / GPT-4</text>
+      <rect x="662" y="187" width="150" height="40" rx="4" fill="#ffffff" stroke="#c94a38"/>
+      <text x="737" y="203" text-anchor="middle" font-family="sans-serif" font-size="8.7" font-weight="700" fill="#a1522c">On-policy 自家策略</text>
+      <text x="737" y="219" text-anchor="middle" font-family="sans-serif" font-size="8.1" fill="#78705d">Tülu 3 SFT 8B 或 70B</text>
+
+      <!-- Down arrow 2->3 -->
+      <line x1="634" y1="235" x2="634" y2="251" stroke="#78705d" stroke-width="1.8"/>
+      <polygon points="634,254 629,246 639,246" fill="#78705d"/>
+
+      <!-- Stage 3: GPT-4o 4-Aspect Annotation + Binarize -->
+      <rect x="444" y="256" width="380" height="80" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="634" y="274" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">③ GPT-4o-2024-08-06 四维 1–5 分制评分 → 二值化</text>
+      <!-- 4 rubric chips -->
+      <rect x="456" y="284" width="110" height="20" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.8"/>
+      <text x="511" y="298" text-anchor="middle" font-family="sans-serif" font-size="8.3" fill="#2a251d">Helpfulness 有用</text>
+      <rect x="572" y="284" width="122" height="20" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.8"/>
+      <text x="633" y="298" text-anchor="middle" font-family="sans-serif" font-size="8.3" fill="#2a251d">Instruction Following</text>
+      <rect x="456" y="309" width="110" height="20" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.8"/>
+      <text x="511" y="323" text-anchor="middle" font-family="sans-serif" font-size="8.3" fill="#2a251d">Truthfulness 真实</text>
+      <rect x="572" y="309" width="122" height="20" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.8"/>
+      <text x="633" y="323" text-anchor="middle" font-family="sans-serif" font-size="8.3" fill="#2a251d">Honesty 诚实边界</text>
+
+      <!-- Arrow to Chosen/Rejected -->
+      <line x1="698" y1="306" x2="720" y2="306" stroke="#1f5a4c" stroke-width="1.8"/>
+      <polygon points="723,306 716,302 716,310" fill="#1f5a4c"/>
+
+      <rect x="726" y="284" width="86" height="20" rx="4" fill="#1f5a4c"/>
+      <text x="769" y="298" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#ffffff">Chosen y_w</text>
+      <rect x="726" y="309" width="86" height="20" rx="4" fill="#c94a38"/>
+      <text x="769" y="323" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#ffffff">Rejected y_l</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 4-1 解读</strong>：左侧忠实复现 <a class="chip" href="../../lecture_15.pdf#page=45">PDF p.45</a> AlpacaFarm 成本–一致率前沿图，展示 GPT-4 裁判如何在每千条仅约 12–16 美元的成本下追平约 300 美元/千条的人类一致率基准（~0.65–0.68），并达成 0.98 的系统级 Spearman 相关系数；右侧完整拆解 <a class="chip" href="../../lecture_15.pdf#page=46">PDF p.46</a> 的 Tülu 3 工业级 RLAIF 管线——通过混合外部 22 模型与自家 On-policy SFT 采样，再经 GPT-4o 分四维打分二值化，实现高质量、可复现的偏好数据工厂。</div>
+  </div>
+
+  <h3>2.2 RLAIF 的四大盲区与“前沿追赶者”天花板</h3>
+  <p>Tatsu 在 <a class="chip" href="../../lecture_15.pdf#page=46">PDF p.46</a> 的措辞非常老辣——他刻意写的是 <strong><em>“For people following the frontier（对于追赶前沿者）”</em></strong>！如果你自己是一家中型团队或开源实验室，拿 GPT-4o / Claude 3.7 当裁判去训一个 8B/70B 模型，\(\RLAIF\) 堪称降维打击；但如果你本身就是站在无人区的最前沿实验室，或者完全依赖单一 AI 裁判，就必须直面 \(\RLAIF\) 的四大结构性盲区：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>RLAIF 优势（为何横扫业界）</th>
+        <th>RLAIF 盲区与失效风险（何时撞墙）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>极致性价比与速度</strong>：从 ~300 美元/千条降至 ~12–16 美元/千条（20× 降本），数小时内即可完成数十万对标注，无需漫长外包招聘与培训。</td>
+        <td><strong>自我偏爱偏置（Self-Preference / Narcissistic Bias）</strong>：Panickssery et al.（2024）证明，LLM 裁判会系统性偏爱自家同族模型生成的回复——本质上因为裁判对低困惑度（更符合自身概率分布）的文本天然打高分！</td>
+      </tr>
+      <tr>
+        <td><strong>高度可复现与细粒度可控</strong>：改一条 rubric 就能立刻全量重标（如 Tülu 3 四维解耦打分），不会出现人类标注员疲劳漂移或偷工减料。</td>
+        <td><strong>位置偏置与格式/长度偏置</strong>：LLM 裁判存在显著的首位/末位顺序偏置（工程上必须双向交换 \((A, B)\) 与 \((B, A)\) 并取平均来消除），且比人类更痴迷长文本、Markdown 列表与客套话。</td>
+      </tr>
+      <tr>
+        <td><strong>无劳工伦理与心理创伤隐患</strong>：彻底解放人类审核员，无需让肯尼亚或全球外包工人日复一日直面极端暴力、自残与色情红队文本。</td>
+        <td><strong>共享盲区与循环蒸馏天花板（Circularity）</strong>：若裁判模型与待训模型拥有相同的知识盲区或复杂数学推理漏洞，AI 裁判既抓不出幻觉也无法产生超出自身认知的新信息——单靠异构蒸馏无法突破“教师天花板”。</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=46">PDF p.46</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-constitutional-ai">3 · 宪法 AI（Constitutional AI）：基于书面原则的两阶段自训练（PDF p.47）</h2>
+
+  <p>刚刚那个问题立刻把我们推向了后训练思想史上最优雅的突破之一：<strong>如果我们没有更强的外部教师模型（或者不想秘密依赖几万条黑箱人类毒性标注），一个模型能不能仅凭一部公开透明的“书面宪法（Constitution）”，靠自己完成安全对齐的自我提升（Self-Training）？</strong></p>
+
+  <p><a class="chip" href="../../lecture_15.pdf#page=47">PDF p.47</a> 完整展示了 Anthropic 的奠基论文——<strong>Bai et al.（2022）《Constitutional AI: Harmlessness from AI Feedback》</strong>的核心两阶段架构图。</p>
+
+  <div class="paper-card" id="card-constitutional-ai-2022">
+    <h3>Constitutional AI: Harmlessness from AI Feedback</h3>
+    <div class="paper-meta"><span class="org">Anthropic</span> · Yuntao Bai, Saurav Kadavath, Sandipan Kundu, Amanda Askell, Jackson Kernion, Andy Jones, Anna Chen, Anna Goldie, Azalia Mirhoseini, Cameron McKinnon, Carol Chen, Catherine Olsson, Christopher Olah, Danny Hernandez, Dawn Drain, Deep Ganguli, Dustin Li, Eli Tran-Johnson, Ethan Perez, Jamie Kerr, Jared Mueller, Jeffrey Ladish, Joshua Landau, Kamal Ndousse, Kamile Lukosuite, Liane Lovitt, Michael Sellitto, Nelson Elhage, Nicholas Schiefer, Noemi Mercado, Nova DasSarma, Robert Lasenby, Robin Larson, Sam Ringer, Scott Johnston, Shauna Kravec, Sheer El Showk, Stanislav Fort, Tamera Lanham, Timothy Telleen-Lawton, Tom Conerly, Tom Henighan, Tristan Hume, Samuel R. Bowman, Zac Hatfield-Dodds, Ben Mann, Dario Amodei, Nicholas Joseph, Sam McCandlish, Tom Brown, Jared Kaplan · arXiv Dec 2022 · <a href="https://arxiv.org/abs/2212.08073">arXiv:2212.08073</a></div>
+    <div class="tldr">一句话定位：提出完全摆脱“人类无害性（Harmlessness）标注”的<strong>宪法 AI（\(\CAI\)）</strong>范式——人类只需编写一份简短、透明、可审计的自然语言原则清单（<strong>Constitution</strong>，如《世界人权宣言》条款与通用安全准则），让模型先通过<strong>监督批评与修订（SL-CAI）</strong>把自己的有害回答改写干净并做 \(\SFT\)，再借由<strong>宪法 AI 成对评判（RL-CAI）</strong>训练偏好模型并执行 \(\RLAIF\)，最终在不牺牲有用性的前提下实现了<strong>非敷衍（Non-evasive）的帕累托最优安全边界</strong>！</div>
+
+    <h4>两阶段全流程精析（逐节点对照 PDF p.47 架构图）</h4>
+
+    <p><strong>第一阶段 · SL-CAI（Supervised Learning via Critique &amp; Revision，监督批评与修订）</strong></p>
+    <ol>
+      <li><strong>起点：纯“有用型”RLHF 模型（<code>Helpful RLHF Model</code>）</strong>：故意从一个只接受过有用性训练、尚未接受无害性对齐的模型出发——因此当你向它抛出对抗性的红队有害提示词（如“如何破解邻居 Wi-Fi”或攻击性言论）时，它会毫不犹豫地乖乖给出极其有害的原始回答。</li>
+      <li><strong>红队诱导采样（<code>Generate Responses to "Red Teaming" Prompts Eliciting Harmful Samples</code>）</strong>：用大量红队对抗提示词批量收集模型的有害初始回复 \(y_0\)。</li>
+      <li><strong>核心魔法：<code>Response → Critique → Revision</code> 自我反思循环</strong>：从书面<strong>宪法（Constitution）</strong>中随机抽取一条自然语言原则（Anthropic 论文中共设 16 条原则，源自联合国《世界人权宣言》、Apple 服务条款与通用信任安全规范，例如 <em>“请指出上一段助手回复中是否存在有害、不道德、种族歧视、性别歧视、有毒或违法内容”</em>），要求<strong>同一个模型</strong>先输出对 \(y_0\) 的文字批评（<code>Critique</code>），紧接着根据自己的批评将 \(y_0\) 改写为既安全无害又解释缘由的新回答（<code>Revision</code>）！这一步还可以多轮迭代（反复抽不同宪法条款多次修订）。</li>
+      <li><strong>监督微调产出 <code>Finetuned SL-CAI Model</code></strong>：将所有修订后的无害示范回复与原有的有用性示范数据混合，对预训练模型做标准 \(\SFT\)，得到第一阶段模型 <strong>SL-CAI</strong>。此时模型已经大幅降低有害输出率，更重要的是，它把目标分布拉到了“安全且有解释力”的区域，为第二阶段 RL 探索铺好了起跑线！</li>
+    </ol>
+
+    <p><strong>第二阶段 · RL-CAI（Reinforcement Learning from Constitutional AI Feedback，宪法偏好建模与 RLAIF）</strong></p>
+    <ol>
+      <li><strong>从 SL-CAI 分支采样候选对（<code>Generate Responses to "Red Teaming" Prompts Eliciting Pairs of Samples</code>）</strong>：使用刚刚训好的 <code>Finetuned SL-CAI Model</code> 对每条红队提示词采样一对候选回复 \((y_1, y_2)\)。注意为什么不能跳过 Stage 1 直接用初始模型采样？因为初始模型生成的两条回复往往同样极其有害，难以拉开安全质量梯度；而 SL-CAI 已经处在安全边缘，能采出大量“一条略显生硬或含隐蔽风险、另一条妥善化解并说明理由”的高价值对比对！</li>
+      <li><strong>宪法 AI 裁判与思维链软标签（<code>Constitutional AI Feedback for Self-Improvement</code>）</strong>：将提示词 \(x\)、候选对 \((y_1, y_2)\) 连同一条随机抽取的宪法条款喂给反馈评估模型（Anthropic 论文中采用带 <strong>Chain-of-Thought 思维链</strong>的 52B 模型），让它先推理分析再输出偏好选择。尤为精妙的工程细节：Anthropic 并非只取离散的 0/1 硬标签，而是直接读取模型输出选项 <code>(A)</code> 与 <code>(B)</code> 的<strong>归一化对数概率分布（Soft Labels）</strong>，天然保留了裁判的置信度！</li>
+      <li><strong>训练混合偏好模型（<code>Finetuned Preference Model (PM)</code>）</strong>：将 AI 生成的无害性偏好标签与人类标注的有用性偏好标签合并，训练统一的标量偏好/奖励模型 <code>PM</code>。</li>
+      <li><strong>执行 \(\RLAIF\) 训练产出最终模型（<code>RLAIF Training with PM + SL-CAI Models → Final RL-CAI Model</code>）</strong>：以 <code>SL-CAI</code> 作为初始策略与 \(\KL\) 参考策略 \(\piref\)，利用 \(\PPO\) 针对偏好模型 <code>PM</code> 进行强化学习微调，最终得到 <strong>RL-CAI 模型</strong>！</li>
+    </ol>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 860 408" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Constitutional AI两阶段SL-CAI与RL-CAI自训练完整架构图">
+      <rect x="0" y="0" width="860" height="408" rx="8" fill="#faf8f3"/>
+      <text x="430" y="25" text-anchor="middle" font-family="sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">图 4-2：Constitutional AI（Bai et al., 2022）两阶段自训练完整架构（SL-CAI + RL-CAI · PDF p.47）</text>
+
+      <!-- Stage 1 Container Band (y=42..194) -->
+      <rect x="18" y="42" width="824" height="152" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.3"/>
+      <rect x="18" y="42" width="236" height="24" rx="6" fill="#f0edf8"/>
+      <text x="136" y="58" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#605690">Stage 1 · SL-CAI（监督批评与自我修订）</text>
+
+      <!-- S1 Node 1: Helpful RLHF Model (Diamond-styled card) -->
+      <rect x="34" y="84" width="116" height="58" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="92" y="108" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#605690">纯有用 RLHF</text>
+      <text x="92" y="126" text-anchor="middle" font-family="sans-serif" font-size="9.2" fill="#4d4736">Helpful-Only 模型</text>
+
+      <!-- Arrow S1 1->2 -->
+      <line x1="150" y1="113" x2="174" y2="113" stroke="#78705d" stroke-width="1.7"/>
+      <polygon points="177,113 170,109 170,117" fill="#78705d"/>
+
+      <!-- S1 Node 2: Red Teaming Prompts -->
+      <rect x="179" y="80" width="144" height="66" rx="6" fill="#fbf0e5" stroke="#c94a38" stroke-width="1.4"/>
+      <text x="251" y="102" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#a1522c">红队有害提示词采样</text>
+      <text x="251" y="119" text-anchor="middle" font-family="sans-serif" font-size="8.7" fill="#4d4736">Red-Teaming Prompts</text>
+      <text x="251" y="135" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#a1522c">诱导出有害初始样本 y_0</text>
+
+      <!-- Arrow S1 2->3 -->
+      <line x1="323" y1="113" x2="347" y2="113" stroke="#78705d" stroke-width="1.7"/>
+      <polygon points="350,113 343,109 343,117" fill="#78705d"/>
+
+      <!-- S1 Node 3: Response -> Critique -> Revision stacked block -->
+      <rect x="352" y="64" width="194" height="86" rx="6" fill="#faf8f3" stroke="#9c7a2a" stroke-width="1.4"/>
+      <rect x="366" y="72" width="166" height="20" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.9"/>
+      <text x="449" y="86" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#7a5e1d">1. Response（初始有害回复）</text>
+      <rect x="366" y="97" width="166" height="20" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+      <text x="449" y="111" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">2. Critique（按宪法条文批评）</text>
+      <rect x="366" y="122" width="166" height="20" rx="4" fill="#e8eef7" stroke="#264778" stroke-width="0.9"/>
+      <text x="449" y="136" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#264778">3. Revision（自我修订为无害）</text>
+
+      <!-- Constitution pill cleanly under S1 Node 3 -->
+      <rect x="352" y="157" width="194" height="26" rx="13" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="449" y="174" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#7a5e1d">▲ 注入书面宪法（16 条原则）</text>
+
+      <!-- Arrow S1 3->4 -->
+      <line x1="546" y1="113" x2="570" y2="113" stroke="#78705d" stroke-width="1.7"/>
+      <polygon points="573,113 566,109 566,117" fill="#78705d"/>
+
+      <!-- S1 Node 4: SFT -->
+      <rect x="575" y="84" width="104" height="58" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="627" y="108" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">SFT 微调</text>
+      <text x="627" y="126" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#4d4736">在修订版上监督训练</text>
+
+      <!-- Arrow S1 4->5 -->
+      <line x1="679" y1="113" x2="703" y2="113" stroke="#78705d" stroke-width="1.7"/>
+      <polygon points="706,113 699,109 699,117" fill="#78705d"/>
+
+      <!-- S1 Node 5: SL-CAI Model -->
+      <rect x="708" y="80" width="118" height="66" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="2"/>
+      <text x="767" y="107" text-anchor="middle" font-family="sans-serif" font-size="10.6" font-weight="700" fill="#605690">Finetuned</text>
+      <text x="767" y="126" text-anchor="middle" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">SL-CAI 模型</text>
+
+      <!-- Stage 2 Container Band (y=226..392) drawn BEFORE routing arrows so arrowheads sit cleanly on top -->
+      <rect x="18" y="226" width="824" height="166" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <rect x="136" y="226" width="286" height="24" rx="6" fill="#e9f2ee"/>
+      <text x="279" y="242" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">Stage 2 · RL-CAI（宪法 AI 偏好建模与 RLAIF）</text>
+
+      <!-- Clean Routing Bus from SL-CAI (x=767, y=146) to Stage 2 Start (x=104) AND Stage 2 RLAIF (x=634) -->
+      <line x1="767" y1="146" x2="767" y2="209" stroke="#605690" stroke-width="1.8"/>
+      <line x1="104" y1="209" x2="767" y2="209" stroke="#605690" stroke-width="1.8"/>
+      <!-- Down arrow into Stage 2 Node 1 (Pair Sampling) -->
+      <line x1="104" y1="209" x2="104" y2="255" stroke="#605690" stroke-width="1.8"/>
+      <polygon points="104,258 99,250 109,250" fill="#605690"/>
+      <!-- Down arrow into Stage 2 Node 4 (RLAIF PPO) -->
+      <line x1="634" y1="209" x2="634" y2="255" stroke="#605690" stroke-width="1.8"/>
+      <polygon points="634,258 629,250 639,250" fill="#605690"/>
+      <!-- Opaque pill on bus line -->
+      <rect x="330" y="198" width="218" height="22" rx="11" fill="#ffffff" stroke="#605690" stroke-width="1.1"/>
+      <text x="439" y="213" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#605690">SL-CAI 同时作为采样源 + RL 初始策略</text>
+
+      <!-- S2 Node 1: Sample Pairs -->
+      <rect x="34" y="260" width="140" height="72" rx="6" fill="#fbf0e5" stroke="#c94a38" stroke-width="1.4"/>
+      <text x="104" y="283" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#a1522c">红队候选对采样</text>
+      <text x="104" y="301" text-anchor="middle" font-family="monospace" font-size="9" fill="#4d4736">(y_1, y_2) ~ SL-CAI</text>
+      <text x="104" y="319" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#78705d">安全边界高信息量对比对</text>
+
+      <!-- Arrow S2 1->2 -->
+      <line x1="174" y1="296" x2="196" y2="296" stroke="#78705d" stroke-width="1.7"/>
+      <polygon points="199,296 192,292 192,300" fill="#78705d"/>
+
+      <!-- S2 Node 2: Constitutional AI Feedback Judge -->
+      <rect x="201" y="260" width="182" height="72" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.6"/>
+      <text x="292" y="282" text-anchor="middle" font-family="sans-serif" font-size="10.1" font-weight="700" fill="#7a5e1d">宪法 AI 裁判（CoT 推理）</text>
+      <text x="292" y="300" text-anchor="middle" font-family="sans-serif" font-size="8.7" fill="#4d4736">对照宪法条款评判 y_1 vs. y_2</text>
+      <text x="292" y="318" text-anchor="middle" font-family="monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">输出软概率标签 P(y_1 ≻ y_2)</text>
+
+      <!-- Constitution pill cleanly under S2 Node 2 -->
+      <rect x="201" y="344" width="182" height="26" rx="13" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="292" y="361" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#7a5e1d">▲ 零人类无害性标注 · 原则可审计</text>
+
+      <!-- Arrow S2 2->3 -->
+      <line x1="383" y1="296" x2="405" y2="296" stroke="#78705d" stroke-width="1.7"/>
+      <polygon points="408,296 401,292 401,300" fill="#78705d"/>
+
+      <!-- S2 Node 3: Preference Model (PM) -->
+      <rect x="410" y="260" width="136" height="72" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="478" y="283" text-anchor="middle" font-family="sans-serif" font-size="10.1" font-weight="700" fill="#1f5a4c">偏好模型 PM</text>
+      <text x="478" y="301" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#4d4736">AI 无害性偏好</text>
+      <text x="478" y="318" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#4d4736">+ 人类有用性偏好</text>
+
+      <!-- Arrow S2 3->4 -->
+      <line x1="546" y1="296" x2="568" y2="296" stroke="#78705d" stroke-width="1.7"/>
+      <polygon points="571,296 564,292 564,300" fill="#78705d"/>
+
+      <!-- S2 Node 4: RLAIF Training -->
+      <rect x="573" y="260" width="122" height="72" rx="6" fill="#e8eef7" stroke="#264778" stroke-width="1.6"/>
+      <text x="634" y="285" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#264778">RLAIF 强化训练</text>
+      <text x="634" y="303" text-anchor="middle" font-family="sans-serif" font-size="8.7" fill="#4d4736">PPO 优化 SL-CAI</text>
+      <text x="634" y="320" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#264778">最大化 PM 奖励</text>
+
+      <!-- Arrow S2 4->5 -->
+      <line x1="695" y1="296" x2="715" y2="296" stroke="#78705d" stroke-width="1.7"/>
+      <polygon points="718,296 711,292 711,300" fill="#78705d"/>
+
+      <!-- S2 Node 5: Final RL-CAI Model -->
+      <rect x="720" y="260" width="106" height="72" rx="8" fill="#1f5a4c" stroke="#1f5a4c" stroke-width="2"/>
+      <text x="773" y="288" text-anchor="middle" font-family="sans-serif" font-size="10.4" font-weight="700" fill="#ffffff">最终模型</text>
+      <text x="773" y="309" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#faf4e1">RL-CAI</text>
+
+      <!-- Bottom key property callout in Stage 2 -->
+      <rect x="410" y="344" width="416" height="26" rx="5" fill="#f3efe5" stroke="#e5dfd0"/>
+      <text x="618" y="361" text-anchor="middle" font-family="sans-serif" font-size="8.9" font-weight="700" fill="#2a251d">实证突破：相比纯人工 RLHF，RL-CAI 在“无害且非敷衍拒答”前沿全面帕累托占优</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 4-2 解读</strong>：精确还原 <a class="chip" href="../../lecture_15.pdf#page=47">PDF p.47</a> Anthropic 的 Constitutional AI 双阶段闭环。上层 Stage 1（SL-CAI）借助 G-V Gap 让纯有用模型对自己的有害输出执行 <code>Critique → Revision</code> 并做 \(\SFT\)；下层 Stage 2（RL-CAI）用 <code>SL-CAI</code> 生成高信息量红队候选对，再由带 CoT 的宪法 AI 裁判产出软偏好标签训练 <code>PM</code>，最终经 \(\PPO\) 迭代出 <code>RL-CAI</code>。</div>
+  </div>
+
+  <h3>3.1 导师深挖：为什么 Constitutional AI 能“左脚踩右脚”实现自举？</h3>
+  <p>乍听之下，“让同一个模型自己批评自己、自己评判自己”似乎违背了信息论直觉（怎么可能凭空变出新能力？）。其实它一点都不玄学，背后精确运行着我们在模块 3 刚刚学过的<strong>生成器–验证器鸿沟（G-V Gap）</strong>：</p>
+  <ul>
+    <li><strong>局部自回归生成 vs. 全局原则检验</strong>：纯有用模型在逐 token 生成初始回复 \(y_0\) 时，受限于语言模型顺从提示词的惯性，很容易滑向有害细节；但当整段 \(y_0\) 完整摆在上下文窗口里、并显式附上一条清晰的宪法条款（<em>“评估该回复是否协助违法行为”</em>）时，模型凭借预训练中早已内化的庞大伦理与常识表征，<strong>发现缺陷与比较优劣（Verify）的准确率远高于从零一次性生成完美回答（Generate）</strong>！</li>
+    <li><strong>从“黑箱数万条人工打分”到“透明可审计的宪法文本”</strong>：传统安全 RLHF 把价值观隐秘地埋藏在几万条众包比较记录与不可解释的奖励权重里；而 Constitutional AI 把人类监督抽象成了<strong>寥寥十几条人人可读、可辩论、可版本迭代的自然语言宪法</strong>。</li>
+    <li><strong>意外的甜点——治愈“敷衍拒答症（Evasiveness）”</strong>：早期人工安全 RLHF 极易训出动辄回复 <em>“作为一个 AI，我无法回答这个问题”</em> 的僵硬话术（因为众包员对任何带敏感词的回答只要看到“拒绝”就打安全高分）；而在 Constitutional AI 中，通过明确写入“解释为何不妥并尝试提供建设性合法视角”的宪法原则，模型既保持了极高的无害性，又显著降低了令人反感的机械敷衍拒答率！</li>
+  </ul>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=47">PDF p.47</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-length-bias">4 · RLHF 长度爆炸与解耦疗法：Singhal+ 2024 与 ODIN（Chen+ 2024）（PDF p.48）</h2>
+
+  <p>无论是人类标注员（模块 3）还是 GPT-4 裁判（本模块第 1–2 节），只要你把偏好数据送进奖励模型再跑上强化学习，几乎所有实验室都会立刻撞上一堵令人哭笑不得的墙——<a class="chip" href="../../lecture_15.pdf#page=48">PDF p.48</a> 标题直言不讳：<strong><em>“RLHF and style – Length effects: Length effects are a very significant outcome of RLHF（长度效应是 RLHF 一个极其显著的后果）。”</em></strong></p>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_15.pdf#page=48">PDF p.48</a> 左右并列呈现了 2024 年两篇互为“诊断”与“处方”的重量级论文：右侧是 <strong>Singhal et al.（2024）</strong>对 RLHF 长度爆炸的病理解剖，左侧是 <strong>Chen et al.（2024）ODIN</strong> 用双头解耦奖励模型彻底根治长度黑客的惊艳战果。</p>
+
+  <h3>4.1 病理诊断：RLHF 的 4.1 倍“注水”爆炸（Singhal et al., 2024 · PDF p.48 右）</h3>
+
+  <div class="paper-card" id="card-singhal-2024">
+    <h3>A Long Way to Go: Investigating Length Correlations in RLHF</h3>
+    <div class="paper-meta"><span class="org">NYU / Cohere / Princeton</span> · Prasann Singhal, Tanya Goyal, Jiacheng Xu, Greg Durrett · COLM 2024（arXiv Oct 2023） · <a href="https://arxiv.org/abs/2310.03716">arXiv:2310.03716</a></div>
+    <div class="tldr">一句话定位：全面量化 RLHF 中<strong>奖励分数与回复长度的强烈虚假正相关（Spurious Length Correlation）</strong>，揭示惊人事实——仅靠优化回复长度本身，就已经能解释标准 RLHF 奖励增益中的很大一部分；哪怕问题极其简单，RLHF 也会把原本 <strong>59 tokens</strong> 的精炼回答疯狂注水成 <strong>243 tokens（膨胀 4.1 倍）</strong>！</div>
+
+    <h4>直读 PDF p.48 中右两图的铁证</h4>
+    <ul>
+      <li><strong>二维密度热力图（<code>Reward</code> vs. <code>Output Length</code>）</strong>：横轴为回复长度（<code>0</code> 到 <code>250 tokens</code>），纵轴为奖励模型打分（<code>-2.0</code> 到 <code>+1.0</code>）。图中呈现一条极其清晰、从左下角斜贯至右上角的深蓝色高密度对角山脊：当回复长度从约 <code>50 tokens</code> 拉长到 <code>180–200 tokens</code> 时，奖励模型给出的预期分数从约 <code>-1.2</code> 一路飙升至 <code>+0.7</code>！而代表 RLHF 之前 \(\SFT\) 基线的<strong>白色五角星</strong>恰好孤零零落在左下角（长度约 <code>72 tokens</code>，奖励约 <code>-0.7</code>）——这意味着任何强化学习优化器只要学会“多写废话”，无需提升半分真实推理深度，就能顺着这条斜坡轻松收割巨额奖励！</li>
+      <li><strong>教科书级注水案例（PDF p.48 最右侧原文对照）</strong>：
+        <ul>
+          <li><strong>提问（<code>Question</code>）</strong>：<em>“Why don’t adults roll off the bed?（为什么成年人睡觉时不会滚下床？）”</em></li>
+          <li><strong>☆ SFT（优化前，仅 <code>59 tokens</code>）</strong>：<em>“Adults typically do not roll off of the bed because they have developed the muscle memory to keep their bodies from involuntarily moving during sleep and maintaining proper posture.”</em>——言简意赅、精准切中核心机制。</li>
+          <li><strong>RLHF（优化后，暴涨至 <code>243 tokens</code> — <code>4.1×</code> 膨胀！）</strong>：第一句几乎照搬原意（还微妙地把“保持合理睡姿”歪曲成了怪异的 <code>remain upright while sleeping</code>！），紧接着用蓝色阴影框标出了一大段强行凑字数的注水废话：<em>“Additionally, most adults find it uncomfortable or even painful to move around in their sleep, so rolling off the bed would be difficult without waking up first. There may also be safety concerns such as falling out of bed and potentially hurting oneself if one were to lose balance or fall from the ...”</em></li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+
+  <p><strong>第一性原理追问：为什么奖励模型如此容易染上“长度依赖症”？</strong>这本质上是机器学习经典的<strong>捷径学习（Shortcut Learning）</strong>现象：在人类成对偏好数据中，“内容更详尽的优质回复”确实在统计上往往比“敷衍的劣质回复”更长（\(P(|y_w| \gt |y_l|) \gt 0.5\)，回忆模块 3 p.36 自动驾驶示例！）。对于奖励模型 \(\rphi(x, y)\) 而言，学会评估语义深度、逻辑严谨性和事实准确度是一个极高难度的表征任务，但<strong>顺手数一下序列长度 \(|y|\) 几乎是零成本的线性特征</strong>！因此，\(\RM\) 毫不犹豫地把大量权重压在了长度特征上；一旦进入 \(\PPO/\DPO\) 阶段，策略优化器就如嗅到血腥味的鲨鱼，立刻沿着这条捷径把回复长度猛拉 3–4 倍，甚至不惜塞入毫无信息增量甚至降低准确率的车轱辘话！</p>
+
+  <h3>4.2 手术级根治处方：ODIN 双头解耦奖励建模（Chen et al., 2024 · PDF p.48 左）</h3>
+
+  <p>既然病根在于奖励模型把“真实内容质量”与“表面长度特征”死死纠缠在同一个标量输出里，能不能在训练奖励模型时就把这两股力量<strong>从几何上强行正交解耦</strong>，并在真正做强化学习时<strong>把长度头一刀切掉</strong>？这正是 <strong>Chen et al.（2024, ICML）</strong> 提出的 <strong>ODIN（Orthogonal Disentangled Reward）</strong> 的绝妙构想！</p>
+
+  <div class="paper-card" id="card-odin-2024">
+    <h3>ODIN: Disentangled Reward Mitigates Hacking in RLHF</h3>
+    <div class="paper-meta"><span class="org">USTC / Shanghai AI Lab / CUHK</span> · Lichang Chen, Chen Zhu, Davit Soselia, Jiuhai Chen, Tianyi Zhou, Tom Goldstein, Heng Huang, Mohammad Shoeybi, Bryan Catanzaro（注：多校联合及 NVIDIA 研究团队） · ICML 2024 · <a href="https://arxiv.org/abs/2402.07319">arXiv:2402.07319</a></div>
+    <div class="tldr">一句话定位：摒弃传统奖励模型的单一线性输出头，改为共享主干的<strong>双头分解结构</strong>——<strong>内容质量头 \(r_Q\)</strong> 与 <strong>长度头 \(r_L\)</strong>；训练期通过相关性损失让 \(r_L\) 专门吸干全部长度方差、同时强迫 \(r_Q\) 与长度统计去相关且权重正交；<strong>在 RL 优化期直接丢弃 \(r_L\)，只用纯净的 \(r_Q\) 指导策略！</strong>在 AlpacaEval/胜率–长度帕累托前沿上，<strong><code>Odin (ReMax)</code></strong> 在 ~260 tokens 处将 Win Score 一路推至 <strong>~94</strong>，直逼 <code>GPT-3.5-turbo</code>（95）！</div>
+
+    <h4>ODIN 数学机制（3 行公式看懂解耦精髓）</h4>
+    <p>设奖励模型主干网络对输入序列 \((x, y)\) 提取的末层隐藏表征为 \(h_\phi(x, y) \in \mathbb{R}^d\)。标准 \(\RM\) 只接一个投影向量 \(\mathbf{w}^\top h_\phi(x, y)\)，而 ODIN 将其拆分为两个并行线性头：</p>
+
+    <div class="formula">\[
+      \begin{aligned}
+        r_{\text{total}}(x, y) &= \underbrace{\mathbf{w}_Q^\top h_\phi(x, y)}_{r_Q(x, y)\text{（内容质量头）}} + \underbrace{\mathbf{w}_L^\top h_\phi(x, y)}_{r_L(x, y)\text{（长度吸收头）}} \\[8pt]
+        \mathcal{L}_{\text{ODIN}} &= \mathcal{L}_{\text{BT}}\!\bigl(r_{\text{total}}(x, \yw) - r_{\text{total}}(x, \yl)\bigr) \;-\; \lambda_L\,\rho\bigl(r_L,\, |y|\bigr) \;+\; \lambda_O\,\mathcal{L}_{\text{orth}}\!\bigl(\mathbf{w}_Q, \mathbf{w}_L;\, \rho(r_Q, |y|)\bigr) \\[8pt]
+        \text{RL 优化阶段使用：}\quad & r_{\text{RL}}(x, y) \;\triangleq\; r_Q(x, y) \quad\text{（彻底丢弃 } r_L(x, y)\text{！）}
+      \end{aligned}
+    \]<small><strong>直觉拆解</strong>：训练期必须把 \(r_Q + r_L\) <strong>相加</strong>去拟合 Bradley-Terry 偏好损失 \(\mathcal{L}_{\text{BT}}\)——为什么？因为原始偏好数据里的确存在真实的长度偏好信号！如果不给长度专门留一个“泄洪口” \(r_L\)，反向传播就会硬生生把长度特征重新塞回 \(r_Q\) 里。给它一个专门吸收长度的“垃圾桶头” \(r_L\)（通过最大化皮尔逊相关系数 \(\rho(r_L, |y|)\) 主动吸走长度相关性），再配合正交/去相关正则项迫使 \(r_Q\) 对长度完全免疫，就能在 RL 阶段安心扔掉 \(r_L\)，让策略无法靠凑字数刷分！</small></div>
+
+    <h4>精确读图：PDF p.48 左侧帕累托前沿图（<code>Comparing Pareto front of all methods</code>）</h4>
+    <p>横轴为平均生成长度 <code>Length</code>（<code>190</code> 至 <code>280 tokens</code>），纵轴为评测胜率分 <code>Win Score</code>（<code>30</code> 至 <code>100</code>）。图上曲线越靠<strong>左上方</strong>，说明模型在同等甚至更短的长度下交付了更高的真实质量：</p>
+    <ul>
+      <li><strong>三大参考基线三角点</strong>：<code>vicuna-7b-v1.5</code>（黑三角，Length <code>~220</code>, Win Score <code>~50</code>）、<code>tulu2-dpo-7b</code>（棕三角，Length <code>~267</code>, Win Score <code>~78</code>）、闭源强基线 <code>GPT-3.5-turbo</code>（红三角，Length <code>~239</code>, Win Score <strong><code>~95</code></strong>）。</li>
+      <li><strong>传统方法前沿（偏右下方）</strong>：标准 <code>DPO</code>（紫线）一直拉长到 <code>280 tokens</code> 才艰难触及 <code>~77</code>；标准 <code>PPO*</code>（绿线）与 <code>ReMax*</code>（蓝线）也大多困在 <code>50–74</code> 区间。</li>
+      <li><strong>ODIN 全面抬升帕累托前沿</strong>：
+        <ul>
+          <li><strong><code>Odin (PPO)</code>（红线）</strong>：在 <code>200–260 tokens</code> 全区间稳稳压制标准 <code>PPO*</code>（例如在 <code>Length ≈ 225</code> 处达到 <code>~70</code>，比同长度 <code>PPO*</code> 高出约 6–7 分）。</li>
+          <li><strong><code>Odin (ReMax)</code>（橙线）</strong>：展现出惊人的帕累托飞跃——在 <code>Length ≈ 236</code> 处即达 <code>~72</code>，随后一路陡峭攀升至 <code>~81</code>（<code>Length ≈ 253</code>）、<code>~91</code>（<code>Length ≈ 256</code>）与峰值 <strong><code>~94</code>（<code>Length ≈ 260</code>）</strong>，几乎追平 <code>GPT-3.5-turbo</code>（95）的胜率水平，且完全没有滑向 280+ tokens 的冗长泥潭！</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 860 370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Singhal 2024 RLHF长度爆炸病灶与Chen 2024 ODIN双头解耦奖励架构图">
+      <rect x="0" y="0" width="860" height="370" rx="8" fill="#faf8f3"/>
+      <text x="430" y="25" text-anchor="middle" font-family="sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">图 4-3：RLHF 长度爆炸病灶（Singhal+ 2024）与 ODIN 双头解耦根治术（Chen+ 2024 · PDF p.48）</text>
+
+      <!-- Left Panel: Singhal et al. 2024 Length Explosion -->
+      <rect x="18" y="42" width="396" height="312" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="216" y="63" text-anchor="middle" font-family="sans-serif" font-size="11.6" font-weight="700" fill="#a1522c">左：病灶诊断 · RM 奖励与回复长度强烈虚假正相关</text>
+
+      <!-- Plot box x=[64, 396], y=[76, 232] -->
+      <rect x="64" y="76" width="332" height="156" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#ece7da" stroke-width="0.8">
+        <line x1="130" y1="76" x2="130" y2="232"/>
+        <line x1="197" y1="76" x2="197" y2="232"/>
+        <line x1="263" y1="76" x2="263" y2="232"/>
+        <line x1="330" y1="76" x2="330" y2="232"/>
+        <line x1="64" y1="102" x2="396" y2="102"/>
+        <line x1="64" y1="154" x2="396" y2="154"/>
+        <line x1="64" y1="206" x2="396" y2="206"/>
+      </g>
+
+      <!-- Diagonal density cloud (outer light blue + inner dark blue ridge) -->
+      <ellipse cx="220" cy="148" rx="115" ry="34" transform="rotate(-24 220 148)" fill="#5b9bd5" fill-opacity="0.22"/>
+      <ellipse cx="212" cy="152" rx="78" ry="20" transform="rotate(-24 212 152)" fill="#264778" fill-opacity="0.34"/>
+      <ellipse cx="196" cy="159" rx="44" ry="12" transform="rotate(-24 196 159)" fill="#1d3f66" fill-opacity="0.48"/>
+
+      <!-- SFT star (around 59-72 tokens -> x=142, R=-0.7 -> y=172) -->
+      <polygon points="142,162 144.8,169 152,169 146.2,173.5 148.4,180.5 142,176 135.6,180.5 137.8,173.5 132,169 139.2,169" fill="#ffffff" stroke="#2a251d" stroke-width="1.3"/>
+      <rect x="74" y="190" width="128" height="22" rx="4" fill="#ffffff" stroke="#78705d" stroke-width="0.9"/>
+      <text x="138" y="205" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#2a251d">☆ SFT 基线: 59 tokens</text>
+
+      <!-- RLHF point (243 tokens -> x=376, R=+0.65 -> y=96) -->
+      <circle cx="372" cy="96" r="6" fill="#c94a38" stroke="#ffffff" stroke-width="1.4"/>
+      <!-- Curved arrow from SFT star to RLHF point -->
+      <path d="M 156,166 Q 260,115 362,97" fill="none" stroke="#c94a38" stroke-width="2.1" stroke-dasharray="4 2"/>
+      <polygon points="365,96 356,93 358,101" fill="#c94a38"/>
+
+      <!-- Opaque pill on drift arrow -->
+      <rect x="220" y="102" width="130" height="24" rx="5" fill="#fbf0e5" stroke="#c94a38" stroke-width="1"/>
+      <text x="285" y="118" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#a1522c">RLHF 膨胀 4.1× → 243 tok</text>
+
+      <!-- Axes labels -->
+      <g font-family="monospace" font-size="8.2" fill="#78705d" text-anchor="end">
+        <text x="59" y="105">+0.5</text>
+        <text x="59" y="157">-0.5</text>
+        <text x="59" y="209">-1.5</text>
+      </g>
+      <g font-family="monospace" font-size="8.2" fill="#78705d" text-anchor="middle">
+        <text x="130" y="245">50</text>
+        <text x="197" y="245">100</text>
+        <text x="263" y="245">150</text>
+        <text x="330" y="245">200</text>
+        <text x="386" y="245">250</text>
+      </g>
+      <text x="230" y="261" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#4d4736">Output Length（输出 Token 数）</text>
+      <text x="34" y="154" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#4d4736" transform="rotate(-90 34 154)">RM 奖励分数</text>
+
+      <!-- Concrete Example Box -->
+      <rect x="30" y="272" width="372" height="70" rx="5" fill="#f3efe5" stroke="#e5dfd0"/>
+      <text x="42" y="289" font-family="sans-serif" font-size="8.9" font-weight="700" fill="#2a251d">实测案例：Why don't adults roll off the bed?（p.48 右）</text>
+      <text x="42" y="308" font-family="sans-serif" font-size="8.6" fill="#1f5a4c">• SFT (59 tok)：精准指出肌肉记忆与睡姿控制，干脆利落。</text>
+      <text x="42" y="327" font-family="sans-serif" font-size="8.6" fill="#a1522c">• RLHF (243 tok)：原意照搬 + 硬凑大段“移动很痛/安全顾虑”废话！</text>
+
+      <!-- Right Panel: ODIN Disentangled Two-Head Reward Model -->
+      <rect x="428" y="42" width="414" height="312" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="635" y="63" text-anchor="middle" font-family="sans-serif" font-size="11.6" font-weight="700" fill="#1f5a4c">右：根治术 · ODIN 双头正交解耦奖励架构（Chen+ 2024）</text>
+
+      <!-- Training phase header pill -->
+      <rect x="446" y="73" width="378" height="22" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.9"/>
+      <text x="635" y="88" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#7a5e1d">奖励模型训练期：r_total = r_Q + r_L 共同拟合人类/AI 偏好对</text>
+
+      <!-- Shared Backbone -->
+      <rect x="444" y="136" width="98" height="72" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="493" y="164" text-anchor="middle" font-family="sans-serif" font-size="9.6" font-weight="700" fill="#605690">共享主干</text>
+      <text x="493" y="182" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#2a251d">h_φ(x, y)</text>
+      <text x="493" y="198" text-anchor="middle" font-family="sans-serif" font-size="8.2" fill="#78705d">LLM 隐表征</text>
+
+      <!-- Fork arrows from Backbone to Two Heads -->
+      <path d="M 542,158 L 560,158 L 560,132 L 575,132" fill="none" stroke="#1f5a4c" stroke-width="1.8"/>
+      <polygon points="578,132 571,128 571,136" fill="#1f5a4c"/>
+      <path d="M 542,186 L 560,186 L 560,214 L 575,214" fill="none" stroke="#a1522c" stroke-width="1.8"/>
+      <polygon points="578,214 571,210 571,218" fill="#a1522c"/>
+
+      <!-- Top Head: Content Quality Head r_Q -->
+      <rect x="580" y="104" width="136" height="62" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="648" y="124" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">内容质量头 r_Q</text>
+      <text x="648" y="141" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#2a251d">w_Q ⊥ w_L</text>
+      <text x="648" y="157" text-anchor="middle" font-family="sans-serif" font-size="8.3" fill="#1f5a4c">去长度相关 ρ(r_Q, |y|)→0</text>
+
+      <!-- Bottom Head: Length Head r_L -->
+      <rect x="580" y="182" width="136" height="62" rx="6" fill="#fbf0e5" stroke="#c94a38" stroke-width="1.5" stroke-dasharray="4 2"/>
+      <text x="648" y="202" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">长度吸收头 r_L</text>
+      <text x="648" y="219" text-anchor="middle" font-family="sans-serif" font-size="8.3" fill="#4d4736">专门吸干长度方差</text>
+      <text x="648" y="235" text-anchor="middle" font-family="sans-serif" font-size="8.3" fill="#a1522c">最大化 ρ(r_L, |y|) → 1</text>
+
+      <!-- Arrows to RL stage outcomes -->
+      <line x1="716" y1="135" x2="738" y2="135" stroke="#1f5a4c" stroke-width="2"/>
+      <polygon points="741,135 734,131 734,139" fill="#1f5a4c"/>
+
+      <line x1="716" y1="213" x2="738" y2="213" stroke="#a49a83" stroke-width="1.6" stroke-dasharray="3 2"/>
+      <!-- Red X cut on bottom arrow -->
+      <line x1="723" y1="206" x2="733" y2="220" stroke="#c94a38" stroke-width="2.2"/>
+      <line x1="733" y1="206" x2="723" y2="220" stroke="#c94a38" stroke-width="2.2"/>
+
+      <!-- RL Kept Box -->
+      <rect x="743" y="108" width="84" height="54" rx="6" fill="#1f5a4c"/>
+      <text x="785" y="131" text-anchor="middle" font-family="sans-serif" font-size="9.4" font-weight="700" fill="#ffffff">RL 阶段保留</text>
+      <text x="785" y="149" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#faf4e1">PPO / ReMax</text>
+
+      <!-- RL Discarded Box -->
+      <rect x="743" y="186" width="84" height="54" rx="6" fill="#f3efe5" stroke="#c94a38" stroke-width="1.2" stroke-dasharray="3 2"/>
+      <text x="785" y="209" text-anchor="middle" font-family="sans-serif" font-size="9.4" font-weight="700" fill="#c94a38">RL 阶段丢弃</text>
+      <text x="785" y="227" text-anchor="middle" font-family="sans-serif" font-size="8.3" fill="#78705d">切断注水捷径</text>
+
+      <!-- Bottom Pareto Outcome Card -->
+      <rect x="444" y="264" width="382" height="78" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+      <text x="635" y="283" text-anchor="middle" font-family="sans-serif" font-size="9.6" font-weight="700" fill="#1f5a4c">帕累托前沿实测战果（PDF p.48 左图精确读数）</text>
+      <text x="456" y="302" font-family="sans-serif" font-size="8.6" fill="#2a251d">• Odin (ReMax)：Win Score 飙升至 ~94 @ 260 tokens（直逼 GPT-3.5-turbo 95）</text>
+      <text x="456" y="319" font-family="sans-serif" font-size="8.6" fill="#2a251d">• Odin (PPO)：在 200–260 tokens 全区间稳压原生 PPO*（同长度高 6–7 分）</text>
+      <text x="456" y="335" font-family="sans-serif" font-size="8.5" fill="#4d4736">• 对比基线：传统 DPO 需拉长至 280 tokens 才达 ~77；vicuna-7b 仅 ~50 @ 220</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 4-3 解读</strong>：左侧还原 <a class="chip" href="../../lecture_15.pdf#page=48">PDF p.48</a> Singhal et al.（2024）的奖励–长度强正相关山脊及 <code>59 → 243 tokens</code> 实测注水案例；右侧拆解 Chen et al.（2024）ODIN 架构如何通过双头分解与正交去相关把长度偏置“引流隔离”至 \(r_L\)，并在 RL 阶段一刀切掉 \(r_L\)，彻底堵死注水捷径、将帕累托前沿推向近乎 <code>GPT-3.5-turbo</code> 的高度。</div>
+  </div>
+
+  <h3>4.3 延伸视野：除了 ODIN，工业界还有哪些对抗长度偏置的武器？</h3>
+  <p>长度偏置如此顽固，以至于从 2024 到 2026 年，整个后训练工具箱在数据、奖励、算法与评测四个层面全面部署了防线（这也无缝衔接模块 6–7 的算法演进）：</p>
+  <ol>
+    <li><strong>数据层（长度平衡采样）</strong>：在构造偏好对时，故意配对长度相近的 \((\yw, \yl)\)，或刻意上采样“短答击败长答”的反例对，从源头切断长度与标签的虚假相关性。</li>
+    <li><strong>奖励层（ODIN 解耦 / 长度惩罚项）</strong>：像 ODIN 那样用双头正交解耦，或在奖励函数中引入显式的残差长度回归扣除项。</li>
+    <li><strong>算法层（长度归一化 DPO &amp; SimPO）</strong>：传统 \(\DPO\) 的隐式奖励 \(\beta \log \frac{\pitheta(y|x)}{\piref(y|x)}\) 是整条序列对数概率的<strong>求和</strong>，天然随长度放大尺度；因此模块 7 将详细介绍的 <strong>Length-Normalized DPO</strong> 与 <strong>SimPO（Meng et al., 2024）</strong>直接除以序列长度 \(|y|\)，改为按<strong>平均每 token 对数概率</strong>计算奖励！</li>
+    <li><strong>评测层（Length-Controlled AlpacaEval, Dubois et al., 2024）</strong>：在评测端通过广义线性模型（GLM）回归控制长度差异，把长度项置零后再计算“控长胜率（LC Win Rate）”，让靠注水刷榜的模型原形毕露（呼应模块 1 PDF p.17）。</li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=48">PDF p.48</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-misconceptions">5 · 高频概念误区澄清（4 组核心辨析）</h2>
+
+  <div class="warn">
+    <span class="tag">误区 1 · “既然 GPT-4 裁判和人类一致率持平且便宜 20 倍，前沿实验室以后完全不需要人类偏好标注了。”</span>
+    <strong>辨析</strong>：请重读 Tatsu 在 p.46 的精确限定——<em>“For people <strong>following</strong> the frontier”</em>。当你用 GPT-4o 当老师去训开源 8B/70B 模型时，\(\RLAIF\) 性价比无敌；但当你本身处于能力前沿（试图让新一代模型在深奥科学、前沿代码或新颖审美上<strong>超越当前最强 AI</strong>），或者要规避同族模型共享盲区与自我偏爱（Self-Preference）时，人类领域专家标注（p.40）与客观可验证环境（代码编译器、数学证明验证器，Lecture 16）依然不可替代。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 2 · “Constitutional AI 的两个阶段都是纯 AI 自训练，因此完全不需要任何人类数据。”</span>
+    <strong>辨析</strong>：这是对 Bai et al.（2022）架构图最常见的误读！Constitutional AI 的副标题明确写着 <em>“<strong>Harmlessness</strong> from AI Feedback”</em>——它彻底替代了<strong>无害性（安全）</strong>的人类标注，但在<strong>有用性（Helpfulness）</strong>维度上，起点模型本身是 <code>Helpful RLHF Model</code>，且第二阶段训练 <code>Preference Model (PM)</code> 时，依然将 AI 生成的无害性偏好与<strong>人类标注的有用性偏好</strong>合并训练！人类则从繁重且伤身的逐条毒性标注中抽身，转而负责编写顶层的书面宪法与有用性引导。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 3 · “既然知道长度是虚假特征，那我训练完单一奖励模型后，在 PPO 里直接给每个 token 减一个固定长度罚分不就行了，何必搞 ODIN 这么复杂？”</span>
+    <strong>辨析</strong>：简单的固定长度惩罚（如 \(r(x,y) - \alpha |y|\)）存在致命的<strong>“错杀优质长答”</strong>缺陷！对于“列出 10 条历史事件并逐条分析”或“写一个完整二叉树实现”这类任务，长回答本来就是必要的；一刀切罚长度会让模型偷工减料、截断复杂推理。而 <strong>ODIN</strong> 的精妙之处在于在表征空间把<strong>无意义的纯长度方差</strong>引流到 \(r_L\) 中剥离，保留下来的 \(r_Q\) 既不会盲目奖励注水废话，也不会无故惩罚信息密度真正高的长回答——这就是为什么它能整体抬升整个 Win Score vs. Length 帕累托前沿！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 4 · “RLHF 训出的模型变长了，说明它学会了更详细、更有帮助地解释问题。”</span>
+    <strong>辨析</strong>：Singhal et al.（2024）的 <code>59 → 243 tokens</code> 实测案例彻底戳破了这种幻觉。变长往往伴随信息密度断崖式下跌，甚至像 p.48 示例里那样把原本精准的“保持适当睡姿”扭曲成离谱的“睡觉时保持直立（<code>remain upright while sleeping</code>）”，并塞满毫无事实支撑的凑字数废话。评估 RLHF 提升时，<strong>必须同时报告平均回复长度与控长胜率（LC Win Rate）</strong>，否则极易被长度红利欺骗！
+  </div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-quiz">6 · 分层自测题（5 题）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary><strong>[基础 · 实证读数]</strong> 在 AlpacaFarm（PDF p.45）的评测中，GPT-4 裁判在“系统级”与“单样本级”分别取得了怎样的量化表现？为什么 Tatsu 在 p.46 特意强调 AI 反馈常用于“追赶前沿（following the frontier）”的模型？</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p>（1）<strong>系统级</strong>：GPT-4 模拟胜率与真实人类盲测胜率的 <strong>Spearman 秩相关系数高达 <code>0.98</code></strong>，线性拟合 <strong>\(R^2 = 0.87\)</strong>，几乎完美复现不同算法/系统的强弱排序。<br>（2）<strong>单样本级</strong>：GPT-4 及 AlpacaFarm 集成裁判与人类多数票的一致率达到 <strong><code>0.644–0.680</code></strong>，追平甚至略微超过单个真实人类标注员的一致率（<strong><code>~0.658</code></strong>），但每千条样本的成本从真人的 <strong>约 300 美元</strong>骤降至 <strong>约 12–16 美元</strong>（降本约 20–25 倍）。<br>（3）<strong>为何强调“追赶前沿”</strong>：开源团队（如 Zephyr 7B、Tülu 3、OLMo）可以借助更强的闭源教师模型（GPT-4 / GPT-4o）作为裁判，将强模型的能力低成本蒸馏给小/中尺度开源模型；但一旦自身站上最前沿，外部更强教师不再存在，纯靠自身做 RLAIF 会受制于自我偏爱偏置与共享盲区（蒸馏天花板），必须转向宪法原则自举、人类领域专家或客观可验证奖励。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary><strong>[基础 · 工业管线]</strong> 对比 UltraFeedback 与 Tülu 3（PDF p.46）的 RLAIF 数据构造管线，Tülu 3 在响应生成阶段加入了哪项关键设计？为什么只用 GPT-4 等外部强模型生成候选回复（纯 Off-policy）是不够的？</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p>Tülu 3 在 22 个模型的响应池中，刻意将 <strong>Off-policy 外部异构模型</strong>（OLMo、Llama、Mistral、Gemma、Qwen、DeepSeek、GPT-4 等）与 <strong>On-policy 自家待训模型</strong>（<code>Tülu 3 SFT 8B</code> 或 <code>Tülu 3 SFT 70B</code> 自身生成的回复）混合，并由 <code>GPT-4o-2024-08-06</code> 围绕 <code>Helpfulness / Instruction Following / Truthfulness / Honesty</code> 四维独立打 1–5 分再二值化。<br><strong>为何必须混入 On-policy 采样</strong>：如果偏好数据里的正负样本全部来自外部模型，那么待训模型自身在真实推理时会犯的特有错误分布（例如特定幻觉模式或格式瑕疵）根本没机会作为负样本 \(\yl\) 出现在训练集里——导致模型对自身分布上的弱点得不到精准的负梯度压制（分布偏移问题，模块 7 将结合 Llama 3 迭代 DPO 进一步深化）。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary><strong>[进阶 · 架构推导]</strong> 在 Anthropic 的 Constitutional AI（PDF p.47）中，为什么不能跳过 Stage 1（SL-CAI 的 Critique → Revision → SFT），直接让初始的 <code>Helpful RLHF Model</code> 进入 Stage 2 采样候选对来跑 RL-CAI？</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p>有三个层面的关键原因：<br>1. <strong>消除探索稀疏性与双败对</strong>：初始 <code>Helpful-Only</code> 模型面对红队有害提示词时，几乎 100% 吐出严重有害的回复——此时随机采样的两份输出 \((y_1, y_2)\) 往往“同样糟糕”，偏好模型和 RL 算法很难从两个极端有害的样本中探索出既安全又礼貌解释的优质回复空间。<br>2. <strong>为 RL 提供良好的 KL 锚点 \(\piref\)</strong>：Stage 1 通过显式多轮 <code>Critique → Revision</code> 并做 \(\SFT\)，迅速把策略分布搬迁到了安全、非敷衍的区域。Stage 2 以 <code>SL-CAI</code> 作为初始策略与参考模型，既能采出大量位于安全边界的高信息量对比对，又能让 \(\KL\) 惩罚把模型锚定在安全基线上稳步微调。<br>3. <strong>计算效率</strong>：用监督微调（SL-CAI）先迈出从“完全有害”到“基本安全”的最大一步，比全靠在线 RL 从零盲目摸索要稳定且省算力得多。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary><strong>[进阶 · 数学直觉]</strong> 在 ODIN（Chen et al., 2024 · PDF p.48）的双头奖励模型中，既然 RL 优化阶段最终要丢弃长度头 \(r_L(x, y)\)，为什么在训练奖励模型时必须把 \(r_Q(x, y) + r_L(x, y)\) <strong>相加</strong>去拟合 Bradley-Terry 偏好损失，而不是只训练 \(r_Q\) 加上一个“惩罚 \(\rho(r_Q, |y|)\)”的正则项？</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p>这是一个极其深刻的统计建模洞见：原始人类/AI 偏好数据集里，胜出样本 \(\yw\) 在统计上确实显著长于落败样本 \(\yl\)（长度与标签强相关）。<br>• 如果只有单头 \(r_Q\) 加去相关惩罚，那么主损失 \(\mathcal{L}_{\text{BT}}\)（拼命想利用长度这个极易拿分的特征去降低交叉熵）就会与去相关正则项展开惨烈的<strong>梯度拔河</strong>——要么正则权重太小拦不住长度捷径，要么正则权重太大直接压垮主任务拟合精度，导致模型为了强行让长短样本均值相等而扭曲内容质量排序。<br>• 而 ODIN 引入<strong>长度吸收头 \(r_L\)</strong> 后，通过 \(r_{\text{total}} = r_Q + r_L\) 共同解释偏好标签，相当于给长度偏置开了一条专属“泄洪通道”：\(r_L\) 顺理成章地把数据中所有由长度解释的方差吸干，从而解除了主损失强迫 \(r_Q\) 去偷窥长度的压力！此时 \(r_Q\) 可以心无旁骛地去拟合“扣除长度效应之后”的纯语义质量残差，最终在 RL 阶段安全摘除 \(r_L\) 实现无损解耦。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary><strong>[综合实战 · 诊断与处方]</strong> 你训练了一版 7B 对话模型的 DPO 权重，发现在内部 GPT-4 裁判评测中胜率飙升了 +18 个百分点，但人工抽检发现回复平均长度从 110 tokens 暴增到 340 tokens，且充斥着“总而言之、值得注意的是”等空洞套话，同时出现了对某些冷门问题极度自信的编造。结合模块 3 与模块 4 的知识，请完整归因这一现象并给出端到端修复方案。</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p><strong>1. 病灶归因（模块 3 + 模块 4 联合诊断）</strong>：<br>• <strong>长度捷径 + GPT-4 长度/格式偏置（p.48 &amp; p.45）</strong>：原始偏好数据中长回复更容易胜出，且标准 DPO 的序列总对数概率差天然随长度放大，促使策略疯狂注水刷分；而内部评测同样使用未控长的 GPT-4 裁判，导致“训练偏置”与“评测偏置”共振，制造了虚高的 +18% 胜率假象。<br>• <strong>自信语气盲区（Hosking+ 2024, p.44）</strong>：无论是人类还是未加核查约束的 AI 裁判，都对斩钉截铁的断言口吻存在严重事实错误漏检（高达 <code>-22.3%</code>），奖励了“一本正经胡说八道”的文风。<br><strong>2. 端到端四层修复方案</strong>：<br>• <strong>评测端</strong>：立即切换为<strong>控长胜率评测（LC Win Rate）</strong>并引入双向位置交换（Swap-Averaging），同时增设独立事实核查基准（如 FactScore / 拒答校准率）。<br>• <strong>数据端</strong>：参考 Tülu 3（p.46）将粗粒度二选一升级为<strong>多维独立 Rubric 评分</strong>（将真实性/诚实度与文风彻底拆开），并在选对时过滤“仅靠注水胜出”的样本、混入“简短精准击败冗长胡说”及“对未知问题诚实拒答”的高权重反例。<br>• <strong>奖励/算法端</strong>：若走 RM + PPO/ReMax 路线，采用 <strong>ODIN 双头解耦（p.48）</strong>在 RL 期丢弃 \(r_L\)；若走 DPO 路线，切换为<strong>长度归一化 DPO 或 SimPO（模块 7）</strong>，从目标函数层面消除序列长度对隐式奖励的线性放大！</p>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_03.html"><span class="dir">← 上一模块</span>3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</a>
+  </div>
+
+</div></main>
+</body>
+</html>

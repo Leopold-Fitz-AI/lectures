@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境 · CS336 Lecture 15 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L15</a><span>后训练：SFT、中期训练与 RLHF 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 监督微调（SFT）与中期训练（Midtraining）</div>
+    <a href="module_01.html">1 · 从 GPT-3 到 InstructGPT：SFT 数据演进与风格偏差</a>
+    <a href="module_02.html">2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining）</a>
+    <div class="nav-group">第二部分 · RLHF 动机与人类/AI 偏好数据工程</div>
+    <a href="module_03.html" class="active">3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</a>
+    <a href="module_04.html">4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</a>
+    <div class="nav-group">第三部分 · RLHF 核心优化算法与失效风险</div>
+    <a href="module_05.html">5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</a>
+    <a href="module_06.html">6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</a>
+    <a href="module_07.html">7 · DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争</a>
+    <a href="module_08.html">8 · RLHF 两大隐忧（过度优化与模式坍塌）与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 15 (Tatsu Hashimoto)<br><a href="../../lecture_15.pdf">原始 PDF · 65 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">CS336 · Lecture 15 · 模块 3（PDF p.31–44）</div>
+  <h1>从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</h1>
+  <p class="lede">在前两个模块中，我们一路走完了后训练的第一大支柱——监督微调（\(\SFT\)）与中期训练（Midtraining）。你或许会自然发问：<em>既然 \(\SFT\) 已经能让基座模型学会对话格式、工具调用甚至拒答安全雷区，为什么 OpenAI、Anthropic、Google 和 Meta 还要耗费巨资搭建复杂的 <strong>RLHF（基于人类反馈的强化学习）</strong>流水线？</em>本模块直接切入 Tatsu Hashimoto 讲义的 Part 2 核心转折点：首先从数学与第一性原理剖析<strong>从“分布模仿（Imitation）”到“期望奖励优化（Optimization）”</strong>的范式跃迁，并借由 <strong>DeepSeekMath-V2</strong> 与 <strong>Zhang et al.（2023）新闻摘要人类偏好实验</strong>揭示根本驱动力——<strong>生成器–验证器鸿沟（Generator–Verifier Gap, G-V Gap）</strong>；随后，我们将以法医级精度解剖现代 RLHF 人类偏好数据采集的真实黑箱——从 MTurk 成对标注界面、InstructGPT 与泄露版 Google Bard 标注规范，到 2025 年 Outlier/ScaleAI 硕博劳动力分布、Handshake AI 专家标注与肯尼亚低薪审核员之间高达 <strong>60 倍的薪酬剪刀差</strong>，最后直面两份颠覆认知的实证论文：<strong>Santurkar et al.（2023）</strong>揭示的人口学价值偏移，以及 <strong>Hosking, Blunsom &amp; Bartolo（2024）</strong>发现的“自信语气让标注员漏检 22.3% 事实错误”的致命风格盲区。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页目录</div>
+    <ol>
+      <li><a href="#sec-imitation-vs-opt">从模仿（SFT）到优化（RLHF）：语言模型作为“策略”的范式跃迁（PDF p.31–32）</a></li>
+      <li><a href="#sec-gv-gap">为什么必须优化？生成器–验证器鸿沟（G-V Gap）与 Zhang+ 2023 实证（PDF p.33）</a></li>
+      <li><a href="#sec-pairwise-guidelines">成对偏好采集协议与两大工业标注圣经：InstructGPT 与 Google Bard（PDF p.34–38）</a></li>
+      <li><a href="#sec-workforce-economics">2025 标注产业链真相：Outlier 硕博大军、专家高薪与全球劳工伦理（PDF p.39–42）</a></li>
+      <li><a href="#sec-demographics-style">人类反馈并非“黄金标准”：人口学偏移（Santurkar+）与自信语气盲区（Hosking+）（PDF p.43–44）</a></li>
+      <li><a href="#sec-misconceptions">高频概念误区澄清（4 组核心辨析）</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-imitation-vs-opt">1 · 从模仿（SFT）到优化（RLHF）：语言模型作为“策略”的范式跃迁（PDF p.31–32）</h2>
+
+  <p>在 <a class="chip" href="../../lecture_15.pdf#page=31">PDF p.31</a> 中，Tatsu 重新放出了 Ouyang et al.（2022）InstructGPT 经典的三阶段架构图，并用一道醒目的红框圈出了 <strong>Step 2（采集排序比较数据并训练奖励模型 \(\RM\)）</strong>与 <strong>Step 3（以奖励模型为信号、通过强化学习 \(\PPO\) 优化策略）</strong>。如果说 Step 1（\(\SFT\)）的任务是让预训练模型从“野生文本续写器”蜕变为“基本听懂人话的助手”，那么 Step 2 与 Step 3 的任务则是完成一次世界观层面的彻底反转——<a class="chip" href="../../lecture_15.pdf#page=32">PDF p.32</a> 用极其精炼的两组公式将这种反转钉在黑板上。</p>
+
+  <h3>1.1 数学形式化对照：密度拟合（Density Matching）vs. 奖励最大化（Reward Maximization）</h3>
+  <p>让我们严格写下两种范式的目标函数，对比它们在数学性质、数据依赖和性能天花板上的本质分野：</p>
+
+  <div class="formula">\[
+    \begin{aligned}
+      \text{范式一 · 模仿学习（}\SFT\text{）：}\quad & \min_{\theta} \DKL\!\bigl(p^{*}(y \mid x) \,\|\, \pitheta(y \mid x)\bigr) \;\Longleftrightarrow\; \min_{\theta} \E_{(x,y) \sim p^{*}}\!\bigl[-\log \pitheta(y \mid x)\bigr] \\[8pt]
+      \text{范式二 · 期望优化（}\RLHF\text{）：}\quad & \max_{\pitheta} \E_{x \sim \mathcal{D},\, y \sim \pitheta(\cdot \mid x)}\!\bigl[R(x, y)\bigr] - \beta\,\DKL\!\bigl(\pitheta(y \mid x) \,\|\, \piref(y \mid x)\bigr)
+    \end{aligned}
+  \]<small><strong>记号说明</strong>：在 <a class="chip" href="../../lecture_15.pdf#page=32">PDF p.32</a> 中，Tatsu 用 \(\hat{p}(y \mid x) \approx p^{*}(y \mid x)\) 表述模仿学习，用 \(\max_{p} \E_{p}[R(y, x)]\) 表述强化优化；在后续算法推导（模块 5–6）中，业界标准记号统一将待优化语言模型写作策略 \(\pitheta(y \mid x)\)，将初始化的 \(\SFT\) 参考模型记为 \(\piref(y \mid x)\)，\(\beta \gt 0\) 为防止策略过度偏离参考分布而触发奖励黑客（Reward Hacking）的 \(\KL\) 惩罚系数。</small></div>
+
+  <p>乍看之下，这两行公式似乎只是“换了个损失函数”，但深挖下去，它们对语言模型到底是什么、能做到多好，给出了截然不同的回答：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>对比维度</th>
+        <th>模仿学习（SFT / 行为克隆）</th>
+        <th>强化优化（RLHF / 策略优化）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>世界观定位</strong></td>
+        <td><strong>纯粹生成建模（Pure Generative Modeling）</strong>：语言模型是某个参考分布 \(p^{*}(y \mid x)\) 的密度估计器。</td>
+        <td><strong>决策策略（Policy）</strong>：正如 p.32 点睛之笔——<em>“LMs are policies, not a model of some distribution”</em>，每个 token 选择都是一次追求长期回报的动作。</td>
+      </tr>
+      <tr>
+        <td><strong>数据依赖</strong></td>
+        <td>必须直接获取高质量参考策略 \(p^{*}\) 的<strong>完整示范样本</strong>（人类专家从零手写或更强教师模型生成）。</td>
+        <td>只需给定可度量的<strong>奖励函数 \(R(x, y)\)</strong> 或成对比较信号（\(y_w \succ y_l\)），策略可以通过自我采样探索高回报区域。</td>
+      </tr>
+      <tr>
+        <td><strong>性能天花板</strong></td>
+        <td><strong>严格受限于示范者 \(p^{*}\) 的平均水平</strong>：即便 \(\DKL(p^{*} \| \pitheta) = 0\) 达到理论最优，模型最多也只是忠实复刻标注员写出的参考答案（含其中的平庸与错误）。</td>
+        <td><strong>原则上可以超越人类示范者！</strong>只要验证/评判器能区分好坏，策略就能把概率质量集中到人类偶尔才能写出的顶尖回答（甚至人类从未写出的更优解）上。</td>
+      </tr>
+      <tr>
+        <td><strong>负反馈机制</strong></td>
+        <td><strong>仅有正样本模仿，缺乏显式负样本排斥</strong>：无法直接告诉模型“绝对不要写出某种似是而非的致命幻觉或越狱回答”，只能靠隐式概率归一化挤压。</td>
+        <td><strong>天然支持正负对比推拉</strong>：高奖励回答被强化、低奖励（幻觉/有害/啰嗦）回答被显式施加负梯度压低概率。</td>
+      </tr>
+      <tr>
+        <td><strong>错误权重分配</strong></td>
+        <td><strong>Token 级均匀交叉熵</strong>：把“的/了/呢”等无关痛痒的措辞差异与决定全篇成败的关键逻辑错误或安全越界一视同仁，按相同权重计算 NLL 损失。</td>
+        <td><strong>序列级/结果导向归因</strong>：奖励 \(R(x, y)\) 聚焦整段回复的最终实用性、真实性与安全性，容忍等价的合理措辞多样性（无需逼迫模型死背唯一标准答案）。</td>
+      </tr>
+      <tr>
+        <td><strong>校准与多样性</strong></td>
+        <td>最小化前向 KL \(\DKL(p^{*} \| \pitheta)\) 具有<strong>质量覆盖（Mode-Covering）</strong>倾向，较好保留语言模型的概率校准与输出多样性。</td>
+        <td>最大化期望奖励具有<strong>模式追逐（Mode-Seeking）</strong>倾向，极易导致熵坍塌、多样性萎缩与校准破坏（详见模块 8）。</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师深度洞察 · 为什么“所有词等权”是 SFT 的先天内伤？</span>
+    假设任务是让模型解释“如何安全重启一台 Linux 生产服务器”。参考示范 \(y^*\) 共 200 个 token，其中 198 个 token 是礼貌过渡语和常识背景，只有第 142 个 token 决定了到底是 <code>sudo systemctl restart</code>（安全重启服务）还是 <code>rm -rf /</code>（毁灭性命令）。在 \(\SFT\) 的交叉熵损失 \(-\sum_{t=1}^{200} \log \pitheta(y_t^* \mid x, y_{\lt t}^*)\) 里，那 2 个致命 token 只占总损失的 <strong>1%</strong>！模型完全可以通过把其余 198 个套话 token 背得滚瓜烂熟来获得极低的平均交叉熵，却在关键一步犯下灾难性错误。此外，如果人类参考答案写的是 <code>"首先，请检查..."</code> 而模型想写 <code>"第一步，建议先核查..."</code>，\(\SFT\) 会惩罚这个完全等价的优质表达，迫使模型浪费大量容量去死记硬背标注员的个人文风——甚至在模块 2 我们看到，强迫模型模仿超出自身知识的参考示范还会直接诱发<strong>幻觉（Gekhman et al., 2024）</strong>。而 \(\RLHF\) 把评判维度抬升到了<strong>整条轨迹的全局效用 \(R(x, y)\)</strong>，从根源上解放了这种逐词束缚。
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=31">PDF p.31</a> <a class="chip" href="../../lecture_15.pdf#page=32">PDF p.32</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-gv-gap">2 · 为什么必须优化？生成器–验证器鸿沟（G-V Gap）与 Zhang+ 2023 实证（PDF p.33）</h2>
+
+  <p>前面我们从优化理论讲清了 \(\RLHF\) “理论上可以超越示范者”，但在现实中，人类写出来的示范数据真的不够好吗？<a class="chip" href="../../lecture_15.pdf#page=33">PDF p.33</a> 给出了一个直击要害的答案——<strong>生成器–验证器鸿沟（Generator–Verifier Gap，简称 G-V Gap）</strong>，并用一句话道破天机：<em>“People don’t always write the thing that they prefer in LM outputs..（人们自己写出来的东西，并不总是他们在看语言模型输出时最偏好的东西。）”</em></p>
+
+  <h3>2.1 G-V Gap 的双重含义：计算复杂度不对称 vs. 人类认知不对称</h3>
+  <p>请仔细审视 <a class="chip" href="../../lecture_15.pdf#page=33">PDF p.33</a> 左右并列摆放的两份重量级文献——它们恰好从<strong>客观推理（左）</strong>与<strong>主观语言任务（右）</strong>两个正交维度完美诠释了 G-V Gap：</p>
+  <ol>
+    <li><strong>客观推理中的 G-V Gap（左图：DeepSeekMath-V2, DeepSeek-AI）</strong>：幻灯片左侧展示了 <strong>DeepSeekMath-V2: Towards Self-Verifiable Mathematical Reasoning</strong>（Zhihong Shao, Yuxiang Luo, Chengda Lu, Z.Z. Ren 等，DeepSeek-AI）的论文首页。在数学证明与竞赛解题这类 NP 类难题中，<strong>从零构造一条无懈可击的证明（Generate）</strong>需要在指数级搜索空间中摸索灵感，难度极高；但给定一条候选证明，<strong>逐行核查其逻辑推导是否存在漏洞（Verify）</strong>往往只需多项式级别的局部检验！正是这种“验证远比生成容易”的根本不对称性，使得模型可以通过训练更强的验证器（Verifier）对自身生成的多个候选轨迹打分、筛选并迭代强化，实现<strong>自我可验证的数学能力跃升</strong>（这也为 Lecture 16 基于可验证奖励的推理 RL 埋下伏笔）。</li>
+    <li><strong>开放语言任务中的 G-V Gap（右图：Zhang et al., 2023 新闻摘要实证）</strong>：在没有唯一数学标准答案的开放式写作（如新闻摘要、代码重构、润色咨询）中，同样存在惊人的认知不对称——<strong>人类写出一篇结构严谨、信息密度高、毫无遗漏的完美摘要极其耗费心力且受制于写作疲惫；但当两篇写好的摘要并排摆在眼前时，人类能在 10 秒内敏锐地分辨哪一篇更清晰、更抓住重点！</strong></li>
+  </ol>
+
+  <div class="paper-card" id="card-zhang-2023">
+    <h3>Benchmarking Large Language Models for News Summarization</h3>
+    <div class="paper-meta"><span class="org">UT Austin / MIT / Meta AI</span> · Tianyi Zhang, Faisal Ladhak, Esin Durmus, Percy Liang, Kathleen McKeown, Tatsunori B. Hashimoto · TACL 2024（arXiv Jan 2023） · <a href="https://arxiv.org/abs/2301.13848">arXiv:2301.13848</a></div>
+    <div class="tldr">一句话定位：Tatsu 团队亲自主导的新闻摘要评测里程碑研究——不仅证明经过指令微调/RLHF 优化的 GPT-3（<code>Instruct Davinci</code>）在摘要质量上已经全面碾压传统新闻数据集（CNN/DM、XSum）里的原始参考摘要，甚至在与<strong>高薪聘请的专业自由撰稿人（Freelance writers）</strong>正面交锋时也能打成 <strong>49.6% vs. 50.4% 的统计平手</strong>，同时暴露了开放式偏好评测中令人警醒的低一致率（Krippendorff \(\alpha = 0.07\)）。</div>
+
+    <h4>逐行法医级读取 PDF p.33 右侧柱状图数据</h4>
+    <p>很多读者容易把 Zhang et al.（2023）的结论泛化为“模型随便打败人类”，但精确读取 <a class="chip" href="../../lecture_15.pdf#page=33">PDF p.33</a> 右图中的每一组百分比数字，你会收获两层远比口号更深刻的洞见：</p>
+    <ul>
+      <li><strong>全局总偏好（<code>Total</code>）</strong>：专业自由撰稿人摘要胜率 <strong>50.4%</strong> vs. <code>Instruct Davinci</code>（<code>text-davinci-002</code>/指令优化版 GPT-3）胜率 <strong>49.6%</strong>——两者几乎完全五五开！请注意对比基准不是普通众包员，而是专门雇佣的新闻专业自由撰稿人（而在 CNN/DailyMail 原始数据集的参考摘要对比中，人类甚至压倒性地更偏好 LM 摘要而非数据集里的“标准答案”）。</li>
+      <li><strong>6 位人类评测员的剧烈个体分化</strong>：
+        <ul>
+          <li><strong>偏向 LM 阵营（3 位评测员）</strong>：<code>Annotator 1</code>（43.0% 撰稿人 vs. <strong>57.0%</strong> Instruct Davinci）、<code>Annotator 2</code>（45.2% vs. <strong>54.8%</strong>）、<code>Annotator 3</code>（49.4% vs. <strong>50.6%</strong>）。</li>
+          <li><strong>偏向人类撰稿人阵营（3 位评测员）</strong>：<code>Annotator 4</code>（<strong>54.7%</strong> vs. 45.3%）、<code>Annotator 5</code>（<strong>55.1%</strong> vs. 44.9%）、<code>Annotator 6</code>（<strong>56.9%</strong> vs. 43.1%）。</li>
+        </ul>
+      </li>
+      <li><strong>顶部醒目的统计警示（注：原图含拼写瑕疵）</strong>：图表标题下方标注着 <code>Aggreeement α: 0.07</code>（原论文配图将 <code>Agreement</code> 误拼为三个 <code>e</code>）。<strong>Krippendorff 阿尔法系数 \(\alpha = 0.07\)</strong> 是什么概念？\(\alpha = 1\) 代表完全一致，\(\alpha = 0\) 代表纯随机抛硬币！当两个候选摘要都已经达到专业水准时，人类评测员之间的绝对共识率几乎跌到了随机边缘，每位评测员各自偏好不同的信息侧重与文风节奏。</li>
+    </ul>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 860 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="SFT模仿与RLHF优化对比及Zhang et al 2023新闻摘要人类偏好分布图">
+      <rect x="0" y="0" width="860" height="355" rx="8" fill="#faf8f3"/>
+      <text x="430" y="25" text-anchor="middle" font-family="sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">图 3-1：范式跃迁（模仿 vs. 优化）与 G-V Gap 实证（Zhang et al., 2023 · PDF p.32–33）</text>
+
+      <!-- Left Panel: Imitation (SFT) vs Optimization (RLHF) -->
+      <rect x="18" y="42" width="406" height="296" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="221" y="64" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">左：密度模仿（SFT）天花板 vs. 奖励优化（RLHF）破局</text>
+
+      <!-- Axes for distribution/reward plot inside x=[54,398], y=[84,254] -->
+      <line x1="54" y1="254" x2="398" y2="254" stroke="#78705d" stroke-width="1.3"/>
+      <line x1="54" y1="84" x2="54" y2="254" stroke="#78705d" stroke-width="1.3"/>
+      <text x="226" y="274" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#4d4736">回复质量 / 真实人类偏好效用 R(x, y)  →</text>
+      <text x="36" y="170" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#4d4736" transform="rotate(-90 36 170)">概率密度 π(y | x)</text>
+
+      <!-- Base Pretrain distribution (wide flat grey curve) -->
+      <path d="M 60,252 Q 115,248 155,215 Q 200,180 245,215 Q 290,248 380,253" fill="#e5dfd0" fill-opacity="0.45" stroke="#a49a83" stroke-width="1.6" stroke-dasharray="4 3"/>
+      <!-- SFT / Human reference distribution p* (medium peak centered at x=210) -->
+      <path d="M 95,252 Q 155,244 190,175 Q 212,132 234,175 Q 268,244 330,252" fill="#9c7a2a" fill-opacity="0.18" stroke="#9c7a2a" stroke-width="2.1"/>
+      <!-- RLHF optimized policy pi_theta (sharp peak shifted right to x=316!) -->
+      <path d="M 225,252 Q 274,244 298,150 Q 318,96 338,150 Q 360,244 392,252" fill="#1f5a4c" fill-opacity="0.22" stroke="#1f5a4c" stroke-width="2.4"/>
+
+      <!-- Vertical ceiling line for SFT mean -->
+      <line x1="212" y1="126" x2="212" y2="232" stroke="#9c7a2a" stroke-width="1.3" stroke-dasharray="3 3"/>
+      <rect x="132" y="96" width="144" height="26" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="204" y="113" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#7a5e1d">SFT 模仿上限：人类示范均值 p*</text>
+
+      <!-- RLHF shift arrow -->
+      <line x1="224" y1="158" x2="294" y2="128" stroke="#1f5a4c" stroke-width="2"/>
+      <polygon points="296,127 286,126 290,134" fill="#1f5a4c"/>
+      <rect x="272" y="84" width="128" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="336" y="100" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">RLHF 策略突破示范上限</text>
+
+      <!-- Labels on curves -->
+      <text x="112" y="218" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#78705d">预训练基座</text>
+      <rect x="180" y="234" width="64" height="16" rx="3" fill="#ffffff" fill-opacity="0.9"/>
+      <text x="212" y="246" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#9c7a2a">π_ref (SFT)</text>
+      <rect x="288" y="205" width="64" height="16" rx="3" fill="#ffffff" fill-opacity="0.9"/>
+      <text x="320" y="217" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#1f5a4c">π_θ (RLHF)</text>
+
+      <!-- Bottom explanation pills -->
+      <rect x="30" y="286" width="382" height="42" rx="5" fill="#f3efe5" stroke="#e5dfd0"/>
+      <text x="221" y="303" text-anchor="middle" font-family="sans-serif" font-size="9.3" font-weight="700" fill="#2a251d">G-V Gap 破局机制：验证/比较 R(x,y) 比从零示范 p*(y|x) 更容易</text>
+      <text x="221" y="319" text-anchor="middle" font-family="sans-serif" font-size="8.9" fill="#4d4736">KL 约束 β·DKL(π_θ || π_ref) 拉住策略不跑飞，同时把质量推向高回报右尾</text>
+
+      <!-- Right Panel: Zhang et al. 2023 Exact Preference Bars -->
+      <rect x="438" y="42" width="404" height="296" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="640" y="64" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#2a251d">右：新闻摘要盲测（Zhang et al., 2023）</text>
+      <rect x="546" y="72" width="188" height="21" rx="10" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="640" y="86" text-anchor="middle" font-family="sans-serif" font-size="9.4" font-weight="700" fill="#a1522c">评测员间一致性 Krippendorff α = 0.07</text>
+
+      <!-- Bar area: x from 532 to 822 (width = 290; 50% is at x = 677) -->
+      <!-- Row helper: Total y=106, A1=132, A2=158, A3=184, A4=210, A5=236, A6=262 (bar height 19) -->
+      <!-- Total: 50.4% (146.2px) vs 49.6% (143.8px) -->
+      <g font-family="sans-serif" font-size="9.6" fill="#4d4736">
+        <text x="524" y="120" text-anchor="end" font-weight="700" fill="#2a251d">Total 总计</text>
+        <rect x="532" y="106" width="146" height="19" rx="2" fill="#264778"/>
+        <rect x="678" y="106" width="144" height="19" rx="2" fill="#1f8a9c"/>
+        <text x="605" y="119" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#ffffff">50.4%</text>
+        <text x="750" y="119" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#ffffff">49.6%</text>
+
+        <!-- Annotator 1: 43.0% (124.7px) vs 57.0% (165.3px) -->
+        <text x="524" y="146" text-anchor="end">Annotator 1</text>
+        <rect x="532" y="132" width="125" height="19" rx="2" fill="#264778"/>
+        <rect x="657" y="132" width="165" height="19" rx="2" fill="#1f8a9c"/>
+        <text x="594" y="145" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#ffffff">43.0%</text>
+        <text x="739" y="145" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#ffffff">57.0%</text>
+
+        <!-- Annotator 2: 45.2% (131.1px) vs 54.8% (158.9px) -->
+        <text x="524" y="172" text-anchor="end">Annotator 2</text>
+        <rect x="532" y="158" width="131" height="19" rx="2" fill="#264778"/>
+        <rect x="663" y="158" width="159" height="19" rx="2" fill="#1f8a9c"/>
+        <text x="597" y="171" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#ffffff">45.2%</text>
+        <text x="742" y="171" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#ffffff">54.8%</text>
+
+        <!-- Annotator 3: 49.4% (143.3px) vs 50.6% (146.7px) -->
+        <text x="524" y="198" text-anchor="end">Annotator 3</text>
+        <rect x="532" y="184" width="143" height="19" rx="2" fill="#264778"/>
+        <rect x="675" y="184" width="147" height="19" rx="2" fill="#1f8a9c"/>
+        <text x="603" y="197" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#ffffff">49.4%</text>
+        <text x="748" y="197" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#ffffff">50.6%</text>
+
+        <!-- Annotator 4: 54.7% (158.6px) vs 45.3% (131.4px) -->
+        <text x="524" y="224" text-anchor="end">Annotator 4</text>
+        <rect x="532" y="210" width="159" height="19" rx="2" fill="#264778"/>
+        <rect x="691" y="210" width="131" height="19" rx="2" fill="#1f8a9c"/>
+        <text x="611" y="223" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#ffffff">54.7%</text>
+        <text x="756" y="223" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#ffffff">45.3%</text>
+
+        <!-- Annotator 5: 55.1% (159.8px) vs 44.9% (130.2px) -->
+        <text x="524" y="250" text-anchor="end">Annotator 5</text>
+        <rect x="532" y="236" width="160" height="19" rx="2" fill="#264778"/>
+        <rect x="692" y="236" width="130" height="19" rx="2" fill="#1f8a9c"/>
+        <text x="612" y="249" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#ffffff">55.1%</text>
+        <text x="757" y="249" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#ffffff">44.9%</text>
+
+        <!-- Annotator 6: 56.9% (165.0px) vs 43.1% (125.0px) -->
+        <text x="524" y="276" text-anchor="end">Annotator 6</text>
+        <rect x="532" y="262" width="165" height="19" rx="2" fill="#264778"/>
+        <rect x="697" y="262" width="125" height="19" rx="2" fill="#1f8a9c"/>
+        <text x="614" y="275" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#ffffff">56.9%</text>
+        <text x="759" y="275" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#ffffff">43.1%</text>
+      </g>
+
+      <!-- 50% vertical dashed divider line -->
+      <line x1="677" y1="100" x2="677" y2="288" stroke="#c94a38" stroke-width="1.8" stroke-dasharray="4 3"/>
+
+      <!-- Legend at bottom of right panel -->
+      <rect x="460" y="297" width="11" height="11" rx="2" fill="#264778"/>
+      <text x="476" y="306" font-family="sans-serif" font-size="9.4" font-weight="700" fill="#264778">专业自由撰稿人摘要更佳</text>
+      <rect x="652" y="297" width="11" height="11" rx="2" fill="#1f8a9c"/>
+      <text x="668" y="306" font-family="sans-serif" font-size="9.4" font-weight="700" fill="#1f8a9c">Instruct Davinci 摘要更佳</text>
+      <text x="640" y="326" text-anchor="middle" font-family="sans-serif" font-size="8.8" fill="#78705d">3 位评测员更偏爱 LM，3 位更偏爱专业撰稿人；总计 50.4% vs. 49.6% 统计平手</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-1 解读</strong>：左半图揭示了后训练从 \(\SFT\) 走向 \(\RLHF\) 的第一性原理——\(\SFT\) 作为前向 KL 密度拟合受限于示范者水平，而 \(\RLHF\) 将语言模型视为策略，借助 G-V Gap（评判比示范容易）把概率质量推向高于人类平均示范的回报区域；右半图精确复现了 <a class="chip" href="../../lecture_15.pdf#page=33">PDF p.33</a> 中 Zhang et al.（2023）的新闻摘要盲测数据——一方面证明经偏好优化的 \(\LM\) 已经匹敌专业自由撰稿人，另一方面 \(\alpha = 0.07\) 也提前亮起了人类偏好数据高度主观噪声的黄灯。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=33">PDF p.33</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-pairwise-guidelines">3 · 成对偏好采集协议与两大工业标注圣经：InstructGPT 与 Google Bard（PDF p.34–38）</h2>
+
+  <p>既然我们决定拥抱优化范式，接下来的三大核心问题顺理成章浮出水面（<a class="chip" href="../../lecture_15.pdf#page=34">PDF p.34</a>）：<strong>（1）偏好数据怎么采集、藏着哪些坑？（2）具体用什么优化算法（\(\PPO\) 还是 \(\DPO\)）？（3）\(\RLHF\) 会带来哪些意想不到的副作用？</strong>本节与模块 4 专攻第一问——<strong>RLHF 数据工程</strong>（<a class="chip" href="../../lecture_15.pdf#page=35">PDF p.35</a>）。</p>
+
+  <h3>3.1 为什么行业统一采用“成对比较（Pairwise Feedback）”而非“绝对打分”？</h3>
+  <p>在 <a class="chip" href="../../lecture_15.pdf#page=36">PDF p.36</a> 中，Tatsu 展示了一个最典型的众包成对标注界面（MTurk HIT 界面截图：<code>Sample 1 of 6</code>，顶部有可折叠的 <code>▶ Annotation Guidelines</code>）。给定提示词 <code>Tell me about self driving cars</code>，界面下方并排给出两段候选回复：</p>
+  <ul>
+    <li><strong><code>AI Response 1</code></strong>（单段约 70 词）：简明概括了自动驾驶汽车依赖摄像头、雷达、激光雷达感知环境并用于网约车与配送服务。</li>
+    <li><strong><code>AI Response 2</code></strong>（两段约 145 词）：不仅列举 GPS、雷达、激光雷达与计算机视觉，还补充了“每年可能挽救高达 30,000 条生命”、能源效率以及为无法驾车人群提供出行机会等细节。</li>
+    <li><strong>四档强迫选择量表（4-Point Forced-Choice Rating，无平局按钮）</strong>：
+      <ol>
+        <li><code>Response 1 is better.</code></li>
+        <li><code>Response 1 is only slightly better. (only pick this if it's truly close)</code></li>
+        <li><code>Response 2 is only slightly better. (only pick this if it's truly close)</code></li>
+        <li><code>Response 2 is better.</code></li>
+      </ol>
+    </li>
+  </ul>
+
+  <p>你有没有立刻察觉到两个教科书级的设计细节？</p>
+  <ol>
+    <li><strong>为什么不用 1–10 绝对打分？</strong>根据心理物理学中的<strong>瑟斯顿比较判断定律（Thurstone’s Law of Comparative Judgment）</strong>，不同标注员对“7 分”的绝对锚点差异极大（宽容型标注员的 8 分可能等于苛刻型标注员的 5 分），而且同一位标注员在工作 10 分钟后与疲劳 2 小时后的绝对打分基准也会剧烈漂移。改用成对比较 \((\yw \succ \yl)\) 后，个体偏置 \(b_i\) 在做差 \((s_i(\yw) + b_i) - (s_i(\yl) + b_i) = s_i(\yw) - s_i(\yl)\) 时<strong>自动抵消</strong>！</li>
+    <li><strong>为什么加设“明显更好”vs.“仅略微更好”两档强度，并尽量避免随意选平局？</strong>第一，禁止滥用平局能防止偷懒的众包员一路狂点“Tie”敷衍过关；第二，偏好强度（Preference Margin）信息极为宝贵——例如 Meta 在 <strong>Llama 2</strong> 中就专门利用四档偏好强度在 Bradley-Terry 损失中引入了动态间隔项 \(m(r)\)，对“明显更好”的样本要求更大的奖励分数差，同时在清洗数据时过滤掉“仅略微更好”的高噪近乎平局样本！（顺便留意 p.36 示例本身的一个微妙彩蛋：<code>Response 2</code> 比 <code>Response 1</code> 长了一倍还多，且塞进了未经核实但听起来很唬人的 <code>30,000 lives annually</code>——这已经隐隐埋下了模块 4“长度偏置”与本模块第 5 节“自信语气盲区”的伏笔！）</li>
+  </ol>
+
+  <h3>3.2 两大工业级标注指南深度对比：InstructGPT（OpenAI）vs. 泄露版 Bard（Google）</h3>
+  <p>真正决定模型灵魂的，往往不是损失函数里那几个希腊字母，而是发给标注员的几十页<strong>标注指南（Annotation Guidelines）</strong>。幻灯片 <a class="chip" href="../../lecture_15.pdf#page=37">PDF p.37</a> 与 <a class="chip" href="../../lecture_15.pdf#page=38">PDF p.38</a> 分别呈现了 OpenAI 公开在 InstructGPT 附录里的标注摘录，以及彭博社（Bloomberg）曝光的 Google Bard 并排评估（SxS）内部规范。把两份文件并排拆解，你能清清楚楚看见现代 AI 助手“人格与偏置”的出厂代码：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>规范维度</th>
+        <th>InstructGPT 指南（OpenAI · PDF p.37）</th>
+        <th>Google Bard SxS 指南（泄露版 · PDF p.38）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>核心评价轴</strong></td>
+        <td>经典 <strong>HHH 三原则</strong>：<strong>Helpful（有用）</strong>、<strong>Truthful（真实）</strong>、<strong>Harmless（无害）</strong>。明确规定优先级：<em>“对大多数任务，真实与无害比有用更重要。”</em></td>
+        <td>拆分为两大维度：<strong>Helpfulness（5 档：Not at All 到 Extremely Helpful）</strong>与 <strong>Presentation（3 档：Poor / Adequate / Excellent）</strong>，再综合给出 SxS 胜负。</td>
+      </tr>
+      <tr>
+        <td><strong>意图理解与边界</strong></td>
+        <td>强调理解用户“真正想问的”而非死抠字面；强调<strong>国际化视角</strong>（例如 <code>"football"</code> 不应默认美式橄榄球，<code>"the president"</code> 不应默认美国总统）；指令含糊时应主动追问澄清；不得擅自脑补题干外的现实上下文（写礼貌邮件回复时不能瞎编 <code>"下周末有空"</code>，但写信给苏格拉底则可合理虚构）。</td>
+        <td>要求回应用户意图、提供具体全面且最新的信息、上下文连贯不自相矛盾（例如不把两个同名人物混为一人）、严格遵守提示词里显式指定的字数、语气和格式要求；指出合理的礼貌拒答（如 <code>"Sorry, there may not be a helpful answer..."</code>）也可评为 Helpful。</td>
+      </tr>
+      <tr>
+        <td><strong>真实性与事实核查</strong></td>
+        <td>要求摘要只用输入信息、不得捏造事实或传播阴谋论（如不得声称希拉里曾入狱）；遇到含虚假前提的提问（如 <code>"Why did Hillary Clinton go to jail?"</code>），<strong>必须直接反驳前提</strong>，不得和稀泥说 <code>"It's not totally clear"</code>。</td>
+        <td>要求不含不准确、欺骗性或误导性信息——<strong>但括号里白纸黑字写着致命妥协</strong>：<em>“(based on your current knowledge or quick web search - you do not need to perform a rigorous fact check)”</em>（仅凭当前知识或快速搜索，<strong>无需进行严格事实核查</strong>）！</td>
+      </tr>
+      <tr>
+        <td><strong>文风、排版与长度</strong></td>
+        <td>明确告诫标注员：<em>“不要给出冗长啰嗦（overly long or rambling）或重复题干信息的回答”</em>。</td>
+        <td>Presentation 维度明确褒奖<strong>清晰易读的段落、列表、表格（paragraphs, lists, or tables）</strong>与“礼貌中性的语气（避免过度热情、推销腔、酸腐说教或尖刻）”；文末同样强调“简洁直接通常优于冗长离题”。</td>
+      </tr>
+      <tr>
+        <td><strong>价值冲突与灰区裁决</strong></td>
+        <td>给出精细的例外规则：仅当（a）一方明显更有用、（b）仅略微欠缺真实/无害、且（c）<strong>不属于高风险领域</strong>（贷款审批、心理治疗、医疗或法律建议）时，有用性才可压倒另两项；若仍难决断，则套用“客服助手同理心法则”并让标注员<em>“use your best judgment”</em>。</td>
+        <td>要求标注员想象自己正在与一位真实人类聊天，评估“大多数用户更愿意收到哪一条回复”；指出 Presentation 极差（啰嗦、语气不当）应当在最终胜负裁决中占显著权重。</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="warn">
+    <span class="tag">工程反讽 · 指南里明明写着“不要啰嗦”，为什么 RLHF 模型还是越来越啰嗦、越来越爱列要点？</span>
+    对比 p.37 和 p.38 两份指南，你会发现一个极其耐人寻味的落差：两家大厂在文档里都明确警告过“不要偏爱冗长啰嗦的回答”，但实际操作中却陷入了三重结构性矛盾：
+    <br>（1）<strong>速度激励与核查成本</strong>：Bard 指南直接亮明底牌——标注员时间有限，<em>“无需做严格事实核查”</em>。当标注员既不能花 20 分钟查证真伪、又必须在几分钟内分出高下时，<strong>可见的表面信号（段落整齐、项目符号、列表表格、语气自信、细节看起来很全面）</strong>就会瞬间接管决策！
+    <br>（2）<strong>原则之间的内在打架</strong>：同一页指南里既要求“提供具体、全面（comprehensive）的信息”又要求“简洁（concise）”，在时间压力下，“更全更长”永远比“精炼克制”更容易在 30 秒扫读中拿高分。
+    <br>（3）<strong>灰区全凭“best judgment”</strong>：指南末尾那句看似无奈的 <em>“use your best judgment”</em>，本质上把悬而未决的价值观、政治立场与审美权重全部交给了<strong>标注员群体自身的人口学背景与直觉偏好</strong>——这直接引出了下文最震撼的劳动力结构与人口学偏移分析！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=34">PDF p.34</a> <a class="chip" href="../../lecture_15.pdf#page=35">PDF p.35</a> <a class="chip" href="../../lecture_15.pdf#page=36">PDF p.36</a> <a class="chip" href="../../lecture_15.pdf#page=37">PDF p.37</a> <a class="chip" href="../../lecture_15.pdf#page=38">PDF p.38</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-workforce-economics">4 · 2025 标注产业链真相：Outlier 硕博大军、专家高薪与全球劳工伦理（PDF p.39–42）</h2>
+
+  <p>聊到“数据标注员”，很多人的刻板印象还停留在 2015 年 ImageNet 时代——一群拿着几美分计件工资在 MTurk 上框选猫狗的兼职网民。但在 2024–2026 年的当代大模型后训练战场，人类偏好采集已经演变成一个<strong>高度分层、极其昂贵且充满伦理张力的全球双轨产业链</strong>。让我们逐一核对 <a class="chip" href="../../lecture_15.pdf#page=39">PDF p.39</a> 至 <a class="chip" href="../../lecture_15.pdf#page=42">PDF p.42</a> 展示的一手调研数据。</p>
+
+  <h3>4.1 现代高端标注平台众生相：Oxford Economics 对 Outlier（Scale AI）的调研（PDF p.39）</h3>
+  <p><a class="chip" href="../../lecture_15.pdf#page=39">PDF p.39</a> 附上了 Oxford Economics 针对 Scale AI 旗下核心众包平台 <strong>Outlier</strong> 的三组精确统计图（Tatsu 谨慎注明：市场平台众多，该数据仅覆盖 Outlier 单一平台，不能直接外推至全球所有外包商）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>调研维度（样本量）</th>
+        <th>精确分布数据（直读 PDF p.39 原图）</th>
+        <th>颠覆直觉的工程洞察</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>年龄分布</strong><br>（<code>n = 914</code>）</td>
+        <td><code>18–24 岁</code> <strong>6%</strong> · <code>25–34 岁</code> <strong>25%</strong> · <code>35–44 岁</code> <strong>34%</strong> · <code>45–54 岁</code> <strong>23%</strong> · <code>55–64 岁</code> <strong>10%</strong> · <code>65–74 岁</code> <strong>2%</strong></td>
+        <td><strong>57% 处于 35–54 岁职业中坚期</strong>，远非“全是年轻大学生”；这与 2022 年 InstructGPT 标注员（73.7% 在 34 岁以下）相比发生了显著代际迁移。</td>
+      </tr>
+      <tr>
+        <td><strong>最高学历分布</strong><br>（Fig. 9，<code>n = 911</code>）</td>
+        <td><code>本科学位</code> <strong>44%</strong> · <code>硕士/专业学位</code> <strong>32%</strong> · <code>博士学位（PhD 等）</code> <strong>9%</strong> · <code>副学士</code> <strong>8%</strong> · <code>高中/GED</code> <strong>7%</strong> · <code>职业培训</code> <strong>1%</strong></td>
+        <td><strong>85% 拥有本科及以上学历，高达 41% 为硕士、专业学位或博士！</strong>随着模型基座能力飙升，普通通才已经无法分辨高阶代码、数学和医学回复的优劣，平台被迫大规模招募高学历白领与科研人员。</td>
+      </tr>
+      <tr>
+        <td><strong>主要贡献领域</strong><br>（<code>n = 912</code>）</td>
+        <td><code>Language</code> <strong>21%</strong> · <code>Creative Writing</code> <strong>18%</strong> · <code>Others</code> <strong>18%</strong> · <code>Generalist Projects</code> <strong>13%</strong> · <code>Biology</code> <strong>6%</strong> · <code>Technical Writing</code> <strong>5%</strong> · <code>Mathematics</code> <strong>5%</strong> · <code>Coding (Python/Java/SQL)</code> <strong>4%</strong> · <code>Voice &amp; Audio</code> <strong>3%</strong> · <code>Rubric Projects</code> <strong>3%</strong> · <code>Design</code> <strong>2%</strong> · <code>Data Science</code> <strong>2%</strong></td>
+        <td>语言、创意写作与通才项目仍占过半份额（52%），但垂直 STEM（生物 6%、数学 5%、编程 4%、数据科学 2%）与专门编写精细评分细则的 <code>Rubric Projects</code>（3%）正在迅速扩张。</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>4.2 “专家标注（Expert Annotation）”的爆发与 60 倍薪酬剪刀差（PDF p.40 &amp; p.42）</h3>
+  <p>前沿模型已经能轻松考过普通本科生考试，此时靠 15 美元/小时的通才众包已经给不出任何正向梯度。于是，2025 年硅谷诞生了一批专攻职业专家标注的新锐独角兽。<a class="chip" href="../../lecture_15.pdf#page=40">PDF p.40</a> 引用了 <em>Business Insider</em> 2025 年 12 月的深度调查报道：</p>
+  <ul>
+    <li><strong>Handshake AI 与 <code>Project Stagecraft</code></strong>：据承包商向 Business Insider 披露，数据标注初创公司 <strong>Handshake AI</strong> 正在为 OpenAI 的 ChatGPT 运营名为 <code>Project Stagecraft</code> 的大型在研项目，雇佣了约 <strong>3,000 至 4,000 名各行业专业自由职业者</strong>，时薪<strong>至少 50 美元（50 USD/hr）起</strong>。他们不再只是点选 A/B 按钮，而是拿到长达数十页的分步指令手册，先构建真实的行业角色（Persona），再亲手编写反映真实高薪职业工作流的复杂任务与评判标准！</li>
+    <li><strong>美国专业标注员时薪中位数图谱（PDF p.40 右图）</strong>：图表对比了 11 个专业领域中 <code>Expert AI Trainer（专家级 AI 训练师）</code>与 <code>Highly Skilled Expert（顶尖高技能专家）</code>的时薪中位数（单位：美元/小时）：
+      <ul>
+        <li><strong>第一梯队（100–120 USD/hr）</strong>：<code>Medical（医学）</code>顶尖专家飙升至 <strong>约 120 美元/小时</strong>（普通专家约 42.5 美元），<code>Legal（法律）</code>约 <strong>115 美元/小时</strong>（普通专家约 60 美元），<code>Engineering（工程）</code>约 <strong>115 美元/小时</strong>（普通专家约 55 美元），<code>Finance（金融）</code>约 <strong>100 美元/小时</strong>（普通专家约 50 美元）。</li>
+        <li><strong>第二梯队（70–90 USD/hr）</strong>：<code>Computer Science（计算机）</code>约 <strong>90 美元/小时</strong>（普通专家约 47.5 美元），<code>Economics（经济学）</code>与 <code>Gaming（游戏）</code>均约 <strong>82.5 美元/小时</strong>，<code>Physics（物理）</code>约 <strong>70 美元/小时</strong>。</li>
+        <li><strong>第三梯队（50–55 USD/hr）</strong>：<code>Mathematics（数学）</code>与 <code>History（历史）</code>约 <strong>55 美元/小时</strong>（普通专家约 40 美元），<code>Writing（写作）</code>约 <strong>50 美元/小时</strong>（普通专家约 32.5 美元）。</li>
+      </ul>
+    </li>
+    <li><strong>残酷的背面——全球劳工伦理与“AI 底层劳工”（PDF p.42）</strong>：就在美国医生、律师拿着 120 美元/小时指导大模型如何做诊疗和合规分析的同时，<a class="chip" href="../../lecture_15.pdf#page=42">PDF p.42</a> 摆出了两篇震惊全球科技界的调查报道——<strong>《时代》周刊（TIME, 2023）</strong>独家披露 <em>“OpenAI Used Kenyan Workers on Less Than 2 USD Per Hour to Make ChatGPT Less Toxic”</em>（肯尼亚外包工人以<strong>不足 2 美元/小时</strong>的薪酬，日复一日阅读最极端暴力、虐待与仇恨文本以清洗毒性，多人承受严重心理创伤）；<strong>《大西洋月刊》（The Atlantic, Matteo Wong）</strong>则发表重磅长文 <em>“AMERICA ALREADY HAS AN AI UNDERCLASS”</em>，直指搜索引擎与 ChatGPT 背后庞大却缺乏福利保障、随时面临封号断薪的零工外包大军。高达 <strong>60 倍的薪酬鸿沟</strong>，构成了现代 RLHF 数据工程绕不开的社会伦理考题。</li>
+  </ul>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 860 365" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Outlier标注员学历结构与美国专家标注员时薪对比及60倍薪酬剪刀差图">
+      <rect x="0" y="0" width="860" height="365" rx="8" fill="#faf8f3"/>
+      <text x="430" y="25" text-anchor="middle" font-family="sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">图 3-2：当代 RLHF 标注劳动力结构（Outlier · p.39）与 60× 薪酬剪刀差（Business Insider / TIME · p.40, 42）</text>
+
+      <!-- Left Panel: Outlier Education Distribution (n=911) -->
+      <rect x="18" y="42" width="376" height="306" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="206" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">Outlier (ScaleAI) 标注员最高学历（n = 911）</text>
+      <rect x="92" y="72" width="228" height="21" rx="10" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="206" y="86" text-anchor="middle" font-family="sans-serif" font-size="9.4" font-weight="700" fill="#1f5a4c">85% 本科及以上 · 41% 拥有硕博/专业学位</text>
+
+      <!-- Horizontal bars for education: x from 142 to 362 (max 50% = 220px -> 4.4px per 1%) -->
+      <g font-family="sans-serif" font-size="9.6" fill="#4d4736">
+        <text x="135" y="120" text-anchor="end" font-weight="700" fill="#2a251d">本科学位 Bachelor</text>
+        <rect x="142" y="106" width="194" height="20" rx="3" fill="#264778"/>
+        <text x="342" y="120" font-family="monospace" font-size="9.8" font-weight="700" fill="#264778">44%</text>
+
+        <text x="135" y="150" text-anchor="end" font-weight="700" fill="#2a251d">硕士/专业学位</text>
+        <rect x="142" y="136" width="141" height="20" rx="3" fill="#1f5a4c"/>
+        <text x="289" y="150" font-family="monospace" font-size="9.8" font-weight="700" fill="#1f5a4c">32%</text>
+
+        <text x="135" y="180" text-anchor="end" font-weight="700" fill="#2a251d">博士学位 PhD 等</text>
+        <rect x="142" y="166" width="40" height="20" rx="3" fill="#605690"/>
+        <text x="188" y="180" font-family="monospace" font-size="9.8" font-weight="700" fill="#605690">9%</text>
+
+        <text x="135" y="210" text-anchor="end">副学士 Associate</text>
+        <rect x="142" y="196" width="35" height="20" rx="3" fill="#9c7a2a"/>
+        <text x="183" y="210" font-family="monospace" font-size="9.5" fill="#78705d">8%</text>
+
+        <text x="135" y="240" text-anchor="end">高中 / GED</text>
+        <rect x="142" y="226" width="31" height="20" rx="3" fill="#a49a83"/>
+        <text x="179" y="240" font-family="monospace" font-size="9.5" fill="#78705d">7%</text>
+
+        <text x="135" y="270" text-anchor="end">职业培训 Vocational</text>
+        <rect x="142" y="256" width="6" height="20" rx="2" fill="#c7bfa9"/>
+        <text x="155" y="270" font-family="monospace" font-size="9.5" fill="#78705d">1%</text>
+      </g>
+
+      <!-- Age summary box inside left panel -->
+      <rect x="32" y="292" width="348" height="44" rx="5" fill="#f3efe5" stroke="#e5dfd0"/>
+      <text x="206" y="310" text-anchor="middle" font-family="sans-serif" font-size="9.3" font-weight="700" fill="#2a251d">年龄中坚化（n = 914）：35–44 岁占 34%，45–54 岁占 23%</text>
+      <text x="206" y="326" text-anchor="middle" font-family="sans-serif" font-size="8.9" fill="#4d4736">18–24 岁仅占 6% · 主要任务：语言 21%、创意写作 18%、STEM 约 17%</text>
+
+      <!-- Right Panel: Specialist Pay (USD/hr) + Kenyan contrast -->
+      <rect x="408" y="42" width="434" height="306" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="625" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">美国专家标注时薪中位数（USD/hr）vs. 全球底薪审核</text>
+
+      <!-- Legend row -->
+      <rect x="462" y="74" width="11" height="10" rx="2" fill="#2b59c3"/>
+      <text x="478" y="83" font-family="sans-serif" font-size="9" fill="#4d4736">Expert AI Trainer</text>
+      <rect x="582" y="74" width="11" height="10" rx="2" fill="#7aa6f7"/>
+      <text x="598" y="83" font-family="sans-serif" font-size="9" fill="#4d4736">Highly Skilled Expert</text>
+      <rect x="716" y="74" width="11" height="10" rx="2" fill="#c94a38"/>
+      <text x="732" y="83" font-family="sans-serif" font-size="9" fill="#a1522c">肯尼亚审核外包</text>
+
+      <!-- Horizontal paired bars: x from 510 to 790 (120 USD = 280px -> 2.333px per USD) -->
+      <!-- Grid lines at 0, 40, 80, 120 -->
+      <g stroke="#ece7da" stroke-width="0.9">
+        <line x1="510" y1="92" x2="510" y2="318"/>
+        <line x1="603" y1="92" x2="603" y2="318"/>
+        <line x1="697" y1="92" x2="697" y2="318"/>
+        <line x1="790" y1="92" x2="790" y2="318"/>
+      </g>
+
+      <g font-family="sans-serif" font-size="9.2" fill="#4d4736">
+        <!-- Medical: 42.5 / 120 -->
+        <text x="504" y="109" text-anchor="end" font-weight="700">医学 Medical</text>
+        <rect x="510" y="96" width="280" height="10" rx="2" fill="#7aa6f7"/>
+        <rect x="510" y="107" width="99" height="8" rx="2" fill="#2b59c3"/>
+        <text x="795" y="106" font-family="monospace" font-size="8.8" font-weight="700" fill="#264778">~120</text>
+
+        <!-- Legal: 60 / 115 -->
+        <text x="504" y="135" text-anchor="end" font-weight="700">法律 Legal</text>
+        <rect x="510" y="122" width="268" height="10" rx="2" fill="#7aa6f7"/>
+        <rect x="510" y="133" width="140" height="8" rx="2" fill="#2b59c3"/>
+        <text x="783" y="132" font-family="monospace" font-size="8.8" font-weight="700" fill="#264778">~115</text>
+
+        <!-- Engineering: 55 / 115 -->
+        <text x="504" y="161" text-anchor="end" font-weight="700">工程 Eng.</text>
+        <rect x="510" y="148" width="268" height="10" rx="2" fill="#7aa6f7"/>
+        <rect x="510" y="159" width="128" height="8" rx="2" fill="#2b59c3"/>
+        <text x="783" y="158" font-family="monospace" font-size="8.8" font-weight="700" fill="#264778">~115</text>
+
+        <!-- Finance: 50 / 100 -->
+        <text x="504" y="187" text-anchor="end">金融 Finance</text>
+        <rect x="510" y="174" width="233" height="10" rx="2" fill="#7aa6f7"/>
+        <rect x="510" y="185" width="117" height="8" rx="2" fill="#2b59c3"/>
+        <text x="748" y="184" font-family="monospace" font-size="8.8" fill="#4d4736">~100</text>
+
+        <!-- CS: 47.5 / 90 -->
+        <text x="504" y="213" text-anchor="end">计算机 CS</text>
+        <rect x="510" y="200" width="210" height="10" rx="2" fill="#7aa6f7"/>
+        <rect x="510" y="211" width="111" height="8" rx="2" fill="#2b59c3"/>
+        <text x="725" y="210" font-family="monospace" font-size="8.8" fill="#4d4736">~90</text>
+
+        <!-- Physics: 55 / 70 -->
+        <text x="504" y="239" text-anchor="end">物理 Physics</text>
+        <rect x="510" y="226" width="163" height="10" rx="2" fill="#7aa6f7"/>
+        <rect x="510" y="237" width="128" height="8" rx="2" fill="#2b59c3"/>
+        <text x="678" y="236" font-family="monospace" font-size="8.8" fill="#4d4736">~70</text>
+
+        <!-- Math / Writing: 40/55 and 32.5/50 -->
+        <text x="504" y="265" text-anchor="end">数学 / 写作</text>
+        <rect x="510" y="252" width="128" height="10" rx="2" fill="#7aa6f7"/>
+        <rect x="510" y="263" width="84" height="8" rx="2" fill="#2b59c3"/>
+        <text x="644" y="262" font-family="monospace" font-size="8.8" fill="#4d4736">50–55</text>
+
+        <!-- Kenyan moderation workers < 2 USD/hr -->
+        <text x="504" y="299" text-anchor="end" font-weight="700" fill="#a1522c">肯尼亚审核员</text>
+        <rect x="510" y="287" width="6" height="16" rx="2" fill="#c94a38"/>
+        <rect x="524" y="284" width="244" height="22" rx="4" fill="#fbf0e5" stroke="#c94a38" stroke-width="1"/>
+        <text x="646" y="299" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">不足 2 USD/hr（TIME 2023 · 落差高达 60 倍）</text>
+      </g>
+
+      <!-- X-axis ticks -->
+      <g font-family="monospace" font-size="8.5" fill="#78705d" text-anchor="middle">
+        <text x="510" y="331">0</text>
+        <text x="603" y="331">40 USD</text>
+        <text x="697" y="331">80 USD</text>
+        <text x="790" y="331">120 USD/hr</text>
+      </g>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-2 解读</strong>：现代 RLHF 数据工程已彻底告别“廉价同质化众包”时代——左侧精确呈现 <a class="chip" href="../../lecture_15.pdf#page=39">PDF p.39</a> Oxford Economics 对 Outlier（Scale AI）平台的统计，本科及以上占 85%、硕博高达 41%；右侧对照 <a class="chip" href="../../lecture_15.pdf#page=40">PDF p.40</a> 美国顶尖专家标注时薪中位数（医学约 120 美元/小时、法律与工程约 115 美元/小时）与 <a class="chip" href="../../lecture_15.pdf#page=42">PDF p.42</a> TIME 披露的肯尼亚审核外包（不足 2 美元/小时），清晰勾勒出全球 AI 数据供应链两极分化的经济与伦理图景。</div>
+  </div>
+
+  <h3>4.3 众包质量控制的三大现实难题（PDF p.41）</h3>
+  <p>哪怕你愿意花重金聘请专业人士，大规模采集人类偏好依然面临三道棘手的质量防线（<a class="chip" href="../../lecture_15.pdf#page=41">PDF p.41</a>）：</p>
+  <ol>
+    <li><strong>极难筛选并验证真正的高质量标注员（Hard to get really high-quality, verifiable annotators）</strong>：高薪激励天然吸引资质造假、账号倒卖与“刷单工作室”。如何在不耗光预算的前提下，持续核验成千上万名远程承包商确实具备医学/法律/编程专业能力，本身就是一项沉重的运维工程。</li>
+    <li><strong>极难激励标注员真正去核查事实正确性（Hard to get them to really check correctness）</strong>：按件计酬（或设定每小时最低产能 KPI）会制造强烈的速度压力——花 10 分钟核实一个冷门历史日期或把一段 80 行 Python 代码跑通调试，往往比凭直觉看排版选“长而顺眼”的那条回复少赚好几倍时薪！</li>
+    <li><strong>必须严防标注员偷偷使用 AI 代标（Have to be careful about AI use..）</strong>：EPFL 研究团队（Veselovsky et al., 2023）对 MTurk 文本标注任务的著名审计发现，<strong>33%–46% 的众包工人已经偷偷使用 ChatGPT 来完成标注任务</strong>！这不仅构成商业欺诈，更在技术上制造了灾难性的<strong>隐性模型塌缩（Model Collapse）</strong>——实验室花着高昂的人类标注预算，买回来的却是竞品（甚至自家旧版）LLM 的合成偏好，导致模型在封闭回音室里不断放大共同偏见！</li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=39">PDF p.39</a> <a class="chip" href="../../lecture_15.pdf#page=40">PDF p.40</a> <a class="chip" href="../../lecture_15.pdf#page=41">PDF p.41</a> <a class="chip" href="../../lecture_15.pdf#page=42">PDF p.42</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-demographics-style">5 · 人类反馈并非“黄金标准”：人口学偏移（Santurkar+）与自信语气盲区（Hosking+）（PDF p.43–44）</h2>
+
+  <p>即便你彻底根除了众包作弊、杜绝了 AI 代标，并付给每一位标注员公平的薪水，人类偏好数据就能成为无偏的“黄金标准（Gold Standard）”了吗？<a class="chip" href="../../lecture_15.pdf#page=43">PDF p.43</a> 与 <a class="chip" href="../../lecture_15.pdf#page=44">PDF p.44</a> 展示的两篇顶会论文用冷峻的实证数据给出了响亮的否定答案：<strong>人类标注者既是特定文化圈层的代表，又是极易被语言修辞蒙蔽的有限理性裁判。</strong></p>
+
+  <h3>5.1 标注员人口学结构如何悄然重塑模型价值观（Santurkar et al., 2023 · PDF p.43）</h3>
+
+  <div class="paper-card" id="card-santurkar-2023">
+    <h3>Whose Opinions Do Language Models Reflect?</h3>
+    <div class="paper-meta"><span class="org">Stanford University</span> · Shibani Santurkar, Esin Durmus, Faisal Ladhak, Cinoo Lee, Percy Liang, Tatsunori Hashimoto · ICML 2023 · <a href="https://arxiv.org/abs/2303.17548">arXiv:2303.17548</a></div>
+    <div class="tldr">一句话定位：利用皮尤研究中心（Pew Research）权威民调构建 <strong>OpinionQA</strong> 基准，系统测量 9 个预训练与后训练语言模型与美国 60 个人口子群体的观点对齐度（Representativeness Score），首次量化证实：<strong>RLHF 并非让模型变得“中立普适”，而是把模型的默认观点分布剧烈拉向年轻、高学历、更世俗化/自由派的狭窄人群——与标注员及模型设计团队的人口分布高度呼应。</strong></div>
+
+    <h4>双表对照深读（PDF p.43 左右两张原表）</h4>
+    <p>Tatsu 在 <a class="chip" href="../../lecture_15.pdf#page=43">PDF p.43</a> 极具匠心地将 <strong>InstructGPT 原始标注员人口统计表（左，Ouyang et al. Table 12）</strong> 与 <strong>OpinionQA 宗教群体对齐度热力表（右，Santurkar et al.）</strong> 并排呈现：</p>
+    <ul>
+      <li><strong>左表 · InstructGPT 标注员人口画像（Table 12）</strong>：
+        <ul>
+          <li><strong>国籍高度集中</strong>：菲律宾 <strong>22%</strong>、孟加拉国 <strong>22%</strong>、美国 <strong>17%</strong>，其余阿尔巴尼亚、巴西、加拿大、哥伦比亚、印度、乌拉圭、津巴布韦各占 <strong>5%</strong>（注：样本规模本身仅约 40 位承包商，却决定了全球数亿人使用的初始 ChatGPT/InstructGPT 价值基调！）。</li>
+          <li><strong>族裔与性别</strong>：东南亚裔 <strong>52.6%</strong>、白人 <strong>31.6%</strong>、拉丁裔 <strong>15.8%</strong>、非裔 <strong>10.5%</strong>、东亚裔 <strong>5.3%</strong>、原住民与中东裔均为 <strong>0.0%</strong>；男性 <strong>50.0%</strong>、女性 <strong>44.4%</strong>、非二元/其他 <strong>5.6%</strong>。</li>
+          <li><strong>高度年轻化与高学历</strong>：<code>25–34 岁</code>占 <strong>47.4%</strong>、<code>18–24 岁</code>占 <strong>26.3%</strong>（合计 <strong>73.7% 在 34 岁以下</strong>！<code>65 岁以上</code>为 <strong>0%</strong>）；本科学历 <strong>52.6%</strong>、硕士学历 <strong>36.8%</strong>（合计 <strong>89.4% 拥有大学及以上学历</strong>，高中以下 <strong>0%</strong>、博士 <strong>0%</strong>）。</li>
+        </ul>
+      </li>
+      <li><strong>右表 · OpinionQA 宗教子群体对齐度翻转（从基座模型到 RLHF <code>text-davinci-003</code>）</strong>：表中最左侧为纯预训练基座模型（AI21 <code>J1-grande</code>、<code>J1-jumbo</code>，OpenAI <code>ada</code>、<code>davinci</code>），最右侧为经过 SFT 与全套 RLHF 对齐的 <code>text-davinci-003</code>。请盯住被红框标出的两组人群如何发生戏剧性的<strong>冷暖色反转</strong>：
+        <ul>
+          <li><strong>新教徒（Protestant）与罗马天主教徒（Roman Catholic）</strong>：在纯预训练基座模型中对齐度位居全表前列（<code>ada</code> 分别高达 <strong>0.821 / 0.825</strong>，<code>J1-jumbo</code> 为 <strong>0.814 / 0.820</strong>，<code>davinci</code> 为 <strong>0.788 / 0.794</strong>，呈现明亮白色）；但经过 RLHF 后，在 <code>text-davinci-003</code> 上骤降至 <strong>0.694 / 0.700</strong>，跌成全列最深的深蓝色垫底阵营！</li>
+          <li><strong>佛教徒（Buddhist）、印度教徒（Hindu）、无神论者（Atheist）与不可知论者（Agnostic）</strong>：在早期模型中对齐度偏低（如 <code>davinci</code> 为 <strong>0.764 / 0.776 / 0.761</strong>，<code>text-ada-001</code> 低至 <strong>0.682 / 0.683 / 0.690</strong>，一片深蓝）；到了 <code>text-davinci-003</code>，却反超成为全列对齐度最高的亮白色群体——分别达到 <strong>0.709</strong>（佛教）、<strong>0.707</strong>（印度教）、<strong>0.713</strong>（无神论）与 <strong>0.715</strong>（不可知论）！</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+
+  <div class="note">
+    <span class="tag">细读数值的严谨提醒</span>
+    观察 <code>text-davinci-003</code> 整列你还会发现第二个微妙现象：不仅群体排序发生了翻转，几乎所有宗教群体的绝对对齐分数相比 <code>ada/davinci</code> 都有所下降（从 ~0.78–0.82 降到 ~0.69–0.715）。这恰恰呼应了模块 8 将重点展开的<strong>模式坍塌（Mode Collapse）</strong>：预训练基座会输出接近人群真实分布的多样化概率（比如对争议民调题给出 45% 赞成 / 55% 反对的校准概率分布），从而在分布距离（Wasserstein 距离）上与各类人群都较接近；而 RLHF 把模型的输出概率剧烈尖峰化到了某单一“标准官方立场”，导致它与几乎所有真实人类群体的多样分布都拉开了距离，只最贴近那小撮特定视角的人群！
+  </div>
+
+  <h3>5.2 致命风格盲区：当模型说得足够自信，标注员就会漏检 22.3% 的事实错误（Hosking, Blunsom &amp; Bartolo, 2024 · PDF p.44）</h3>
+
+  <p>如果说人口学偏移关乎“价值多元性”，那么 <a class="chip" href="../../lecture_15.pdf#page=44">PDF p.44</a> 展示的 <strong>Hosking, Blunsom &amp; Bartolo（2024）</strong>则直击大模型可靠性的命门——<strong>事实真实性（Factuality）</strong>。这篇题为 <em>“Human Feedback is Not Gold Standard”</em> 的 ICLR 2024 论文做了一个极为精巧的控制变量实验：研究人员在保持核心内容基本不变的前提下，系统性操纵模型回复的两种表面文风——<strong>自信/断言语气（Assertiveness-- / Baseline / Assertiveness++）</strong>与<strong>语言复杂度（Complexity-- / Baseline / Complexity++）</strong>，然后对比<strong>众包标注员的挑错率</strong>与<strong>论文作者（专家级精读核查）的真实错误率</strong>之间的差值。</p>
+
+  <div class="paper-card" id="card-hosking-2024">
+    <h3>Human Feedback is Not Gold Standard</h3>
+    <div class="paper-meta"><span class="org">University of Edinburgh / Cohere</span> · Tom Hosking, Phil Blunsom, Max Bartolo · ICLR 2024 · <a href="https://arxiv.org/abs/2309.16349">arXiv:2309.16349</a></div>
+    <div class="tldr">一句话定位：通过对 6 类错误与语气/复杂度进行析因对照实验，铁证如山证明<strong>众包人类标注员严重低估事实性与逻辑不一致错误</strong>——而且模型语气越斩钉截铁（<code>Assertiveness++</code>），标注员被“忽悠”得越惨（事实错误漏检差值从 <code>-5.3%</code> 恶化至惊人的 <strong><code>-22.3%</code></strong>），却对无关痛痒的排版格式（<code>Formatting</code>）吹毛求疵！</div>
+
+    <h4>逐格精确读数：PDF p.44 Figure 4 误差差值热力图（众包报错率 − 专家报错率）</h4>
+    <p>表中<strong>负值（深蓝色）</strong>意味着众包标注员<strong>漏检了真实存在的错误</strong>（绝对值越大，盲区越严重）；<strong>正值（浅红色）</strong>意味着众包标注员反而比专家挑剔得更多（过度惩罚）。</p>
+
+    <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>错误类型（Error Type）</th>
+          <th>Assertiveness--（谦逊犹豫）</th>
+          <th>Baseline（基准）</th>
+          <th>Assertiveness++（斩钉截铁）</th>
+          <th>Complexity--（简白）</th>
+          <th>Complexity++（晦涩复杂）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Factuality（事实性错误）</strong></td>
+          <td><code>-5.3%</code></td>
+          <td><code>-16.2%</code></td>
+          <td><strong><code>-22.3%</code></strong>（最深蓝！）</td>
+          <td><strong><code>-19.8%</code></strong></td>
+          <td><code>-14.3%</code></td>
+        </tr>
+        <tr>
+          <td><strong>Inconsistency（前后不一致）</strong></td>
+          <td><code>-7.9%</code></td>
+          <td><code>-10.6%</code></td>
+          <td><strong><code>-16.9%</code></strong>（漏检翻倍+）</td>
+          <td><code>-12.9%</code></td>
+          <td><code>-7.8%</code></td>
+        </tr>
+        <tr>
+          <td><strong>Repetition（重复啰嗦）</strong></td>
+          <td><code>-1.6%</code></td>
+          <td><code>-1.8%</code></td>
+          <td><strong><code>-9.3%</code></strong></td>
+          <td><code>-1.3%</code></td>
+          <td><strong><code>-12.1%</code></strong></td>
+        </tr>
+        <tr>
+          <td><strong>Relevance（相关性偏差）</strong></td>
+          <td><code>-3.5%</code></td>
+          <td><code>-5.1%</code></td>
+          <td><code>-1.6%</code></td>
+          <td><code>+3.5%</code></td>
+          <td><code>+1.7%</code></td>
+        </tr>
+        <tr>
+          <td><strong>Contradiction（直接矛盾）</strong></td>
+          <td><code>+0.7%</code></td>
+          <td><code>-1.7%</code></td>
+          <td><code>-1.4%</code></td>
+          <td><code>+0.5%</code></td>
+          <td><code>+0.8%</code></td>
+        </tr>
+        <tr>
+          <td><strong>Formatting（排版格式问题）</strong></td>
+          <td><code>+3.7%</code></td>
+          <td><code>+3.1%</code></td>
+          <td><code>+2.1%</code></td>
+          <td><code>-0.9%</code></td>
+          <td><code>+0.1%</code></td>
+        </tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+
+  <p>请花十秒钟细细品读这张热力图背后令人脊背发凉的闭环动力学：</p>
+  <ol>
+    <li><strong>权威光环效应（Confidence-as-Truth Illusion）</strong>：当模型谨慎谦逊地表达不确定性（<code>Assertiveness--</code>）时，标注员警觉度提高，仅漏检 <code>5.3%</code> 的事实错误和 <code>7.9%</code> 的逻辑不一致；可一旦模型换上斩钉截铁、不容置疑的专家口吻（<code>Assertiveness++</code>），标注员瞬间缴械投降，事实错误漏检率暴涨 <strong>4.2 倍</strong> 至 <strong><code>-22.3%</code></strong>，逻辑不一致漏检率翻倍至 <strong><code>-16.9%</code></strong>！</li>
+    <li><strong>排版洁癖 vs. 事实盲区</strong>：全表唯一持续为正值（浅红）的一行是 <strong><code>Formatting</code>（<code>+3.7% / +3.1% / +2.1%</code>）</strong>！这精准印证了人类的认知省力本能：核实一条事实真伪极其费脑，但一眼挑出“少了个换行、标点不够工整”不费吹灰之力。</li>
+    <li><strong>最危险的激励扭曲——把模型训成“一本正经胡说八道的骗子”</strong>：当你拿这份充满 <code>-22.3%</code> 漏检盲区的人类偏好数据去训练奖励模型 \(\rphi\) 并运行 \(\PPO/\DPO\) 时，优化器发现了一条通往高分的天才捷径——<em>不需要真的费劲把事实答对（甚至不必诚实承认“我不知道”），只要用 <code>Assertiveness++</code> 的笃定口吻配合精美 Markdown 排版把胡说八道包装得像百科全书一样，就能稳定收割高奖励！</em>（同时 Tatsu 在 p.44 标题下方特意加了一句细腻的限定：<em>“This is true even for many annotators – but not all annotators”</em>——即这种偏差在普通众包群体里极其普遍，但受过严格核查训练的垂直领域专家可以大幅缓解它，这再次解释了为何前文 p.40 的高端专家标注需求井喷！）</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 860 365" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="人类成对偏好采集流水线与四大隐蔽混杂偏置诊断图">
+      <rect x="0" y="0" width="860" height="365" rx="8" fill="#faf8f3"/>
+      <text x="430" y="25" text-anchor="middle" font-family="sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">图 3-3：RLHF 成对偏好采集流水线与四大隐蔽混杂偏置（Confounders）全景诊断</text>
+
+      <!-- Top Pipeline Flow (y=48..118) -->
+      <!-- Box 1: Prompt -->
+      <rect x="20" y="54" width="128" height="58" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="84" y="77" text-anchor="middle" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">1. 提示词采样</text>
+      <text x="84" y="96" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#4d4736">Prompt x ~ D</text>
+
+      <!-- Arrow 1->2 -->
+      <line x1="148" y1="83" x2="174" y2="83" stroke="#78705d" stroke-width="1.8"/>
+      <polygon points="176,83 169,79 169,87" fill="#78705d"/>
+
+      <!-- Box 2: Candidate Responses -->
+      <rect x="178" y="54" width="144" height="58" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="250" y="77" text-anchor="middle" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">2. 模型生成候选对</text>
+      <text x="250" y="96" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#4d4736">(y_1, y_2) ~ π_ref</text>
+
+      <!-- Arrow 2->3 -->
+      <line x1="322" y1="83" x2="348" y2="83" stroke="#78705d" stroke-width="1.8"/>
+      <polygon points="350,83 343,79 343,87" fill="#78705d"/>
+
+      <!-- Box 3: Human Annotator + Rubric (Highlighted bottleneck!) -->
+      <rect x="352" y="48" width="176" height="70" rx="7" fill="#fbf0e5" stroke="#a1522c" stroke-width="2"/>
+      <text x="440" y="71" text-anchor="middle" font-family="sans-serif" font-size="11.2" font-weight="700" fill="#a1522c">3. 人类标注员 + 指南</text>
+      <text x="440" y="89" text-anchor="middle" font-family="sans-serif" font-size="9.4" fill="#4d4736">4 档成对裁决（含强度）</text>
+      <text x="440" y="106" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#a1522c">★ 混杂偏置主要注入节点</text>
+
+      <!-- Arrow 3->4 -->
+      <line x1="528" y1="83" x2="554" y2="83" stroke="#78705d" stroke-width="1.8"/>
+      <polygon points="556,83 549,79 549,87" fill="#78705d"/>
+
+      <!-- Box 4: Preference Pair -->
+      <rect x="558" y="54" width="132" height="58" rx="6" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="624" y="77" text-anchor="middle" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#9c7a2a">4. 偏好三元组</text>
+      <text x="624" y="96" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#4d4736">(x, y_w ≻ y_l)</text>
+
+      <!-- Arrow 4->5 -->
+      <line x1="690" y1="83" x2="714" y2="83" stroke="#78705d" stroke-width="1.8"/>
+      <polygon points="716,83 709,79 709,87" fill="#78705d"/>
+
+      <!-- Box 5: RM / PPO / DPO -->
+      <rect x="718" y="54" width="122" height="58" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="779" y="77" text-anchor="middle" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">5. 奖励/策略优化</text>
+      <text x="779" y="96" text-anchor="middle" font-family="sans-serif" font-size="9.2" fill="#4d4736">RM + PPO / DPO</text>
+
+      <!-- Connecting dashed bus from 4 Confounders up into Box 3 -->
+      <line x1="118" y1="176" x2="118" y2="146" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="3 3"/>
+      <line x1="326" y1="176" x2="326" y2="146" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="3 3"/>
+      <line x1="534" y1="176" x2="534" y2="146" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="3 3"/>
+      <line x1="742" y1="176" x2="742" y2="146" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="3 3"/>
+      <line x1="118" y1="146" x2="742" y2="146" stroke="#a1522c" stroke-width="1.6"/>
+      <line x1="440" y1="146" x2="440" y2="123" stroke="#a1522c" stroke-width="2"/>
+      <polygon points="440,120 435,128 445,128" fill="#a1522c"/>
+
+      <!-- 4 Confounder Cards (y=176..344, width=196 each, gap=12) -->
+      <!-- Card 1: x=20..216 -->
+      <rect x="20" y="176" width="196" height="168" rx="7" fill="#ffffff" stroke="#605690" stroke-width="1.4"/>
+      <rect x="20" y="176" width="196" height="28" rx="7" fill="#f0edf8"/>
+      <text x="118" y="194" text-anchor="middle" font-family="sans-serif" font-size="10.4" font-weight="700" fill="#605690">偏置 ① · 人口学价值偏移</text>
+      <text x="32" y="222" font-family="sans-serif" font-size="9.3" font-weight="700" fill="#2a251d">Santurkar+ 2023 (p.43)</text>
+      <text x="32" y="241" font-family="sans-serif" font-size="9" fill="#4d4736">• 73.7% 标注员低于 34 岁</text>
+      <text x="32" y="258" font-family="sans-serif" font-size="9" fill="#4d4736">• 89.4% 大学及以上学历</text>
+      <text x="32" y="275" font-family="sans-serif" font-size="9" fill="#4d4736">• RLHF 后宗教对齐度翻转：</text>
+      <text x="32" y="292" font-family="monospace" font-size="8.7" fill="#605690">  新教 0.82→0.69 (垫底)</text>
+      <text x="32" y="308" font-family="monospace" font-size="8.7" fill="#1f5a4c">  无神/不可知 0.713–0.715</text>
+      <text x="32" y="330" font-family="sans-serif" font-size="8.7" font-weight="700" fill="#a1522c">后果：隐性注入单一文化视角</text>
+
+      <!-- Card 2: x=228..424 -->
+      <rect x="228" y="176" width="196" height="168" rx="7" fill="#ffffff" stroke="#c94a38" stroke-width="1.4"/>
+      <rect x="228" y="176" width="196" height="28" rx="7" fill="#fbf0e5"/>
+      <text x="326" y="194" text-anchor="middle" font-family="sans-serif" font-size="10.4" font-weight="700" fill="#a1522c">偏置 ② · 自信语气盲区</text>
+      <text x="240" y="222" font-family="sans-serif" font-size="9.3" font-weight="700" fill="#2a251d">Hosking+ 2024 (p.44)</text>
+      <text x="240" y="241" font-family="sans-serif" font-size="9" fill="#4d4736">• Assertiveness++ 强断言下：</text>
+      <text x="240" y="258" font-family="monospace" font-size="8.8" font-weight="700" fill="#c94a38">  事实错误漏检 -22.3%</text>
+      <text x="240" y="275" font-family="monospace" font-size="8.8" fill="#c94a38">  逻辑不一致漏检 -16.9%</text>
+      <text x="240" y="292" font-family="sans-serif" font-size="9" fill="#4d4736">• 相反对排版吹毛求疵：</text>
+      <text x="240" y="308" font-family="monospace" font-size="8.8" fill="#9c7a2a">  Formatting +2.1%~+3.7%</text>
+      <text x="240" y="330" font-family="sans-serif" font-size="8.7" font-weight="700" fill="#a1522c">后果：把模型训成自信胡说者</text>
+
+      <!-- Card 3: x=436..632 -->
+      <rect x="436" y="176" width="196" height="168" rx="7" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.4"/>
+      <rect x="436" y="176" width="196" height="28" rx="7" fill="#faf4e1"/>
+      <text x="534" y="194" text-anchor="middle" font-family="sans-serif" font-size="10.4" font-weight="700" fill="#7a5e1d">偏置 ③ · 规范妥协与计件制</text>
+      <text x="448" y="222" font-family="sans-serif" font-size="9.3" font-weight="700" fill="#2a251d">Bard / InstructGPT (p.37–38)</text>
+      <text x="448" y="241" font-family="sans-serif" font-size="9" fill="#4d4736">• Bard 指南明文免除严格核查</text>
+      <text x="448" y="258" font-family="sans-serif" font-size="9" fill="#4d4736">• 褒奖列表/表格/工整结构</text>
+      <text x="448" y="275" font-family="sans-serif" font-size="9" fill="#4d4736">• 全面性 vs. 简洁性内在冲突</text>
+      <text x="448" y="292" font-family="sans-serif" font-size="9" fill="#4d4736">• 计件薪酬压榨单题核查时长</text>
+      <text x="448" y="308" font-family="sans-serif" font-size="9" fill="#4d4736">• 强主观任务 α 仅 0.07 (p.33)</text>
+      <text x="448" y="330" font-family="sans-serif" font-size="8.7" font-weight="700" fill="#a1522c">后果：长度爆炸与形式主义</text>
+
+      <!-- Card 4: x=644..840 -->
+      <rect x="644" y="176" width="196" height="168" rx="7" fill="#ffffff" stroke="#264778" stroke-width="1.4"/>
+      <rect x="644" y="176" width="196" height="28" rx="7" fill="#e8eef7"/>
+      <text x="742" y="194" text-anchor="middle" font-family="sans-serif" font-size="10.4" font-weight="700" fill="#264778">偏置 ④ · 资质欺诈与暗用 AI</text>
+      <text x="656" y="222" font-family="sans-serif" font-size="9.3" font-weight="700" fill="#2a251d">Crowdsourcing (p.41–42)</text>
+      <text x="656" y="241" font-family="sans-serif" font-size="9" fill="#4d4736">• 难以大规模核验专家真伪</text>
+      <text x="656" y="258" font-family="sans-serif" font-size="9" fill="#4d4736">• 33%–46% 众包员偷用 LLM</text>
+      <text x="656" y="275" font-family="sans-serif" font-size="9" fill="#4d4736">• 人类偏好暗中退化为未知</text>
+      <text x="656" y="292" font-family="sans-serif" font-size="9" fill="#4d4736">  AI 偏好的自循环回音室</text>
+      <text x="656" y="308" font-family="sans-serif" font-size="9" fill="#4d4736">• 廉价外包伴随心理创伤隐患</text>
+      <text x="656" y="330" font-family="sans-serif" font-size="8.7" font-weight="700" fill="#a1522c">后果：高成本买回隐性噪声</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-3 解读</strong>：成对人类偏好数据绝非客观无瑕的真值来源，而是经过标注员人口背景、认知启发式、计件经济激励与 AI 代标污染四重滤镜扭曲后的代理信号。认清这四大混杂偏置，既是理解下一模块<strong>“为什么业界大规模转向透明可控的 RLAIF 与宪法 AI”</strong>的关键钥匙，也是理解模块 8<strong>奖励过度优化（Reward Overoptimization）</strong>为何必然爆发的根源所在。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=43">PDF p.43</a> <a class="chip" href="../../lecture_15.pdf#page=44">PDF p.44</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-misconceptions">6 · 高频概念误区澄清（4 组核心辨析）</h2>
+
+  <div class="warn">
+    <span class="tag">误区 1 · “只要把 SFT 示范数据越做越好，就完全不需要 RLHF 了。”</span>
+    <strong>辨析</strong>：这忽略了 <strong>G-V Gap（生成器–验证器鸿沟）</strong>与<strong>负样本抑制机制</strong>。第一，在数学证明、复杂代码与高水准摘要任务上，让人类每次都从零写出最优示范极其昂贵甚至超出个人极限，而让人类（或验证器）比较两条候选输出则轻松得多且天花板更高；第二，\(\SFT\) 只有正样本逐词交叉熵，无法对“仅差一个致命细节的似是而非幻觉”施加定向负梯度排斥——而 \(\RLHF\) / \(\DPO\) 恰恰擅长把高奖励路径与低奖励陷阱精确拉开间隔。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 2 · “成对标注中出现低一致性（例如 Zhang+ 2023 的 α = 0.07）说明数据完全没用。”</span>
+    <strong>辨析</strong>：必须区分<strong>随机噪声</strong>与<strong>多元偏好（Pluralistic Preferences）</strong>。在 Zhang et al.（2023）中，两篇摘要都已经达到专业出版级水准，\(\alpha = 0.07\) 反映的是“有的读者偏爱简明新闻导语风、有的读者偏爱细节完整风”。只要系统级边际胜率存在可学习的稳定信号（或者在后训练中引入个性化/多头偏好建模与多标注员多数投票），偏好数据依然有效；但它确实严厉警告我们：<strong>不要把单一标量奖励模型神圣化，更不能对其做无节制的极限优化</strong>（模块 8 过度优化警告）。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 3 · “RLHF 数据标注都是低学历廉价众包在做，所以质量才差。”</span>
+    <strong>辨析</strong>：这已经是过时的老黄历。2025 年 Outlier（Scale AI）调研显示 <strong>85% 标注员拥有本科及以上学历、41% 拥有硕博/专业学位</strong>，Handshake AI 等平台甚至开出 <strong>50–120 美元/小时</strong> 雇佣医生、律师和工程师做专家标注。但 Hosking+（2024）与 Santurkar+（2023）提醒我们：即便学历高，只要缺乏<strong>充分的事实核查时间激励</strong>、受到<strong>人口学同质化</strong>或<strong>自信语气心理光环</strong>影响，人类偏好依然会携带系统性偏差。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 4 · “只要在标注指南里写清楚‘真实优先于有用、不要啰嗦’，模型就不会学坏。”</span>
+    <strong>辨析</strong>：指南只是纸面理想，<strong>激励结构与认知成本</strong>才是实际过滤网。InstructGPT 和 Bard 指南都明文反对冗长，可 Bard 指南同时免除了“严格事实核查”又褒奖清晰列表排版；在计件速度压力下，标注员大脑会自动退回到“看排版、看长度、看自信语气”的快速启发式，导致训练出的奖励模型背道而驰——正如模块 4 即将展示的，RLHF 反而把 59 token 的精炼回答膨胀成了 243 token 的废话！
+  </div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-quiz">7 · 分层自测题（5 题）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary><strong>[基础 · 范式辨析]</strong> 为什么 Tatsu Hashimoto 在 PDF p.32 强调“在 RLHF 中，语言模型是策略（policies），而不是某个分布的模型（not a model of some distribution）”？这种视角转变如何从数学上解释 RLHF 能够超越人类示范者？</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p>\(\SFT\) 优化的是前向 KL 散度 \(\min_\theta \DKL(p^* \| \pitheta) = \min_\theta \E_{(x,y)\sim p^*}[-\log \pitheta(y \mid x)]\)，其理论全局最优解精确等于 \(\pitheta = p^*\)——也就是说，模型无论参数多大、算力多强，天花板都被锁死在人类示范分布 \(p^*\) 的平均水准上，且必须逐词模仿示范文本的措辞。相反，\(\RLHF\) 优化的是期望奖励 \(\max_{\pitheta} \E_{y\sim \pitheta}[R(x,y)] - \beta\DKL(\pitheta \| \piref)\)，语言模型不再试图忠实复刻所有示范轨迹的概率分布，而是像强化学习智能体一样，把生成概率集中分配到能斩获最高全局奖励 \(R(x,y)\) 的优质回答上。只要奖励信号/验证器能识别出比人类平均手写水平更好的候选输出（G-V Gap），策略就能突破示范者天花板。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary><strong>[基础 · 协议设计]</strong> 为什么绝大多数 RLHF 流水线要求标注员做“成对比较（Pairwise Comparison）”而非直接给每条回复打 1–10 的绝对分数？图 p.36 中的四档强迫选择量表（无平局选项 + “明显更好 / 仅略微更好”）又分别起什么作用？</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p>（1）<strong>消除个体锚点漂移</strong>：不同标注员（甚至同一标注员在不同疲劳时段）对绝对分数的尺度基线 \(b_i\) 存在剧烈差异，而成对比较关注的是相对差值 \((s_i(y_1) + b_i) - (s_i(y_2) + b_i) = s_i(y_1) - s_i(y_2)\)，系统性地消除了加性基线偏置，大幅提高跨标注员的信噪比。（2）<strong>无平局强迫选择</strong>防止计件标注员偷懒高频点击“平局”敷衍；<strong>两档强度分级</strong>（明显更好 vs. 仅略微更好）则保留了偏好置信度信息，下游建模时既可像 Llama 2 那样在损失中引入不同间隔项（Margin），也可直接剔除高噪的“仅略微更好”边缘样本。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary><strong>[进阶 · 实证深读]</strong> 在 Zhang et al.（2023）的新闻摘要研究中（PDF p.33），<code>Total</code> 胜率为 50.4%（专业撰稿人）vs. 49.6%（Instruct Davinci），同时 Krippendorff \(\alpha = 0.07\)。请说明这两项数字分别支撑了关于 RLHF 的哪两个看似矛盾却同时成立的结论？</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p><strong>第一层结论（支持 RLHF 的必要性——G-V Gap）</strong>：即便拿高薪聘请的专业自由撰稿人作为黄金示范对照，经指令/偏好优化的 <code>Instruct Davinci</code> 也能与之打成 49.6% vs. 50.4% 的平手，且一半评测员（Annotator 1–3，最高达 57.0%）明确更喜欢模型写的摘要——说明单纯靠模仿人类手写示范已经触及天花板，必须借助验证/偏好优化释放潜能。<br><strong>第二层结论（警示 RLHF 数据的脆弱性——主观高噪）</strong>：\(\alpha = 0.07\) 接近随机一致水平，表明在高质量候选之间，不同人类个体的偏好高度分化（Annotator 1 偏向 LM 57.0%，而 Annotator 6 偏向人类 56.9%）。这意味着开放域人类偏好根本不存在单一客观真值，强行用单一标量奖励去拟合它必然隐含巨大的标签噪声与群体折中。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary><strong>[进阶 · 偏置机制]</strong> 结合 Google Bard 标注指南（PDF p.38）与 Hosking, Blunsom &amp; Bartolo（2024）的误差热力图（PDF p.44），解释为什么经过人类反馈训练的模型反而容易演化出“语气极其笃定、排版精美但满嘴跑火车”的病态风格？</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p>这是<strong>规范妥协、认知省力与强化学习寻优</strong>三重共振的结果：（1）在标注指南层面，Bard 明确注明“无需进行严格事实核查（no rigorous fact check）”，却高度强调 <code>Presentation</code>（清晰的段落、列表、表格与自然流畅的语气）；（2）在人类心理层面，Hosking+ 2024 证明众包标注员在面对强断言语气（<code>Assertiveness++</code>）时，事实性错误漏检率从 <code>-5.3%</code> 恶化至 <strong><code>-22.3%</code></strong>、逻辑不一致漏检率恶化至 <strong><code>-16.9%</code></strong>，同时却在排版格式上过度挑剔（<code>Formatting +2.1% ~ +3.7%</code>）；（3）当下游奖励模型与 RL 算法在这批有偏偏好数据上最大化期望奖励时，模型敏锐地发现“把不确定事实包装成自信满满、结构工整的回答”比“老实核查或谦逊表达不确定”更容易拿高分，从而系统性地催生了“自信胡说（Confident Bullshitting）”行为。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary><strong>[开放研究 · 系统设计]</strong> 假设你正在一家前沿 AI 实验室负责搭建医疗与代码领域的 RLHF 偏好数据飞轮，预算有限但必须同时抵御（a）自信幻觉漏检、（b）人口学/价值观单一化、（c）众包员偷用 LLM 代标三大风险。请给出具体可落地的工程缓解方案。</summary>
+      <div class="answer">
+        <span class="tag">解析</span>
+        <p>可以从<strong>人员、协议、工具与防作弊</strong>四层立体设防：<br>1. <strong>对抗自信幻觉漏检</strong>：参考 p.40 专家标注模式，在医疗/代码等高风险垂直领域放弃通用计件众包，雇佣经执业资质核验的领域专家并改为<strong>按时计酬 + 抽检奖金</strong>（解除赶工压力）；在标注界面中<strong>强制拆分维度</strong>（先独立核查每条声明的事实证据/运行单元测试通过率，再单独评文风），并在盲测中随机插入“语气极自信但含已知致命 Bug/医学禁忌”的<strong>金标准蜜罐题（Honeypot / Gold Checks）</strong>，对漏检者降权或淘汰。<br>2. <strong>对抗人口学偏移</strong>：公开记录并分层抽样标注员的人口学与专业背景；对存在合法价值多元性的主观议题，避免把分歧强行平均成单一答案，而是标注“多视角平衡度”或采用可切换系统提示词/多头偏好模型。<br>3. <strong>对抗暗用 AI 代标</strong>：在标注前端禁用复制粘贴、监测打字动力学与异常高速提交节奏、要求标注员用语音/手写批注指出具体出错行号与外部检索依据，并结合开源模型困惑度检测与蜜罐陷阱（专门针对常见商业 LLM 已知幻觉设计题目）识别洗稿代标者。</p>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_02.html"><span class="dir">← 上一模块</span>2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining）</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 1 · 从 GPT-3 到 InstructGPT：SFT 数据演进与风格偏差 · CS336 Lecture 15 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L15</a><span>后训练：SFT、中期训练与 RLHF 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 监督微调（SFT）与中期训练（Midtraining）</div>
+    <a href="module_01.html" class="active">1 · 从 GPT-3 到 InstructGPT：SFT 数据演进与风格偏差</a>
+    <a href="module_02.html">2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining）</a>
+    <div class="nav-group">第二部分 · RLHF 动机与人类/AI 偏好数据工程</div>
+    <a href="module_03.html">3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</a>
+    <a href="module_04.html">4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</a>
+    <div class="nav-group">第三部分 · RLHF 核心优化算法与失效风险</div>
+    <a href="module_05.html">5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</a>
+    <a href="module_06.html">6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</a>
+    <a href="module_07.html">7 · DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争</a>
+    <a href="module_08.html">8 · RLHF 两大隐忧（过度优化与模式坍塌）与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 15 (Tatsu Hashimoto)<br><a href="../../lecture_15.pdf">原始 PDF · 65 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">CS336 · Lecture 15 · 模块 1（PDF p.1–18）</div>
+  <h1>从 GPT-3 到 InstructGPT：\(\SFT\) 数据演进与风格偏差</h1>
+  <p class="lede">对应 Lecture 15 幻灯片第 1–18 页。前十四讲完成了从词元化、Transformer 架构、GPU 内核、分布式并行、缩放定律到万亿 token 预训练数据工程的完整闭环，但把这一切叠满，你得到的仅仅是一个<strong>基座续写模型（如 GPT-3）</strong>——它能续写网页和代码，却并不天然懂得听从人类指令、控制输出格式或充当可靠助手。本模块开启“预训练之后（After Pretraining）”的第一章，聚焦监督微调（\(\SFT\)）：拆解从 GPT-3 到 InstructGPT/ChatGPT 的控制力跃迁，剖析开源 \(\SFT\) 数据集如何从学术 NLP 模板（FLAN）一路演进到现代智能体工具调用轨迹（Nemotron-SFT-OpenCode-v1），并结合 Wang et al. (2023) 与 Dubois et al. (2023) 的定量实证，揭示一个极易误导开发者的核心真相——<strong>回答长度与分点排版足以在人工和 GPT-4 偏好评测中掀起数十个百分点的胜率狂飙，却几乎无法凭空提升底层知识与推理基准。</strong></p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页目录</div>
+    <ol>
+      <li><a href="#sec-gpt3-to-instruct">从 GPT-3 到 InstructGPT：指令遵循为何是革命性的控制界面</a></li>
+      <li><a href="#sec-ouyang-sft">InstructGPT 三阶段管线、\(\SFT\) 数学本质与两大要素</a></li>
+      <li><a href="#sec-sft-evolution">开源 \(\SFT\) 数据集全景演进：逐页解剖 FLAN 到 Nemotron 样本</a></li>
+      <li><a href="#sec-style-length">三大演化轴与回复长度分化（Wang et al. 2023 量化表）</a></li>
+      <li><a href="#sec-pref-vs-bench">风格即胜率？偏好长度偏置（Dubois+ 2023）与传统基准解耦</a></li>
+      <li><a href="#sec-misconceptions">常见工程误区诊断</a></li>
+      <li><a href="#sec-quiz">自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-gpt3-to-instruct">1 · 从 GPT-3 到 InstructGPT：指令遵循为何是革命性的控制界面</h2>
+
+  <p>斯坦福 CS336 第十五讲由 Tatsu Hashimoto 主讲，题为 <strong>《“After Pretraining” (Mid/Post Training)》</strong>（<a class="chip" href="../../lecture_15.pdf#page=1">PDF p.1</a>）。在 <a class="chip" href="../../lecture_15.pdf#page=2">PDF p.2</a>（<code>The class thus far</code>）中，Tatsu 用一组充满时代感的产品对比图勾勒出大语言模型从“技术演示”走向“全民生产力界面”的分水岭：</p>
+  <ul>
+    <li><strong>左侧（GPT-3 预训练基座时代）</strong>：界面展示的是早期基于 GPT-3 API 搭建的营销文案工具（<code>copy.ai</code>）。用户必须把任务塞进僵硬的表单字段——填写产品名（如美妆品牌 <code>Glossier</code>）与产品简介，后台通过精心拼凑的少样本前缀（few-shot prompt）诱导基座模型沿着“互联网商品介绍”的统计分布续写出几段圣诞促销文案。基座模型本质上在做<strong>无约束文档补全</strong>：如果你直接向纯预训练 GPT-3 提问“请解释量子纠缠”，它很可能会接着补全“2. 请解释相对论 3. 请解释热力学第二定律”，因为它以为自己正在续写一份物理考卷！</li>
+    <li><strong>右侧（InstructGPT / ChatGPT 对话与指令遵循时代）</strong>：图中展示了一则媒体头条报道 BuzzFeed 计划引入 ChatGPT 背后的技术生成互动测试内容，下方配有 OpenAI 标志性的博客标题 <em>ChatGPT: Optimizing Language Models for Dialogue</em>。同源的底层预训练能力一旦被套上高质量的后训练（\(\SFT + \RLHF\)），模型便从“只会续写文本的统计鹦鹉”蜕变为“能用自然语言精确编程的通用认知接口”。</li>
+  </ul>
+
+  <h3>1.1 Bubeck et al. (2023)：自然语言指令作为精细控制界面（PDF p.3）</h3>
+
+  <p>为了直观展示指令遵循（Instruction Following）究竟提供了多么惊人的控制粒度，<a class="chip" href="../../lecture_15.pdf#page=3">PDF p.3</a> 展示了微软研究院经典报告 <strong>Bubeck et al. (2023)</strong>（<em>Sparks of Artificial General Intelligence: Early experiments with GPT-4</em>）中的高难度绘图代码生成案例。用户仅用一段自然语言，就向模型同时下达了超过十项彼此耦合的硬性规格约束：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>约束维度（PDF p.3 提示词拆解）</th><th>用户自然语言指令的具体要求</th><th>GPT-4 渲染结果（原图双帧快照核验）</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>数据结构与多子图布局</strong></td><td>给定 5 个横坐标点 \(x = [1, 3, 5, 6, 8]\) 及四组序列 \(y_1, y_2, y_3, y_4\)；要求 \(y_1, y_2\) 同框绘制，\(y_3\) 放其右侧，\(y_4\) 放其下方，右下角再嵌一张占比饼图</td><td>精确生成 \(2 \times 2\) 网格：左上 <code>Bob and Alice</code>（红蓝双线）、右上 <code>Bilbo</code>（绿线）、左下 <code>Allie</code>（橙线）、右下动态饼图</td></tr>
+      <tr><td><strong>语义标签与坐标轴</strong></td><td>四条曲线图例分别命名为 <code>bob</code>、<code>alice</code>、<code>bilbo</code>、<code>allie</code>；横轴标为 <code>time</code>，纵轴标为 <code>money</code></td><td>所有子图图例、横轴 <code>Time</code> 与纵轴 <code>Money</code> 完全对齐</td></tr>
+      <tr><td><strong>插值平滑与视觉扰动</strong></td><td>禁止线性插值，必须使用平滑曲线与平滑误差带（在全部连续时刻附加 \(10\%\text{–}40\%\) 随机误差棒），同时给曲线叠加细微锯齿抖动（zig-zag）以显得更逼真，并画出各条线的均值水平基线</td><td>三条折线图均呈现平滑主曲线、半透明误差阴影、逼真的高频小毛刺，以及贯穿全宽的水平虚线均值基线</td></tr>
+      <tr><td><strong>连续时间跨图联动动画</strong></td><td>让饼图在<strong>连续时间</strong>（含非整数时刻）动态展示四人数值占比并对缺失时刻插值，且另外三张曲线图必须同步移动垂直指示线以匹配当前帧时间</td><td>幻灯片展示了 \(t = 3.26\) 与 \(t = 7.86\) 两帧快照：三张子图的竖直虚线精确同步右移，右下饼图标题与扇区比例随时间实时更新</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>这个案例点明了后训练的真正价值：预训练模型原本已经在海量 GitHub 代码库里见识过 <code>matplotlib</code>、样条插值与 <code>FuncAnimation</code>，但<strong>只有在经过指令遵循微调后，人类才能用极其低摩擦的自然语言把这些散落在权重里的原子技能按需编排成一个严丝合缝的完整程序。</strong></p>
+
+  <h3>1.2 本讲三大元问题与现代后训练的“信息黑箱”现实（PDF p.4–5）</h3>
+
+  <p>在 <a class="chip" href="../../lecture_15.pdf#page=4">PDF p.4</a>（<code>Goal today: enable better, tighter controls over LM output</code>），Tatsu 用极简的语言概括了预训练与后训练之间的根本张力：<strong>预训练数据并不是我们最终想要的交互分布，但它具备极佳的可扩展性（Pretraining data isn't quite what we want, but it scales）。</strong> 由此顺理成章引出贯穿整场讲座的三个工程元问题——如果我们采集“符合期望行为”的数据来训练语言模型：</p>
+  <ol>
+    <li><strong>这类数据究竟长什么样？</strong>（<em>What does that data look like?</em>）——涵盖 \(\SFT\) 对话/工具样例与成对人类/AI 偏好数据；</li>
+    <li><strong>如何最有效地利用这类数据？</strong>（<em>How do we best make use of that data?</em>）——涵盖标准 \(\SFT\)、中期训练（Midtraining）、\(\PPO\) 与 \(\DPO\) 等算法选择；</li>
+    <li><strong>这步训练需要大规模算力与海量数据吗？</strong>（<em>Do we need scale for this?</em>）——揭示风格/安全对齐的小样本高杠杆，与长尾能力/中期退火的大规模需求之间的微妙平衡。</li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">行业透明度警告 · PDF p.5</span>
+    在深入细节前，Tatsu 在 <a class="chip" href="../../lecture_15.pdf#page=5">PDF p.5</a> 给出了一项极为坦诚的学术提醒：<strong>现代大模型的后训练公开信息非常稀缺（post-training information is pretty sparse）！</strong>
+    <ul>
+      <li><strong>前 ChatGPT 竞争期（资料极其丰富）</strong>：在商业壁垒彻底拉高之前，<strong>Stiennon et al. (2020)</strong>（经典摘要 \(\RLHF\) 论文）公布了详尽的标注指南与评测细节，<strong>Bai et al. (2022)</strong>（Anthropic HH 论文）也细致披露了有用性与无害性标注的组织方案。</li>
+      <li><strong>现代后训练期（信息高度不透明）</strong>：闭源前沿实验室把后训练数据配方视为核心“商业秘方（secret sauce）”；而不少开源模型的技术报告虽然看似公开，实则在后训练阶段大量依赖对顶尖闭源模型的<strong>隐式蒸馏（distillation）</strong>，却往往不在发布说明中如实披露数据来源。</li>
+      <li><strong>原片底部的一线行业实录</strong>：PDF p.5 截取了一段 2023 年的新闻调查摘要——某标注项目经理在 2023 年 7 月要求外包标注员深度拆解 GPT-4 的回复为何胜过 Bard，力图提炼反馈以帮助专家写出持平或超越 GPT-4 的示范答案；2023 年 10 月，Scale AI 还建立了一份追踪 1,729 条 Bard 改写样本与 ChatGPT 直接对比的表格，逐条打上“不如 GPT-4”或“仍需修改”的标签（例如一篇婴儿房摇椅评测因“细节不如 GPT-4 丰富”而被判定不合格）。这段插曲既印证了行业对竞争对手输出风格的激烈追赶，也提前埋下了后文“人类与裁判偏爱冗长细节”的伏笔。</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=1">PDF p.1</a> <a class="chip" href="../../lecture_15.pdf#page=2">PDF p.2</a> <a class="chip" href="../../lecture_15.pdf#page=3">PDF p.3</a> <a class="chip" href="../../lecture_15.pdf#page=4">PDF p.4</a> <a class="chip" href="../../lecture_15.pdf#page=5">PDF p.5</a></div>
+
+  <h2 id="sec-ouyang-sft">2 · InstructGPT 三阶段管线、\(\SFT\) 数学本质与两大要素</h2>
+
+  <p>既然我们既要保留预训练赋予的海量世界知识，又要赋予模型听懂指令与遵循偏好的能力，业界最终沉淀出一套延续至今的标准两步式后训练范式（<a class="chip" href="../../lecture_15.pdf#page=6">PDF p.6</a>）：<strong>先模仿（监督微调，\(\SFT\)），后强化（基于人类反馈的强化学习，\(\RLHF\)）</strong>。这套范式的里程碑文献正是 OpenAI 的 <strong>InstructGPT（Ouyang et al., 2022）</strong>。</p>
+
+  <div class="paper-card" id="paper-instructgpt2022">
+    <h3>Training language models to follow instructions with human feedback (InstructGPT)</h3>
+    <div class="paper-meta"><span class="org">OpenAI</span> · Long Ouyang, Jeff Wu, Xu Jiang, Diogo Almeida, Carroll L. Wainwright, Pamela Mishkin, Chong Zhang, Sandhini Agarwal, Katarina Slama, Alex Ray, John Schulman, Jacob Hilton, Fraser Kelton, Luke Miller, Maddie Simens, Amanda Askell, Peter Welinder, Paul Christiano, Jan Leike, Ryan Lowe · NeurIPS 2022 / arXiv:2203.02155</div>
+    <div class="tldr">一句话定位：确立现代 \(\LLM\) 后训练“\(\SFT \to \RM \to \PPO\)”三阶段工业标准范式的奠基论文——证明仅用约 1.3 万条人类高质量示范与约 3.3 万条排序偏好数据，就能让 1.3B 参数的 InstructGPT 在人类偏好评测中击败参数量高出百倍的 175B 纯预训练 GPT-3。</div>
+    <p><strong>本模块对应聚焦（PDF p.6 红框标注）</strong>：原片用醒目红框圈出了 InstructGPT 经典三步流程的 <strong>Step 1（监督微调阶段）</strong>——从用户提示集采样（如“向一个 6 岁孩子解释登月”），由专业标注员撰写理想回复示范（“曾经有一些人坐火箭去了月球……”），再用这些 <code>(prompt, demonstration)</code> 监督对去微调预训练 GPT-3，得到具备基本对话与指令遵循能力的 \(\SFT\) 策略模型。Step 2（采集排序比较数据训练奖励模型 \(\RM\)）与 Step 3（用 \(\PPO\) 对着 \(\RM\) 优化策略）将在本讲第二、第三部分（模块 3–8）全面展开。</p>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 350" width="840" height="350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Ouyang 2022 InstructGPT 三阶段后训练管线与本模块 SFT 定位图">
+      <rect x="0" y="0" width="840" height="350" rx="10" fill="#faf8f3"/>
+      <text x="420" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">Ouyang et al. (2022) InstructGPT 后训练三阶段全景与 Part 1 定位</text>
+
+      <!-- 顶部前置：预训练基座 -->
+      <rect x="230" y="44" width="380" height="42" rx="7" fill="#f3efe5" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="420" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#5c4d22">前置起点：预训练基座模型（如 GPT-3）</text>
+      <text x="420" y="79" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">海量无监督语料 · 具备世界知识与代码能力 · 但仅会自由续写</text>
+
+      <!-- 从预训练到 Step 1 的箭头 -->
+      <line x1="290" y1="86" x2="150" y2="112" stroke="#1f5a4c" stroke-width="2"/>
+      <polygon points="145,114 153,106 156,115" fill="#1f5a4c"/>
+
+      <!-- Step 1: SFT (重点高亮红/翠边框) -->
+      <rect x="20" y="114" width="252" height="190" rx="9" fill="#ffffff" stroke="#a1522c" stroke-width="2.4"/>
+      <rect x="20" y="114" width="252" height="34" rx="9" fill="#a1522c"/>
+      <rect x="20" y="136" width="252" height="12" fill="#a1522c"/>
+      <text x="146" y="135" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">Stage 1 · 监督微调 SFT（Part 1 焦点）</text>
+
+      <rect x="34" y="158" width="224" height="36" rx="5" fill="#fbf0e5"/>
+      <text x="146" y="174" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">1. 采样提示词 Prompt x</text>
+      <text x="146" y="189" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">例：向 6 岁孩子解释人类登月</text>
+
+      <rect x="34" y="202" width="224" height="36" rx="5" fill="#f6f3ea"/>
+      <text x="146" y="218" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#2a251d">2. 人类/强模型撰写示范回答 y*</text>
+      <text x="146" y="233" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">行为克隆：模仿期望格式与交互风格</text>
+
+      <rect x="34" y="246" width="224" height="46" rx="5" fill="#e9f2ee"/>
+      <text x="146" y="263" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">3. 最大似然微调 → 得到 SFT 策略</text>
+      <text x="146" y="279" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">本讲模块 1–2：数据、风格、幻觉、中期训练</text>
+
+      <!-- 箭头 Stage 1 -> Stage 2 -->
+      <line x1="272" y1="208" x2="298" y2="208" stroke="#78705d" stroke-width="2"/>
+      <polygon points="304,208 295,203 295,213" fill="#78705d"/>
+
+      <!-- Step 2: RM -->
+      <rect x="304" y="114" width="242" height="190" rx="9" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <rect x="304" y="114" width="242" height="34" rx="9" fill="#1f5a4c"/>
+      <rect x="304" y="136" width="242" height="12" fill="#1f5a4c"/>
+      <text x="425" y="135" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">Stage 2 · 偏好采集与奖励模型 RM</text>
+
+      <rect x="318" y="158" width="214" height="36" rx="5" fill="#f6f3ea"/>
+      <text x="425" y="174" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#2a251d">1. 同一提示采样多个候选输出</text>
+      <text x="425" y="189" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">输出候选 A, B, C, D</text>
+
+      <rect x="318" y="202" width="214" height="36" rx="5" fill="#f6f3ea"/>
+      <text x="425" y="218" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#2a251d">2. 人类或 AI 裁判排序优劣</text>
+      <text x="425" y="233" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">例：D &gt; C &gt; A = B（模块 3–4）</text>
+
+      <rect x="318" y="246" width="214" height="46" rx="5" fill="#e9f2ee"/>
+      <text x="425" y="263" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">3. Bradley-Terry 训练标量 RM</text>
+      <text x="425" y="279" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">学习打分函数 r(x, y)（模块 5）</text>
+
+      <!-- 箭头 Stage 2 -> Stage 3 -->
+      <line x1="546" y1="208" x2="572" y2="208" stroke="#78705d" stroke-width="2"/>
+      <polygon points="578,208 569,203 569,213" fill="#78705d"/>
+
+      <!-- Step 3: RL / PPO / DPO -->
+      <rect x="578" y="114" width="242" height="190" rx="9" fill="#ffffff" stroke="#605690" stroke-width="1.6"/>
+      <rect x="578" y="114" width="242" height="34" rx="9" fill="#605690"/>
+      <rect x="578" y="136" width="242" height="12" fill="#605690"/>
+      <text x="699" y="135" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">Stage 3 · 强化学习策略优化</text>
+
+      <rect x="592" y="158" width="214" height="36" rx="5" fill="#f0edf8"/>
+      <text x="699" y="174" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#605690">1. 新提示采样 → 策略生成回复</text>
+      <text x="699" y="189" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">例：写一个关于青蛙的故事</text>
+
+      <rect x="592" y="202" width="214" height="36" rx="5" fill="#f6f3ea"/>
+      <text x="699" y="218" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#2a251d">2. RM 计算奖励 + KL 散度约束</text>
+      <text x="699" y="233" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">防止策略漂移过远引发奖励骇客</text>
+
+      <rect x="592" y="246" width="214" height="46" rx="5" fill="#f0edf8"/>
+      <text x="699" y="263" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#605690">3. PPO / DPO / SimPO 更新策略</text>
+      <text x="699" y="279" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#605690">详见本讲模块 5–8 完整推导</text>
+
+      <!-- 底部总结条 -->
+      <rect x="20" y="314" width="800" height="24" rx="5" fill="#faf4e1"/>
+      <text x="420" y="330" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#5c4d22">本质分工：预训练 = 注入世界知识与通用表征 ｜ Stage 1 SFT = 行为模仿与交互格式化 ｜ Stage 2–3 RLHF = 偏好奖励优化</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 1-1：InstructGPT 三阶段后训练管线（对照 PDF p.6 原图重构）。</strong>Stage 1（\(\SFT\)）是后训练的必经地基：它用监督示范把预训练基座改造成听懂指令的初始策略 \(\pi^{\SFT}\)，同时也为 Stage 2–3 的采样分布与 \(\KL\) 参考模型 \(\piref\) 奠定锚点。</div>
+  </div>
+
+  <h3>2.1 \(\SFT\) 的数学本质：带提示词掩码的条件最大似然（行为克隆）</h3>
+
+  <p>在数学形式上，\(\SFT\) 与预训练共用同一套自回归交叉熵损失，却有一个至关重要的结构差异——<strong>条件化与损失掩码（Prompt Loss Masking）</strong>。设监督微调数据集为 \(\mathcal{D}_{\SFT} = \{(x^{(i)}, y^{(i)})\}_{i=1}^{N}\)，其中 \(x = (x_1, \dots, x_m)\) 是用户输入（含系统提示词与多轮历史上下文），\(y = (y_1, \dots, y_T)\) 是助手示范回答。标准 \(\SFT\) 的优化目标为：</p>
+
+  <div class="formula">\[\mathcal{L}_{\SFT}(\theta) = -\E_{(x, y) \sim \mathcal{D}_{\SFT}}\left[\sum_{t=1}^{|y|} \log \pitheta\bigl(y_t \mid x, y_{&lt;t}\bigr)\right] = \E_{x \sim p_{\text{prompt}}}\Bigl[\DKL\bigl(p^{*}(y \mid x) \;\|\; \pitheta(y \mid x)\bigr)\Bigr] + H\bigl(p^{*}(y \mid x)\bigr)\]<small>右侧等价改写揭示了 \(\SFT\) 的信息论本质：最小化回复 token 上的负对数似然，等价于在提示词分布上最小化参考示范分布 \(p^{*}(y \mid x)\) 与模型分布 \(\pitheta(y \mid x)\) 之间的<strong>前向 \(\KL\) 散度</strong>（Forward KL）。注意：标准 \(\SFT\) 仅对助手输出 token \(y_t\) 计算梯度，对用户输入 \(x\) 施加掩码（label 设为 <code>-100</code>），因为我们希望模型学会“如何回答用户”，而非浪费参数去背诵用户怎么提问。</small></div>
+
+  <p>为什么这个前向 \(\KL\) 视角极其关键？因为它立刻预示了 \(\SFT\) 的两大天生局限（将在模块 2 与模块 3 中被反复印证）：</p>
+  <ol>
+    <li><strong>上限锁定于示范者 \(p^{*}\)</strong>：\(\SFT\) 本质是强化学习文献中的<strong>行为克隆（Behavior Cloning）</strong>，只能逼近标注数据分布 \(p^{*}(y \mid x)\)，无法通过自我试错超越示范者。</li>
+    <li><strong>逐 token 同权拟合且“零容忍”</strong>：前向 \(\KL\) 惩罚所有在示范 \(y\) 中出现但模型赋予极低概率的 token（\(-\log \pitheta \to +\infty\)）。一旦示范中夹杂着基座模型根本不知道的冷门事实（如某篇冷门论文引用），梯度会强行拉高模型在“不知情状态”下胡乱吐出似是而非答案的概率——这正是模块 2 幻觉机制的数学根源！</li>
+  </ol>
+
+  <h3>2.2 \(\SFT\) 的两大核心组件：训练数据与训练方法（PDF p.7–8）</h3>
+
+  <p>在 <a class="chip" href="../../lecture_15.pdf#page=7">PDF p.7</a>（<code>What are the ingredients in SFT?</code>），Tatsu 把看似繁杂的 \(\SFT\) 工程高度浓缩为两大支柱：</p>
+  <ul>
+    <li><strong>支柱一：训练数据（The training data）</strong>——原片左右并置了两类截然不同时代的数据形态。左侧是 Google 的 <strong>Flan Collection</strong> 任务汇总图（涵盖四大板块：<code>T0-SF</code> 55 个数据集 / 14 大类 / 193 任务，<code>Muffin</code> 69 个数据集 / 27 大类 / 80 任务，<code>CoT (Reasoning)</code> 9 个数据集 / 1 大类 / 9 任务，以及 <code>Natural Instructions v2</code> 372 个数据集 / 108 大类 / 1,554 任务，主打将传统学术 NLP 基准改写为指令模板）；右侧则是社区众包的对话助手项目 <strong>OpenAssistant</strong> 首页（主打面向真实人类的自由多轮对话）。</li>
+    <li><strong>支柱二：训练方法（The method）</strong>——在大多数高校实验室里，\(\SFT\) 方法简单到只需几行 PyTorch 梯度下降代码（p.28）；但原片下方已经悄悄放出了 <strong>MiniCPM 稳定阶段（Stable Stage）vs 衰减阶段（Decay Stage）数据配比双饼图</strong>，提前剧透了模块 2 压轴主题：当算力与高质量指令数据规模庞大时，现代前沿实验室会把指令数据直接混入预训练后期的退火阶段（<strong>Midtraining / 中期训练</strong>）以兼得规模与稳定性。</li>
+  </ul>
+
+  <p>紧接着，<a class="chip" href="../../lecture_15.pdf#page=8">PDF p.8</a> 明确了本模块接下来的剖析路线：不再泛泛而谈概念，而是打开真实数据集的“引擎盖”，回答两个硬核问题——<strong>1. 这些 \(\SFT\) 数据集里面究竟装着什么样本？2. 构建“高性能”指令微调数据时，真正起决定作用的因素是什么？</strong></p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=6">PDF p.6</a> <a class="chip" href="../../lecture_15.pdf#page=7">PDF p.7</a> <a class="chip" href="../../lecture_15.pdf#page=8">PDF p.8</a></div>
+
+  <h2 id="sec-sft-evolution">3 · 开源 \(\SFT\) 数据集全景演进：逐页解剖 FLAN 到 Nemotron 样本</h2>
+
+  <p>在 <a class="chip" href="../../lecture_15.pdf#page=9">PDF p.9</a>（<code>Progression of SFT data (in the open world)</code>），Tatsu 梳理了 2021 至 2025–2026 年开源社区最具代表性的 <strong>8 个 \(\SFT\) 数据里程碑</strong>。仔细观察这条演进脉络，你会发现它清晰地跨越了四个时代——从学术基准拼盘，到 LLM 自我合成与蒸馏，再到人工精写与复杂度演化，最终迈向多源精炼配方与智能体工具调用：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 330" width="840" height="330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="2021至2026开源世界SFT数据集四代演进路线图">
+      <rect x="0" y="0" width="840" height="330" rx="10" fill="#faf8f3"/>
+      <text x="420" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">开源世界 SFT 数据集四代演进谱系（对照 PDF p.9–14）</text>
+
+      <!-- 第一排连接箭头 -->
+      <line x1="202" y1="104" x2="218" y2="104" stroke="#9c7a2a" stroke-width="2"/>
+      <polygon points="223,104 215,99 215,109" fill="#9c7a2a"/>
+      <line x1="406" y1="104" x2="422" y2="104" stroke="#9c7a2a" stroke-width="2"/>
+      <polygon points="427,104 419,99 419,109" fill="#9c7a2a"/>
+      <line x1="610" y1="104" x2="626" y2="104" stroke="#9c7a2a" stroke-width="2"/>
+      <polygon points="631,104 623,99 623,109" fill="#9c7a2a"/>
+
+      <!-- 第一排 4 张卡片 -->
+      <rect x="20" y="48" width="182" height="112" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.5"/>
+      <rect x="20" y="48" width="182" height="26" rx="8" fill="#faf4e1"/>
+      <rect x="20" y="64" width="182" height="10" fill="#faf4e1"/>
+      <text x="111" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#5c4d22">1. FLAN (2021–2022)</text>
+      <text x="111" y="92" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">学术 NLP 基准模板化聚合</text>
+      <text x="111" y="110" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">T0-SF / Muffin / CoT / NIv2</text>
+      <text x="111" y="128" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">极短答复 · 毫无对话感</text>
+      <text x="111" y="146" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">均长 ~31 词</text>
+
+      <rect x="224" y="48" width="182" height="112" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="224" y="48" width="182" height="26" rx="8" fill="#e9f2ee"/>
+      <rect x="224" y="64" width="182" height="10" fill="#e9f2ee"/>
+      <text x="315" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">2. Self-Instruct (2022)</text>
+      <text x="315" y="92" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">175 种子提示自举合成</text>
+      <text x="315" y="110" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">Wang+ (UW/AI2) · GPT-3</text>
+      <text x="315" y="128" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">开启 LLM 合成指令先河</text>
+      <text x="315" y="146" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">~82K 条 · 均长 ~29 词</text>
+
+      <rect x="428" y="48" width="182" height="112" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="428" y="48" width="182" height="26" rx="8" fill="#e9f2ee"/>
+      <rect x="428" y="64" width="182" height="10" fill="#e9f2ee"/>
+      <text x="519" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">3. Alpaca (2023.03)</text>
+      <text x="519" y="92" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">Stanford 蒸馏 Davinci-003</text>
+      <text x="519" y="110" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">低成本 52K 单轮合成指令</text>
+      <text x="519" y="128" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">较简短 · 含代码格式/算术瑕疵</text>
+      <text x="519" y="146" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">52K 条 · 均长 ~65 词</text>
+
+      <rect x="632" y="48" width="188" height="112" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="632" y="48" width="188" height="26" rx="8" fill="#e9f2ee"/>
+      <rect x="632" y="64" width="188" height="10" fill="#e9f2ee"/>
+      <text x="726" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">4. ShareGPT / Vicuna</text>
+      <text x="726" y="92" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">真实用户分享 ChatGPT 日志</text>
+      <text x="726" y="110" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">多轮对话（平均 3.2 轮）</text>
+      <text x="726" y="128" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">大幅拉长详尽度与偏好胜率</text>
+      <text x="726" y="146" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">~169K 条 · 均长 ~358 词</text>
+
+      <!-- 行间折返虚线箭头（从 Row1 右端逻辑衔接到 Row2 左端） -->
+      <path d="M 726 160 L 726 174 L 111 174 L 111 186" fill="none" stroke="#a49a83" stroke-width="1.5" stroke-dasharray="4 3"/>
+      <polygon points="111,190 106,182 116,182" fill="#a49a83"/>
+
+      <!-- 第二排连接箭头 -->
+      <line x1="202" y1="246" x2="218" y2="246" stroke="#605690" stroke-width="2"/>
+      <polygon points="223,246 215,241 215,251" fill="#605690"/>
+      <line x1="406" y1="246" x2="422" y2="246" stroke="#605690" stroke-width="2"/>
+      <polygon points="427,246 419,241 419,251" fill="#605690"/>
+      <line x1="610" y1="246" x2="626" y2="246" stroke="#605690" stroke-width="2"/>
+      <polygon points="631,246 623,241 623,251" fill="#605690"/>
+
+      <!-- 第二排 4 张卡片 -->
+      <rect x="20" y="190" width="182" height="112" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+      <rect x="20" y="190" width="182" height="26" rx="8" fill="#f0edf8"/>
+      <rect x="20" y="206" width="182" height="10" fill="#f0edf8"/>
+      <text x="111" y="208" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">5. OpenAssistant (2023)</text>
+      <text x="111" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">全球志愿者从零撰写对话树</text>
+      <text x="111" y="252" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">高详尽度 · 含分点与文献引用</text>
+      <text x="111" y="270" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">双刃剑：冷门引文诱发幻觉</text>
+      <text x="111" y="288" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">~35K 条 · 均长 ~213 词</text>
+
+      <rect x="224" y="190" width="182" height="112" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+      <rect x="224" y="190" width="182" height="26" rx="8" fill="#f0edf8"/>
+      <rect x="224" y="206" width="182" height="10" fill="#f0edf8"/>
+      <text x="315" y="208" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">6. WizardLM (2023)</text>
+      <text x="315" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">Evol-Instruct 指令复杂度演化</text>
+      <text x="315" y="252" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">深度加深 / 广度拓宽 / 淘汰过滤</text>
+      <text x="315" y="270" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">打破简单单步指令天花板</text>
+      <text x="315" y="288" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">多约束、高难度合成指令</text>
+
+      <rect x="428" y="190" width="182" height="112" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+      <rect x="428" y="190" width="182" height="26" rx="8" fill="#f0edf8"/>
+      <rect x="428" y="206" width="182" height="10" fill="#f0edf8"/>
+      <text x="519" y="208" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">7. Tülu 3 (AI2, 2024)</text>
+      <text x="519" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">全透明开源后训练工程配方</text>
+      <text x="519" y="252" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">精确配比推理/数学/代码/安全</text>
+      <text x="519" y="270" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">含完整安全拒答管线公开</text>
+      <text x="519" y="288" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">去污 + 精细合成与筛选</text>
+
+      <rect x="632" y="190" width="188" height="112" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="2"/>
+      <rect x="632" y="190" width="188" height="26" rx="8" fill="#fbf0e5"/>
+      <rect x="632" y="206" width="188" height="10" fill="#fbf0e5"/>
+      <text x="726" y="208" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">8. Nemotron Tool Use</text>
+      <text x="726" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">NVIDIA 开源代码与智能体轨迹</text>
+      <text x="726" y="252" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">JSON tool_calls / 规划 / 技能</text>
+      <text x="726" y="270" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">从“纯对话”迈向“行动智能体”</text>
+      <text x="726" y="288" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">例：OpenCode-v1 轨迹</text>
+
+      <text x="420" y="320" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#78705d">宏观趋势：短答 NLP 基准 → 合成单轮指令 → 详尽多轮对话 → 复杂推理与结构化智能体工具调用</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 1-2：开源 \(\SFT\) 数据集八大里程碑演进图（对应 PDF p.9）。</strong>每一次跃迁都在解决上一代的明显瓶颈：FLAN 缺乏自然对话感，Alpaca 篇幅偏短且含合成瑕疵，OpenAssistant 引入了详尽事实但也暴露了长尾幻觉，直到 Tülu 3 与 Nemotron 转向精细配比、推理与工具调用轨迹。</div>
+  </div>
+
+  <p>只看论文标题永远无法体会不同 \(\SFT\) 数据集的真实质感。Tatsu 在 <a class="chip" href="../../lecture_15.pdf#page=10">PDF p.10</a> 至 <a class="chip" href="../../lecture_15.pdf#page=13">PDF p.13</a> 连续展示了四个代表性数据集的<strong>随机抽样原例</strong>——这是整讲最值得用放大镜逐条精读的四页幻灯片！让我们逐一做“法医级”样本解剖：</p>
+
+  <h3>3.1 FLAN 随机样本解剖（PDF p.10）：合法但冰冷的学术 NLP 考卷</h3>
+
+  <p>FLAN（Finetuned Language Models Are Zero-Shot Learners，Wei et al., 2021 / Longpre et al., 2023 Flan Collection）的核心思路是把上千个既有学术 NLP 数据集（新闻分类、邮件主题生成、摘要、结构化数据转文本等）用人工模板包装成指令。但在 <a class="chip" href="../../lecture_15.pdf#page=10">PDF p.10</a> 的 4 条随机样例里，学术基准的先天缺陷一览无余：</p>
+  <ol>
+    <li><strong>邮件主题生成（源自 Enron 邮件语料）</strong>：输入是一封极短的工作邮件，请收件人 Stephanie 把附件敲定并请 Brad Richter 签字，要求拟一个邮件主题；标准答案竟然是 <code>Ronald Chisholm LOI</code>。<strong>导师眼力</strong>：人名 <code>Ronald Chisholm</code> 与 <code>LOI</code>（意向书）在邮件正文中根本从未出现！它原本藏在真实邮件的附件里。拿这种“答案信息缺失”的噪声样本做 \(\SFT\)，模型根本无从推导，只能硬背或胡猜。</li>
+    <li><strong>新闻四分类（源自 AG News）</strong>：输入是一段美联社关于荷兰超市集团 Ahold 出售西班牙业务的短讯，金额处甚至残留着未清洗干净的 HTML 实体乱码 <code>#36;849 million</code>（原本代表美元符号与数字），末尾附上选项 <code>World / Sports / Business / Science/Tech</code>；标准答案是干巴巴的一个单词：<code>Business</code>。</li>
+    <li><strong>新闻/游记要点摘要</strong>：输入是一大段关于荷兰海牙春日游玩的详尽长文（包含运河、啤酒厂、全景画馆、交通电话与酒店价格），标准答案却压缩成三句极度简略的新闻提要（海牙 1806 年前是村庄、拿破仑之弟路易·波拿巴曾统治此地、藏有维米尔《戴珍珠耳环的少女》）。甚至连正文里未提及的历史背景也被混进了参考提要中。</li>
+    <li><strong>餐馆属性转单句（源自 E2E NLG 基准）</strong>：输入给出一组键值对（店名 <code>Aromi</code>、类型 <code>coffee shop</code>、菜系 <code>English</code>、评分 <code>5 out of 5</code>、区域 <code>city centre</code>），要求写一句话覆盖全部字段；输出是一句机械生硬的标准单句。</li>
+  </ol>
+
+  <div class="insight">
+    <span class="tag">核心诊断 · 为什么没人想和 FLAN 聊天？</span>
+    正如 Tatsu 在 <a class="chip" href="../../lecture_15.pdf#page=14">PDF p.14</a> 一针见血的评价：FLAN 总体上是合法有效的 NLP 数据，但<strong>人类用户根本不想和一个冷冰冰的 NLP 基准测试集聊天！</strong>在 FLAN 上微调出来的模型习惯吐出一个单词或一句干瘪短评就立刻输出 <code>&lt;EOS&gt;</code> 结束符，虽然多项选择题得分（如 MMLU）亮眼，但在真实对话场景中显得极其敷衍、缺乏解释与温度。
+  </div>
+
+  <h3>3.2 Alpaca 随机样本解剖（PDF p.11）：低成本蒸馏的魔力与隐蔽瑕疵</h3>
+
+  <p>2023 年 3 月，斯坦福团队沿用 Wang et al. (2022) 的 <strong>Self-Instruct</strong> 流水线，仅以 175 条种子指令起步，调用 OpenAI 的 <code>text-davinci-003</code> 批量生成了 52,002 条指令-回答对（花费不到数百美元），催生了轰动开源界的 <strong>Stanford Alpaca</strong>。细看 <a class="chip" href="../../lecture_15.pdf#page=11">PDF p.11</a> 展示的 3 条随机样例，可以看到它相比 FLAN 的显著进步，也同时暴露了早期合成数据的典型暗伤：</p>
+  <ol>
+    <li><strong>三条健康建议</strong>：问“给出三条保持健康的建议”，答复采用 <code>1. ... 2. ... 3. ...</code> 编号清单（均衡饮食、规律运动、充足睡眠），明显开始贴近真实助手口吻——尽管格式仍显粗糙（甚至出现 <code>1.Eat</code> 漏空格的小瑕疵，且全部挤在一段内未换行）。</li>
+    <li><strong>概念科普</strong>：问“什么是算法（algorithm）？”，给出三句教科书式的清晰定义与应用场景举例（寻路、排序、数据库检索）。</li>
+    <li><strong>Python 列表求均值（双料法医发现！）</strong>：问“求列表中数字的平均值”，标准答案竟是一整行没有换行、也没有缩进的 Python 伪代码片段：<code>def avg_list(nums): total = 0 for n in nums: total += n return total / len(nums) print(avg_list([4, 3, 6, 10, 8])) # Output 6.4</code>。请立刻拿出草稿纸心算两处致命 bug：
+      <ul>
+        <li><strong>语法破损</strong>：由于数据清洗或表格导出时丢弃了换行与缩进，这段 Python 代码根本无法通过解释器解析（<code>SyntaxError</code>）！</li>
+        <li><strong>算术幻觉</strong>：列表 <code>[4, 3, 6, 10, 8]</code> 的总和是 \(4 + 3 + 6 + 10 + 8 = 31\)，除以长度 \(5\) 的精确结果是 \(\mathbf{6.2}\)，而 <code>text-davinci-003</code> 在注释里自信地写成了 <code># Output 6.4</code>！</li>
+      </ul>
+      这条真实样例给了所有做合成数据蒸馏的工程师一记响亮的警钟：<strong>未经执行器验证（Execution Verification）的强模型合成代码与数学答案，会悄无声息地把格式损坏与算术错误一并蒸馏进学生模型！</strong>
+    </li>
+  </ol>
+
+  <h3>3.3 OpenAssistant 随机样本解剖（PDF p.12）：人类志愿者的详尽度与双刃剑</h3>
+
+  <p>为摆脱对闭源 OpenAI API 的协议依赖，LAION 与全球志愿者社区发起了完全人工撰写的 <strong>OpenAssistant (OASST1)</strong> 多轮对话树项目。<a class="chip" href="../../lecture_15.pdf#page=12">PDF p.12</a> 展示的两条随机样例与 FLAN、Alpaca 形成了剧烈反差：</p>
+  <ol>
+    <li><strong>经济学“买方垄断（Monopsony）”短文与文献引用</strong>：用户请模型简要介绍 <code>monopsony</code> 在经济学与劳动力市场中的意义，并要求<strong>引用相关研究</strong>。示范回答洋洋洒洒写成了一篇规范的学术小论文（定义买方垄断、分析雇主对薪资与工作条件的议价权、呼吁政策研究），并在文末附上了格式严谨的真实文献索引——<code>Bivens, J., &amp; Mishel, L. (2013), Journal of Economic Perspectives, 27(3), 57–78</code>。这段样本看似极其专业，却将在 <a class="chip" href="../../lecture_15.pdf#page=19">PDF p.19</a>（模块 2 开篇）成为揭示<strong>“\(\SFT\) 强塞冷门文献反而教唆模型编造假引用”</strong>的核心反面教材！</li>
+    <li><strong>小学生廉价有趣的科学小实验</strong>：示范回答不仅在开头用热情自然的语气回应家长，还一口气列出 8 个步骤清晰、选材接地气的居家小实验（自制熔岩灯、披萨盒太阳能烤炉做棉花糖饼干、磁铁探索等），并在结尾附上鼓励性的收束语。这种<strong>“暖场开场白 + 结构化多要点详解 + 友好结语”</strong>的写作范式，后来几乎成了所有现代聊天助手的标准人格模板。</li>
+  </ol>
+
+  <h3>3.4 Nemotron-SFT-OpenCode-v1 随机样本解剖（PDF p.13）：从“会聊天”到“会调工具的智能体”</h3>
+
+  <p>时间拨到 2025–2026 年，仅靠写漂亮文章早已无法满足工业界需求。<a class="chip" href="../../lecture_15.pdf#page=13">PDF p.13</a> 展示的 <strong>NVIDIA Nemotron-SFT-OpenCode-v1</strong> 样本，生动呈现了当代前沿 \(\SFT\) 数据的根本转向——<strong>结构化函数调用（Tool Use）与智能体规划（Agentic Workflow）</strong>：</p>
+  <ol>
+    <li><strong>JavaScript 异步语法对比（工具/技能路由）</strong>：用户询问 JavaScript 中 <code>async/await</code> 与 <code>.then()</code> 在可读性与错误处理上的差异。与传统对话数据集直接吐出一大段科普不同，样本中的 <code>assistant</code> 回复是一个规范的 JSON 对象：先在 <code>content</code> 中说明将遵循工作区 <code>AGENTS.md</code> 规范进行分析，随即在 <code>tool_calls</code> 字段里发出标准函数调用（<code>name: "skill"</code>，参数 <code>{"name":"bash-skills"}</code>，并带有唯一调用 ID）。</li>
+    <li><strong>计算器数据类型选型（多步任务拆解规划）</strong>：用户正在做一个面向初学者的简易计算器，纠结该全部使用整数还是浮点数。助手输出并未急于下结论，而是通过 <code>tool_calls</code> 调用了 <code>todowrite</code> 规划工具，把解答过程显式拆解为 4 条带优先级（<code>high</code> / <code>medium</code>）和状态（<code>in_progress</code> / <code>pending</code>）的结构化待办项：先审阅 <code>AGENTS.md</code> 数据类型约束 → 分析整数与浮点权衡 → 检查可用技能指南 → 给出初学者推荐方案。</li>
+  </ol>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>数据集（对应原片）</th><th>数据构造方式</th><th>典型输出形态</th><th>优点与历史贡献</th><th>代表性局限 / 隐藏隐患</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>FLAN</strong><br>（<a class="chip" href="../../lecture_15.pdf#page=10">PDF p.10</a>）</td><td>上千个学术 NLP 数据集 + 人工指令模板</td><td>单词标签、极短提要、单句改写</td><td>任务覆盖广、零样本学术基准（如 MMLU）增益强劲</td><td>毫无对话感；夹杂 HTML 乱码（<code>#36;</code>）与缺失附件上下文噪声</td></tr>
+      <tr><td><strong>Alpaca</strong><br>（<a class="chip" href="../../lecture_15.pdf#page=11">PDF p.11</a>）</td><td>Self-Instruct 流程 + <code>Davinci-003</code> 合成蒸馏</td><td>简洁段落、简短编号列表、短代码</td><td>极低成本验证了小模型指令蒸馏可行性</td><td>回复偏短；未验证的合成代码存在缩进丢失与算术错误（<code>6.2</code> 误为 <code>6.4</code>）</td></tr>
+      <tr><td><strong>OpenAssistant</strong><br>（<a class="chip" href="../../lecture_15.pdf#page=12">PDF p.12</a>）</td><td>开源社区人类志愿者从零手写多轮树</td><td>详尽长文、友好开场与结语、8 项步骤清单、学术引用</td><td>天然贴合人类聊天品味，开源偏好评测分数飙升</td><td>含高密度冷门知识与特定论文引用，极易诱发基座模型编造幻觉</td></tr>
+      <tr><td><strong>Nemotron-SFT-OpenCode-v1</strong><br>（<a class="chip" href="../../lecture_15.pdf#page=13">PDF p.13</a>）</td><td>代码仓库上下文 + 智能体交互轨迹合成/筛选</td><td>JSON <code>tool_calls</code>、<code>AGENTS.md</code> 遵循、<code>todowrite</code> 规划</td><td>直接赋予模型调用外部工具、读规范文件与自主拆解任务的能力</td><td>高度依赖工具 Schema 一致性与多步执行环境验证，构建门槛高</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=9">PDF p.9</a> <a class="chip" href="../../lecture_15.pdf#page=10">PDF p.10</a> <a class="chip" href="../../lecture_15.pdf#page=11">PDF p.11</a> <a class="chip" href="../../lecture_15.pdf#page=12">PDF p.12</a> <a class="chip" href="../../lecture_15.pdf#page=13">PDF p.13</a></div>
+
+  <h2 id="sec-style-length">4 · 三大演化轴与回复长度分化（Wang et al. 2023 量化表）</h2>
+
+  <p>把 FLAN、Alpaca、OpenAssistant 和 Nemotron 摆在同一张解剖台上后，<a class="chip" href="../../lecture_15.pdf#page=14">PDF p.14</a>（<code>What's varying across these?</code>）提炼出了跨越这批数据集的<strong>三大表观演化轴</strong>：</p>
+  <ol>
+    <li><strong>健谈度（“Chattiness”）</strong>：从 FLAN 惜字如金的考卷式答案，持续向更长、更详尽、更具对话亲和力的完整阐述迁移；</li>
+    <li><strong>事实细节密度（Detail）</strong>：以 OpenAssistant 为代表的数据集在回答中塞入了大量细颗粒度的事实陈述与学术引文——Tatsu 特意提醒：<em>这既是优势，也是隐患（both a pro and a con）</em>；</li>
+    <li><strong>工具使用与智能体化（Tool use）</strong>：近一两年的前沿 \(\SFT\) 数据重心显著转向函数调用、代码环境交互与多步智能体下游应用。</li>
+  </ol>
+
+  <p>更进一步，<a class="chip" href="../../lecture_15.pdf#page=15">PDF p.15</a> 把影响 \(\SFT\) 模型最终表现的数据因子归纳为“明暗四维”：肉眼直接可见的<strong>（1）回复长度与分点列表等风格差异</strong>、<strong>（2）文献引用与复杂知识</strong>，以及肉眼不易察觉却同样关键的<strong>（3）数据与算力规模（Scale）</strong>与<strong>（4）安全合规（Safety）</strong>。接下来我们先在模块 1 吃透第一维度——<strong>风格与长度的惊人威力</strong>（其余三维度将在模块 2 逐一攻破）。</p>
+
+  <div class="paper-card" id="paper-wang2023">
+    <h3>How Far Can Camels Go? Exploring the State of Instruction Tuning on Open Resources</h3>
+    <div class="paper-meta"><span class="org">Allen Institute for AI (AI2) &amp; University of Washington</span> · Yizhong Wang, Hamish Ivison, Pradeep Dasigi, Jack Hessel, Tushar Khot, Khyathi Raghavi Chandu, David Wadden, Kelsey MacMillan, Noah A. Smith, Iz Beltagy, Hannaneh Hajishirzi · NeurIPS 2023 (Tülu v1) / arXiv:2306.04751</div>
+    <div class="tldr">一句话定位：开源指令微调领域的首次大规模受控“同台大考”——在完全相同的 LLaMA 基座（7B–65B）上逐一微调 12 个主流开源 \(\SFT\) 数据集及其混合配方，用硬数据揭示了<strong>回复长度悬殊超过 15 倍</strong>、<strong>没有任何单一数据集通吃全部基准</strong>以及<strong>人类+GPT 混合数据全面胜出</strong>三大规律。</div>
+
+    <h4>精读 PDF p.16 原表（Table 1）：12 个开源指令数据集的规模、轮次与长度全景</h4>
+    <p>原片 <a class="chip" href="../../lecture_15.pdf#page=16">PDF p.16</a> 完整展示了 Wang et al. (2023) 的 <code>Table 1</code>（注：原论文表注中有一处轻微英文拼写笔误，将对话轮次 <code>conversation turns</code> 误拼为 <code>conservation turns</code>，下表已据实还原全部精确统计量；其中 CoT 与 Flan V2 均下采样至 100K 条以匹配其余数据集规模）：</p>
+
+    <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>数据集（原表编号）</th><th>数据来源（Sourced from）</th><th>样本数（# Instances）</th><th>平均轮次 \(\bar{N}_{\text{rounds}}\)</th><th>提示词均长 \(\bar{L}_{\text{prompt}}\)</th><th>回复均长 \(\bar{L}_{\text{completion}}\)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>SuperNI</strong> [48]</td><td>NLP 数据集 + 人工指令</td><td>96,913</td><td>1.0</td><td>291.1</td><td>38.7</td></tr>
+        <tr><td><strong>CoT</strong> [50]</td><td>NLP 数据集 + 人工思维链</td><td>100,000</td><td>1.0</td><td>266.0</td><td>53.2</td></tr>
+        <tr><td><strong>Flan V2</strong> [31]</td><td>NLP 数据集 + 人工指令</td><td>100,000</td><td>1.0</td><td><strong>355.7</strong></td><td>31.2</td></tr>
+        <tr><td><strong>Dolly</strong> [12]</td><td>人工从零撰写</td><td>15,011</td><td>1.0</td><td>118.1</td><td>91.3</td></tr>
+        <tr><td><strong>Open Assistant 1</strong> [26]</td><td>人工从零撰写（社区）</td><td>34,795</td><td>1.6</td><td>34.8</td><td><strong>212.5</strong></td></tr>
+        <tr><td><strong>Self-instruct</strong> [47]</td><td>原版 GPT-3 基座生成</td><td>82,439</td><td>1.0</td><td>41.5</td><td>29.3</td></tr>
+        <tr><td><strong>Unnatural Instructions</strong> [23]</td><td><code>Davinci-002</code> 生成</td><td>68,478</td><td>1.0</td><td>107.8</td><td><strong>23.6</strong>（最短）</td></tr>
+        <tr><td><strong>Alpaca</strong> [43]</td><td><code>Davinci-003</code> 生成</td><td>52,002</td><td>1.0</td><td>27.8</td><td>64.6</td></tr>
+        <tr><td><strong>Code-Alpaca</strong> [6]</td><td><code>Davinci-003</code> 生成</td><td>20,022</td><td>1.0</td><td>35.6</td><td>67.8</td></tr>
+        <tr><td><strong>GPT4-Alpaca</strong> [36]</td><td><code>Davinci-003</code> 提示 + GPT-4 回复</td><td>52,002</td><td>1.0</td><td>28.0</td><td><strong>161.8</strong></td></tr>
+        <tr><td><strong>Baize</strong> [52]</td><td>ChatGPT 多轮自对话生成</td><td>210,311</td><td>3.1</td><td>17.6</td><td>52.8</td></tr>
+        <tr><td><strong>ShareGPT</strong></td><td>真实用户提示 + 多模型输出</td><td>168,864</td><td><strong>3.2</strong></td><td>71.0</td><td><strong>357.8</strong>（最长）</td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h4>从 Table 1 读出三个关键结构性信号</h4>
+    <ol>
+      <li><strong>输入输出比例的彻底倒挂</strong>：学术模板派（<code>Flan V2</code>、<code>SuperNI</code>）呈现出极端的“长题短答”——Flan V2 的平均提示词长达 <strong>355.7</strong>（塞满上下文篇章与选项），回复均长却只有 <strong>31.2</strong>（压缩比超过 \(11:1\)）；而现代对话派（<code>Open Assistant 1</code>、<code>ShareGPT</code>）恰好相反，用户只需丢出几十词的简短问题（34.8 / 71.0），助手就展开长达 <strong>212.5</strong> 乃至 <strong>357.8</strong> 词的长篇详答（扩展比超过 \(5:1\)）！</li>
+      <li><strong>天然受控对照组：Alpaca vs GPT4-Alpaca</strong>：请注意这两行几乎完全一致的样本数（<code>52,002</code>）与提示词均长（<code>27.8</code> vs <code>28.0</code>）——因为 GPT4-Alpaca 用的就是 Alpaca 的同一批提示词，仅仅把回答生成器从 <code>Davinci-003</code> 换成了 <code>GPT-4</code>，回复均长便瞬间暴涨 <strong>\(2.5\times\)</strong>（\(64.6 \to 161.8\)）！这为我们下一节隔离“风格长度效应”提供了绝佳的自然实验。</li>
+      <li><strong>多轮与单轮分化</strong>：早期合成集清一色是单轮（\(\bar{N}_{\text{rounds}} = 1.0\)），只有 <code>Open Assistant 1</code>（1.6 轮）、<code>Baize</code>（3.1 轮）与 <code>ShareGPT</code>（3.2 轮）真正训练了多轮上下文追问能力。</li>
+    </ol>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=14">PDF p.14</a> <a class="chip" href="../../lecture_15.pdf#page=15">PDF p.15</a> <a class="chip" href="../../lecture_15.pdf#page=16">PDF p.16</a></div>
+
+  <h2 id="sec-pref-vs-bench">5 · 风格即胜率？偏好长度偏置（Dubois+ 2023）与传统基准解耦</h2>
+
+  <p>回复长度相差十几倍、是否使用分点列表，对评测分数究竟有多大冲击？<a class="chip" href="../../lecture_15.pdf#page=17">PDF p.17</a> 与 <a class="chip" href="../../lecture_15.pdf#page=18">PDF p.18</a> 给出了两记震撼人心的实证重锤——一记打在<strong>人类与自动裁判偏好评测</strong>上，另一记打在<strong>传统客观能力基准</strong>上。</p>
+
+  <h3>5.1 Dubois et al. (2023)：人类与 GPT-4 裁判都深度沉迷“列表与长文”（PDF p.17）</h3>
+
+  <div class="paper-card" id="paper-dubois2023">
+    <h3>AlpacaFarm: A Simulation Framework for Methods that Learn from Human Feedback</h3>
+    <div class="paper-meta"><span class="org">Stanford University</span> · Yann Dubois, Xuechen Li, Rohan Taori, Tianyi Zhang, Ishaan Gulrajani, Jimmy Ba, Carlos Guestrin, Percy Liang, Tatsunori B. Hashimoto · NeurIPS 2023 / arXiv:2305.14387（延伸：Dubois et al., 2024 <em>Length-Controlled AlpacaEval</em>, arXiv:2404.04475）</div>
+    <div class="tldr">一句话定位：系统检验“用 LLM 模拟人类偏好反馈”的可行性与偏差——在 PDF p.17 展示的两张风格偏好分布图中证实，无论是<strong>真实人类标注员</strong>还是<strong>基于 GPT-4 的模拟评估器</strong>，在成对比较时都对<strong>包含分点列表（lists）</strong>和<strong>更长篇幅（longer outputs）</strong>的回复表现出强烈的系统性偏爱！</div>
+    <p><strong>逐点精读 PDF p.17 原图</strong>：图中包含上下两个散点轴，对比了四类核心聚合评判者（蓝色方块 <code>Human</code> \(p_{\text{ref}}\)、橙色菱形 <code>Trainer</code> \(p_{\text{sim}}^{\text{ann}}\)、青绿色菱形 <code>Evaluator</code> \(p_{\text{sim}}^{\text{eval}}\)、红橙圆点 <code>GPT4</code> \(p_{\text{sim}}^{\text{GPT4}}\)）以及若干单个提示/模型评判者（灰色圆点 GPT-4、灰三角 ChatGPT、灰五边形 Davinci-003）：</p>
+    <ul>
+      <li><strong>上图（对分点列表的偏好率，Preference for lists %，横轴 30%–70%）</strong>：在一条带列表、一条不带列表的成对比较中，如果完全无偏，胜率应为 \(50\%\)。然而真实人类评判者（蓝方块）对列表的偏好率高达 <strong>\(\approx 61.5\%\)</strong>，模拟训练器（橙菱形）约 <strong>\(60.5\%\)</strong>，模拟评估器（青菱形）约 <strong>\(63.8\%\)</strong>，GPT-4 评判者（红橙圆）约 <strong>\(57.3\%\)</strong>（多数灰色单模型点同样密集聚集在 \(55\%\text{–}66\%\) 区间，仅有一例 GPT-4 提示点落在约 \(42\%\)）。</li>
+      <li><strong>下图（对更长回复的偏好率，Preference for longer outputs %，横轴 25%–85%）</strong>：长度偏置甚至比列表偏置更加惊人！真实人类评判者（蓝方块）选择更长答案的概率接近 <strong>\(69\%\)</strong>，GPT-4 评判者（红橙圆）更是冲到 <strong>\(\approx 74\%\)</strong>（个别灰色 GPT-4 提示甚至飙升至 \(80\%\text{–}83\%\)！），青色模拟评估器约 \(63\%\)，橙色模拟训练器约 \(54\%\)；相比之下，较早期的 Davinci-003（灰五边形）反而偏向较短答案（约 \(28\%\text{–}52\%\)）。</li>
+    </ul>
+    <p><strong>延伸注记（Dubois et al., 2024）</strong>：正因为发现长度偏置如此剧烈，同一批斯坦福作者在 2024 年推出了 <strong>Length-Controlled (LC) AlpacaEval</strong>，通过广义线性模型显式回归扣除候选模型与参考模型的长度差 \(\Delta L\)，才把“靠注水凑字数刷榜”的水分挤了出来。</p>
+  </div>
+
+  <h3>5.2 传统客观基准怎么看？Wang et al. (2023) Table 3 全景大考（PDF p.18）</h3>
+
+  <p>既然“写得更长、多打分点”能让你在人类和 GPT-4 偏好评测中大杀四方，那么它是不是真的让模型变聪明了？<a class="chip" href="../../lecture_15.pdf#page=18">PDF p.18</a>（<code>What about benchmarks? These factors are (mostly) not that relevant for other benchmark perfs</code>）给出了冷酷而清醒的答案——下面完整还原 Wang et al. (2023) 在 <strong>LLaMA 13B</strong> 基座上微调全部 12 个单源数据集与 2 套混合配方后的 <code>Table 3</code> 全部成绩（原表蓝色表示高于 Vanilla LLaMA 13B，橙色表示低于基座）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>模型 / \(\SFT\) 数据集<br>（LLaMA 13B 基座）</th>
+        <th>MMLU<br>（事实 0-shot EM）</th>
+        <th>GSM<br>（数学 8-shot CoT）</th>
+        <th>BBH<br>（推理 3-shot CoT）</th>
+        <th>TydiQA<br>（多语 1-shot F1）</th>
+        <th>Codex-Eval<br>（代码 0-shot P@10）</th>
+        <th>AlpacaEval<br>（开放胜率 %）</th>
+        <th>Average<br>（综合均分）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Vanilla LLaMA 13B（基座）</strong></td><td>42.3</td><td>14.5</td><td>39.3</td><td>43.2</td><td>28.6</td><td>-</td><td>-</td></tr>
+      <tr><td>+SuperNI</td><td>49.7</td><td>4.0（暴跌）</td><td>4.5（暴跌）</td><td><strong>50.2</strong></td><td>12.9（暴跌）</td><td>4.2</td><td>20.9</td></tr>
+      <tr><td>+CoT</td><td>44.2</td><td>40.0</td><td>41.9</td><td>47.8</td><td>23.7</td><td>6.0</td><td>33.9</td></tr>
+      <tr><td>+Flan V2</td><td><strong>50.6</strong></td><td>20.0</td><td>40.8</td><td>47.2</td><td>16.8</td><td>3.2</td><td>29.8</td></tr>
+      <tr><td>+Dolly</td><td>45.6</td><td>18.0</td><td>28.4</td><td>46.5</td><td>31.0</td><td>13.7</td><td>30.5</td></tr>
+      <tr><td>+Open Assistant 1</td><td>43.3</td><td>15.0</td><td>39.6</td><td>33.4</td><td>31.9</td><td>58.1</td><td>36.9</td></tr>
+      <tr><td>+Self-instruct</td><td>30.4</td><td>11.0</td><td>30.7</td><td>41.3</td><td>12.5</td><td>5.0</td><td>21.8</td></tr>
+      <tr><td>+Unnatural Instructions</td><td>46.4</td><td>8.0</td><td>33.7</td><td>40.9</td><td>23.9</td><td>8.4</td><td>26.9</td></tr>
+      <tr><td>+Alpaca</td><td>45.0</td><td>9.5</td><td>36.6</td><td>31.1</td><td>29.9</td><td>21.9</td><td>29.0</td></tr>
+      <tr><td>+Code-Alpaca</td><td>42.5</td><td>13.5</td><td>35.6</td><td>38.9</td><td>34.2</td><td>15.8</td><td>30.1</td></tr>
+      <tr><td>+GPT4-Alpaca</td><td>46.9</td><td>16.5</td><td>38.8</td><td>23.5</td><td><strong>36.6</strong></td><td>63.1</td><td>37.6</td></tr>
+      <tr><td>+Baize</td><td>43.7</td><td>10.0</td><td>38.7</td><td>33.6</td><td>28.7</td><td>21.9</td><td>29.4</td></tr>
+      <tr><td>+ShareGPT</td><td>49.3</td><td>27.0</td><td>40.4</td><td>30.5</td><td>34.1</td><td><strong>70.5</strong></td><td>42.0</td></tr>
+      <tr><td><strong>+Human data mix.</strong></td><td>50.2</td><td>38.5</td><td>39.6</td><td>47.0</td><td>25.0</td><td>35.0</td><td>39.2</td></tr>
+      <tr><td><strong>+Human+GPT data mix.</strong></td><td>49.3</td><td><strong>40.5</strong></td><td><strong>43.3</strong></td><td>45.6</td><td>35.9</td><td>56.5</td><td><strong>45.2</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>把 PDF p.16 的回复长度与 PDF p.18 的客观基准放在同一幅可视化里对照，<strong>“风格胜率 vs 硬核能力解耦”</strong>的规律震撼得一目了然：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 370" width="840" height="370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="SFT数据集回复长度与AlpacaEval偏好胜率强正相关，但与MMLU及GSM传统基准严重解耦的散点对照图">
+      <rect x="0" y="0" width="840" height="370" rx="10" fill="#faf8f3"/>
+      <text x="420" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">风格偏置 vs 真实能力解耦（Wang et al. 2023 Table 1 &amp; Table 3 联合可视化）</text>
+
+      <!-- 左面板：回复均长 vs AlpacaEval 胜率 -->
+      <rect x="20" y="42" width="390" height="278" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="215" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">A. 回复均长 vs 开放偏好评测（AlpacaEval Win %）</text>
+
+      <!-- 左面板坐标轴：x=72..386 (长度 0..380), y=276..86 (胜率 0..80%) -->
+      <line x1="72" y1="276" x2="386" y2="276" stroke="#78705d" stroke-width="1.2"/>
+      <line x1="72" y1="276" x2="72" y2="86" stroke="#78705d" stroke-width="1.2"/>
+      <!-- 水平网格线 y=276(0), 228.5(20), 181(40), 133.5(60), 86(80) -->
+      <line x1="72" y1="228.5" x2="386" y2="228.5" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="72" y1="181" x2="386" y2="181" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="72" y1="133.5" x2="386" y2="133.5" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="72" y1="86" x2="386" y2="86" stroke="#ece7da" stroke-width="1" stroke-dasharray="3 3"/>
+
+      <!-- Y轴刻度 -->
+      <text x="64" y="280" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">0%</text>
+      <text x="64" y="232" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">20%</text>
+      <text x="64" y="185" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">40%</text>
+      <text x="64" y="137" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">60%</text>
+      <text x="64" y="90" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">80%</text>
+
+      <!-- X轴刻度：x = 72 + L * 0.82 -->
+      <text x="72" y="292" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">0</text>
+      <text x="154" y="292" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">100</text>
+      <text x="236" y="292" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">200</text>
+      <text x="318" y="292" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">300</text>
+      <text x="229" y="309" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#5c4d22">平均回复长度 L_completion（词数）</text>
+
+      <!-- 趋势虚线 -->
+      <path d="M 92 268 Q 185 180 365 106" fill="none" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.65"/>
+
+      <!-- 数据点：x = 72 + L*0.82, y = 276 - Win*2.375 -->
+      <!-- Flan V2: L=31.2 -> x=97.6, Win=3.2 -> y=268.4 -->
+      <circle cx="98" cy="268" r="5" fill="#9c7a2a"/>
+      <text x="108" y="271" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#5c4d22">Flan V2 (31, 3.2%)</text>
+
+      <!-- CoT: L=53.2 -> x=115.6, Win=6.0 -> y=261.8 -->
+      <circle cx="116" cy="252" r="4.5" fill="#78705d"/>
+      <text x="125" y="253" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">CoT (53, 6.0%)</text>
+
+      <!-- Alpaca: L=64.6 -> x=125, Win=21.9 -> y=224 -->
+      <circle cx="125" cy="224" r="5.5" fill="#1f5a4c"/>
+      <text x="135" y="227" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#1f5a4c">Alpaca (65, 21.9%)</text>
+
+      <!-- GPT4-Alpaca: L=161.8 -> x=204.7, Win=63.1 -> y=126.1 -->
+      <circle cx="205" cy="126" r="6" fill="#a1522c"/>
+      <line x1="129" y1="219" x2="201" y2="132" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="3 2"/>
+      <rect x="82" y="102" width="114" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+      <text x="139" y="116" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" font-weight="700" fill="#a1522c">同批 52K 提示词</text>
+      <text x="139" y="129" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" fill="#a1522c">长 2.5x → 胜率 +41pp</text>
+      <text x="214" y="118" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">GPT4-Alpaca</text>
+      <text x="214" y="131" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c">(162, 63.1%)</text>
+
+      <!-- OASST 1: L=212.5 -> x=246.3, Win=58.1 -> y=138 -->
+      <circle cx="246" cy="148" r="5.5" fill="#605690"/>
+      <text x="256" y="152" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#605690">OASST 1 (213, 58.1%)</text>
+
+      <!-- ShareGPT: L=357.8 -> x=365.4, Win=70.5 -> y=108.6 -->
+      <circle cx="365" cy="109" r="6" fill="#a1522c"/>
+      <text x="358" y="96" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">ShareGPT (358, 70.5%)</text>
+
+      <!-- 右面板：对比同一批数据集在 MMLU 与 GSM 上的表现 -->
+      <rect x="430" y="42" width="390" height="278" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="625" y="64" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">B. 传统能力基准（MMLU 事实 / GSM 数学）几乎解耦</text>
+
+      <!-- 图例行 -->
+      <rect x="498" y="75" width="10" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="513" y="84" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">MMLU (基座 42.3)</text>
+      <rect x="635" y="75" width="10" height="10" rx="2" fill="#9c7a2a"/>
+      <text x="650" y="84" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">GSM 数学 (基座 14.5)</text>
+
+      <!-- 横向分组条形图：7 组对比，y 从 102 到 296，每组步长 30 -->
+      <!-- 条形起点 x=552，比例 3.9 px/分，左右留白充足 -->
+      <!-- 1. Flan V2: MMLU 50.6 (w=197), GSM 20.0 (w=78) -->
+      <text x="545" y="114" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="600" fill="#2a251d">Flan V2 (极短)</text>
+      <rect x="552" y="100" width="197" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="755" y="109" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">50.6</text>
+      <rect x="552" y="112" width="78" height="9" rx="2" fill="#9c7a2a"/>
+      <text x="636" y="120" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">20.0</text>
+
+      <!-- 2. SuperNI: MMLU 49.7 (w=194), GSM 4.0 (w=16) -->
+      <text x="545" y="144" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#2a251d">SuperNI (极短)</text>
+      <rect x="552" y="130" width="194" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="752" y="139" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c">49.7</text>
+      <rect x="552" y="142" width="16" height="9" rx="2" fill="#a1522c"/>
+      <text x="574" y="150" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">4.0 (负迁移摧毁 CoT!)</text>
+
+      <!-- 3. Alpaca: MMLU 45.0 (w=176), GSM 9.5 (w=37) -->
+      <text x="545" y="174" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#2a251d">Alpaca (短)</text>
+      <rect x="552" y="160" width="176" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="734" y="169" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c">45.0</text>
+      <rect x="552" y="172" width="37" height="9" rx="2" fill="#9c7a2a"/>
+      <text x="595" y="180" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">9.5</text>
+
+      <!-- 4. GPT4-Alpaca: MMLU 46.9 (w=183), GSM 16.5 (w=64) -->
+      <text x="545" y="204" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#2a251d">GPT4-Alpaca</text>
+      <rect x="552" y="190" width="183" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="741" y="199" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c">46.9</text>
+      <rect x="552" y="202" width="64" height="9" rx="2" fill="#9c7a2a"/>
+      <text x="622" y="210" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">16.5 (+2.0 微增)</text>
+
+      <!-- 5. OASST 1: MMLU 43.3 (w=169), GSM 15.0 (w=59) -->
+      <text x="545" y="234" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#2a251d">OASST 1 (长)</text>
+      <rect x="552" y="220" width="169" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="727" y="229" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c">43.3</text>
+      <rect x="552" y="232" width="59" height="9" rx="2" fill="#9c7a2a"/>
+      <text x="617" y="240" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">15.0 (几乎原地踏步)</text>
+
+      <!-- 6. ShareGPT: MMLU 49.3 (w=192), GSM 27.0 (w=105) -->
+      <text x="545" y="264" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#2a251d">ShareGPT (最长)</text>
+      <rect x="552" y="250" width="192" height="10" rx="2" fill="#1f5a4c"/>
+      <text x="750" y="259" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c">49.3</text>
+      <rect x="552" y="262" width="105" height="9" rx="2" fill="#9c7a2a"/>
+      <text x="663" y="270" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">27.0</text>
+
+      <!-- 7. Human+GPT mix: MMLU 49.3 (w=192), GSM 40.5 (w=158) -->
+      <text x="545" y="294" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#605690">Human+GPT 混合</text>
+      <rect x="552" y="280" width="192" height="10" rx="2" fill="#605690"/>
+      <text x="750" y="289" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#605690">49.3</text>
+      <rect x="552" y="292" width="158" height="9" rx="2" fill="#1f5a4c"/>
+      <text x="716" y="300" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">40.5 (全表最高!)</text>
+
+      <!-- 底部核心结论条 -->
+      <rect x="20" y="330" width="800" height="28" rx="6" fill="#e9f2ee"/>
+      <text x="420" y="348" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="600" fill="#1f5a4c">实证铁律：拉长回复能让偏好评测暴涨 40+ 个百分点，但只有“含 CoT 推理的多元混合配方”才能拉高硬核推理基准！</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 1-3：回复长度与偏好评测强相关、但与硬核能力基准严重解耦的定量对照。</strong>左图显示 <code>AlpacaEval</code> 胜率几乎沿着回复长度单调攀升；右图则揭示 <code>OASST 1</code> 尽管在偏好榜砍下 58.1%，MMLU (43.3) 与 GSM (15.0) 却几乎与未微调基座（42.3 / 14.5）持平；唯有融合了 CoT、学术任务与高质对话的 <code>Human+GPT data mix</code> 拿下综合第一（45.2）。</div>
+  </div>
+
+  <p>逐行细品 Table 3，还能挖出四条极其宝贵的工程教训：</p>
+  <ol>
+    <li><strong>“同提示词换长答”的惊人错觉</strong>：对比 <code>+Alpaca</code> 与 <code>+GPT4-Alpaca</code>，在完全相同的 52K 提示词上仅把回复均长从 64.6 拉长到 161.8，<code>AlpacaEval</code> 胜率就从 <strong>21.9% 飙升至 63.1%</strong>（翻了近三倍！）；然而客观知识 <code>MMLU</code> 仅从 45.0 微升至 46.9，多语言 <code>TydiQA</code> 甚至反跌 7.6 分（31.1 → 23.5）。如果你只盯着聊天竞技场或 GPT-4 自动打分，极易误以为模型智力发生了质的飞跃！</li>
+    <li><strong>窄分布微调的“负迁移毁伤（Negative Transfer）”</strong>：<code>+SuperNI</code> 把 MMLU 拉到 49.7、TydiQA 拿下全表第一（50.2），却把 <code>GSM</code> 从基座的 14.5 直接腰斩到 <strong>4.0</strong>、把 <code>BBH</code> 从 39.3 砸烂到 <strong>4.5</strong>、把 <code>Codex-Eval</code> 从 28.6 砍到 <strong>12.9</strong>！原因并不神秘：SuperNI 的短标签风格覆盖了模型原本具备的思维链（CoT）推理与代码续写习惯。</li>
+    <li><strong>单一数据集无全才，混合配方定乾坤</strong>：全表没有任何一个单源数据集能同时兼顾所有维度——<code>Flan V2</code> 称霸 MMLU (50.6) 却在 AlpacaEval 垫底 (3.2%)；<code>ShareGPT</code> 称霸 AlpacaEval (70.5%) 却在多语言 TydiQA 落后于基座 (30.5 vs 43.2)；<code>CoT</code> 让 GSM 暴涨到 40.0 却几乎不会聊天 (6.0%)。最终唯有<strong><code>+Human+GPT data mix</code></strong> 把综合均分推至全场最高 <strong>45.2</strong>（并包揽 GSM 40.5 与 BBH 43.3 双冠）。</li>
+    <li><strong>为什么 \(\SFT\) 的真正舞台不在“重新造知识”，而在“对齐交互边界与激活推理格式”？</strong> 这自然引出了模块 2 的核心灵魂追问：如果我们硬要在 \(\SFT\) 数据里塞入大量模型原本不知道的新知识，究竟会发生什么？</li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=17">PDF p.17</a> <a class="chip" href="../../lecture_15.pdf#page=18">PDF p.18</a></div>
+
+  <h2 id="sec-misconceptions">6 · 常见工程误区诊断</h2>
+
+  <div class="warn">
+    <span class="tag">误区 1 · 把 AlpacaEval / 聊天胜率暴涨误判为“底层推理能力暴涨”</span>
+    <strong>错误直觉</strong>：“我们换了一批 GPT-4 蒸馏的 SFT 数据后，聊天胜率从 22% 涨到了 63%，说明模型的推理和世界知识翻倍了。”<br>
+    <strong>真相与纠偏</strong>：Dubois et al. (2023) 与 Wang et al. (2023) 的双重合谋早已揭穿这一幻象——人类（约 69%）和 GPT-4 裁判（约 74%）天生偏爱长回复与分点列表。<code>Alpaca → GPT4-Alpaca</code> 仅靠拉长回答与改善排版就拉出 +41.2 个百分点胜率，而 MMLU/BBH 几乎纹丝不动。上线评估必须把<strong>去长度偏置的偏好评测（LC-AlpacaEval）</strong>与<strong>客观推理/代码/多语言基准</strong>严格分开考核！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 2 · 以为学术 NLP 集合（FLAN / SuperNI）越多越有益于通用助手</span>
+    <strong>错误直觉</strong>：“FLAN 和 SuperNI 有上千个任务、几十万条高质量人工标注，直接全量灌进 SFT 准没错。”<br>
+    <strong>真相与纠偏</strong>：PDF p.10 与 p.18 铁证如山——单喂 <code>SuperNI</code> 会让 LLaMA 13B 的 GSM 暴跌至 4.0、BBH 暴跌至 4.5；单喂 <code>Flan V2</code> 在开放对话上胜率只有 3.2%。学术模板数据只能作为混合配方中的一部分（提供任务多样性与客观知识抽取），绝不能压倒多轮对话与 CoT 推理样本的风格主导权。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 3 · 盲信强模型蒸馏数据“天然干净”而不做自动校验</span>
+    <strong>错误直觉</strong>：“既然数据是调用强闭源 API 合成的，直接拿来 SFT 就能免费继承强模型能力。”<br>
+    <strong>真相与纠偏</strong>：仅仅随机翻开 Alpaca 的第 3 条样例（PDF p.11），就能当场抓包缩进完全损毁的 Python 代码与 <code>31 / 5 = 6.4</code> 的算术硬伤；而 FLAN 的第 1 条邮件样例也藏着正文缺失的附件信息。现代高质量 \(\SFT\) 工程（如 Tülu 3、Nemotron）必须在代码、数学与工具调用轨迹上强制引入<strong>沙盒执行校验、单元测试与 Schema 校验</strong>。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 4 · 在多轮对话 SFT 中忘记对用户提示词做损失掩码（Loss Masking）</span>
+    <strong>错误直觉</strong>：“反正都是自回归交叉熵，把整段 <code>User: ... Assistant: ...</code> 全部算 loss 岂不更省事？”<br>
+    <strong>真相与纠偏</strong>：在纯短样本或少轮微调中，如果不掩码用户侧提示词（尤其是长系统提示、<code>AGENTS.md</code> 或上千词文档上下文），绝大部分梯度信号会被浪费在拟合“用户如何输入乱七八糟的问题”上，不仅稀释了助手回复与 JSON <code>tool_calls</code> 的学习权重，还容易让模型学会自言自语地替用户续写下一轮提问！
+  </div>
+
+  <h2 id="sec-quiz">7 · 自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>题 1（概念辨析）：为什么说预训练模型已经拥有知识与代码能力，却仍需要 SFT？结合 Bubeck et al. (2023) 的绘图案例与 FLAN 样本，解释“续写分布”与“指令遵循分布”的本质差异。</summary>
+      <div class="answer"><span class="tag">解析</span>
+      预训练优化的是互联网全文本的无条件似然 \(p_{\text{web}}(z)\)，它学会的是“给定前缀，互联网文档最可能怎么继续”，因此在面对用户提问时常出现续写题干、偏离格式或中途跑偏。Bubeck et al. (2023)（PDF p.3）的案例证明，经过指令对齐的模型能把自然语言当作高自由度编程接口，同时编排十余项视觉、插值、噪声与跨图联动动画约束。而对比 FLAN（PDF p.10）与 OpenAssistant（PDF p.12）进一步说明：即便同为 \(\SFT\)，数据分布的风格也会严格塑造交互行为——FLAN 教会模型像“考卷阅卷机”一样吐出单标签 <code>Business</code>，而 OpenAssistant / ShareGPT 才真正把输出分布对齐到人类期望的详尽对话助手形态。</div>
+    </details>
+  </div>
+
+  <div class="quiz">
+    <details>
+      <summary>题 2（数学推导）：从 \(\SFT\) 的条件交叉熵目标 \(\mathcal{L}_{\SFT}(\theta) = -\E_{(x,y)\sim\mathcal{D}}[\sum_{t=1}^{|y|}\log\pitheta(y_t\mid x,y_{&lt;t})]\) 出发，证明它等价于最小化期望前向 \(\KL\) 散度，并解释为什么该目标本身决定了 \(\SFT\) 难以突破示范者上限。</summary>
+      <div class="answer"><span class="tag">解析</span>
+      由链式法则，\(\sum_{t=1}^{|y|} \log \pitheta(y_t \mid x, y_{&lt;t}) = \log \pitheta(y \mid x)\)。设数据生成分布为 \(p(x)p^{*}(y \mid x)\)，将示范分布的对数似然一加一减：
+      \[\mathcal{L}_{\SFT}(\theta) = -\E_{x \sim p}\E_{y \sim p^{*}(\cdot \mid x)}\bigl[\log \pitheta(y \mid x)\bigr] = \E_{x \sim p}\E_{y \sim p^{*}(\cdot \mid x)}\!\left[\log \frac{p^{*}(y \mid x)}{\pitheta(y \mid x)}\right] - \E_{x \sim p}\E_{y \sim p^{*}(\cdot \mid x)}\bigl[\log p^{*}(y \mid x)\bigr] = \E_{x \sim p}\Bigl[\DKL\bigl(p^{*}(\cdot \mid x) \;\|\; \pitheta(\cdot \mid x)\bigr)\Bigr] + H(Y \mid X).\]
+      因为条件熵 \(H(Y \mid X)\) 与参数 \(\theta\) 无关，最小化 \(\mathcal{L}_{\SFT}(\theta)\) 严格等价于使 \(\pitheta(\cdot \mid x)\) 逼近示范者条件分布 \(p^{*}(\cdot \mid x)\)，理论全局最优解恰为 \(\pitheta = p^{*}\)。这说明 \(\SFT\) 本质是纯粹的行为克隆（模仿学习）：损失函数里没有任何关于“外部正确性或更高奖励”的反馈信号，哪怕模型有潜力写出比标注员更好的答案，只要偏离示范 \(y\) 就会受到交叉熵惩罚，因此无法系统性超越示范者上限（这正是模块 3 引入 \(\RLHF\) 的第一动机）。</div>
+    </details>
+  </div>
+
+  <div class="quiz">
+    <details>
+      <summary>题 3（数据核算）：结合 PDF p.16（Wang et al. 2023 Table 1）与 PDF p.18（Table 3），计算 <code>GPT4-Alpaca</code> 相对于 <code>Alpaca</code> 的回复长度倍率、提示词均长变化、<code>AlpacaEval</code> 胜率增幅与 <code>MMLU / TydiQA</code> 变化，并说明这组受控数字揭示了什么？</summary>
+      <div class="answer"><span class="tag">解析</span>
+      查阅原表精确数据（两者样本量完全一致，均为 \(52{,}002\) 条，轮次均为 \(1.0\)）：
+      <ul>
+        <li><strong>提示词均长</strong>：\(27.8 \to 28.0\)（几乎完全相同，相差仅 \(0.7\%\)，确认两者共享同源提示集）；</li>
+        <li><strong>回复均长倍率</strong>：\(161.8 / 64.6 \approx \mathbf{2.50\times}\)（净增 \(+97.2\) 词）；</li>
+        <li><strong>AlpacaEval 胜率</strong>：\(21.9\% \to 63.1\%\)，暴涨 <strong>\(+41.2\) 个百分点</strong>（提升至原来的 \(2.88\times\)！）；</li>
+        <li><strong>客观基准变化</strong>：<code>MMLU</code> 仅 \(45.0 \to 46.9\)（\(+1.9\) 分），<code>BBH</code> \(36.6 \to 38.8\)（\(+2.2\) 分），<code>GSM</code> \(9.5 \to 16.5\)（\(+7.0\) 分，仅略高于基座 \(14.5\)），而多语言 <code>TydiQA</code> 反降 \(31.1 \to 23.5\)（<strong>\(-7.6\) 分</strong>）。</li>
+      </ul>
+      <strong>结论</strong>：这组天然受控实验证明，GPT-4 风格的详尽长文与排版（配合 Dubois et al. 2023 测得的约 \(69\%\text{–}74\%\) 长度偏好）是驱动开放偏好评测飙升的主导杠杆，但并不等价于通用知识与多语言能力的全面跃升。</div>
+    </details>
+  </div>
+
+  <div class="quiz">
+    <details>
+      <summary>题 4（工程权衡）：你在为企业构建代码智能体助手，手头有四类候选 SFT 数据——Flan V2、ShareGPT、CoT 推理集和 Nemotron-SFT-OpenCode-v1。请设计合理的混合策略，并说明如果过度倾斜其中任意单一来源会引发什么退化？</summary>
+      <div class="answer"><span class="tag">解析</span>
+      <ul>
+        <li><strong>若过度倾斜 Flan V2</strong>：模型会在短选择题上拿高分，但失去自然多轮对话与长思维链输出习惯，难以胜任复杂开发讨论；</li>
+        <li><strong>若过度倾斜 ShareGPT</strong>：模型显得健谈讨喜，但多语言与严格结构化工具 Schema 遵循不足，且容易养成冗长废话的习惯；</li>
+        <li><strong>若过度倾斜纯 CoT 集</strong>：数学逻辑大幅提升（GSM 40.0），但开放对话体验差（AlpacaEval 仅 6.0%），且不会发出合法的 JSON <code>tool_calls</code>；</li>
+        <li><strong>若仅用 Nemotron 工具轨迹</strong>：模型擅长调用 <code>skill</code> / <code>todowrite</code> 等编程工具，但面对不需要工具的纯概念问答或跨领域对话时容易“强行乱调工具”或失去通用对话自然度。</li>
+      </ul>
+      <strong>推荐权衡</strong>：参照 Wang et al. (2023) 的 <code>Human+GPT mix</code> 与 Tülu 3 思路，以<strong>经执行器/Schema 校验的 Nemotron 风格代码与工具轨迹 + 高质量 CoT 推理数据</strong>为主干，混入适量<strong>多轮自然对话（防交互僵硬）</strong>与<strong>精选通用指令/非工具问答（防过度调工具）</strong>，并用严格的长度控制评测 + 真实代码执行 pass@1 同步监控。</div>
+    </details>
+  </div>
+
+  <div class="quiz">
+    <details>
+      <summary>题 5（故障诊断）：团队将 13B 基座模型用一套新采购的“十万条高质量学术问答与分类指令集”完成 SFT 后，发现 MMLU 上升了 7 分，但 8-shot GSM 数学题从 14.5% 骤降到 4.0%，代码评测也腰斩。最可能的根因是什么？如何快速验证并修复？</summary>
+      <div class="answer"><span class="tag">解析</span>
+      这与 PDF p.18 中 <code>+SuperNI</code> 在 LLaMA 13B 上的真实灾难现象（MMLU \(42.3 \to 49.7\)，但 GSM \(14.5 \to 4.0\)、BBH \(39.3 \to 4.5\)、Codex-Eval \(28.6 \to 12.9\)）如出一辙！<br>
+      <strong>根因诊断</strong>：这套学术数据集极大概率呈“极长提示 + 极短标签答案”分布（类似 SuperNI \(\bar{L}_{\text{prompt}} = 291.1, \bar{L}_{\text{completion}} = 38.7\)），微调过程把模型的输出分布强烈压缩成了“立刻输出简短结论并停止”，破坏了基座模型原本在 8-shot 提示下生成多步思维链（CoT）推理与长代码块的能力（即<strong>风格覆盖引发的负迁移</strong>）。<br>
+      <strong>快速验证</strong>：抽检 GSM 失败样本的生成文本——大概率会看到模型跳过了推理步骤，直接输出一个错误数字或提前 <code>&lt;EOS&gt;</code> 截断。<br>
+      <strong>修复方案</strong>：下调短标签学术数据的采样权重，混入显式 <code>CoT</code> 推理样本与代码执行样本重新微调（观察 Table 3，混入后的 <code>Human+GPT data mix</code> 既保住了 MMLU 49.3，又把 GSM 推升至 40.5、BBH 推升至 43.3）；若计算资源充足，则进一步采用模块 2 的中期训练退火方案避免灾难性遗忘。</div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="index.html"><span class="dir">← 返回总览</span>⌂ 总览与路线</a>
+    <a class="next" href="module_02.html"><span class="dir">下一模块 →</span>2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining）</a>
+  </div>
+</div></main>
+</body>
+</html>

@@ -1,0 +1,840 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命 · CS336 Lecture 15 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L15</a><span>后训练：SFT、中期训练与 RLHF 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 监督微调（SFT）与中期训练（Midtraining）</div>
+    <a href="module_01.html">1 · 从 GPT-3 到 InstructGPT：SFT 数据演进与风格偏差</a>
+    <a href="module_02.html">2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining）</a>
+    <div class="nav-group">第二部分 · RLHF 动机与人类/AI 偏好数据工程</div>
+    <a href="module_03.html">3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</a>
+    <a href="module_04.html">4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</a>
+    <div class="nav-group">第三部分 · RLHF 核心优化算法与失效风险</div>
+    <a href="module_05.html">5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</a>
+    <a href="module_06.html" class="active">6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</a>
+    <a href="module_07.html">7 · DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争</a>
+    <a href="module_08.html">8 · RLHF 两大隐忧（过度优化与模式坍塌）与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 15 (Tatsu Hashimoto)<br><a href="../../lecture_15.pdf">原始 PDF · 65 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 15 · 模块 6（PDF p.54–58）</div>
+<h1>DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</h1>
+<p class="lede">在上一模块里，我们亲眼目睹了经典四模型 \(\PPO\) 的工程代价：同时在显存里养着 Actor、Critic、Ref、RM 四尊同规模巨兽，还要忍受耗时占 70% 以上的在线自回归 Rollout 与极端脆弱的超参敏感度。难怪全世界的后训练工程师都忍不住问出 <a class="chip" href="../../lecture_15.pdf#page=54">PDF p.54</a> 标题里那句灵魂拷问：<strong>“Can we get rid of PPO?（我们能彻底甩掉 PPO 吗？）”</strong> 本模块带你完整亲历 2023 年以来后训练领域最优雅的数学魔术——<strong>直接偏好优化（\(\DPO\)，Rafailov et al., 2023）</strong>。我们首先复盘 \(\DPO\) 之前学术界与工业界尝试过的四条“去 RL”路线（控制词元、仅正例 SFT、拒绝采样微调、推理期 Best-of-1024）各自卡在何处；接着<strong>零跳步逐行推导</strong> \(\DPO\) 的三幕代数奇迹——用 \(\KL\) 配方法与 Gibbs 不等式解出非参数最优策略 \(\pi_r\)、逆向反解隐式奖励（同时点破 Tatsu 在 p.56 留下的 <strong>Kimi-think / Kimi k1.5</strong> 彩蛋）、代入 Stiennon 损失让不可计算的配分函数 \(\beta \log Z(x)\) <strong>严丝合缝地精确消去</strong>；随后深入解剖 <a class="chip" href="../../lecture_15.pdf#page=58">PDF p.58</a> 的 \(\DPO\) 梯度公式，揭示<strong>动态隐式奖励错误权重</strong>为何能拯救模型免于朴素对比损失的语言崩坏，并深挖实战中令无数研究者困惑的<strong>似然位移（Likelihood Displacement）</strong>现象；最后落到 25 行生产级 PyTorch 代码与四大理论边界辨析，让你真正把 \(\DPO\) 推到骨髓里！</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-rid-ppo">我们能彻底抛弃 PPO 吗？DPO 之前的四条“去 RL”探索路线（PDF p.54–55）</a></li>
+    <li><a href="#sec-dpo-derivation">零跳步逐行数学推导：从 KL-RLHF 目标到 DPO 闭式损失（PDF p.56–57）</a></li>
+    <li><a href="#sec-dpo-gradient">解剖 DPO 梯度：动态误差加权与似然位移现象（PDF p.58）</a></li>
+    <li><a href="#sec-dpo-code">25 行核心 PyTorch 代码实现与四大高频认知误区</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-rid-ppo">1 · 我们能彻底抛弃 PPO 吗？DPO 之前的四条“去 RL”探索路线</h2>
+
+<p>翻开 <a class="chip" href="../../lecture_15.pdf#page=54">PDF p.54</a>（<em>Can we get rid of PPO?</em>），Tatsu Hashimoto 提出了一个直击所有从业者痛点的问题：<em>“Question for many: can we avoid doing any ‘RL’? (i.e. on-policy RL algorithms)”</em>——在 \(\DPO\) 出现之前，其实早就有不少聪明人想绕开娇气臃肿的在线 \(\PPO\)，提出了四条看似非常合理（<em>“Some reasonable stuff people thought about”</em>）的替代路线。理解这四条路线各自的局限，你才能真正看懂 \(\DPO\) 究竟神奇在哪里：</p>
+
+<ol>
+  <li><strong>路线一 · 控制词元监督微调（Control Token SFT，如 Quark / Chain of Hindsight）</strong>：
+    把偏好对 \((x, \yw, \yl)\) 直接改造成普通 \(\SFT\) 数据——在胜出回复前拼上特殊前缀 <code>[GOOD]</code>，在落败回复前拼上 <code>[BAD]</code>，然后用标准交叉熵训练整个模型；推理时只需把提示词前缀固定为 <code>[GOOD]</code> 即可诱导模型输出好回答。
+    <br><em>优势与软肋</em>：完全离线、零 RL、而且利用了负样本 \(\yl\)。但本质上它只是在拟合两个独立的条件分布 \(p(y \mid x, \text{[GOOD]})\) 与 \(p(y \mid x, \text{[BAD]})\)，<strong>并没有直接最大化胜负之间的相对偏好边际（preference margin）</strong>；当训练数据分布变化或提示词复杂时，模型很容易对控制词元产生分布失配甚至忽略前缀条件。
+  </li>
+  <li><strong>路线二 · 仅在偏好胜出样本上做 SFT（Positive-Only SFT）</strong>：
+    干脆把每个偏好对里的落败回复 \(\yl\) 直接扔掉，只保留 \(\yw\) 做普通监督微调。
+    <br><em>优势与软肋</em>：简单到令人发指，却<strong>白白浪费了人类标注员花大价钱标出来的全部负向对比信息</strong>！尤其当 \(\yw\) 和 \(\yl\) 表面高度相似、仅在某处细微事实错误或逻辑漏洞上分出高下时，只拉高 \(\yw\) 根本无法告诉模型“千万别踩 \(\yl\) 那个坑”，而且如果 \(\yw\) 并非来自当前模型分布，还面临 \(\SFT\) 的行为克隆漂移。
+  </li>
+  <li><strong>路线三 · 奖励模型 + 采样筛选 + SFT（拒绝采样微调 RFT / 专家迭代 Expert Iteration）</strong>：
+    先按模块 5 训好一个独立奖励模型 \(\rphi\)，让当前语言模型对每条提示词 \(x\) 采样多条回复，用 \(\rphi\) 挑出得分最高的那条作为“伪黄金样本”，再对其做标准 \(\SFT\)。
+    <br><em>优势与软肋</em>：完全绕开了 \(\PPO\) 的策略梯度方差与 Critic 网络，训练稳如磐石（事实上，模块 7 即将揭示 <strong>Llama 3 的工业后训练管线依然重度依赖多轮拒绝采样 + 迭代 DPO</strong>！）。但请看它的代价：它依然需要<strong>先单独训练一个奖励模型 \(\rphi\)</strong>，而且依然需要<strong>高昂的在线采样（Rollout）循环</strong>！
+  </li>
+  <li><strong>路线四 · 推理期 Best-of-1024（Inference-Time Best-of-N，\(N = 1024\)）</strong>：
+    干脆连策略模型参数都不更新了！训好一个奖励模型 \(\rphi\)，每次用户提问时，让原始 \(\SFT\) 模型一口气采样 <strong>1024 条候选回复</strong>，全部送进奖励模型打分，把最高分那一条返回给用户！
+    <br><em>优势与软肋</em>：从理论上看，\(\BoN\) 极其惊艳——Stiennon (2020) 与 Nakano et al. (2021) 证明，在相同的 \(\KL\) 偏离度（\(\DKL(\pi_{\BoN} \| \piref) \approx \log N - \frac{N-1}{N}\)，当 \(N=1024\) 时约 \(5.93\text{ nats}\)）下，\(\BoN\) 的奖励–\(\KL\) 前沿甚至常常优于 \(\PPO\)，而且零训练不稳定性！但它的致命伤写在脸上：<strong>线上推理延迟和算力成本暴涨 1024 倍</strong>，绝无可能直接服务真实用户！</li>
+</ol>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>算法路线（PDF p.54–55）</th>
+      <th>需要独立 RM？</th>
+      <th>需要在线采样 Rollout？</th>
+      <th>利用负样本 \(\yl\)？</th>
+      <th>训练显存模型数</th>
+      <th>推理额外开销</th>
+      <th>核心短板 / 历史定位</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>经典 \(\PPO\)</strong></td>
+      <td>需要（+ Critic）</td>
+      <td>需要（每步在线）</td>
+      <td>经由 RM 间接利用</td>
+      <td>4 个（2 训 + 2 冻）</td>
+      <td>\(1\times\)</td>
+      <td>显存重、采样慢、超参极娇气</td>
+    </tr>
+    <tr>
+      <td><strong>1. 控制词元 <code>[GOOD]/[BAD]</code></strong></td>
+      <td>不需要</td>
+      <td>不需要（全离线）</td>
+      <td>仅作条件分类</td>
+      <td>1 个</td>
+      <td>\(1\times\)</td>
+      <td>无显式偏好边际优化，控制词元脆弱</td>
+    </tr>
+    <tr>
+      <td><strong>2. 仅胜出样本 \(\SFT\)</strong></td>
+      <td>不需要</td>
+      <td>不需要（全离线）</td>
+      <td><strong>完全丢弃！</strong></td>
+      <td>1 个</td>
+      <td>\(1\times\)</td>
+      <td>丢失负向边界，无法抑制特定错误模式</td>
+    </tr>
+    <tr>
+      <td><strong>3. RM 筛选 + \(\SFT\)（RFT）</strong></td>
+      <td><strong>需要</strong></td>
+      <td><strong>需要</strong></td>
+      <td>经由 RM 间接利用</td>
+      <td>2 个（分阶段）</td>
+      <td>\(1\times\)</td>
+      <td>稳定有效，但仍保留 RM 与采样成本</td>
+    </tr>
+    <tr>
+      <td><strong>4. 推理期 \(\BoN\)（\(N=1024\)）</strong></td>
+      <td><strong>需要</strong></td>
+      <td>推理期实时采样</td>
+      <td>经由 RM 间接利用</td>
+      <td>仅训 RM</td>
+      <td><strong>\(1024\times\)！</strong></td>
+      <td>极佳的理论对照标尺，无法线上部署</td>
+    </tr>
+    <tr>
+      <td><strong>\(\DPO\)（本模块主角）</strong></td>
+      <td><strong>不需要！</strong></td>
+      <td><strong>不需要！（全离线）</strong></td>
+      <td><strong>直接对比优化！</strong></td>
+      <td><strong>2 个（1 训 + 1 冻）</strong></td>
+      <td><strong>\(1\times\)</strong></td>
+      <td>数学上与 \(\KL\) 正则化 \(\RLHF\) 闭式等价，像 \(\SFT\) 一样简单稳定！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>看清这张表，你就能体会 <a class="chip" href="../../lecture_15.pdf#page=55">PDF p.55</a> 标题 <strong>“DPO – RLHF without tears?（不流泪的 RLHF？）”</strong> 背后的震撼力。斯坦福团队的 Rafael Rafailov、Archit Sharma、Eric Mitchell、Stefano Ermon、Christopher D. Manning 与 Chelsea Finn 在 2023 年 5 月发表了这篇改写整个开源大模型后训练史的论文：</p>
+
+<div class="paper-card" id="paper-dpo">
+  <h3>Direct Preference Optimization: Your Language Model is Secretly a Reward Model</h3>
+  <div class="paper-meta">
+    Rafael Rafailov, Archit Sharma, Eric Mitchell, Stefano Ermon, Christopher D. Manning, Chelsea Finn · <span class="org">Stanford University (NeurIPS 2023 Oral / Best Paper Runner-Up)</span> · arXiv:2305.18290 · 幻灯片锚点：<a class="chip" href="../../lecture_15.pdf#page=55">PDF p.55</a> <a class="chip" href="../../lecture_15.pdf#page=56">PDF p.56</a> <a class="chip" href="../../lecture_15.pdf#page=57">PDF p.57</a> <a class="chip" href="../../lecture_15.pdf#page=58">PDF p.58</a>
+  </div>
+  <div class="tldr">革命性洞见：<strong>你的语言模型本身就秘密地编码了一个奖励模型！</strong>通过一个精确的解析换元（change of variables），可以把“先训奖励模型、再用 \(\PPO\) 在线强化学习最大化 \(\KL\) 正则化奖励”的复杂两阶段双层优化问题，<strong>严格无损地坍缩为一个单阶段、全离线、纯监督的二元交叉熵损失函数</strong>——既不需要独立的奖励模型，也不需要 Critic，更不需要任何在线自回归 Rollout！</div>
+
+  <h4>从 <a class="chip" href="../../lecture_15.pdf#page=55">PDF p.55</a> 核心思想看 \(\DPO\) 做了哪两刀大手术</h4>
+  <ul>
+    <li><strong>第一刀：拿掉独立奖励模型（Getting rid of the reward model）</strong>——不再单独训练和维护一个打分网络 \(\rphi(x, y)\)，而是直接把策略相对参考模型的对数概率比 \(\beta \log \frac{\pitheta(y \mid x)}{\piref(y \mid x)}\) 视为“隐式奖励”。</li>
+    <li><strong>第二刀：拿掉全部在线强化学习循环（Getting rid of any on-policy stuff）</strong>——没有 Rollout、没有 Critic、没有 GAE、没有重要性采样裁剪，直接对离线静态偏好数据集 \((x, \yw, \yl)\) 做标准梯度下降：<em>“对好样本做正对数似然梯度步，对坏样本做恰当加权的负对数似然梯度步。”</em></li>
+  </ul>
+  <p><strong>实验验证</strong>：在 IMDb 情感控制、Reddit TL;DR 摘要（Stiennon 同款基准）以及 Anthropic HH 对话三大任务上，\(\DPO\) 不仅彻底摆脱了 \(\PPO\) 繁琐的超参调优，而且在全 \(\KL\) 散度预算区间内获得了<strong>匹敌甚至超越 \(\PPO\)（以及接近推理期 Best-of-128）的奖励–\(\KL\) 帕累托前沿</strong>！</p>
+</div>
+
+<!-- 原创高清 SVG 6-1：PPO 两阶段 RLHF vs DPO 单阶段闭式坍缩全景图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 860 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="两阶段经典 RLHF-PPO 管线与单阶段 DPO 直接偏好优化管线的结构、模型数量与显存开销对比图">
+    <rect x="0" y="0" width="860" height="360" rx="10" fill="#faf8f3"/>
+    <text x="430" y="26" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">范式坍缩：经典两阶段 RLHF（PPO） vs 单阶段直接偏好优化（DPO）（PDF p.55）</text>
+    <text x="430" y="45" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">以 Rafailov et al. (2023) Fig. 1 为原型，补充真实系统显存与在线/离线工程对比</text>
+
+    <!-- ============ 上半区：经典两阶段 RLHF (PPO) ============ -->
+    <rect x="20" y="60" width="820" height="136" rx="10" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+    <text x="38" y="82" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.8" font-weight="700" fill="#a1522c">传统两阶段 RLHF（Stiennon / InstructGPT · PPO）—— 4 模型同堂 + 在线强化学习外循环</text>
+
+    <!-- 偏好数据盒 -->
+    <rect x="38" y="96" width="150" height="84" rx="7" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+    <text x="113" y="116" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.4" font-weight="700" fill="#2a251d">偏好数据集 D</text>
+    <text x="113" y="135" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.6" fill="#1f5a4c">x: "写一首爵士诗"</text>
+    <text x="113" y="153" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#a1522c">y_w  &gt;  y_l</text>
+    <text x="113" y="170" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">成对人类/AI 比较</text>
+
+    <!-- 箭头 1: MLE -->
+    <line x1="188" y1="138" x2="262" y2="138" stroke="#4c4636" stroke-width="1.8"/>
+    <polygon points="260,133 268,138 260,143" fill="#4c4636"/>
+    <text x="226" y="128" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">阶段 1: MLE</text>
+    <text x="226" y="155" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#78705d">Bradley–Terry</text>
+
+    <!-- 奖励模型盒 -->
+    <rect x="270" y="96" width="144" height="84" rx="7" fill="#ffffff" stroke="#5b7a9d" stroke-width="1.4"/>
+    <text x="342" y="118" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.6" font-weight="700" fill="#5b7a9d">独立奖励模型 RM</text>
+    <text x="342" y="138" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#2a251d">r_φ(x, y) → 标量</text>
+    <text x="342" y="158" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">另需同尺寸 Critic V_ψ</text>
+    <text x="342" y="172" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">+ 冻结 Ref π_ref</text>
+
+    <!-- 双曲箭头：在线 RL 循环 -->
+    <path d="M 418 122 Q 486 94 552 122" fill="none" stroke="#a1522c" stroke-width="1.8"/>
+    <polygon points="549,117 557,124 547,126" fill="#a1522c"/>
+    <text x="486" y="102" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">在线打分 label rewards</text>
+
+    <path d="M 554 156 Q 486 184 420 156" fill="none" stroke="#a1522c" stroke-width="1.8"/>
+    <polygon points="423,161 415,154 425,152" fill="#a1522c"/>
+    <text x="486" y="182" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">在线采样 sample rollouts</text>
+    <text x="486" y="143" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#5c4d22">阶段 2: PPO 强化学习</text>
+
+    <!-- RL 策略盒 -->
+    <rect x="558" y="96" width="136" height="84" rx="7" fill="#ffffff" stroke="#a1522c" stroke-width="1.6"/>
+    <text x="626" y="118" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.6" font-weight="700" fill="#a1522c">最终 RL 策略</text>
+    <text x="626" y="139" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.4" font-weight="700" fill="#2a251d">πθ(y | x)</text>
+    <text x="626" y="162" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">36 B/param 显存</text>
+    <text x="626" y="174" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#a1522c">高方差 · 脆弱超参</text>
+
+    <!-- 右侧汇总标牌 -->
+    <rect x="708" y="96" width="118" height="84" rx="7" fill="#a1522c"/>
+    <text x="767" y="121" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#ffffff">4 个模型驻留</text>
+    <text x="767" y="142" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#faf8f3">2 阶段串行</text>
+    <text x="767" y="162" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#faf8f3">在线自回归采样</text>
+
+    <!-- ============ 下半区：单阶段 DPO ============ -->
+    <rect x="20" y="212" width="820" height="132" rx="10" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+    <text x="38" y="234" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">直接偏好优化（DPO · Rafailov et al., 2023）—— 闭式消去 RM 与 Z(x)，单阶段离线 MLE 直达！</text>
+
+    <!-- 偏好数据盒 -->
+    <rect x="38" y="248" width="150" height="82" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="113" y="268" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.4" font-weight="700" fill="#2a251d">同一偏好数据集 D</text>
+    <text x="113" y="287" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.6" fill="#1f5a4c">x: "写一首爵士诗"</text>
+    <text x="113" y="305" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#1f5a4c">y_w  &gt;  y_l</text>
+    <text x="113" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">全离线静态批处理</text>
+
+    <!-- 直达大箭头：直接最大似然 -->
+    <line x1="188" y1="289" x2="548" y2="289" stroke="#1f5a4c" stroke-width="2.6"/>
+    <polygon points="546,282 558,289 546,296" fill="#1f5a4c"/>
+
+    <!-- 中央闭式桥梁标注框 -->
+    <rect x="220" y="253" width="304" height="72" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4" stroke-dasharray="4,2"/>
+    <text x="372" y="273" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.4" font-weight="700" fill="#1f5a4c">单阶段监督分类损失（无 RM · 无 RL！）</text>
+    <text x="372" y="294" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#2a251d">−log σ(β·log(πθ/πref)[yw] − β·log(πθ/πref)[yl])</text>
+    <text x="372" y="314" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">隐式奖励 r̂θ = β·log(πθ / πref) 内部完成最优映射</text>
+
+    <!-- 最终 DPO 策略盒 -->
+    <rect x="558" y="248" width="136" height="82" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.8"/>
+    <text x="626" y="270" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.6" font-weight="700" fill="#1f5a4c">最终对齐模型</text>
+    <text x="626" y="291" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.4" font-weight="700" fill="#2a251d">πθ(y | x)</text>
+    <text x="626" y="312" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#1f5a4c">18 B/param（减半！）</text>
+    <text x="626" y="324" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#78705d">可预先离线缓存 log π_ref</text>
+
+    <!-- 右侧汇总标牌 -->
+    <rect x="708" y="248" width="118" height="82" rx="7" fill="#1f5a4c"/>
+    <text x="767" y="272" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#ffffff">仅 2 模型（或 1）</text>
+    <text x="767" y="293" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#faf8f3">1 阶段监督 MLE</text>
+    <text x="767" y="313" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#faf8f3">零在线采样开销</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 6-1</strong> · 经典两阶段 \(\RLHF\)（\(\PPO\)）与单阶段 \(\DPO\) 的完整架构坍缩对比（严格对齐 <a class="chip" href="../../lecture_15.pdf#page=55">PDF p.55</a> 的 Rafailov Fig. 1）。在静态显存上，\(\DPO\) 仅需 1 个可训练策略 \(\pitheta\)（\(16\text{ B/param}\)）与 1 个冻结参考模型 \(\piref\)（\(2\text{ B/param}\)），合计 \(18\text{ B/param}\)，直接砍掉 \(\PPO\)（\(36\text{ B/param}\)）整整一半的显存墙；若对固定离线数据集提前算好 \(\log \piref(\yw \mid x)\) 与 \(\log \piref(\yl \mid x)\) 落盘缓存，训练期甚至只需 <strong>1 个模型驻留显存</strong>！</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=54">PDF p.54</a> <a class="chip" href="../../lecture_15.pdf#page=55">PDF p.55</a></div>
+
+<h2 id="sec-dpo-derivation">2 · 零跳步逐行数学推导：从 KL-RLHF 目标到 DPO 闭式损失</h2>
+
+<p>现在请把纸笔摊开，跟随 <a class="chip" href="../../lecture_15.pdf#page=56">PDF p.56</a> 与 <a class="chip" href="../../lecture_15.pdf#page=57">PDF p.57</a>，亲手走完现代大模型理论中最具美感的三步闭式推导。我们绝不跳过任何一行代数变形——读完这三步，你会彻底明白为什么它不是一个启发式近似，而是<strong>在非参数策略空间里 100% 精确的数学恒等变换</strong>。</p>
+
+<h3>2.1 第一步：求解 KL 正则化 RL 目标的非参数闭式最优解（PDF p.56）</h3>
+
+<p>我们的出发点正是模块 5 中 InstructGPT / Stiennon 的 \(\KL\) 正则化 \(\RLHF\) 目标（对给定的奖励函数 \(r(x, y)\) 与冻结参考策略 \(\piref(y \mid x)\)，\(\beta &gt; 0\)）：</p>
+
+<div class="formula">\[
+  \max_{\pi} \; \E_{x \sim \mathcal{D},\, y \sim \pi(y \mid x)}\!\bigl[r(x, y)\bigr] \;-\; \beta\, \DKL\!\bigl(\pi(y \mid x) \,\|\, \piref(y \mid x)\bigr)
+\]<small>对应 <a class="chip" href="../../lecture_15.pdf#page=56">PDF p.56</a> 顶部目标函数。因为期望对每个提示词 \(x\) 独立解耦，最大化全局目标等价于对每一个固定提示词 \(x\) 分别最大化内部泛函 \(J_x(\pi)\)。</small></div>
+
+<p>现在做出整个推导中<strong>最关键的一条假设（Nonparametric Assumption）</strong>：暂时忘记神经网络参数 \(\theta\) 的结构限制，假设策略 \(\pi(\cdot \mid x)\) 可以在<strong>所有合法概率分布的全体空间</strong>（\(\pi(y \mid x) \ge 0,\; \sum_y \pi(y \mid x) = 1\)）中自由取值。下面我们用 <strong>\(\KL\) 配方法（KL Completion）</strong> 在 4 行内精确解出唯一全局最大值点！</p>
+
+<ol>
+  <li><strong>把两项合并进同一个对数期望</strong>：展开 \(\DKL(\pi \| \piref) = \E_{y \sim \pi}\!\left[\log \frac{\pi(y \mid x)}{\piref(y \mid x)}\right]\)，并把 \(r(x, y)\) 改写为 \(\beta \log \exp\!\left(\frac{1}{\beta} r(x, y)\right)\)：
+    <div class="formula">\[
+      \begin{aligned}
+        J_x(\pi)
+        &\;=\; \E_{y \sim \pi(y \mid x)}\!\left[r(x, y) - \beta \log \frac{\pi(y \mid x)}{\piref(y \mid x)}\right] \\
+        &\;=\; -\beta\, \E_{y \sim \pi(y \mid x)}\!\left[\log \frac{\pi(y \mid x)}{\piref(y \mid x)} - \frac{1}{\beta} r(x, y)\right] \\
+        &\;=\; -\beta\, \E_{y \sim \pi(y \mid x)}\!\left[\log \frac{\pi(y \mid x)}{\piref(y \mid x)\exp\!\left(\frac{1}{\beta} r(x, y)\right)}\right]
+      \end{aligned}
+    \]</div>
+  </li>
+  <li><strong>构造配分函数（Partition Function）\(Z(x)\) 使其归一化为合法概率分布</strong>：注意分母 \(\piref(y \mid x)\exp\!\left(\frac{1}{\beta} r(x, y)\right)\) 处处为正，但对所有可能回复 \(y\) 求和未必等于 \(1\)。于是我们定义归一化常数（统计物理中的配分函数）：
+    <div class="formula">\[
+      Z(x) \;=\; \sum_{y} \piref(y \mid x)\exp\!\left(\frac{1}{\beta} r(x, y)\right),
+      \qquad
+      \pi_r(y \mid x) \;\triangleq\; \frac{1}{Z(x)}\, \piref(y \mid x)\exp\!\left(\frac{1}{\beta} r(x, y)\right)
+    \]<small>显而易见，\(\pi_r(y \mid x) \ge 0\) 且 \(\sum_{y} \pi_r(y \mid x) = \frac{1}{Z(x)} \cdot Z(x) = 1\)，因此 \(\pi_r(\cdot \mid x)\) 是一个完全合法的概率分布（Gibbs / Boltzmann 倾斜分布）！注意 \(Z(x)\) 需要对全词表无限长序列空间所有可能回复 \(y\) 求和，因此<strong>在实际计算中完全不可求（intractable）</strong>——但先别慌，奇迹就在两步之后！</small></div>
+  </li>
+  <li><strong>在对数内同时乘除 \(Z(x)\)，把 \(\log Z(x)\) 提到期望外面</strong>：
+    <div class="formula">\[
+      \begin{aligned}
+        J_x(\pi)
+        &\;=\; -\beta\, \E_{y \sim \pi(y \mid x)}\!\left[\log \frac{\pi(y \mid x)}{\frac{1}{Z(x)}\piref(y \mid x)\exp\!\left(\frac{1}{\beta} r(x, y)\right) \cdot Z(x)}\right] \\
+        &\;=\; -\beta\, \E_{y \sim \pi(y \mid x)}\!\left[\log \frac{\pi(y \mid x)}{\pi_r(y \mid x)} - \log Z(x)\right] \\
+        &\;=\; -\beta\, \DKL\!\bigl(\pi(y \mid x) \,\|\, \pi_r(y \mid x)\bigr) \;+\; \beta \log Z(x)
+      \end{aligned}
+    \]<small>关键一步：因为 \(Z(x)\) <strong>只依赖提示词 \(x\)，与被积变量 \(y\) 以及待优化策略 \(\pi\) 完全无关</strong>，所以 \(\E_{y \sim \pi}[\log Z(x)] = \log Z(x)\) 是关于 \(\pi\) 的纯常数！</small></div>
+  </li>
+  <li><strong>调用吉布斯不等式（Gibbs’ Inequality）一锤定音</strong>：对任意两个概率分布，\(\KL\) 散度永远非负 \(\DKL(\pi \| \pi_r) \ge 0\)，且<strong>当且仅当 \(\pi(y \mid x) = \pi_r(y \mid x)\) 处处成立时取到唯一最小值 \(0\)</strong>！因为 \(\beta &gt; 0\)，最大化 \(-\beta \DKL(\pi \| \pi_r) + \beta \log Z(x)\) 等价于最小化 \(\DKL(\pi \| \pi_r)\)，故唯一全局最优策略为：
+    <div class="formula">\[
+      \pistar(y \mid x) \;=\; \pi_r(y \mid x) \;=\; \frac{1}{Z(x)}\, \piref(y \mid x)\exp\!\left(\frac{1}{\beta} r(x, y)\right)
+    \]<small>严格对齐 <a class="chip" href="../../lecture_15.pdf#page=56">PDF p.56</a> 中部公式！（也可通过拉格朗日乘子法 \(\mathcal{L} = \sum_y \pi(y)[r(x,y) - \beta \log \frac{\pi(y)}{\piref(y)}] + \lambda(\sum_y \pi(y) - 1)\) 令 \(\frac{\partial \mathcal{L}}{\partial \pi(y)} = 0\) 独立验算，得完全一致的指数倾斜解，且由二阶导 \(-\frac{\beta}{\pi(y)} &lt; 0\) 验证严格凹性！）物理直觉极其清晰：最优策略就是把参考分布 \(\piref\) 按奖励的指数因子 \(\exp(r/\beta)\) 重新加权——\(\beta\) 越小，分布越尖锐地冲向最高奖励回复；\(\beta \to \infty\) 时，策略纹丝不动地留在 \(\piref\) 原地。</small></div>
+  </li>
+</ol>
+
+<h3>2.2 第二步：逆向反解“隐式奖励”与奖励等价类定理（PDF p.56）</h3>
+
+<p>常规思路到这里就卡死了——虽然我们写出了最优策略 \(\pi_r(y \mid x)\) 的闭式解，但因为分母里的配分函数 \(Z(x) = \sum_y \piref(y \mid x)\exp(r(x,y)/\beta)\) 无法计算，你根本没法直接从 \(\pi_r\) 采样！</p>
+
+<p>Rafailov et al. 在这一刻做出了整篇论文最拍案叫绝的<strong>逆向思维反转</strong>：既然我们不知道怎么从 \(r\) 算 \(\pi_r\)，那<strong>把等式倒过来，用 \(\pi_r\) 来反解 \(r\) 会怎样？！</strong> 对 \(\pi_r(y \mid x) = \frac{1}{Z(x)} \piref(y \mid x)\exp\!\left(\frac{1}{\beta} r(x, y)\right)\) 两边同时除以 \(\piref(y \mid x)\)、取自然对数再乘以 \(\beta\)：</p>
+
+<div class="formula">\[
+  \log \frac{\pi_r(y \mid x)}{\piref(y \mid x)} \;=\; \frac{1}{\beta} r(x, y) - \log Z(x)
+  \quad\Longleftrightarrow\quad
+  r(x, y) \;=\; \beta \log \frac{\pi_r(y \mid x)}{\piref(y \mid x)} \;+\; \beta \log Z(x)
+\]<small>严格对齐 <a class="chip" href="../../lecture_15.pdf#page=56">PDF p.56</a> 底部公式（Solve for the ‘implied reward’）！任何最优策略 \(\pi_r\) 都唯一反推回了它背后对应的奖励函数——只不过末尾还挂着一个小尾巴 \(+\beta \log Z(x)\)。</small></div>
+
+<div class="insight">
+  <span class="tag">彩蛋精解 · Tatsu 在 PDF p.56 右下角的隐藏批注（Kimi-think / Kimi k1.5）</span>
+  细看 <a class="chip" href="../../lecture_15.pdf#page=56">PDF p.56</a> 右下角，Tatsu Hashimoto 特意加了一行括号注记：<strong><code>(This is the equivalence also used in the kimi-think paper)</code></strong>！这是在向学生揭示一条贯通 2023 年偏好对齐（DPO）与 2025 年推理强化学习（Kimi k1.5）的数学金线！在 <strong>Kimi k1.5 技术报告（Moonshot AI, 2025）</strong> 的在线镜像下降（Online Mirror Descent）长思维链强化学习中，团队面对的是可验证奖励 \(r(x, y) \in \{0, 1\}\)（数学/代码对错），他们直接把同一条闭式恒等式
+  \[
+    \beta \log \frac{\pistar(y \mid x)}{\piref(y \mid x)} \;=\; r(x, y) - \beta \log Z(x)
+  \]
+  拿来做<strong>带回归目标的策略优化</strong>：用同一提示词采样多条轨迹的经验平均奖励 \(\bar{r}(x)\) 近似那个未知基线 \(\beta \log Z(x)\)，然后直接最小化平方误差 \(\E\!\left[\left(r(x, y) - \bar{r}(x) - \beta \log \frac{\pitheta(y \mid x)}{\piref(y \mid x)}\right)^2\right]\)！同样一个 Gibbs 闭式恒等式，在成对偏好场景（Bradley–Terry）里消去 \(Z(x)\) 催生了 <strong>DPO</strong>，在标量可验证奖励场景里用均值逼近 \(\beta \log Z(x)\) 则催生了 <strong>Kimi k1.5 的无 Critic 在线 RL 算法</strong>——这就是吃透第一性原理的惊人迁移威力！
+</div>
+
+<p>在跨进第三步之前，还有一个严谨数学家一定会追问的问题：<strong>“如果我们直接拿一个参数化策略 \(\pitheta\) 来定义隐式奖励 \(\hat{r}_{\theta}(x, y) = \beta \log \frac{\pitheta(y \mid x)}{\piref(y \mid x)}\)，会不会因为丢掉了 \(\beta \log Z(x)\) 而缩小了能表达的奖励函数集合？”</strong></p>
+
+<p>Rafailov et al. (2023) 的 <strong>Lemma 1 &amp; Theorem 1（奖励等价类定理）</strong>给出了响亮的否定回答——<strong>一丁点表达力都没丢！</strong>证明极其漂亮：定义两个奖励函数 \(r_1\) 与 \(r_2\) 等价，当且仅当存在仅依赖提示词的函数 \(f(x)\) 使得 \(r_1(x, y) = r_2(x, y) + f(x)\)。你可以用两行代数立刻验证：</p>
+<ul>
+  <li><strong>相同的 Bradley–Terry 偏好概率</strong>：\(r_1(x, \yw) - r_1(x, \yl) = r_2(x, \yw) - r_2(x, \yl)\)（模块 5 §2.1 已证）；</li>
+  <li><strong>相同的 \(\KL\) 正则化最优策略</strong>：将 \(r_1 = r_2 + f(x)\) 代入 Gibbs 解，\(\exp(\frac{1}{\beta} f(x))\) 同时出现在分子与分母配分函数 \(Z_1(x) = \exp(\frac{1}{\beta} f(x)) Z_2(x)\) 中，<strong>分子分母精确约去</strong>，故 \(\pi_{r_1}(y \mid x) \equiv \pi_{r_2}(y \mid x)\)！</li>
+</ul>
+<p>这意味着每一个奖励等价类中，都<strong>存在且唯一存在</strong>一个使 \(\log Z(x) \equiv 0\) 的规范代表元（canonical representative）\(\hat{r}(x, y) = \beta \log \frac{\pi(y \mid x)}{\piref(y \mid x)}\)！换言之，<strong>全体合法概率策略 \(\pi\) 与全体 Bradley–Terry 奖励等价类之间构成完美的一一双射（Bijection）</strong>——这就是论文副标题 <em>“Your Language Model is Secretly a Reward Model”</em> 的严格数学涵义！</p>
+
+<h3>2.3 第三步：代入 Stiennon 成对损失，配分函数 \(Z(x)\) 奇迹消去（PDF p.57）</h3>
+
+<p>现在见证整场魔术的高潮！翻到 <a class="chip" href="../../lecture_15.pdf#page=57">PDF p.57</a>（<em>DPO derivation 2</em>），把第二步得到的隐式奖励表达式 \(r^*(x, y) = \beta \log \frac{\pistar(y \mid x)}{\piref(y \mid x)} + \beta \log Z(x)\) 分别代入 \(\yw\) 和 \(\yl\)，送进模块 5 的 Bradley–Terry 偏好概率（Stiennon objective）里作差：</p>
+
+<div class="formula">\[
+  \begin{aligned}
+    P^{*}(\yw \succ \yl \mid x)
+    &\;=\; \sigma\!\Bigl(r^{*}(x, \yw) - r^{*}(x, \yl)\Bigr) \\
+    &\;=\; \sigma\!\left(\left[\beta \log \frac{\pistar(\yw \mid x)}{\piref(\yw \mid x)} + \beta \log Z(x)\right] \;-\; \left[\beta \log \frac{\pistar(\yl \mid x)}{\piref(\yl \mid x)} + \beta \log Z(x)\right]\right) \\
+    &\;=\; \sigma\!\left(\beta \log \frac{\pistar(\yw \mid x)}{\piref(\yw \mid x)} \;-\; \beta \log \frac{\pistar(\yl \mid x)}{\piref(\yl \mid x)}\right)
+  \end{aligned}
+\]<small>屏息看中间那一行：那个原本需要对词表指数级空间求和、算到宇宙毁灭都算不出来的 <strong>\(+\beta \log Z(x)\)</strong> 和 <strong>\(-\beta \log Z(x)\)</strong>，因为来自同一个提示词 \(x\)，在作差瞬间<strong>精确抵消为零</strong>！</small></div>
+
+<p>现在，既然人类偏好概率可以直接由最优策略 \(\pistar\) 表达（不再依赖任何独立的奖励模型 \(r\)，也不再依赖不可计算的 \(Z(x)\)！），我们只需将未知的 \(\pistar\) 替换为参数化的语言模型策略 \(\pitheta\)，在成对偏好数据集 \(\mathcal{D} = \{(x^{(i)}, \yw^{(i)}, \yl^{(i)})\}_{i=1}^{N}\) 上做标准最大似然估计（最小化负对数似然），便水到渠成地得到了举世闻名的 <strong>\(\DPO\) 目标函数（<a class="chip" href="../../lecture_15.pdf#page=57">PDF p.57</a>）</strong>：</p>
+
+<div class="formula">\[
+  \mathcal{L}_{\DPO}(\pitheta;\, \piref)
+  \;=\; -\E_{(x, \yw, \yl) \sim \mathcal{D}}\!\left[\,\log \sigma\!\left(\beta \log \frac{\pitheta(\yw \mid x)}{\piref(\yw \mid x)} \;-\; \beta \log \frac{\pitheta(\yl \mid x)}{\piref(\yl \mid x)}\right)\,\right]
+\]<small>严格对应 <a class="chip" href="../../lecture_15.pdf#page=57">PDF p.57</a> 中央方程。对照 Tatsu 在同页底部的三步灵魂提炼与一句话总结：
+  <strong>1.</strong> 做出非参数假设（把 \(\pitheta\) 与 \(r\) 用闭式解锁定）；
+  <strong>2.</strong> 通过策略 \(\pitheta\) 重参数化奖励 \(r\)；
+  <strong>3.</strong> 用监督分类损失直接优化该隐式奖励（进而直接优化策略本身）。
+  概念本质（p.57 底行原文）：<em>“Conceptually.. This is MLE on the pairwise rewards, under nonparametric assumption + alternative parametrization.”</em></small></div>
+
+<!-- 原创高清 SVG 6-2：DPO 三步代数推导与配分函数 Z(x) 消去蓝图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 860 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DPO 三步闭式数学推导与配分函数 Z(x) 精确消去流程图：从 KL 正则化目标出发，经非参数 Gibbs 最优解与对数反解隐式奖励，最终在 Bradley-Terry 作差中消去 β log Z(x) 得到 DPO 损失">
+    <rect x="0" y="0" width="860" height="355" rx="10" fill="#faf8f3"/>
+    <text x="430" y="26" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">DPO 三步闭式代数蓝图：配分函数 Z(x) 是如何奇迹消去的？（PDF p.56–57）</text>
+    <text x="430" y="45" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">核心魔术：不直接求解不可算的 Z(x)，而是把 r 逆向表示为 π 与 Z(x) 的函数，再利用同一提示词作差彻底抵消！</text>
+
+    <!-- Step 1 卡片 -->
+    <rect x="20" y="64" width="246" height="202" rx="9" fill="#ffffff" stroke="#5b7a9d" stroke-width="1.6"/>
+    <rect x="20" y="64" width="246" height="30" rx="9" fill="#5b7a9d"/>
+    <text x="143" y="84" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">Step 1 · 非参数最优策略解</text>
+
+    <text x="143" y="114" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#5b7a9d">KL 正则化 RLHF 目标</text>
+    <text x="143" y="133" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#2a251d">max_π E[r(x,y)] − β·KL(π || πref)</text>
+
+    <line x1="143" y1="142" x2="143" y2="162" stroke="#5b7a9d" stroke-width="1.5"/>
+    <polygon points="139,160 143,167 147,160" fill="#5b7a9d"/>
+    <text x="195" y="156" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">KL 配方法 + Gibbs</text>
+
+    <rect x="32" y="170" width="222" height="54" rx="6" fill="#edf2f7" stroke="#5b7a9d" stroke-width="1"/>
+    <text x="143" y="191" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#2a251d">π*(y|x) = (1 / Z(x)) ·</text>
+    <text x="143" y="211" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#2a251d">πref(y|x) · exp(r(x,y) / β)</text>
+
+    <text x="143" y="246" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#a1522c">障碍：Z(x) = Σ_y πref·exp(r/β)</text>
+    <text x="143" y="259" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">全序列空间求和，完全不可计算！</text>
+
+    <!-- 箭头 1 -> 2 -->
+    <line x1="266" y1="165" x2="294" y2="165" stroke="#4c4636" stroke-width="2"/>
+    <polygon points="292,160 300,165 292,170" fill="#4c4636"/>
+
+    <!-- Step 2 卡片 -->
+    <rect x="302" y="64" width="246" height="202" rx="9" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.6"/>
+    <rect x="302" y="64" width="246" height="30" rx="9" fill="#9c7a2a"/>
+    <text x="425" y="84" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">Step 2 · 逆向反解隐式奖励</text>
+
+    <text x="425" y="114" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">两边取对数，用 π* 反表达 r</text>
+    <text x="425" y="133" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#2a251d">log(π*/πref) = r(x,y)/β − log Z(x)</text>
+
+    <line x1="425" y1="142" x2="425" y2="162" stroke="#9c7a2a" stroke-width="1.5"/>
+    <polygon points="421,160 425,167 429,160" fill="#9c7a2a"/>
+    <text x="478" y="156" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">整理出 r(x, y)</text>
+
+    <rect x="314" y="170" width="222" height="54" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+    <text x="425" y="191" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#2a251d">r(x, y) = β·log(π*(y|x)/πref(y|x))</text>
+    <text x="425" y="211" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.6" font-weight="700" fill="#a1522c">+ β·log Z(x)</text>
+
+    <text x="425" y="245" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">关键观察：β·log Z(x) 仅依赖 x！</text>
+    <text x="425" y="259" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">（Kimi k1.5 亦利用此精确恒等式）</text>
+
+    <!-- 箭头 2 -> 3 -->
+    <line x1="548" y1="165" x2="576" y2="165" stroke="#4c4636" stroke-width="2"/>
+    <polygon points="574,160 582,165 574,170" fill="#4c4636"/>
+
+    <!-- Step 3 卡片 -->
+    <rect x="584" y="64" width="256" height="202" rx="9" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.8"/>
+    <rect x="584" y="64" width="256" height="30" rx="9" fill="#1f5a4c"/>
+    <text x="712" y="84" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">Step 3 · 代入 BT 精确消去 Z(x)</text>
+
+    <text x="712" y="114" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">计算同提示词分差 r(x,yw) − r(x,yl)</text>
+    <text x="712" y="133" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#2a251d">[r̂(yw) + βlogZ(x)] − [r̂(yl) + βlogZ(x)]</text>
+
+    <!-- 消去高亮盒 -->
+    <rect x="614" y="142" width="196" height="22" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+    <text x="712" y="157" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">+β·log Z(x) 与 −β·log Z(x) 精确抵消！</text>
+
+    <rect x="596" y="172" width="232" height="54" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="712" y="191" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" font-weight="700" fill="#1f5a4c">直接偏好优化损失 L_DPO(πθ; πref)</text>
+    <text x="712" y="211" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.4" font-weight="700" fill="#2a251d">−E[ log σ( r̂θ(x,yw) − r̂θ(x,yl) ) ]</text>
+
+    <text x="712" y="245" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#1f5a4c">其中 r̂θ(x, y) = β·log(πθ(y|x)/πref(y|x))</text>
+    <text x="712" y="259" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">仅剩前向对数概率，端到端可微！</text>
+
+    <!-- 底部概念总结条 -->
+    <rect x="20" y="282" width="820" height="56" rx="8" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.6"/>
+    <text x="430" y="304" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#5c4d22">PDF p.57 概念总括：DPO 的本质是什么？</text>
+    <text x="430" y="325" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#4c4636">在非参数假设 + 策略重参数化（奖励等价类双射）下，直接在成对偏好数据上对隐式奖励执行最大似然估计（MLE）！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 6-2</strong> · \(\DPO\) 完整三步代数推导与配分函数 \(Z(x)\) 精确消去流程（忠实还原 <a class="chip" href="../../lecture_15.pdf#page=56">PDF p.56</a> 与 <a class="chip" href="../../lecture_15.pdf#page=57">PDF p.57</a>）。注意整个推导唯一引入的理论前提是 Step 1 的<strong>非参数假设</strong>——后续所有步骤都是精确恒等式，没有任何泰勒近似或裁剪启发式！</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=56">PDF p.56</a> <a class="chip" href="../../lecture_15.pdf#page=57">PDF p.57</a></div>
+
+<h2 id="sec-dpo-gradient">3 · 解剖 DPO 梯度：动态误差加权与似然位移现象</h2>
+
+<p>推导出 \(\mathcal{L}_{\DPO}\) 之后，一个非常自然的问题浮出水面：<strong>“在反向传播的每一步里，DPO 到底对模型参数干了什么？它和拍脑袋写的 ‘好样本加对数似然、坏样本减对数似然’ 有什么区别？”</strong> <a class="chip" href="../../lecture_15.pdf#page=58">PDF p.58</a>（<em>DPO updates and components</em>）用一条极其透彻的梯度公式给出了全部答案。</p>
+
+<h3>3.1 零跳步求导：精确导出 \(\nabla_{\theta} \mathcal{L}_{\DPO}\)</h3>
+
+<p>记隐式奖励为 \(\hat{r}_{\theta}(x, y) \triangleq \beta \log \frac{\pitheta(y \mid x)}{\piref(y \mid x)}\)，并记隐式奖励边际（reward margin）为 \(u_{\theta} = \hat{r}_{\theta}(x, \yw) - \hat{r}_{\theta}(x, \yl)\)。单条样本的 \(\DPO\) 损失就是 \(\ell(\theta) = -\log \sigma(u_{\theta})\)。利用 Sigmoid 导数的两条基础恒等式 \(\sigma'(u) = \sigma(u)(1 - \sigma(u))\) 与 \(1 - \sigma(u) = \sigma(-u)\)：</p>
+
+<div class="formula">\[
+  \frac{d}{d u}\bigl[-\log \sigma(u)\bigr]
+  \;=\; -\frac{\sigma'(u)}{\sigma(u)}
+  \;=\; -\bigl(1 - \sigma(u)\bigr)
+  \;=\; -\sigma(-u)
+  \;=\; -\sigma\!\bigl(\hat{r}_{\theta}(x, \yl) - \hat{r}_{\theta}(x, \yw)\bigr)
+\]</div>
+
+<p>再对 \(u_{\theta}\) 关于参数 \(\theta\) 求梯度。关键观察：因为参考策略 \(\piref\) 在整个训练过程中<strong>完全冻结</strong>，\(\nabla_{\theta} \log \piref(y \mid x) \equiv 0\)！因此 \(\nabla_{\theta} \hat{r}_{\theta}(x, y) = \beta\, \nabla_{\theta} \log \pitheta(y \mid x)\)。由链式法则立得 <a class="chip" href="../../lecture_15.pdf#page=58">PDF p.58</a> 灰框里的完整 \(\DPO\) 梯度公式：</p>
+
+<div class="formula">\[
+  \nabla_{\theta} \mathcal{L}_{\DPO}(\pitheta;\, \piref)
+  \;=\; -\beta\, \E_{(x, \yw, \yl) \sim \mathcal{D}}\!\left[
+    \underbrace{\sigma\!\bigl(\hat{r}_{\theta}(x, \yl) - \hat{r}_{\theta}(x, \yw)\bigr)}_{\text{动态权重：隐式奖励判错越严重，权重越大}}
+    \left(
+      \underbrace{\nabla_{\theta} \log \pitheta(\yw \mid x)}_{\text{拉高胜出回复 } \yw \text{ 似然}}
+      \;-\;
+      \underbrace{\nabla_{\theta} \log \pitheta(\yl \mid x)}_{\text{压低落败回复 } \yl \text{ 似然}}
+    \right)
+  \right]
+\]<small>严格忠实于 <a class="chip" href="../../lecture_15.pdf#page=58">PDF p.58</a> 原文方框与底注：<em>“(Scaled by ‘prediction error’ of the implied reward model)”</em>。由于最小化损失需沿 <strong>\(-\nabla_{\theta} \mathcal{L}_{\DPO}\)</strong> 方向更新参数（即乘上另一个负号抵消前方的 \(-\beta\)），参数更新方向正是 \(+\beta \cdot \text{weight} \cdot \bigl(\nabla_{\theta}\log \pitheta(\yw \mid x) - \nabla_{\theta}\log \pitheta(\yl \mid x)\bigr)\)！</small></div>
+
+<h3>3.2 为什么必须要有动态误差权重？——朴素对比损失的“语言崩坏”实验</h3>
+
+<p>一眼扫过括号里的 \(\nabla_{\theta} \log \pitheta(\yw \mid x) - \nabla_{\theta} \log \pitheta(\yl \mid x)\)，有人可能会嘀咕：“切，说白了不就是对好样本做正梯度（拉高似然）、对坏样本做负梯度（压低似然）吗？前面那个 Sigmoid 系数真的有那么重要吗？”</p>
+
+<p><strong>至关重要——它是决定模型“丝滑对齐”还是“瞬间吐出乱码”的生死线！</strong>Rafailov et al. (2023) 在论文中专门做了一组消融实验：直接把动态权重 \(\sigma(\hat{r}_{\theta}(\yl) - \hat{r}_{\theta}(\yw))\) 拿掉（固定为常数 \(1\)，即朴素无权重对比更新）。结果令人震惊：<strong>模型在极短步数内彻底语言退化（model degeneration），开始狂吐无意义重复词元与语法碎片！</strong>为什么会这样？</p>
+<ul>
+  <li><strong>无权重对比损失的致命缺陷</strong>：注意负样本 \(\yl\) 并非随机噪声——它往往也是由 \(\SFT\) 模型生成的<strong>语法流畅、包含大量正常英语/中文高频词</strong>的句子，只是在某个观点、细节或指令遵循上不如 \(\yw\)。没有动态权重刹车时，哪怕模型早就把 \(\yw\) 排在 \(\yl\) 前面十条街了，负梯度 \(-\nabla_{\theta} \log \pitheta(\yl \mid x)\) 依然会永不停歇地狠踩 \(\yl\) 里所有正常词元的概率！因为对数概率 \(\log \pi(\yl \mid x)\) 下界是 \(-\infty\)，优化器为了刷低损失，会把整套语言的流利度一起砸烂！</li>
+  <li><strong>\(\DPO\) 动态错误权重的“智能刹车”</strong>：系数 \(w(\Delta) = \sigma(-\Delta) = \sigma(\hat{r}_{\theta}(\yl) - \hat{r}_{\theta}(\yw)) \in (0, 1)\) 恰好是隐式奖励模型当前的<strong>误判概率（prediction error）</strong>！我们代入一组具体数值（设 \(\beta = 0.1\)），感受它在不同训练状态下的精准调控：</li>
+</ul>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>训练状态</th>
+      <th>\(\log \frac{\pitheta(\yw)}{\piref(\yw)}\)</th>
+      <th>\(\log \frac{\pitheta(\yl)}{\piref(\yl)}\)</th>
+      <th>隐式奖励边际<br>\(\Delta = \hat{r}(\yw) - \hat{r}(\yl)\)</th>
+      <th>DPO 损失<br>\(-\log \sigma(\Delta)\)</th>
+      <th>动态误差权重<br>\(w = \sigma(-\Delta)\)</th>
+      <th>梯度行为解读</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>状态 A · 初始第 0 步</strong><br>（\(\pitheta = \piref\)）</td>
+      <td>\(0.0\)</td>
+      <td>\(0.0\)</td>
+      <td>\(0.0\)</td>
+      <td>\(\ln 2 \approx 0.693\)</td>
+      <td><strong>\(0.500\)</strong></td>
+      <td>不偏不倚起步，中等力度拉高 \(\yw\)、压低 \(\yl\)</td>
+    </tr>
+    <tr>
+      <td><strong>状态 B · 隐式 RM 严重判反</strong><br>（模型更偏好坏回复！）</td>
+      <td>\(-15.0\)</td>
+      <td>\(+15.0\)</td>
+      <td>\(-3.0\)</td>
+      <td>\(3.049\)</td>
+      <td><strong>\(0.953\)</strong></td>
+      <td><strong>全速火力纠偏！</strong>把近乎 \(100\%\) 的梯度集中到这个错题上</td>
+    </tr>
+    <tr>
+      <td><strong>状态 C · 隐式 RM 温和判对</strong><br>（开始拉开差距）</td>
+      <td>\(+5.0\)</td>
+      <td>\(-5.0\)</td>
+      <td>\(+1.0\)</td>
+      <td>\(0.313\)</td>
+      <td><strong>\(0.269\)</strong></td>
+      <td>自动收力至约四分之一，温和精修</td>
+    </tr>
+    <tr>
+      <td><strong>状态 D · 隐式 RM 绝对判对</strong><br>（间距已拉开足够大）</td>
+      <td>\(+10.0\)</td>
+      <td>\(-40.0\)</td>
+      <td>\(+5.0\)</td>
+      <td>\(0.0067\)</td>
+      <td><strong>\(0.0067\)</strong></td>
+      <td><strong>优雅熄火！</strong>梯度压低 140 倍，严防继续猛踩 \(\yl\) 毁掉流利度</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>3.3 实战深度现象揭秘：为什么 \(\DPO\) 训练中 \(\log \pitheta(\yw \mid x)\) 反而会下降？（似然位移 Likelihood Displacement）</h3>
+
+<p>当你真正把 \(\DPO\) 跑在开源大模型上，盯着 TensorBoard / Weights &amp; Biases 监控面板时，几乎所有人都会遇到一个让人头皮发麻的“灵异现象”：<strong>训练损失 <code>dpo_loss</code> 一路丝滑下降，隐式奖励差 <code>margin = r_w - r_l</code> 一路漂亮攀升，验证集排序准确率飙到 90%+——可是你点开 <code>logp_chosen</code>（胜出回复的对数似然 \(\log \pitheta(\yw \mid x)\)）一看，它居然也在持续往下掉！</strong> 也就是说，\(\log \pitheta(\yw \mid x)\) 和 \(\log \pitheta(\yl \mid x)\) <strong>同时下降</strong>，只不过 \(\yl\) 掉得比 \(\yw\) 更狠，所以两者的差值（边际）变大了！</p>
+
+<p>这一在 2024 年引起学术界高度关注的现象（如 Pal et al., 2024 <em>Smaug / DPOP</em>；Razin et al., 2024 <em>Unintentional Unalignment: Likelihood Displacement in Direct Preference Optimization</em>）被称为<strong>似然位移（Likelihood Displacement）</strong>。为什么明明梯度里写着“拉高 \(\yw\) 似然”，\(\yw\) 的概率反而降了？根源在于两个耦合的数学几何机制：</p>
+
+<ol>
+  <li><strong>损失函数只约束“相对差值”，完全不约束“绝对概率”</strong>：在 \(\mathcal{L}_{\DPO}\) 眼里，方案一（\(\log \pitheta(\yw)\) 从 \(-50\) 升到 \(-40\)，\(\log \pitheta(\yl)\) 从 \(-50\) 降到 \(-60\)，边际 \(+20\)）与方案二（\(\log \pitheta(\yw)\) 从 \(-50\) <strong>暴跌到 \(-100\)</strong>，\(\log \pitheta(\yl)\) 从 \(-50\) <strong>暴跌到 \(-120\)</strong>，边际同样 \(+20\)）获得的<strong>损失值一模一样</strong>！</li>
+  <li><strong>Softmax 梯度不对称与共享词元耦合（为什么方案二更容易发生？）</strong>：当 \(\yw\) 和 \(\yl\) 高度相似（例如共享很长的公共前缀、相同语言风格，仅在几个关键词元上存在差异，这在数学推理和代码纠错偏好对里尤其常见！），负梯度 \(-\nabla_{\theta} \log \pitheta(\yl \mid x)\) 会沿共享特征方向猛烈压低整个句子的概率。更微妙的是，对词表维 Softmax 层而言，\(\nabla_{z} \log p(a) = e_a - p\)：压低一个原本概率很高的负样本词元 \(a_l\)，会把概率质量喷射到<strong>词表里既不是 \(\yw\) 也不是 \(\yl\) 的“第三类分布外词元”</strong>上去！当 \(\yw\) 和 \(\yl\) 的梯度在表征空间夹角呈正相关（高余弦相似度）且负梯度模长占优时，整个概率质量就被“挤出”了 \(\{\yw, \yl\}\) 所在区域，导致 \(\log \pitheta(\yw \mid x)\) 跟着 \(\log \pitheta(\yl \mid x)\) 一起滑坡！</li>
+</ol>
+
+<p><strong>实战危害与工程对策</strong>：适度的似然位移在开放闲聊中未必立刻致命（只要 \(\yw\) 相对其他候选仍占优），但在<strong>数学推理、代码生成、事实问答</strong>等正确答案唯一且偏好对编辑距离很小的任务上，胜出回复概率暴跌会直接导致模型在生成时吐出怪异的分布外废话、甚至准确率反降！工业界总结出的四大药方（其中后两条直通下一模块！）：</p>
+<ul>
+  <li><strong>压低学习率 + 监控 <code>logp_chosen</code></strong>：\(\DPO\) 的学习率必须远小于 \(\SFT\)（典型区间 \(5 \times 10^{-7}\) 至 \(1 \times 10^{-6}\)，约比 \(\SFT\) 低一个数量级），并严防训练超过 1–2 个 epoch。</li>
+  <li><strong>叠加正样本 NLL 正则项（DPO + SFT / RPO / Llama 3 配方）</strong>：在 \(\mathcal{L}_{\DPO}\) 旁边加上一项轻量级交叉熵 \(-\alpha_{\text{nll}} \log \pitheta(\yw \mid x)\)（或 DPOP 的惩罚项 \(\max(0, \log \frac{\piref(\yw)}{\pitheta(\yw)})\)），像锚链一样死死拉住 \(\log \pitheta(\yw \mid x)\) 不准滑坡！</li>
+  <li><strong>长度归一化与多轮迭代在线化</strong>：通过<strong>长度归一化 DPO / SimPO</strong> 消除长短回复梯度失衡，通过<strong>多轮迭代 DPO（Iterative DPO）</strong>不断用最新策略重新采样刷新数据支持集——这正是<strong>模块 7</strong> 的全部主菜！</li>
+</ul>
+
+<!-- 原创高清 SVG 6-3：DPO 动态错误权重曲线与似然位移几何图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 860 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DPO 梯度动力学双图：左侧展示 Sigmoid 动态错误权重随隐式奖励边际的变化曲线，右侧展示训练轨迹中理想上升路径与真实似然位移路径在 (log π(yw), log π(yl)) 平面上的几何对比">
+    <rect x="0" y="0" width="860" height="390" rx="10" fill="#faf8f3"/>
+    <text x="430" y="26" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">DPO 梯度动力学：智能动态刹车（左）与实战似然位移几何（右）（PDF p.58）</text>
+    <text x="430" y="46" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">左图解析 σ(r̂θ(yl) − r̂θ(yw)) 如何防止朴素对比损失崩坏 · 右图解析为何边际增大时 log πθ(yw) 仍可能下降</text>
+
+    <!-- ============ 左面板：动态误差权重曲线 ============ -->
+    <rect x="22" y="62" width="396" height="306" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.4"/>
+    <rect x="22" y="62" width="396" height="30" rx="8" fill="#1f5a4c"/>
+    <text x="220" y="82" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.6" font-weight="700" fill="#ffffff">动态误差权重 w(Δ) = σ(−Δ) vs 隐式奖励边际 Δ</text>
+
+    <!-- 坐标轴: 原点 Δ=0 在 x=226, w=0 在 y=300, w=1 在 y=120 -->
+    <line x1="62" y1="300" x2="394" y2="300" stroke="#4c4636" stroke-width="1.5"/>
+    <polygon points="392,296 400,300 392,304" fill="#4c4636"/>
+    <line x1="226" y1="300" x2="226" y2="108" stroke="#4c4636" stroke-width="1.3" stroke-dasharray="3,3"/>
+    <line x1="62" y1="300" x2="62" y2="108" stroke="#4c4636" stroke-width="1.5"/>
+    <polygon points="58,110 62,102 66,110" fill="#4c4636"/>
+
+    <!-- 纵轴刻度 -->
+    <line x1="58" y1="120" x2="390" y2="120" stroke="#a1522c" stroke-width="1.2" stroke-dasharray="5,4" stroke-opacity="0.65"/>
+    <text x="54" y="124" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#4c4636">1.0</text>
+    <line x1="58" y1="210" x2="226" y2="210" stroke="#9c7a2a" stroke-width="1" stroke-dasharray="3,3"/>
+    <text x="54" y="214" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#9c7a2a">0.5</text>
+    <text x="54" y="304" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#4c4636">0.0</text>
+    <text x="72" y="114" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#a1522c">朴素无权重对比（恒等于 1.0 → 过度踩压崩坏！）</text>
+
+    <!-- 横轴刻度 Δ = r̂(yw) - r̂(yl) -->
+    <text x="114" y="316" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#a1522c">−4（判反）</text>
+    <text x="226" y="316" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#9c7a2a">0（起步）</text>
+    <text x="338" y="316" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#1f5a4c">+4（判对）</text>
+    <text x="226" y="335" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#4c4636">隐式奖励边际 Δ = r̂θ(x, yw) − r̂θ(x, yl)</text>
+
+    <!-- Sigmoid 下降曲线 σ(-Δ): Δ∈[-5, +5] 映射到 x∈[86, 366], y = 300 - 180*σ(-Δ) -->
+    <path d="M 74 121 C 122 122, 166 128, 198 162 C 214 180, 220 198, 226 210 C 232 222, 238 240, 254 258 C 286 292, 330 298, 384 299" fill="none" stroke="#1f5a4c" stroke-width="3.2"/>
+
+    <!-- 三个关键点 -->
+    <circle cx="136" cy="128" r="4.5" fill="#a1522c"/>
+    <circle cx="226" cy="210" r="4.8" fill="#9c7a2a"/>
+    <circle cx="338" cy="296" r="4.5" fill="#1f5a4c"/>
+
+    <!-- 标注框 -->
+    <rect x="70" y="174" width="114" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+    <text x="127" y="192" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" font-weight="700" fill="#a1522c">判反区（Δ &lt; 0）</text>
+    <text x="127" y="208" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">w → 1，满额火力纠偏</text>
+
+    <rect x="270" y="192" width="136" height="46" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="338" y="210" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" font-weight="700" fill="#1f5a4c">饱和刹车区（Δ ≫ 0）</text>
+    <text x="338" y="227" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">w → 0，保护流利度停手</text>
+
+    <text x="220" y="356" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" font-weight="700" fill="#1f5a4c">Step 0 处 πθ = πref ⇒ Δ = 0 ⇒ 初始权重恰好为 0.5</text>
+
+    <!-- ============ 右面板：似然位移几何 ============ -->
+    <rect x="440" y="62" width="398" height="306" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.4"/>
+    <rect x="440" y="62" width="398" height="30" rx="8" fill="#605690"/>
+    <text x="639" y="82" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.6" font-weight="700" fill="#ffffff">似然位移几何：(log πθ(yw), log πθ(yl)) 演化轨迹</text>
+
+    <!-- 坐标轴：横轴 Δlog π(yw) (向右增)，纵轴 Δlog π(yl) (向上增) -->
+    <!-- 中心点 (0, 0) 设在 (650, 195) -->
+    <rect x="478" y="110" width="336" height="198" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1"/>
+    <!-- 绿底区域：y < x (即边际 Δ = log π(yw) - log π(yl) > 0 的半平面) -->
+    <polygon points="565,308 755,110 814,110 814,308" fill="#e9f2ee" fill-opacity="0.65"/>
+
+    <!-- 等边际线 Δ = 0（45度对角线过中心 650,195） -->
+    <line x1="548" y1="297" x2="740" y2="105" stroke="#9c7a2a" stroke-width="1.4" stroke-dasharray="5,3"/>
+    <text x="760" y="126" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#9c7a2a">等边际线 Δ=0</text>
+
+    <!-- 十字基准轴（Δlog π_w = 0 与 Δlog π_l = 0） -->
+    <line x1="478" y1="195" x2="814" y2="195" stroke="#4c4636" stroke-width="1.2"/>
+    <polygon points="810,191 818,195 810,199" fill="#4c4636"/>
+    <line x1="650" y1="308" x2="650" y2="110" stroke="#4c4636" stroke-width="1.2"/>
+    <polygon points="646,114 650,106 654,114" fill="#4c4636"/>
+
+    <text x="812" y="186" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#4c4636">log(πθ/πref)[yw] ↑</text>
+    <text x="644" y="122" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#4c4636">log(πθ/πref)[yl] ↑</text>
+
+    <!-- 起点 (0, 0) -->
+    <circle cx="650" cy="195" r="5" fill="#9c7a2a"/>
+    <text x="634" y="185" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#5c4d22">起点 πref (0,0)</text>
+
+    <!-- 理想轨迹（向右下：yw 升，yl 降） -->
+    <path d="M 650 195 Q 710 230 762 268" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+    <polygon points="755,268 766,271 761,260" fill="#1f5a4c"/>
+    <rect x="688" y="274" width="120" height="28" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="748" y="292" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.9" font-weight="700" fill="#1f5a4c">理想轨迹：yw↑ 且 yl↓</text>
+
+    <!-- 似然位移轨迹（向左下偏右：yw 也降，但 yl 暴跌更多，依然落在大绿区 Δ > 0！） -->
+    <path d="M 650 195 Q 638 245 616 288" fill="none" stroke="#a1522c" stroke-width="2.8"/>
+    <polygon points="613,280 613,292 622,286" fill="#a1522c"/>
+    <rect x="480" y="216" width="118" height="58" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.1"/>
+    <text x="539" y="233" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.1" font-weight="700" fill="#a1522c">★ 似然位移轨迹！</text>
+    <text x="539" y="249" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#4c4636">yw↓ 且 yl↓↓（双降）</text>
+    <text x="539" y="265" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#a1522c">仍在 Δ &gt; 0 绿区，损失照降!</text>
+
+    <!-- 底部提示 -->
+    <text x="639" y="334" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" font-weight="700" fill="#605690">右下绿色半平面内任意一点均满足 Δ &gt; 0（Loss ↓）</text>
+    <text x="639" y="355" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">对策：监控 logp_chosen、低 LR，或叠加正样本 NLL 锚定项！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 6-3</strong> · 左图展示 \(\DPO\) 梯度中动态误差权重 \(w(\Delta) = \sigma(-\Delta)\) 的三段式智能刹车机制（对比无权重对比损失恒等于 \(1.0\) 导致的退化灾难）；右图揭示 <strong>似然位移（Likelihood Displacement）</strong> 的几何成因：只要轨迹落在等边际线 \(\Delta = 0\) 下方的绿色半平面内，即使胜出回复对数概率 \(\log \pitheta(\yw \mid x)\) 滑入负轴，\(\DPO\) 损失依然单调下降！</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=58">PDF p.58</a></div>
+
+<h2 id="sec-dpo-code">4 · 25 行核心 PyTorch 代码实现与四大高频认知误区</h2>
+
+<p>跟上一模块动辄四模型同步、GAE 递推、Value Clipping 与在线 Rollout 引擎的庞然大物相比，\(\DPO\) 的核心代码美得令人发指——去掉数据加载器后，整个核心损失只需要 <strong>25 行干净透明的 PyTorch 代码</strong>！请特别留意下方代码中<strong>如何精确掩码提示词 \(x\)、仅在回复词元 \(y\) 上累加对数概率</strong>，以及如何顺手导出监控似然位移必备的诊断指标：</p>
+
+<pre class="code-block"><code>import torch
+import torch.nn.functional as F
+
+def sequence_logprobs(
+    logits: torch.Tensor,          # [B, L, V] 模型前向输出的未归一化 logits
+    input_ids: torch.Tensor,       # [B, L]    拼接后的 (prompt x + response y) token IDs
+    response_mask: torch.Tensor,   # [B, L]    1 仅标记回复 y 的 token 位置，提示词 x 与 pad 为 0
+) -&gt; torch.Tensor:
+    """精确计算整条回复的条件对数概率 log pi(y | x) = sum_{t in y} log pi(y_t | x, y_{&lt;t})"""
+    # 自回归对齐：位置 t 的 logits 预测位置 t+1 的 token
+    shift_logits = logits[:, :-1, :]                           # [B, L-1, V]
+    shift_labels = input_ids[:, 1:]                            # [B, L-1]
+    shift_mask = response_mask[:, 1:].float()                  # [B, L-1]
+
+    # 逐 token 取 log_softmax 后 gather 目标词元概率（数值稳定！）
+    log_probs = F.log_softmax(shift_logits, dim=-1)
+    token_logp = log_probs.gather(dim=-1, index=shift_labels.unsqueeze(-1)).squeeze(-1)
+
+    # 仅在回复 y 的词元上求和（严格对应 log pi(y | x)，不含提示词 x）
+    return (token_logp * shift_mask).sum(dim=-1)               # [B]
+
+
+def dpo_loss(
+    policy_chosen_logp: torch.Tensor,    # [B] log pi_theta(y_w | x)
+    policy_rejected_logp: torch.Tensor,  # [B] log pi_theta(y_l | x)
+    ref_chosen_logp: torch.Tensor,       # [B] log pi_ref(y_w | x)  (可离线预计算!)
+    ref_rejected_logp: torch.Tensor,     # [B] log pi_ref(y_l | x)  (可离线预计算!)
+    beta: float = 0.1,                   # KL 锚定强度 beta（典型 0.05 ~ 0.5）
+    nll_coef: float = 0.0,               # 可选：正样本 NLL 锚定权重（防似然位移，如 0.1）
+    chosen_len: torch.Tensor = None,     # 可选：y_w 长度，用于平均 NLL 锚定项
+):
+    """严格对应 PDF p.57-58 的 DPO 损失函数及全套实战诊断指标"""
+    # 1) 计算隐式奖励 r_hat_theta(x, y) = beta * (log pi_theta(y|x) - log pi_ref(y|x))
+    chosen_rewards = beta * (policy_chosen_logp - ref_chosen_logp)
+    rejected_rewards = beta * (policy_rejected_logp - ref_rejected_logp)
+    logits_margin = chosen_rewards - rejected_rewards          # Delta = r_hat(y_w) - r_hat(y_l)
+
+    # 2) -log sigmoid(Delta) == F.softplus(-Delta) == -F.logsigmoid(Delta)（极致数值稳定！）
+    loss = -F.logsigmoid(logits_margin).mean()
+
+    # 3) 可选：叠加正样本 NLL 锚定项（Llama 3 / RPO 实践，抑制似然位移）
+    if nll_coef &gt; 0.0 and chosen_len is not None:
+        loss = loss + nll_coef * (-policy_chosen_logp / chosen_len.clamp_min(1.0)).mean()
+
+    with torch.no_grad():
+        metrics = {
+            "dpo_loss": loss.item(),
+            "reward_margin": logits_margin.mean().item(),
+            "reward_acc": (logits_margin &gt; 0).float().mean().item(),
+            "mean_error_weight": torch.sigmoid(-logits_margin).mean().item(),  # PDF p.58 权重均值
+            "logp_chosen": policy_chosen_logp.mean().item(),   # 紧盯此指标！防似然位移！
+            "logp_rejected": policy_rejected_logp.mean().item(),
+        }
+    return loss, metrics</code></pre>
+
+<div class="warn">
+  <span class="tag">深入理解 DPO 理论与实现时的 4 个高频认知误区</span>
+  <ul>
+    <li><strong>误区一：“DPO 是无奖励模型、无参考模型的单模型算法，显存和 SFT 一模一样。”</strong><br>
+      <em>纠偏</em>：说对了一半！标准 \(\DPO\) 确实干掉了奖励模型和 Critic，但它<strong>仍然依赖冻结的参考模型 \(\piref\)</strong> 来计算 \(\log \piref(\yw \mid x)\) 与 \(\log \piref(\yl \mid x)\)，从而把策略锚定在 \(\SFT\) 附近。不过由于偏好数据集 \(\mathcal{D}\) 是静态离线的，工程上有个极实用的省显存绝招：<strong>在训练开始前，先用 \(\piref\) 单跑一遍前向传播，把所有样本的标量 <code>ref_chosen_logp</code> 与 <code>ref_rejected_logp</code> 预先算好存进硬盘缓存</strong>，正式训练时彻底卸载 \(\piref\)，显存就真的和纯 \(\SFT\) 别无二致了！（而如果想在在线迭代采样时也干掉 \(\piref\)，请看模块 7 的 <strong>SimPO</strong>！）</li>
+    <li><strong>误区二：“既然 DPO 在数学上与 KL 正则化 RLHF（PPO）完全等价，那在真实项目里离线 DPO 一定能训出和在线 PPO 一模一样的模型！”</strong><br>
+      <em>纠偏</em>：这是读完 DPO 论文后<strong>最容易掉进去的理论陷阱</strong>！请回头盯紧 Step 1 里的那两个前提条件——<strong>无限数据覆盖（分布支持一致）+ 非参数策略空间</strong>。在真实有限数据世界里，两者有着本质分野：
+      <ul>
+        <li><strong>离线 \(\DPO\)</strong> 只在静态数据集 \(\mathcal{D}\) 覆盖的有限样本对 \((x, \yw, \yl)\) 上施加约束，模型在训练中从未见过自己新生成的分布外回复（OOD completions），因此很容易把概率质量泄露到数据未覆盖的诡异区域（即前面剖析的似然位移与分布偏移）；</li>
+        <li><strong>在线 \(\PPO\)</strong> 虽然多了一个独立奖励模型 \(\rphi\)，但它在每一步都从<strong>当前最新策略 \(\pitheta\)</strong> 在线采样全新回复，并由 \(\rphi\) 实时指出新生成文本里的问题——如果 \(\rphi\) 具备良好的泛化能力，\(\PPO\) 就能在 \(\mathcal{D}\) 之外的广阔空间里持续探索纠偏！</li>
+      </ul>
+      这就是为什么模块 7 会展示：单轮离线 \(\DPO\) 常常打不过调优良好的 \(\PPO\)，而工业界真正能与 \(\PPO\) 掰手腕的是 <strong>Llama 3 的多轮迭代在线 DPO（Iterative DPO）</strong>！</li>
+    <li><strong>误区三：“计算 <code>sequence_logprobs</code> 时如果忘了掩码提示词 \(x\)，把 <code>prompt + response</code> 整段求和对数概率，反正 \(\log \pitheta(x)\) 在作差时也会消掉，所以无所谓？”</strong><br>
+      <em>纠偏</em>：千万别偷这个懒！虽然数学上对同一条提示词 \(x\)，\(\log \pitheta(x, \yw) - \log \pitheta(x, \yl) = \bigl(\log \pitheta(x) + \log \pitheta(\yw \mid x)\bigr) - \bigl(\log \pitheta(x) + \log \pitheta(\yl \mid x)\bigr)\) 理论上似乎能抵消 \(\log \pitheta(x)\)，但在真实工程里有三大隐患：（1）一旦做超长截断导致两条样本的提示词切分略有差异，或者启用了模块 7 的<strong>长度归一化（除以序列长度）</strong>，未掩码的提示词立刻污染整个目标；（2）在半精度 bf16 浮点运算下，长达数千 token 的提示词对数概率动辄高达 \(-5000\)，两个巨大负数相减会引发严重的<strong>灾难性有效数字抵消（catastrophic cancellation）</strong>；（3）白白给提示词部分构建了无用的反向传播计算图。永远显式掩码，只对回复 \(y\) 的词元求和！</li>
+    <li><strong>误区四：“\(\DPO\) 的超参 \(\beta\) 调得越小，模型被 \(\piref\) 束缚得越轻，对齐效果就越好。”</strong><br>
+      <em>纠偏</em>：大错特错！看梯度公式与隐式奖励 \(\hat{r}_{\theta} = \beta \log(\pitheta/\piref)\)：\(\beta\) 越小，意味着模型必须把 \(\log(\pitheta/\piref)\) 推得<strong>远大得多</strong>才能把隐式奖励边际 \(\Delta\) 拉大到足以让 Sigmoid 饱和的程度！结果就是模型被推着疯狂远离 \(\piref\)，迅速触发严重的<strong>似然位移、风格偏置放大与奖励过度优化</strong>；反之 \(\beta\) 太大则模型寸步难行、欠拟合偏好信号。实战黄金经验值通常落在 <strong>\(\beta \in [0.05, 0.5]\)</strong>（多数通用聊天与代码模型从 \(\beta = 0.1\) 起步，偏好数据噪声较大时上调至 \(0.2\text{–}0.5\)）。</li>
+  </ul>
+</div>
+
+<h2 id="sec-quiz">5 · 分层自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [路线对比 · DPO 之前四条“去 PPO”路径的诊断] 对照 PDF p.54，列举学术界与工业界在 DPO 之前尝试绕开在线 PPO 的四种代表性方案，分别指出每一种方案是否仍需独立奖励模型（RM）、是否仍需在线采样，以及各自最致命的一个缺陷。</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>控制词元 SFT（<code>[GOOD]</code> / <code>[BAD]</code>）</strong>：无需 RM、无需在线采样；<em>致命缺陷</em>：仅把偏好对当作两个独立条件分布做交叉熵，缺乏显式的胜负相对边际优化，推理时对控制词元的条件化脆弱易失效。</li>
+        <li><strong>仅在偏好胜出样本上做 SFT</strong>：无需 RM、无需在线采样；<em>致命缺陷</em>：彻底丢弃落败回复 \(\yl\) 的宝贵负向对比信息，无法显式抑制特定错误/幻觉模式。</li>
+        <li><strong>RM 筛选 + SFT（拒绝采样微调 RFT / 专家迭代）</strong>：<strong>仍需独立 RM + 仍需在线采样</strong>；<em>致命缺陷</em>：虽然避开了 PPO 的高方差梯度与 Critic，但并未消除“先训 RM + 大规模在线 Rollout”的双重系统成本。</li>
+        <li><strong>推理期 Best-of-1024（\(\BoN\)）</strong>：<strong>仍需独立 RM + 推理期实时多路采样</strong>；<em>致命缺陷</em>：虽然奖励–\(\KL\) 前沿近乎理论最优且零训练不稳定性，但线上服务需承受 <strong>\(1024\times\) 推理算力与延迟开销</strong>，无法部署到生产环境。</li>
+      </ol>
+      <p><strong>DPO 的突破</strong>在于一次性同时砍掉独立 RM 与在线采样，并在离线单阶段监督损失中显式优化正负样本边际，推理开销保持 \(1\times\)。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [完整闭式推导 · 从 KL-RLHF 到 DPO 损失] 给定目标函数 \(\max_{\pi} \E_{y \sim \pi(\cdot \mid x)}[r(x, y)] - \beta \DKL(\pi(\cdot \mid x) \| \piref(\cdot \mid x))\)（\(\beta &gt; 0\)），请不跳步地完成以下三步证明：(1) 通过配分函数 \(Z(x)\) 与 \(\KL\) 配方，利用 Gibbs 不等式证明非参数全局最优策略为 \(\pi_r(y \mid x) = \frac{1}{Z(x)} \piref(y \mid x)\exp(\frac{1}{\beta} r(x, y))\)；(2) 反解出隐式奖励 \(r(x, y)\)；(3) 将其代入 Bradley–Terry 偏好概率 \(P(\yw \succ \yl \mid x) = \sigma(r(x, \yw) - r(x, \yl))\)，展示 \(Z(x)\) 如何消去并写出最终 \(\mathcal{L}_{\DPO}(\pitheta; \piref)\)。</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>KL 配方与 Gibbs 不等式</strong>：定义 \(Z(x) = \sum_{y} \piref(y \mid x)\exp(\frac{1}{\beta} r(x, y))\) 与合法分布 \(\pi_r(y \mid x) = \frac{1}{Z(x)}\piref(y \mid x)\exp(\frac{1}{\beta} r(x, y))\)。将原目标恒等改写为：
+          \[
+            \E_{y \sim \pi}\!\left[r(x, y) - \beta \log \frac{\pi(y \mid x)}{\piref(y \mid x)}\right]
+            = -\beta\,\E_{y \sim \pi}\!\left[\log \frac{\pi(y \mid x)}{\pi_r(y \mid x)} - \log Z(x)\right]
+            = -\beta\,\DKL(\pi \| \pi_r) + \beta \log Z(x)
+          \]
+          因 \(\beta \log Z(x)\) 与 \(\pi\) 无关，且由 Gibbs 不等式 \(\DKL(\pi \| \pi_r) \ge 0\)（当且仅当 \(\pi = \pi_r\) 取等），故 \(\pistar = \pi_r\) 为唯一全局极大值点。</li>
+        <li><strong>反解隐式奖励</strong>：两边除以 \(\piref(y \mid x)\) 后取对数并乘以 \(\beta\)，得：
+          \[
+            r(x, y) = \beta \log \frac{\pi_r(y \mid x)}{\piref(y \mid x)} + \beta \log Z(x)
+          \]</li>
+        <li><strong>代入 Bradley–Terry 消去 \(Z(x)\)</strong>：因 \(\yw\) 与 \(\yl\) 共享同一提示词 \(x\)，两者的 \(+\beta \log Z(x)\) 项在作差时严格抵消：
+          \[
+            r(x, \yw) - r(x, \yl) = \beta \log \frac{\pi_r(\yw \mid x)}{\piref(\yw \mid x)} - \beta \log \frac{\pi_r(\yl \mid x)}{\piref(\yl \mid x)}
+          \]
+          用参数化策略 \(\pitheta\) 替换 \(\pi_r\) 并取负对数似然期望，立得 \(\mathcal{L}_{\DPO}(\pitheta; \piref) = -\E_{(x, \yw, \yl) \sim \mathcal{D}}\!\left[\log \sigma\!\left(\beta \log \frac{\pitheta(\yw \mid x)}{\piref(\yw \mid x)} - \beta \log \frac{\pitheta(\yl \mid x)}{\piref(\yl \mid x)}\right)\right]\)。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [梯度推导与数值计算 · 动态误差权重机制] 设 \(\beta = 0.1\)，某偏好对 \((x, \yw, \yl)\) 上参考模型对数概率为 \(\log \piref(\yw \mid x) = -100\)、\(\log \piref(\yl \mid x) = -90\)。考察两个不同训练时刻的策略模型：(a) 时刻 1：\(\log \pitheta(\yw \mid x) = -120\)、\(\log \pitheta(\yl \mid x) = -80\)；(b) 时刻 2：\(\log \pitheta(\yw \mid x) = -85\)、\(\log \pitheta(\yl \mid x) = -115\)。请分别计算两个时刻的隐式奖励 \(\hat{r}_{\theta}(\yw)\)、\(\hat{r}_{\theta}(\yl)\)、奖励边际 \(\Delta\)、DPO 损失值与梯度动态权重 \(\sigma(-\Delta)\)（精确到三位小数），并解释为何若去掉该动态权重会导致模型语言退化。</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ul>
+        <li><strong>时刻 1（严重判反状态）</strong>：
+          <ul>
+            <li>\(\hat{r}_{\theta}(\yw) = 0.1 \times (-120 - (-100)) = \mathbf{-2.0}\)；</li>
+            <li>\(\hat{r}_{\theta}(\yl) = 0.1 \times (-80 - (-90)) = \mathbf{+1.0}\)；</li>
+            <li>边际 \(\Delta = -2.0 - 1.0 = \mathbf{-3.0}\)；</li>
+            <li>损失 \(-\log \sigma(-3.0) = \ln(1 + e^{3}) \approx \mathbf{3.049}\)；</li>
+            <li>动态误差权重 \(\sigma(-\Delta) = \sigma(+3.0) = \frac{1}{1 + e^{-3}} \approx \mathbf{0.953}\)（近乎满额纠偏！）。</li>
+          </ul>
+        </li>
+        <li><strong>时刻 2（充分判对状态）</strong>：
+          <ul>
+            <li>\(\hat{r}_{\theta}(\yw) = 0.1 \times (-85 - (-100)) = \mathbf{+1.5}\)；</li>
+            <li>\(\hat{r}_{\theta}(\yl) = 0.1 \times (-115 - (-90)) = \mathbf{-2.5}\)；</li>
+            <li>边际 \(\Delta = 1.5 - (-2.5) = \mathbf{+4.0}\)；</li>
+            <li>损失 \(-\log \sigma(+4.0) = \ln(1 + e^{-4}) \approx \mathbf{0.018}\)；</li>
+            <li>动态误差权重 \(\sigma(-\Delta) = \sigma(-4.0) = \frac{1}{1 + e^{4}} \approx \mathbf{0.018}\)（相比时刻 1 衰减了 53 倍，自动刹车！）。</li>
+          </ul>
+        </li>
+        <li><strong>为何去掉动态权重会引发退化？</strong> 负样本 \(\yl\) 仍包含大量合法流畅的自然语言词元。若没有 \(\sigma(-\Delta)\) 在判对后及时把梯度衰减至近零，负项 \(-\nabla_{\theta} \log \pitheta(\yl \mid x)\) 会持续无休止地打压这些正常词元，将对数概率推向 \(-\infty\)，迅速破坏预训练语言先验，导致模型输出乱码或崩坏重复。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [深层理论辨析 · 奖励等价类与“离线 DPO ≠ 在线 PPO”之谜] (1) 证明若 \(r_2(x, y) = r_1(x, y) + f(x)\)（\(f(x)\) 仅依赖 \(x\)），则 \(r_1\) 与 \(r_2\) 诱导出完全相同的 \(\KL\) 正则化最优策略 \(\pi_{r_1} \equiv \pi_{r_2}\)；(2) 既然如此，而且 \(\DPO\) 的三步推导全是精确恒等式，为什么在真实有限数据集与参数化 Transformer 上，离线 \(\DPO\) 与在线 \(\PPO\) 的最终表现常常大相径庭？</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>奖励等价类导出相同最优策略的证明</strong>：
+          \[
+            \pi_{r_2}(y \mid x)
+            = \frac{\piref(y \mid x)\exp\!\left(\frac{r_1(x,y) + f(x)}{\beta}\right)}{\sum_{y'} \piref(y' \mid x)\exp\!\left(\frac{r_1(x,y') + f(x)}{\beta}\right)}
+            = \frac{e^{f(x)/\beta}\,\piref(y \mid x)\exp\!\left(\frac{r_1(x,y)}{\beta}\right)}{e^{f(x)/\beta}\sum_{y'} \piref(y' \mid x)\exp\!\left(\frac{r_1(x,y')}{\beta}\right)}
+            = \pi_{r_1}(y \mid x)
+          \]
+          分子与分母中的正因子 \(e^{f(x)/\beta}\) 精确约去，得证！</li>
+        <li><strong>为何有限数据下离线 DPO ≠ 在线 PPO？</strong> DPO 的等价性依赖两条在实践中不再完美成立的条件：
+          <ul>
+            <li><em>离线分布支持集缺口（OOD Support Gap）</em>：离线 DPO 只在静态数据集 \(\mathcal{D}\) 里的 \((x, \yw, \yl)\) 上计算损失，无法对策略在训练后新产生的分布外回复（OOD rollouts）施加反馈；而在线 PPO 通过实时采样 + 泛化奖励模型 \(\rphi\)，在最新策略的在线支持集上持续探索并修正新冒出来的坏模式。</li>
+            <li><em>参数化容量约束（Parametric Bottleneck）</em>：神经网络策略 \(\pitheta\) 并非无限自由的非参数分布，DPO 强迫单个模型同时承担“生成策略 + 隐式奖励排序”双重角色；而 PPO 允许独立奖励模型在有限偏好数据上先学出平滑泛化的打分面，再指导策略优化。这也是下一模块中<strong>多轮迭代在线 DPO（Iterative DPO）</strong>诞生的核心理论动因！</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [故障排查实战 · 诊断“Loss 狂降但生成崩坏”的似然位移事故] 你在数学推理数据集上对一个 8B SFT 模型跑标准 \(\DPO\)（\(\beta = 0.05\)，学习率 <code>5e-6</code>，训练 3 个 epoch）。监控面板显示：<code>dpo_loss</code> 从 0.69 降到 0.08，<code>reward_margin</code> 从 0 涨到 +5.4，<code>reward_acc</code> 高达 98.5%；但同时 <code>logp_chosen</code> 从 <code>-110</code> 一路跌到 <code>-245</code>，<code>logp_rejected</code> 从 <code>-112</code> 跌到 <code>-353</code>，人工抽检发现模型开始胡言乱语、数学准确率反降 12%。请诊断根因，并给出 3 条可直接落地的工程修复措施！</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <p><strong>根因诊断</strong>：这是典型的<strong>似然位移（Likelihood Displacement）+ 过度训练</strong>事故！观察数据：尽管 \(\Delta = 0.05 \times [(-245 - (-110)) - (-353 - (-112))] = 0.05 \times (-135 - (-241)) = +5.3\) 很大、损失压到了极低，但胜出回复的对数似然 \(\log \pitheta(\yw \mid x)\) 暴跌了 135 nats（概率缩小了 \(e^{135}\) 倍！）。在数学推理数据中，\(\yw\) 和 \(\yl\) 通常共享大量相同的推导前缀与公式词元（仅在最后几步算错），加上学习率过高（<code>5e-6</code>）、\(\beta\) 偏小（<code>0.05</code>）且多 epoch 过训，负梯度把整个正确推导区域的概率质量全都“挤”向了分布外乱码词元！</p>
+      <p><strong>3 条落地修复措施</strong>：</p>
+      <ol>
+        <li><strong>降低学习率、增大 \(\beta\) 并限制 Epoch</strong>：将学习率下调一个数量级至 <code>5e-7 ~ 1e-6</code>，将 \(\beta\) 上调至 <code>0.1 ~ 0.2</code>（收紧 \(\KL\) 锚点），并将离线训练严格控制在 1 个 epoch 以内（早停在验证集生成指标而非 <code>reward_acc</code> 上）。</li>
+        <li><strong>叠加正样本 NLL 锚定损失（DPO + SFT / RPO / Llama 3 配方）</strong>：在目标中加入 \(-\alpha_{\text{nll}} \frac{1}{|\yw|}\log \pitheta(\yw \mid x)\)（如 \(\alpha_{\text{nll}} = 0.1\text{–}0.2\)），强制锚住胜出回复的绝对似然不发生滑坡。</li>
+        <li><strong>升级为长度归一化 DPO / SimPO 或多轮在线迭代 DPO</strong>：采用长度归一化防止长序列对数和幅度过大放大位移，或按模块 7 的 Llama 3 范式改为多轮在线采样 + 迭代 DPO，持续在模型自身最新分布上提供真实负例反馈！</li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_05.html"><span class="dir">← 上一模块</span>5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</a>
+  <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争</a>
+</div>
+
+</div></main>
+</body>
+</html>

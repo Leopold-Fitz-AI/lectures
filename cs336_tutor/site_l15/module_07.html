@@ -1,0 +1,914 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争 · CS336 Lecture 15 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L15</a><span>后训练：SFT、中期训练与 RLHF 深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 监督微调（SFT）与中期训练（Midtraining）</div>
+    <a href="module_01.html">1 · 从 GPT-3 到 InstructGPT：SFT 数据演进与风格偏差</a>
+    <a href="module_02.html">2 · 知识抽取与幻觉、安全微调与中期训练（Midtraining）</a>
+    <div class="nav-group">第二部分 · RLHF 动机与人类/AI 偏好数据工程</div>
+    <a href="module_03.html">3 · 从模仿到优化：G-V Gap 与 RLHF 人类偏好采集困境</a>
+    <a href="module_04.html">4 · RLAIF、宪法 AI（Constitutional AI）与 RLHF 长度偏置</a>
+    <div class="nav-group">第三部分 · RLHF 核心优化算法与失效风险</div>
+    <a href="module_05.html">5 · 奖励建模与 PPO 算法原理深解（Stiennon / InstructGPT）</a>
+    <a href="module_06.html">6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</a>
+    <a href="module_07.html" class="active">7 · DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争</a>
+    <a href="module_08.html">8 · RLHF 两大隐忧（过度优化与模式坍塌）与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 15 (Tatsu Hashimoto)<br><a href="../../lecture_15.pdf">原始 PDF · 65 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 15 · 模块 7（PDF p.59–61）</div>
+<h1>DPO 工业落地、前沿变体（SimPO）与 PPO vs DPO 之争</h1>
+<p class="lede">在模块 6 中，我们用四步变分微积分把庞大的强化学习压缩成了 \(\DPO\) 的一行监督交叉熵损失——既不需要单独的奖励模型，也不需要在线采样回滚（rollouts）。读到这里，几乎所有工程师都会冒出三个直击灵魂的实战拷问：<strong>第一，像 Llama 3 这样的前沿开源旗舰模型，真的只跑一轮静态离线 \(\DPO\) 就直接发布了吗？还是另有“暗度陈仓”的多轮飞轮？第二，学术界一口气造出了几十种 \(\DPO\) 变体（IPO、KTO、ORPO、CPO、SimPO……），在工业级复现（Tülu 3）的放大镜下，究竟哪两个变体真正经得起推敲？第三，争论了整整两年的世纪公案“\(\PPO\) 和 \(\DPO\) 到底谁更强”，为什么同一支研究团队（Ai2 / UW）在两篇背靠背的顶会论文里居然跑出了截然相反的冠军？</strong>本模块逐页解剖 PDF p.59–61，带你穿透论文宣传话术，直抵前沿开源后训练的真实工程现场！</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-llama3">开源旗舰如何真正落地 DPO：Llama 3 迭代后训练与专家迭代飞轮（PDF p.59）</a></li>
+    <li><a href="#sec-variants">DPO 变体动物园精筛：Tülu 3 钦点的两大代表——SimPO 与长度归一化 DPO（PDF p.60）</a></li>
+    <li><a href="#sec-math-code">工程显微镜：标准 DPO、DPO-norm 与 SimPO 的梯度机理与 PyTorch 对照</a></li>
+    <li><a href="#sec-showdown">经验迷雾中的终极对决：PPO vs DPO 到底谁更强？（PDF p.61）</a></li>
+    <li><a href="#sec-matrix">架构师选型全景矩阵：PPO vs 离线 DPO vs 迭代 DPO vs DPO-norm vs SimPO</a></li>
+    <li><a href="#sec-quiz">本模块分级自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-llama3">1 · 开源旗舰如何真正落地 DPO：Llama 3 迭代后训练与专家迭代飞轮</h2>
+
+<p>翻开 <a class="chip" href="../../lecture_15.pdf#page=59">PDF p.59</a>（<em>DPO in LLaMA (and other open models)</em>），Tatsu Hashimoto 展示了一张几乎改变了整个开源大模型后训练格局的经典架构图——<strong>Llama 3 后训练流水线</strong>（Dubey et al., 2024），并在页面正下方用加粗字体点出了它的灵魂本质：<strong>DPO + Expert iteration for post-training</strong>（直接偏好优化 + 专家迭代）。</p>
+
+<p>初读模块 6 时，很多人会误以为“既然 \(\DPO\) 号称无需奖励模型、无需在线采样，那 Llama 3 应该把预训练模型先做完 \(\SFT\)，然后拿一份固定的人类偏好数据集跑一遍 \(\DPO\) 就大功告成了”。<strong>如果你真的这样照搬，大概率会训出一个上限卡死、泛化偏弱的半成品模型！</strong>为什么纯单轮离线（Single-round Offline）\(\DPO\) 在前沿旗舰上不够用？根源在于强化学习领域最著名的宿敌——<strong>分布偏移（Distribution Shift）</strong>：</p>
+
+<ul>
+  <li><strong>离线数据的“过期”诅咒</strong>：假设你的静态偏好数据集 \(\mathcal{D} = \{(x, \yw, \yl)\}\) 是从初始 \(\SFT\) 模型 \(\pi_0\)（甚至更早的外部模型）采样并标注的。当 \(\DPO\) 优化推进到后期，策略 \(\pitheta\) 已经进化成了能力强得多的新模型——它现在自己生成的回答 \(y \sim \pitheta(\cdot \mid x)\) 落在了静态数据集 \(\mathcal{D}\) 从未覆盖过的<strong>分布外（\(\OOD\)）区域</strong>。</li>
+  <li><strong>缺乏负反馈的“盲区膨胀”</strong>：\(\DPO\) 只能给静态数据里出现过的 \(\yl\) 施加负梯度，却永远不知道当前的 \(\pitheta\) 正在生成哪些全新的胡言乱语、代码逻辑死循环或奇怪的格式退化！这正是 \(\PPO\) 等在线（On-policy）强化学习算法的天然优势——每走一步，\(\PPO\) 都拿当前最新策略现采现打分。</li>
+  <li><strong>Llama 3 的绝妙破局——用“多轮离线迭代”逼近“在线探索”</strong>：与其承受 \(\PPO\) 庞大的四模型显存开销与在线 Actor-Critic 调参痛苦，Llama 3 选择把 \(\DPO\) 嵌入一个<strong>多轮（Multi-round）专家迭代（Expert Iteration / 拒绝采样 Rejection Sampling）大飞轮</strong>！每一轮都用<strong>上一轮诞生的最强检查点</strong>重新生成候选回复、重新筛选、重新标注最新偏好，从而在保持纯监督训练极高吞吐与稳定性的同时，把分布偏移的缺口强行缝合！</li>
+</ul>
+
+<div class="paper-card">
+  <h3>The Llama 3 Herd of Models（后训练核心架构剖析）</h3>
+  <div class="paper-meta">
+    <strong>Meta AI (Dubey et al.)</strong> · <span class="org">arXiv:2407.21783 (2024)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_15.pdf#page=59">PDF p.59</a>
+  </div>
+  <div class="tldr">核心定位：开源界首个在 405B 万亿级算力旗舰上系统验证“<strong>拒绝采样（专家迭代）+ \(\SFT\) + 多轮迭代 \(\DPO\)</strong>”足以媲美闭源 \(\PPO\) 管线的里程碑工程蓝图。Meta 在报告中直言：相比 \(\PPO\) 等在线算法，\(\DPO\) 在大规模分布式训练中计算开销更低、稳定性更强，尤其在 405B 尺度下工程收益巨大；但前提是<strong>绝不能只跑一轮离线 \(\DPO\)，而必须配合奖励模型驱动的多轮拒绝采样与持续刷新偏好数据！</strong></div>
+
+  <h4>逐节点还原 PDF p.59 原图完整数据流（六步闭环飞轮）</h4>
+  <p>请对照 <a class="chip" href="../../lecture_15.pdf#page=59">PDF p.59</a> 架构图中的蓝框（模型）、灰框（数据）与白框（流程），一步不落地追踪每一轮后训练究竟发生了什么：</p>
+  <ol>
+    <li><strong>最新策略批量采样（Collected Prompts → \(K\) Generations per Prompt）</strong>：从收集的多样化指令池出发，使用右侧<strong>“上一轮最优模型（Best models from previous rounds）”</strong>（首轮为预训练或初始 \(\SFT\) 检查点）对每条提示并行采样 \(K\) 条候选回复（典型地 \(K \in [10, 30]\)，并混用不同温度与不同专项检查点以保证探索多样性）。</li>
+    <li><strong>奖励模型驱动的拒绝采样（Reward Model → Rejection Sampling → SFT Data）</strong>：用当轮最新训练好的<strong>奖励模型（Reward Model）</strong>为这 \(K\) 条候选逐一打分，只保留得分最高的优胜回答（近似于把模块 6 介绍的 Best-of-\(K\) 蒸馏回策略权重！），产出一批高质量的<strong>拒绝采样 \(\SFT\) 数据</strong>。这一步在强化学习文献中被称为<strong>专家迭代（Expert Iteration）</strong>——由“策略 + 奖励搜索”充当专家，再让模型模仿专家。</li>
+    <li><strong>能力专精混合微调（SFT Data + Specialized Per-capability SFT Data → SFT Model）</strong>：将拒绝采样产出的数据与<strong>分能力专项 \(\SFT\) 数据</strong>（代码执行验证、数学推理链、长上下文检索、多语言、工具调用与安全拒答）按配比混合，使用标准交叉熵微调得到当轮全新的 <strong>SFT Model</strong>。</li>
+    <li><strong>成对偏好数据的一鱼两吃（Pairwise Annotated &amp; Specialized Per-Capability Binary Preference Data）</strong>：注意原图最下方宽大灰框伸出的<strong>两条分叉箭头</strong>！同一批由最新检查点生成、经人类标注员打分（并结合分能力二元偏好过滤）的成对偏好数据，同时承担两项重任：
+      <ul>
+        <li><strong>向左流向</strong>（<code>Reward model training</code>）：用来训练/更新当轮更强、更贴近当前策略分布的 <strong>Reward Model</strong>；</li>
+        <li><strong>向右流向</strong>（<code>DPO Training</code>）：用来直接驱动当轮的 <strong>DPO Training</strong>！</li>
+      </ul>
+    </li>
+    <li><strong>基于当轮 SFT 锚点执行 \(\DPO\)（SFT Model → Final DPO Model）</strong>：以刚训好的当轮 <code>SFT Model</code> 作为参考策略 \(\piref\) 和初始化起点，使用当轮最新的成对偏好数据运行 \(\DPO\)，产出当轮的 <strong>Final DPO Model</strong>。</li>
+    <li><strong>优胜模型晋级下一轮（Best model for next round → 循环飞轮）</strong>：对产出模型（以及不同超参/数据配比检查点的权重平均 Model Averaging）做全方位评估，选出 <strong>Best models from previous rounds</strong> 沿虚线回流顶部的 \(K\) 次采样器，开启新一轮迭代（Llama 3 共完整执行了 <strong>6 轮</strong>这样的全闭环后训练！）。</li>
+  </ol>
+</div>
+
+<!-- 原创高清 SVG 7-1：Llama 3 多轮 DPO + 专家迭代后训练闭环图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 840 435" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Llama 3 多轮后训练飞轮架构图：展示 Collected Prompts、K 次候选采样、Reward Model 拒绝采样、SFT 模型、DPO 训练与多轮最优模型回流的完整闭环">
+    <defs>
+      <marker id="arr71" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#4c4636"/>
+      </marker>
+      <marker id="arr71-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#1f5a4c"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="840" height="435" rx="10" fill="#faf8f3"/>
+    <text x="420" y="26" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">Llama 3 工业级后训练闭环：DPO + 专家迭代（Expert Iteration / 拒绝采样）多轮飞轮</text>
+    <text x="420" y="44" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.4" fill="#78705d">严格对照 PDF p.59 原图结构：通过多轮“最新模型采样 → RM 拒绝采样 SFT → 最新偏好数据 DPO”把离线算法升级为半在线闭环</text>
+
+    <!-- 外框 -->
+    <rect x="24" y="58" width="792" height="332" rx="10" fill="#ffffff" stroke="#d9d1bf" stroke-width="1.4"/>
+
+    <!-- 第 1 层：Collected Prompts -->
+    <rect x="225" y="74" width="170" height="36" rx="7" fill="#7e8794"/>
+    <text x="310" y="96" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">收集的指令池（Prompts）</text>
+
+    <!-- 第 2 层：K Generations per Prompt & Best models from previous rounds -->
+    <rect x="225" y="130" width="170" height="42" rx="7" fill="#7e8794"/>
+    <text x="310" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="600" fill="#ffffff">每条提示生成 K 条候选</text>
+    <text x="310" y="164" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#edf1f5">K Generations per Prompt</text>
+
+    <rect x="612" y="130" width="182" height="44" rx="7" fill="#1f5a4c"/>
+    <text x="703" y="149" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">上一轮最优模型池</text>
+    <text x="703" y="165" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#d9efe8">Best models (prev rounds)</text>
+
+    <!-- 箭头：Prompts -> K Gen；Best models -> K Gen -->
+    <line x1="310" y1="110" x2="310" y2="128" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr71)"/>
+    <line x1="612" y1="152" x2="398" y2="152" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr71-accent)"/>
+    <text x="505" y="145" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#1f5a4c">用最新策略采样（消除分布偏移）</text>
+
+    <!-- 第 3 层主干：RM -> Rejection Sampling -> SFT Data -> SFT Model -> Final DPO Model -->
+    <rect x="40" y="200" width="136" height="44" rx="7" fill="#2b6cb0"/>
+    <text x="108" y="219" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">奖励模型（RM）</text>
+    <text x="108" y="235" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#dbeafe">Reward Model</text>
+
+    <rect x="218" y="200" width="184" height="44" rx="7" fill="#faf8f3" stroke="#9c7a2a" stroke-width="1.8"/>
+    <text x="310" y="219" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">拒绝采样（专家迭代）</text>
+    <text x="310" y="235" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">Rejection Sampling (Top-1/K)</text>
+
+    <rect x="424" y="204" width="76" height="36" rx="7" fill="#7e8794"/>
+    <text x="462" y="226" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="600" fill="#ffffff">SFT 数据</text>
+
+    <rect x="520" y="200" width="102" height="44" rx="7" fill="#2b6cb0"/>
+    <text x="571" y="219" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">SFT 模型</text>
+    <text x="571" y="235" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#dbeafe">当轮 π_ref 锚点</text>
+
+    <rect x="662" y="200" width="132" height="44" rx="7" fill="#2b6cb0"/>
+    <text x="728" y="219" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">当轮 DPO 模型</text>
+    <text x="728" y="235" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#dbeafe">Final DPO Model</text>
+
+    <!-- 第 3 层连接箭头 -->
+    <line x1="310" y1="172" x2="310" y2="198" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr71)"/>
+    <line x1="176" y1="222" x2="215" y2="222" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr71)"/>
+    <line x1="402" y1="222" x2="421" y2="222" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr71)"/>
+    <line x1="500" y1="222" x2="517" y2="222" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr71)"/>
+    <line x1="622" y1="222" x2="659" y2="222" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr71)"/>
+    <text x="641" y="212" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="600" fill="#4c4636">DPO</text>
+
+    <!-- 回流虚线箭头：Final DPO Model -> Best models -->
+    <line x1="728" y1="200" x2="728" y2="177" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arr71-accent)"/>
+    <text x="736" y="191" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="600" fill="#1f5a4c">晋级下轮</text>
+
+    <!-- 第 4 层数据：成对偏好数据 & 专项 SFT 数据 -->
+    <rect x="195" y="276" width="275" height="54" rx="7" fill="#7e8794"/>
+    <text x="332" y="298" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="600" fill="#ffffff">人类成对标注 + 分能力专项二元偏好数据</text>
+    <text x="332" y="316" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#edf1f5">Pairwise Annotated &amp; Specialized Binary Pref Data</text>
+
+    <rect x="500" y="276" width="142" height="54" rx="7" fill="#7e8794"/>
+    <text x="571" y="298" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="600" fill="#ffffff">分能力专项 SFT 数据</text>
+    <text x="571" y="316" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#edf1f5">代码 / 数学 / 工具 / 安全</text>
+
+    <!-- 专项 SFT -> SFT Model -->
+    <line x1="571" y1="276" x2="571" y2="247" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr71)"/>
+
+    <!-- 偏好数据左右双路分支 -->
+    <path d="M 332 330 L 332 356 L 108 356 L 108 247" fill="none" stroke="#a1522c" stroke-width="1.8" marker-end="url(#arr71)"/>
+    <text x="210" y="372" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">路径 A：训练当轮奖励模型（RM Training）</text>
+
+    <path d="M 332 330 L 332 356 L 728 356 L 728 247" fill="none" stroke="#2b6cb0" stroke-width="1.8" marker-end="url(#arr71)"/>
+    <text x="545" y="372" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#2b6cb0">路径 B：直接偏好优化（DPO Training，+ 0.2 NLL 正则）</text>
+
+    <!-- 图例与底部要点 -->
+    <rect x="668" y="74" width="126" height="44" rx="6" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1"/>
+    <rect x="680" y="83" width="12" height="10" rx="2" fill="#2b6cb0"/>
+    <text x="698" y="92" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">模型检查点</text>
+    <rect x="680" y="100" width="12" height="10" rx="2" fill="#7e8794"/>
+    <text x="698" y="109" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">训练数据集</text>
+
+    <text x="420" y="416" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#5c4d22">核心洞见：工业界用 DPO 并非“彻底扔掉奖励模型”，而是把 RM 从脆弱的在线 PPO 环移到了稳健的离线拒绝采样环！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 7-1</strong> · 严格复刻 <a class="chip" href="../../lecture_15.pdf#page=59">PDF p.59</a> 的 Llama 3 迭代后训练流水线（Dubey et al., 2024）。每一轮都用最新最优模型对提示生成 \(K\) 条候选，经奖励模型拒绝采样后合并分能力专项数据训练新 \(\SFT\)，再以新 \(\SFT\) 为锚点运行 \(\DPO\)，随后将胜出模型回流至下一轮（共迭代 6 轮），完美化解单轮离线 \(\DPO\) 的分布偏移顽疾。</div>
+</div>
+
+<div class="warn">
+  <span class="tag">导师排雷 · Llama 3 落地的两个关键工程补丁（隐含在工业实操中）</span>
+  <p>除了图 7-1 的多轮飞轮，Llama 3 技术报告还披露了两个极易被初学者忽略、但在大规模跑通 \(\DPO\) 时救命的工程细节：</p>
+  <ol>
+    <li><strong>误区破除：“用了 \(\DPO\) 就再也不需要训练奖励模型（RM）了”？错！</strong> 正如图 7-1 左侧清晰所示，Llama 3 的成对偏好数据既喂给 \(\DPO\)，也同步训练了一个高容量 <strong>Reward Model</strong>！只不过这个 RM 不再塞进高方差、四模型并行的在线 \(\PPO\) 训练环里，而是用于<strong>离线拒绝采样（选出 Top-1/K 高质量 \(\SFT\) 样本）</strong>以及大规模数据质检过滤——既享受了 RM 的泛化判别力，又避开了在线强化学习的工程泥潭。</li>
+    <li><strong>额外稳定补丁（NLL 正则与格式词掩码）</strong>：在纯 \(\DPO\) 训练中，由于负样本的负梯度会压低词表概率质量，长跑后常出现<strong>胜出回答（\(\yw\)）和落败回答（\(\yl\)）的对数概率同时下降</strong>的怪象（只要两者差值在变大，\(\DPO\) 损失依然在降，但模型会开始乱输出特殊符号或丢掉对话结束符！）。因此 Llama 3 在 \(\DPO\) 损失上额外加了一项权重系数为 <code>0.2</code> 的<strong>胜出回复负对数似然正则项（NLL loss on chosen）</strong>以守住生成流畅度，并<strong>掩码掉（mask out）</strong>格式化特殊 token（如 <code>&lt;|eot_id|&gt;</code>、标题标签），防止正负样本共有格式词发生梯度相互撕扯导致重复或提前截断。</li>
+  </ol>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=59">PDF p.59</a></div>
+
+<h2 id="sec-variants">2 · DPO 变体动物园精筛：Tülu 3 钦点的两大代表——SimPO 与长度归一化 DPO</h2>
+
+<p>自从 Rafailov et al. (2023) 提出 \(\DPO\) 以来，2023–2025 年的 arXiv 上爆发了一场名副其实的“\(\DPO\) 变体大爆炸”——IPO、KTO、ORPO、CPO、BCO、RDPO、TDPO、SimPO、DPO-norm 接踵而至。翻开 <a class="chip" href="../../lecture_15.pdf#page=60">PDF p.60</a>（<em>Variants</em>），Tatsu Hashimoto 幽默地吐槽了一句大实话：<em>“Lots of variants (too many variants), but maybe two of note from the Tulu 3 paper..”</em>（变体实在太多了，但从 Tülu 3 论文的大规模消融来看，真正值得重点记住的有两个！）</p>
+
+<p>它们分别是：<strong>（1）无参考模型的 \(\SimPO\)（Simple Preference Optimization）</strong>，以及<strong>（2）保留参考模型的长度归一化 \(\DPO\)（Length-normalized DPO，在 Tülu 3 表中简记为 DPO-norm）</strong>。让我们先逐字核对 <a class="chip" href="../../lecture_15.pdf#page=60">PDF p.60</a> 给出的全部三个核心公式，再深挖它们各自究竟在修补标准 \(\DPO\) 的什么病根。</p>
+
+<h3>2.1 参照基线：标准 DPO 损失的两大痛点</h3>
+<div class="formula">
+  \[
+  \mathcal{L}_{\DPO}(\pitheta; \piref)
+  = -\E_{(x, \yw, \yl)\sim \mathcal{D}} \left[
+    \log\sigma\left(
+      \beta \log\frac{\pitheta(\yw \mid x)}{\piref(\yw \mid x)}
+      - \beta \log\frac{\pitheta(\yl \mid x)}{\piref(\yl \mid x)}
+    \right)
+  \right]
+  \]
+  <small>对照 <a class="chip" href="../../lecture_15.pdf#page=60">PDF p.60</a> 顶部的标准 \(\DPO\) 公式。注意每个序列的对数概率 \(\log\pitheta(y \mid x) = \sum_{t=1}^{|y|} \log\pitheta(y_t \mid x, y_{&lt;t})\) 是对所有 token <strong>直接求和</strong>的！</small>
+</div>
+
+<p>把这行优美的公式放到 70B 级生产集群上跑几个月后，工程师发现了两根扎手的刺：</p>
+<ol>
+  <li><strong>痛点一：参考模型 \(\piref\) 的显存与前向算力税</strong>。为了计算分母上的 \(\log\piref(\yw \mid x)\) 和 \(\log\piref(\yl \mid x)\)，要么在 GPU 显存里常驻一份完整的冻结参考模型（模型权重翻倍、前向计算量翻倍），要么提前把全数据集的参考对数概率离线缓存到磁盘（增加工程管线复杂度，且无法用于在线动态增强的数据）。</li>
+  <li><strong>痛点二：序列长度未归一化导致的“训练-推理失配”与长度偏置</strong>。标准 \(\DPO\) 的隐式奖励 \(\rhat_\theta(x, y) = \beta \sum_{t=1}^{|y|} \log \frac{\pitheta(y_t \mid x, y_{&lt;t})}{\piref(y_t \mid x, y_{&lt;t})}\) 是逐 token 累加求和的！这就埋下了两个隐患：
+    <ul>
+      <li>在模块 4（<a class="chip" href="../../lecture_15.pdf#page=48">PDF p.48</a>，Chen+ 2024 / Singhal+ 2024）我们已经见识过 \(\RLHF\) 偏爱冗长废话的顽疾——当胜出样本 \(\yw\) 平均更长，或者每 token 的正向对数比微弱但持续累积 800 个 token 时，求和式奖励会把“写得更长”错当成“质量更高”，同时让长短悬殊样本对的梯度幅值剧烈震荡！</li>
+      <li>更微妙的是，在推理生成阶段（如束搜索 Beam Search 或长度惩罚解码），我们评估一条候选回复好坏时用的是<strong>长度归一化平均对数似然</strong> \(\frac{1}{|y|}\log\pitheta(y \mid x)\)，而不是未经归一化的总和 \(\log\pitheta(y \mid x)\)！如果 \(\yw\) 比 \(\yl\) 长很多，标准 \(\DPO\) 甚至可能把 \(\yw\) 的平均每 token 概率训得比 \(\yl\) 还低，只要总对数比赢了就行——这就是 Meng et al. (2024) 痛批的<strong>训练目标与推理指标失配（Training-Inference Mismatch）</strong>！</li>
+    </ul>
+  </li>
+</ol>
+
+<h3>2.2 变体一：SimPO（Simple Preference Optimization，无参考模型 + 长度归一 + 目标边际）</h3>
+
+<div class="paper-card">
+  <h3>SimPO: Simple Preference Optimization with a Reference-Free Reward</h3>
+  <div class="paper-meta">
+    <strong>Yu Meng, Mengzhou Xia, Danqi Chen</strong> · <span class="org">Princeton University · NeurIPS 2024 (arXiv:2405.14734)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_15.pdf#page=60">PDF p.60</a>
+  </div>
+  <div class="tldr">核心思想：大刀阔斧地<strong>彻底砍掉参考模型 \(\piref\)</strong>，直接把推理时用来评估生成质量的<strong>长度归一化平均对数概率</strong>当作隐式奖励，并在 Bradley-Terry 逻辑回归里引入一个<strong>显式目标奖励边际 \(\gamma &gt; 0\)</strong>，以一半的显存与前向计算量实现“训练-推理零失配”的极简偏好优化。</div>
+
+  <h4>核心公式（严格核对 PDF p.60 蓝色方框）</h4>
+  <div class="formula">
+    \[
+    r_{\SimPO}(x, y) = \frac{\beta}{|y|}\log\pitheta(y \mid x) = \frac{\beta}{|y|}\sum_{t=1}^{|y|} \log\pitheta(y_t \mid x, y_{&lt;t})
+    \]
+    \[
+    \mathcal{L}_{\SimPO}(\pitheta)
+    = -\E_{(x, \yw, \yl)\sim \mathcal{D}} \left[
+      \log\sigma\left(
+        \frac{\beta}{|\yw|}\log\pitheta(\yw \mid x)
+        - \frac{\beta}{|\yl|}\log\pitheta(\yl \mid x)
+        - \gamma
+      \right)
+    \right]
+    \]
+    <small>其中 \(\beta &gt; 0\) 为奖励缩放温度系数（因为除以了序列长度 \(|y|\)，\(\SimPO\) 的 \(\beta\) 通常取 2.0–10.0，远大于标准 \(\DPO\) 的 0.1）；\(\gamma &gt; 0\) 为目标奖励边际（Target Reward Margin），工程中常以比值 \(\gamma / \beta \in [0.3, 0.5]\) 参数化（见 <a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61</a> Tülu 3 表格的 \(\gamma-\beta\) ratio 列！）。</small>
+  </div>
+
+  <h4>深度拆解：SimPO 的三大设计巧思与隐蔽代价</h4>
+  <ul>
+    <li><strong>巧思 1 · 零参考模型（Reference-Free）</strong>：直接删除 \(\log\piref\) 项。训练时 GPU 只需加载<strong>一份策略模型 \(\pitheta\)</strong>（无需加载 \(\piref\)，也无需对 \((\yw, \yl)\) 跑参考模型前向传播），实测可削减约 <strong>20%–50% 显存占用</strong>（视优化器状态与 ZeRO 切分方式而定，模型权重显存与前向激活计算量直接减半）并提速约 20%。</li>
+    <li><strong>巧思 2 · 长度归一化平均对数概率（\(1/|y|\)）</strong>：将序列总对数似然除以 token 数 \(|y|\)，一方面直接与推理期平均对数概率对齐，消除了“长回复占便宜或吃亏”的长度尺度扭曲；另一方面因为每个样本对的平均对数概率都在同量级（例如 \(-0.5\) 到 \(-3.0\) 之间），不同长度样本的梯度方差显著收敛。</li>
+    <li><strong>巧思 3 · 为何必须引入正边际 \(\gamma &gt; 0\)？</strong> 细想一下 Bradley-Terry 概率 \(\sigma(r(\yw) - r(\yl) - \gamma)\)：当 \(\gamma = 0\) 时，只要 \(\yw\) 的平均对数似然比 \(\yl\) 略高一点点，损失就接近饱和，缺乏足够推力把好坏回答彻底拉开；引入 \(\gamma &gt; 0\) 相当于要求胜出回复的平均对数概率必须<strong>严格高出落败回复至少 \(\gamma / \beta\) nats/token</strong>，损失才会显著下降！这在数学上等价于支撑向量机（SVM）的间隔（Margin）思想，增强了泛化边界。</li>
+    <li><strong>隐蔽代价 · 失去 \(\KL\) 锚点后的“脱缰漂移风险”</strong>：砍掉 \(\piref\) 是一把双刃剑！在标准 \(\DPO\) 中，\(\log\frac{\pitheta}{\piref}\) 隐式强加了 \(\beta\DKL(\pitheta \| \piref)\) 正则，死死拉住模型不偏离 \(\SFT\) 基座的知识分布与多任务格式；而 \(\SimPO\) <strong>没有任何对 \(\piref\) 的显式 \(\KL\) 约束</strong>！一旦训练轮数稍长、学习率偏大或偏好数据覆盖窄，模型很容易在聊天风格基准（如 AlpacaEval 2 / Arena-Hard）高歌猛进，却在数学、代码与广泛知识评测上悄然“遗忘基座能力”——这正是后文 p.61 Tülu 3 表格里 \(\SimPO\) 跌破 \(\SFT\) 基线（51.8 / 52.9 vs 55.7）的深层物理原因！</li>
+  </ul>
+</div>
+
+<h3>2.3 变体二：长度归一化 DPO（Length-Normalized DPO / DPO-norm）</h3>
+
+<p>既然“砍掉 \(\piref\)”可能丢掉 \(\KL\) 安全绳，而“按序列长度 \(|y|\) 归一化”本身是件大好事——能不能<strong>把两者的优点合二为一</strong>？这就是 <a class="chip" href="../../lecture_15.pdf#page=60">PDF p.60</a> 下半页展示的第二个明星变体，也是 <strong>Tülu 3</strong> 最终在全套基准上拔得头筹的秘密武器——<strong>长度归一化 \(\DPO\)（Length-normalized DPO，简称 DPO-norm）</strong>！</p>
+
+<div class="formula">
+  \[
+  \max_{\pitheta}\;\E_{(x, y_c, y_r)\sim \mathcal{D}} \left[
+    \log\sigma\left(
+      \frac{\beta}{|y_c|}\log\frac{\pitheta(y_c \mid x)}{\piref(y_c \mid x)}
+      - \frac{\beta}{|y_r|}\log\frac{\pitheta(y_r \mid x)}{\piref(y_r \mid x)}
+    \right)
+  \right]
+  \]
+  <small>严格对照 <a class="chip" href="../../lecture_15.pdf#page=60">PDF p.60</a> 底部方程（原幻灯片沿用 Tülu 3 记号：\(y_c\) 表示 chosen 胜出回复，\(y_r\) 表示 rejected 落败回复；最大化对数似然等价于最小化其负值）。</small>
+</div>
+
+<div class="insight">
+  <span class="tag">导师深度洞察 · 为什么 DPO-norm 的最优 \(\beta\) 比标准 DPO 大出 50 倍？（打通 p.60 公式与 p.61 表格！）</span>
+  <p>当你从 <a class="chip" href="../../lecture_15.pdf#page=60">PDF p.60</a> 翻到 <a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61</a> 的 Tülu 3 实验表格时，敏锐的读者一定会瞪大眼睛：<strong>标准 \(\DPO\) 用的是 \(\beta = 0.1\)，而 <code>DPO-norm</code> 用的却是 \(\beta = 5, 10, 15\)——足足放大了 50 到 150 倍！</strong>这是写错小数点了吗？绝对不是，恰恰是数学尺度守恒的必然结果：</p>
+  <ul>
+    <li>在标准 \(\DPO\) 中，括号里的对数概率比是对整条回复的 \(|y|\) 个 token <strong>求和</strong>。假设平均回复长度 \(|y| \approx 250\) 个 token，每 token 的对数比均值约为 \(\Delta \approx 0.02\)，则整句对数比约为 \(250 \times 0.02 = 5.0\)；乘以 \(\beta = 0.1\) 后，送入 \(\sigma(\cdot)\) 的 logit 恰在黄金区间 \(0.5\) 附近，梯度健康、既不饱和也不过弱。</li>
+    <li>而在 <strong>DPO-norm</strong> 中，整句对数比被除以了序列长度 \(|y| \approx 250\)，括号里的原始差值瞬间缩小了约 250 倍（跌到 \(0.02\) 级别）！如果你还傻傻沿用标准 \(\DPO\) 的 \(\beta = 0.1\)，送入 \(\sigma(\cdot)\) 的 logit 只有 \(0.002\)，所有样本对的权重都僵死在 \(\sigma(0) \approx 0.5\) 附近，根本区分不开“已经学好的样本”和“错得离谱的样本”！</li>
+    <li>把 \(\beta\) 按比例放大到 <strong>\(5 \sim 10\)</strong>（大致等于 \(0.1 \times 50\sim 100\)），恰好把平均每 token 对数比重新拉回 \(\sigma(\cdot)\) 最灵敏的动态区间！<strong>在实战中从标准 \(\DPO\) 切换到 DPO-norm 或 \(\SimPO\) 时，如果不把 \(\beta\) 同步放大 1–2 个数量级，几乎必定调崩！</strong></li>
+  </ul>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=60">PDF p.60</a></div>
+
+<h2 id="sec-math-code">3 · 工程显微镜：标准 DPO、DPO-norm 与 SimPO 的梯度机理与 PyTorch 对照</h2>
+
+<p>为了彻底看穿这三种损失函数在反向传播时的细微差别，让我们写出它们对参数 \(\theta\) 的统一梯度结构，再用一段可直接运行的 PyTorch 风格核心代码把三者的差异钉死在工程直觉里。</p>
+
+<div class="formula">
+  \[
+  \nabla_\theta \mathcal{L}(\pitheta)
+  = -\beta \cdot \E_{(x, \yw, \yl)\sim\mathcal{D}} \Big[
+    \underbrace{\sigma\big(-\Delta_\theta(x, \yw, \yl)\big)}_{\text{动态预测错误权重 } w_\theta \in (0, 1)}
+    \cdot
+    \Big(
+      c_w \nabla_\theta \log\pitheta(\yw \mid x)
+      - c_l \nabla_\theta \log\pitheta(\yl \mid x)
+    \Big)
+  \Big]
+  \]
+  <small>三合一梯度统一视图：标准 \(\DPO\) 取 \(c_w = c_l = 1\)；DPO-norm 与 \(\SimPO\) 均取 \(c_w = \frac{1}{|\yw|},\; c_l = \frac{1}{|\yl|}\)，区别仅在于决定权重 \(w_\theta\) 的隐式奖励差 \(\Delta_\theta\) 是否减去参考模型 \(\piref\) 及边际 \(\gamma\)！</small>
+</div>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>算法变体</th>
+      <th>隐式奖励差 \(\Delta_\theta(x, \yw, \yl)\)</th>
+      <th>梯度长度系数 \((c_w, c_l)\)</th>
+      <th>\(\KL\) 锚定参考模型？</th>
+      <th>长度偏置抑制机制</th>
+      <th>典型 \(\beta\) 区间</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>标准 \(\DPO\)</strong><br>（Rafailov+ 2023）</td>
+      <td>\(\beta\log\frac{\pitheta(\yw|x)}{\piref(\yw|x)} - \beta\log\frac{\pitheta(\yl|x)}{\piref(\yl|x)}\)</td>
+      <td>\((1,\; 1)\)</td>
+      <td><strong>有（严格 \(\KL\) 闭式对应）</strong></td>
+      <td>弱：长回复的逐 token 梯度与对数比线性累加，易诱发啰嗦偏置</td>
+      <td>\(0.05 \sim 0.5\)</td>
+    </tr>
+    <tr>
+      <td><strong>长度归一化 \(\DPO\)</strong><br>（DPO-norm · Tülu 3）</td>
+      <td>\(\frac{\beta}{|\yw|}\log\frac{\pitheta(\yw|x)}{\piref(\yw|x)} - \frac{\beta}{|\yl|}\log\frac{\pitheta(\yl|x)}{\piref(\yl|x)}\)</td>
+      <td>\(\left(\frac{1}{|\yw|},\; \frac{1}{|\yl|}\right)\)</td>
+      <td><strong>有（保留 \(\piref\) 防能力遗忘）</strong></td>
+      <td><strong>极强</strong>：按 token 均分对数比与梯度，兼顾防冗长与防基座漂移</td>
+      <td>\(2.0 \sim 15.0\)<br><small>（Tülu 3 最佳 \(\beta=5\)）</small></td>
+    </tr>
+    <tr>
+      <td><strong>\(\SimPO\)</strong><br>（Meng+ 2024）</td>
+      <td>\(\frac{\beta}{|\yw|}\log\pitheta(\yw|x) - \frac{\beta}{|\yl|}\log\pitheta(\yl|x) - \gamma\)</td>
+      <td>\(\left(\frac{1}{|\yw|},\; \frac{1}{|\yl|}\right)\)</td>
+      <td><strong>无（省去 \(\piref\) 显存与前向）</strong></td>
+      <td><strong>极强</strong>：直接对齐推理期长度归一化平均对数似然 + 边际 \(\gamma\)</td>
+      <td>\(2.0 \sim 10.0\)<br><small>（\(\gamma/\beta \approx 0.3\text{--}0.5\)）</small></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>请看下面这段不到 35 行的 PyTorch 核心损失实现——你会惊讶地发现，三种在论文里吵得不可开交的算法，在代码层面其实只差<strong>是否除以回复长度 <code>len_w / len_l</code></strong>、<strong>是否减去参考模型对数概率</strong>以及<strong>是否减去边际 <code>gamma</code></strong> 这三处开关：</p>
+
+<pre class="code-block"><code>import torch
+import torch.nn.functional as F
+
+def preference_loss(
+    pi_logp_w, pi_logp_l,       # shape: [B], 策略模型在胜出/落败回复上的 token 对数概率之和
+    len_w, len_l,               # shape: [B], 胜出/落败回复的有效 token 长度（不含 prompt 与 padding）
+    ref_logp_w=None,            # shape: [B], 参考模型对数概率之和（SimPO 时为 None）
+    ref_logp_l=None,
+    mode="dpo_norm",            # 可选: "dpo" | "dpo_norm" | "simpo"
+    beta=5.0,                   # 注意: "dpo" 典型取 0.1; "dpo_norm"/"simpo" 典型取 2.0~10.0
+    gamma_beta_ratio=0.5,       # 仅 SimPO 使用: gamma = beta * gamma_beta_ratio
+    nll_coef=0.0,               # Llama 3 工业稳健补丁: 例如 0.2，防止 chosen 概率整体塌陷
+):
+    if mode == "dpo":
+        # 标准 DPO: 未做长度归一化，依赖 pi_ref 提供 KL 锚点
+        logits = beta * ((pi_logp_w - ref_logp_w) - (pi_logp_l - ref_logp_l))
+    elif mode == "dpo_norm":
+        # Tülu 3 冠军 DPO-norm: 既保留 pi_ref 防止能力遗忘，又按序列长度归一化抑制冗长偏置
+        r_w = (pi_logp_w - ref_logp_w) / len_w
+        r_l = (pi_logp_l - ref_logp_l) / len_l
+        logits = beta * (r_w - r_l)
+    elif mode == "simpo":
+        # Meng et al. (2024) SimPO: 零参考模型 + 长度归一化 + 目标边际 gamma
+        gamma = beta * gamma_beta_ratio
+        logits = beta * (pi_logp_w / len_w - pi_logp_l / len_l) - gamma
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
+
+    loss = -F.logsigmoid(logits).mean()
+    if nll_coef &gt; 0.0:
+        # 可选: 加入胜出回复的平均 NLL 正则（Llama 3 / RPO 技巧），防止正负概率双双下滑
+        loss = loss + nll_coef * (-pi_logp_w / len_w).mean()
+    return loss</code></pre>
+
+<div class="note">
+  <span class="tag">细品代码背后的理论微调（Rigorous Caveat）</span>
+  <p>请留心一个纯数学细节：在 <strong>DPO-norm</strong> 中，由于我们在对数比前除以了各自序列的真实长度 \(|y_c|\) 和 \(|y_r|\)，它<strong>不再严格等价于</strong>模块 6 中那个以整句 \(\DKL(\pitheta(\cdot \mid x) \| \piref(\cdot \mid x))\) 为约束的原始非参数变分闭式解（等价于对不同长度的序列施加了长度加权的 \(\KL\) 惩罚）。然而，在大模型后训练这个“启发式目标与真实人类效用本就存在落差”的工程世界里，<strong>数学推导上少了一点点形式纯粹，实证中却换来了抗长度偏置和跨任务稳定性的巨大跃升</strong>——这正是从理论派走向工业大师的必经领悟！</p>
+</div>
+
+<h2 id="sec-showdown">4 · 经验迷雾中的终极对决：PPO vs DPO 到底谁更强？</h2>
+
+<p>现在来到整场讲座最具戏剧性的一页——<a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61</a>（<em>But PPO does too (and sometimes better?)</em>）。Tatsu Hashimoto 在副标题里写下了两句极其清醒的科学方法论警句：</p>
+<ul>
+  <li><em>“The trickiness of RL-related empirical work..”</em>（强化学习相关实证研究的棘手之处……）</li>
+  <li><em>“Lots of results are highly contingent (on the specifics of the experiment setup)”</em>（大量实验结论高度依赖于具体实验设置的细枝末节！）</li>
+</ul>
+
+<p>为了向学生直观演示“为什么千万别轻信某篇论文标题里一句简单的‘A 吊打 B’”，Tatsu 在 <a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61</a> 上左右并排贴出了<strong>同一研究机构（Allen Institute for AI 与华盛顿大学，核心作者 Nathan Lambert、Hamish Ivison、Valentina Pyatkin、Hannaneh Hajishirzi 高度重合！）</strong>在 2024 年发表的两篇重磅研究——你会震惊地看到，<strong>就在同一个实验室手里，左图是 \(\PPO\) 步步高升击败 \(\DPO\)，右表却是长度归一化 \(\DPO\)（DPO-norm）力压 \(\PPO\) 夺冠！</strong>让我们逐一做显微镜级法医拆解！</p>
+
+<h3>4.1 左图实证：Ivison et al. (2024) — <em>Unpacking DPO and PPO</em></h3>
+
+<div class="paper-card">
+  <h3>Unpacking DPO and PPO: Disentangling Best Practices for Learning from Preference Feedback</h3>
+  <div class="paper-meta">
+    <strong>Hamish Ivison, Yizhong Wang, Jiacheng Liu, Zeqiu Wu, Valentina Pyatkin, Nathan Lambert, Noah A. Smith, Yejin Choi, Hannaneh Hajishirzi</strong> · <span class="org">Allen Institute for AI &amp; University of Washington · NeurIPS 2024</span> · 幻灯片锚点：<a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61 左图</a>
+  </div>
+  <div class="tldr">核心定位：在严格控制变量下拆解“偏好数据质量”、“算法选择（\(\DPO\) vs \(\PPO\)）”、“奖励模型规模”与“提示混合”四大因素究竟各自贡献了多少分。结论振聋发聩：<strong>偏好数据质量的收益大于算法切换，但当所有条件拉齐并充分调优后，在线 \(\PPO\) 叠加更大的奖励模型确实稳定超越离线 \(\DPO\)！</strong></div>
+
+  <h4>逐柱复刻 PDF p.61 左图全套实证阶梯（Aggregated Perf. on All Evals）</h4>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>实验阶段（从左至右）</th>
+        <th>配置说明</th>
+        <th>综合评测均分</th>
+        <th>较上一步净增幅</th>
+        <th>核心工程启示</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Initial SFT</strong></td>
+        <td>初始监督微调基线</td>
+        <td><strong>56.8</strong></td>
+        <td>基线（0.0）</td>
+        <td>高质量 \(\SFT\) 决定了后训练起跑线</td>
+      </tr>
+      <tr>
+        <td><strong>2. DPO w. Weak Pref. Data</strong></td>
+        <td>使用较弱偏好数据集跑离线 \(\DPO\)</td>
+        <td><strong>58.1</strong></td>
+        <td><strong>+1.3</strong></td>
+        <td>即便是弱偏好数据，\(\DPO\) 也能带来稳健起步收益</td>
+      </tr>
+      <tr>
+        <td><strong>3. DPO w. Better Pref. Data</strong></td>
+        <td>算法不变，仅升级高质量偏好数据</td>
+        <td><strong>61.0</strong></td>
+        <td><strong>+2.9（全场最大单步跃升！）</strong></td>
+        <td><strong>数据质量压倒算法微调</strong>：光换好数据就涨了近 3 分，是换成 \(\PPO\) 收益的 2.4 倍！</td>
+      </tr>
+      <tr>
+        <td><strong>4. DPO → PPO</strong></td>
+        <td>固定同批高质量偏好数据，离线 \(\DPO\) 换在线 \(\PPO\)</td>
+        <td><strong>62.2</strong></td>
+        <td><strong>+1.2</strong></td>
+        <td>在同等偏好数据与充分调优下，在线探索（On-policy）确实突破了离线 \(\DPO\) 的天花板</td>
+      </tr>
+      <tr>
+        <td><strong>5. PPO w. Bigger Reward Model</strong></td>
+        <td>保持 \(\PPO\)，把奖励模型容量进一步放大</td>
+        <td><strong>62.8（全场最高！）</strong></td>
+        <td><strong>+0.6</strong></td>
+        <td><strong>\(\PPO\) 独有的不对称优势</strong>：可以用比策略模型更大的 RM（如 13B/70B RM 指导 7B 策略）突破“策略自身容量即 RM 上限”的 \(\DPO\) 隐含瓶颈！</td>
+      </tr>
+      <tr>
+        <td><strong>6. PPO w. Mixed Prompts</strong></td>
+        <td>在 \(\PPO\) 在线采样中混入更杂的提示分布</td>
+        <td><strong>62.4</strong></td>
+        <td><strong>−0.4（微降）</strong></td>
+        <td>说明 \(\PPO\) 对提示分布与训练配比依然敏感，并非“无脑加数据就必涨”</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<h3>4.2 右表实证：Tülu 3 (Lambert et al., 2024) — 同一批作者在全技能套件上的“反转”</h3>
+
+<p>紧接着，把目光移向 <a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61</a> 右侧的 <strong>Tülu 3</strong>（Lambert et al., 2024）消融总表。在这项面向前沿开源旗舰的全方位综合基准评测（涵盖指令遵循、数学、代码、知识问答、安全拒答等十余项硬核评测均值）中，同一支团队把 \(\SimPO\)、标准 \(\DPO\)、\(\PPO\) 与 <code>DPO-norm</code> 拉到同一张擂台上同场竞技。请务必逐行细读下面这张<strong>逐字复刻自 PDF p.61 原图</strong>的 12 行成绩单——里面藏着后训练调参最宝贵的血泪教训：</p>
+
+<div class="paper-card">
+  <h3>Tülu 3: Pushing Frontiers in Open Language Model Post-Training（偏好优化消融全表）</h3>
+  <div class="paper-meta">
+    <strong>Nathan Lambert, Jacob Morrison, Valentina Pyatkin, Shengyi Huang, Hamish Ivison, Faeze Brahman, ..., Hannaneh Hajishirzi</strong> · <span class="org">Allen Institute for AI &amp; UW (2024)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61 右表</a>
+  </div>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>Algorithm</th>
+        <th>LR</th>
+        <th>\(\gamma - \beta\) ratio</th>
+        <th>\(\beta\)</th>
+        <th>Epochs</th>
+        <th>Batch Size</th>
+        <th>Average Score</th>
+        <th>导师诊断批注</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>SFT Base</strong></td>
+        <td>-</td>
+        <td>-</td>
+        <td>-</td>
+        <td>-</td>
+        <td>-</td>
+        <td><strong>55.7</strong></td>
+        <td>强力 \(\SFT\) 基线（已很难轻松超越！）</td>
+      </tr>
+      <tr>
+        <td>SimPO</td>
+        <td>5.00E-07</td>
+        <td>0.5</td>
+        <td>2</td>
+        <td>1</td>
+        <td>128</td>
+        <td>51.8</td>
+        <td>比 SFT 基线倒退 <strong>−3.9 分</strong>（缺少 \(\piref\) 锚定导致广泛技能漂移）</td>
+      </tr>
+      <tr>
+        <td>SimPO</td>
+        <td>5.00E-07</td>
+        <td>0.3</td>
+        <td>10</td>
+        <td>1</td>
+        <td>128</td>
+        <td>52.9</td>
+        <td>调大 \(\beta\)、降边际比后略回升，但仍落后 SFT −2.8 分</td>
+      </tr>
+      <tr>
+        <td>DPO</td>
+        <td>5.00E-07</td>
+        <td>-</td>
+        <td>0.1</td>
+        <td>3</td>
+        <td>32</td>
+        <td>55.2</td>
+        <td>标准 \(\DPO\) 跑 3 epochs 略微过拟合，落后 SFT −0.5 分</td>
+      </tr>
+      <tr>
+        <td>PPO</td>
+        <td>1.00E-06</td>
+        <td>-</td>
+        <td>0.0325</td>
+        <td>1</td>
+        <td>64</td>
+        <td>54.5</td>
+        <td>\(\KL\) 惩罚略松（0.0325），均分不及 SFT（−1.2）</td>
+      </tr>
+      <tr>
+        <td>PPO</td>
+        <td>1.00E-06</td>
+        <td>-</td>
+        <td>0.05</td>
+        <td>1</td>
+        <td>64</td>
+        <td>55.5</td>
+        <td>收紧 \(\KL\) 后大幅回暖（+1.0），接近 SFT 基线但仍未夺冠</td>
+      </tr>
+      <tr>
+        <td>DPO-norm</td>
+        <td>1.00E-07</td>
+        <td>-</td>
+        <td>5</td>
+        <td>3</td>
+        <td>32</td>
+        <td>56.1</td>
+        <td>降低 LR 到 1e-7 后 3 epochs 稳健超越 SFT（+0.4）</td>
+      </tr>
+      <tr>
+        <td>DPO-norm</td>
+        <td>5.00E-07</td>
+        <td>-</td>
+        <td>10</td>
+        <td>3</td>
+        <td>32</td>
+        <td>55.2</td>
+        <td>LR=5e-7 跑 3 epochs 即使 \(\beta=10\) 仍轻度过拟合</td>
+      </tr>
+      <tr>
+        <td>DPO-norm</td>
+        <td>5.00E-07</td>
+        <td>-</td>
+        <td>15</td>
+        <td>3</td>
+        <td>32</td>
+        <td>55.7</td>
+        <td>进一步收紧 \(\beta=15\) 刚好打平 SFT 基线</td>
+      </tr>
+      <tr>
+        <td>DPO-norm</td>
+        <td>5.00E-07</td>
+        <td>-</td>
+        <td>2</td>
+        <td>3</td>
+        <td>32</td>
+        <td><strong>46.8</strong></td>
+        <td><strong>灾难性崩盘（−8.9 分！）</strong>：\(\beta=2\) 过小 + 3 epochs 导致严重偏离基座</td>
+      </tr>
+      <tr>
+        <td>DPO-norm</td>
+        <td>5.00E-07</td>
+        <td>-</td>
+        <td>5</td>
+        <td>3</td>
+        <td>32</td>
+        <td>53.4</td>
+        <td>同为 \(\beta=5\)，仅仅因为多训了 2 个 epoch（3 vs 1）就暴跌 <strong>−3.9 分</strong>！</td>
+      </tr>
+      <tr>
+        <td><strong>DPO-norm</strong></td>
+        <td><strong>5.00E-07</strong></td>
+        <td><strong>-</strong></td>
+        <td><strong>5</strong></td>
+        <td><strong>1</strong></td>
+        <td><strong>32</strong></td>
+        <td><strong>57.3（全场冠军！）</strong></td>
+        <td><strong>1 epoch + 适中 \(\beta=5\) 斩获全场最高 57.3（+1.6 胜 SFT，+1.8 胜 PPO）！</strong></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="insight">
+  <span class="tag">导师解谜 · 为什么同一个实验室在左右两项研究里得出不同冠军？看懂 RL 实证的四大“隐变量”！</span>
+  <p>对照 <a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61</a> 左右两边的表面矛盾，恰恰能让你真正看穿所有 \(\PPO\) vs \(\DPO\) 论文争论的本质——胜负从来不是由算法名字决定的，而是由四个强耦合的实验隐变量决定的：</p>
+  <ol>
+    <li><strong>隐变量一：超参数悬崖的巨大跨度（甚至大于算法本身的差距！）</strong>。请盯紧 Tülu 3 表格的最后三行：同样是 <code>DPO-norm</code>、同样 <code>LR=5e-7</code>、同样 <code>Batch Size=32</code>，最佳配置（\(\beta=5, 1\text{ epoch}\)）高达 <strong>57.3</strong>，而把轮数改成 3 epochs 就跌到 <strong>53.4</strong>，把 \(\beta\) 调成 2 更是雪崩到 <strong>46.8</strong>——<strong>同一个算法换两组超参能差出 10.5 分，远超 \(\PPO\) 与 \(\DPO\) 之间 1–2 分的差距！</strong>任何缺乏等预算超参扫描的“算法对比”结论都极不可靠。</li>
+    <li><strong>隐变量二：离线数据新鲜度（On-policyness）与 RM 规模不对称</strong>。在 Ivison et al. 左图（以及 Xu et al. 2024 <em>Is DPO Superior to PPO for LLM Alignment?</em> 的系统研究）中，当奖励模型比策略模型更大、或任务涉及强推理/代码且偏好数据来自旧模型（严重离策略）时，<strong>在线 \(\PPO\) 凭借持续在线采样 + 独立高容量的奖励模型稳占上风</strong>（左图 62.8 vs 61.0）。相反，当 \(\DPO\) 使用从当轮强 \(\SFT\) 现采的新鲜高质数据（如 Tülu 3 的在策略偏好对 + 长度归一化 DPO-norm），离线偏移大幅缩小，<code>DPO-norm</code> 立刻反超未配更大 RM 的 \(\PPO\)（57.3 vs 55.5）！</li>
+    <li><strong>隐变量三：评测集结构——聊天风格基准 vs 全技能知识/推理基准</strong>。\(\SimPO\) 在原论文的 AlpacaEval 2 与 Arena-Hard（纯开放式聊天胜率评测）上表现耀眼，但在 Tülu 3 囊括了 GSM8K、MATH、MMLU、IFEval、BBH、HumanEval、Safety 的综合均分里却跌到 51.8–52.9（低于 SFT 基线 55.7）！因为<strong>没有 \(\piref\) 约束的 \(\SimPO\) 很容易牺牲客观准确率去换取聊天风格锐度</strong>；而强约束的 <code>DPO-norm</code> 恰好守住了综合能力！</li>
+    <li><strong>隐变量四：奖励信号是否可验证（Verifiable vs Subjective）</strong>。对于主观开放聊天（偏好本身含噪、奖励模型易被钻空子），极简稳健的<strong>迭代 DPO-norm</strong> 性价比极高；而到了 2025–2026 的<strong>高难数学、竞赛编程与多步推理任务</strong>（可精确验证对错、需要模型自主在线探索长思维链 CoT），以 \(\PPO\) / GRPO 为代表的<strong>在线强化学习（On-policy RL）</strong>便展现出离线 \(\DPO\) 难以企及的探索上限（也正是 Lecture 16 的核心主题！）。</li>
+  </ol>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61</a></div>
+
+<h2 id="sec-matrix">5 · 架构师选型全景矩阵：PPO vs 离线 DPO vs 迭代 DPO vs DPO-norm vs SimPO</h2>
+
+<p>在把模块 5（\(\PPO\)）、模块 6（标准 \(\DPO\)）与本模块（Llama 3 迭代 \(\DPO\)、\(\SimPO\)、DPO-norm）全部打通后，让我们用一张高清设计空间对比图和一张工程选型总表，把现代偏好优化的全部五条技术路线收束成一张随时可查的架构师作战地图：</p>
+
+<!-- 原创高清 SVG 7-2：五种偏好优化算法设计空间与显存/在策略权衡图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 840 405" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="偏好优化五条技术路线对比图：左面板展示在策略探索能力与工程复杂度的二维设计空间，右面板展示驻留 GPU 模型数量与显存占用结构">
+    <rect x="0" y="0" width="840" height="405" rx="10" fill="#faf8f3"/>
+    <text x="420" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">偏好优化五条工业路线全景权衡：探索能力、系统复杂度与 GPU 显存结构</text>
+    <text x="420" y="43" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">从单模型极简的 SimPO 到四模型在线探索的 PPO，没有放之四海而皆准的银弹，只有匹配业务与算力的帕累托前沿</text>
+
+    <!-- 左面板：二维设计空间 (x: 24..430, y: 60..370) -->
+    <rect x="24" y="60" width="406" height="310" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.3"/>
+    <text x="227" y="82" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">设计空间：在策略探索度 vs 工程实现复杂度</text>
+
+    <!-- 坐标轴 -->
+    <line x1="74" y1="322" x2="404" y2="322" stroke="#4c4636" stroke-width="1.5"/>
+    <polygon points="402,318 411,322 402,326" fill="#4c4636"/>
+    <line x1="74" y1="322" x2="74" y2="104" stroke="#4c4636" stroke-width="1.5"/>
+    <polygon points="70,106 74,97 78,106" fill="#4c4636"/>
+
+    <!-- 网格虚线 -->
+    <line x1="74" y1="250" x2="402" y2="250" stroke="#ede7da" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="74" y1="178" x2="402" y2="178" stroke="#ede7da" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="184" y1="106" x2="184" y2="322" stroke="#ede7da" stroke-width="1" stroke-dasharray="3,3"/>
+    <line x1="294" y1="106" x2="294" y2="322" stroke="#ede7da" stroke-width="1" stroke-dasharray="3,3"/>
+
+    <!-- 轴标签 -->
+    <text x="240" y="346" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="600" fill="#4c4636">在策略程度 / 在线探索与抗分布偏移能力 →</text>
+    <text x="42" y="214" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="600" fill="#4c4636" transform="rotate(-90 42 214)">系统复杂度与调参门槛 →</text>
+    <text x="112" y="334" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">纯离线静态</text>
+    <text x="240" y="334" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">多轮半在线</text>
+    <text x="362" y="334" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">全在线每步采样</text>
+
+    <!-- 帕累托甜点区背景 -->
+    <rect x="186" y="160" width="212" height="84" rx="14" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="4,3"/>
+    <text x="292" y="236" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="600" fill="#1f5a4c">工业开源甜蜜区（Llama 3 / Tülu 3）</text>
+
+    <!-- 节点 1: SimPO -->
+    <circle cx="100" cy="300" r="7.5" fill="#605690"/>
+    <text x="114" y="297" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#605690">SimPO</text>
+    <text x="114" y="310" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#78705d">零 π_ref · 显存最省</text>
+
+    <!-- 节点 2: 离线标准 DPO -->
+    <circle cx="100" cy="260" r="7.5" fill="#9c7a2a"/>
+    <text x="114" y="256" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#9c7a2a">离线标准 DPO</text>
+    <text x="114" y="269" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#78705d">简单稳健 · 易长偏置</text>
+
+    <!-- 节点 3: DPO-norm -->
+    <circle cx="202" cy="208" r="8.5" fill="#1f5a4c"/>
+    <text x="216" y="204" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">DPO-norm</text>
+    <text x="216" y="217" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#1f5a4c">Tülu 3 冠军 (57.3)</text>
+
+    <!-- 节点 4: 迭代 DPO + Expert Iter -->
+    <circle cx="266" cy="178" r="9" fill="#2b6cb0"/>
+    <text x="280" y="174" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#2b6cb0">迭代 DPO + 拒绝采样</text>
+    <text x="280" y="187" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#4c4636">Llama 3 405B 配方</text>
+
+    <!-- 节点 5: 在线 PPO -->
+    <circle cx="364" cy="122" r="9.5" fill="#a1522c"/>
+    <text x="350" y="111" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">在线 PPO（+大 RM）</text>
+    <text x="350" y="124" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#78705d">Ivison+ 冠军 (62.8)</text>
+    <text x="350" y="137" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#78705d">强推理上限 · 极娇气</text>
+
+    <!-- 右面板：GPU 驻留模型与显存/机制对照 (x: 446..816, y: 60..370) -->
+    <rect x="446" y="60" width="370" height="310" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.3"/>
+    <text x="631" y="82" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">训练期 GPU 驻留模型对比（内存主干）</text>
+
+    <!-- 行 1: PPO (4 models) -->
+    <text x="462" y="112" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#a1522c">在线 PPO（4 份模型 + 在线生成引擎）</text>
+    <rect x="462" y="120" width="80" height="34" rx="5" fill="#2b6cb0"/>
+    <text x="502" y="135" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">Policy π_θ</text>
+    <text x="502" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#dbeafe">可训+优化器</text>
+
+    <rect x="548" y="120" width="80" height="34" rx="5" fill="#a1522c"/>
+    <text x="588" y="135" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">Critic V_ψ</text>
+    <text x="588" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#fde8dd">可训+优化器</text>
+
+    <rect x="634" y="120" width="80" height="34" rx="5" fill="#7e8794"/>
+    <text x="674" y="135" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#ffffff">Ref π_ref</text>
+    <text x="674" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#edf1f5">冻结前向</text>
+
+    <rect x="720" y="120" width="80" height="34" rx="5" fill="#9c7a2a"/>
+    <text x="760" y="135" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#ffffff">Reward RM</text>
+    <text x="760" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#faf4e1">冻结(可更大)</text>
+
+    <!-- 行 2: DPO / DPO-norm (2 models) -->
+    <text x="462" y="184" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">标准 DPO / DPO-norm（2 份模型 · 纯监督）</text>
+    <rect x="462" y="192" width="120" height="34" rx="5" fill="#2b6cb0"/>
+    <text x="522" y="207" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">Policy π_θ</text>
+    <text x="522" y="220" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#dbeafe">可训 + AdamW 状态</text>
+
+    <rect x="588" y="192" width="112" height="34" rx="5" fill="#7e8794"/>
+    <text x="644" y="207" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#ffffff">Ref π_ref（可缓存）</text>
+    <text x="644" y="220" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#edf1f5">冻结前向 · 守住 KL</text>
+
+    <rect x="706" y="192" width="94" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="753" y="207" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">省去 Critic</text>
+    <text x="753" y="220" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#1f5a4c">与在线采样！</text>
+
+    <!-- 行 3: SimPO (1 model) -->
+    <text x="462" y="256" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#605690">SimPO（仅 1 份模型 · 零参考模型）</text>
+    <rect x="462" y="264" width="142" height="34" rx="5" fill="#605690"/>
+    <text x="533" y="279" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">仅 Policy π_θ</text>
+    <text x="533" y="292" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#f0edf8">均摊 logP + 边际 γ</text>
+
+    <rect x="610" y="264" width="190" height="34" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+    <text x="705" y="279" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#605690">前向算力立降约 50%</text>
+    <text x="705" y="292" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#4c4636">但失去 π_ref 锚点，多任务易漂移</text>
+
+    <!-- 底部提示框 -->
+    <rect x="462" y="314" width="338" height="42" rx="6" fill="#faf4e1" stroke="#d9c68a" stroke-width="1"/>
+    <text x="631" y="331" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#5c4d22">注意：迭代 DPO 在“训练步”仅驻留 2 模型，但轮间离线阶段</text>
+    <text x="631" y="347" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#5c4d22">仍需独立推理集群跑 K 次采样与 RM 拒绝采样（时空解耦！）</text>
+
+    <text x="420" y="392" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">工程口诀：先卷偏好数据质量（+2.9 分），再选长度归一化 DPO / 迭代 DPO 稳拿高分，强推理或超大 RM 时上在线 RL！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 7-2</strong> · 五大偏好优化路线的二维设计空间与训练期 GPU 驻留模型对照图。离线 \(\DPO\) 与 \(\SimPO\) 极大地简化了训练系统，迭代 \(\DPO\)（Llama 3）用“轮间离线采样”实现了时空解耦的半在线逼近，而在线 \(\PPO\) 则以四模型协同与高调参门槛换取了高难推理与异构大 RM 指导下的最高能力天花板。</div>
+</div>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>评估维度</th>
+      <th>在线 \(\PPO\)</th>
+      <th>单轮离线 \(\DPO\)</th>
+      <th>迭代 \(\DPO\) + 拒绝采样（Llama 3）</th>
+      <th>长度归一化 \(\DPO\)（DPO-norm）</th>
+      <th>\(\SimPO\)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>数据新鲜度</strong></td>
+      <td><strong>完全在策略（On-policy）</strong>：每步在线采样</td>
+      <td>纯离线（Off-policy）：易受分布偏移制约</td>
+      <td><strong>半在线（多轮刷新）</strong>：每轮用最新检查点现采</td>
+      <td>离线或半在线皆可（配合在策略数据最佳）</td>
+      <td>离线或半在线皆可</td>
+    </tr>
+    <tr>
+      <td><strong>独立奖励模型</strong></td>
+      <td>必须（且可比策略大得多！）</td>
+      <td>不需要</td>
+      <td><strong>轮间需要</strong>（驱动拒绝采样过滤 \(\SFT\)）</td>
+      <td>不需要</td>
+      <td>不需要</td>
+    </tr>
+    <tr>
+      <td><strong>训练驻留模型</strong></td>
+      <td><strong>4 份</strong>（Policy + Critic + Ref + RM）</td>
+      <td>2 份（Policy + Ref，Ref 可离线缓存）</td>
+      <td>训练步仅 2 份（采样与 RM 时空解耦）</td>
+      <td>2 份（Policy + Ref）</td>
+      <td><strong>1 份</strong>（仅 Policy，极省显存）</td>
+    </tr>
+    <tr>
+      <td><strong>抗长度偏置</strong></td>
+      <td>依赖 RM 是否去长偏置（默认严重）</td>
+      <td>较弱（逐 token 求和易放纵啰嗦）</td>
+      <td>中等（依赖 RM 过滤与数据配比）</td>
+      <td><strong>强</strong>（除以 \(|y_c|, |y_r|\) 直接去长偏置）</td>
+      <td><strong>强</strong>（长度归一化对齐推理指标）</td>
+    </tr>
+    <tr>
+      <td><strong>多任务防遗忘</strong></td>
+      <td>强（显式逐 token \(\KL\) + ptx 项）</td>
+      <td>强（隐式 \(\piref\) \(\KL\) 锚定）</td>
+      <td><strong>极强</strong>（每轮混入专项 \(\SFT\) + 0.2 NLL 正则）</td>
+      <td><strong>极强</strong>（Tülu 3 全技能 57.3 冠军）</td>
+      <td><strong>较弱</strong>（无 \(\piref\)，全技能易漂移）</td>
+    </tr>
+    <tr>
+      <td><strong>超参敏感度</strong></td>
+      <td>极高（裁剪 \(\epsilon\)、GAE、Critic 预热、\(\KL\) 系数）</td>
+      <td>中低（LR、\(\beta \approx 0.1\)、Epoch）</td>
+      <td>中等（轮数、\(K\) 采样数、NLL 系数）</td>
+      <td><strong>中高</strong>（对 \(\beta \in [5, 15]\) 与 Epoch=1 极敏感！）</td>
+      <td>高（对 \(\beta\)、\(\gamma/\beta\)、LR 敏感）</td>
+    </tr>
+    <tr>
+      <td><strong>最擅长战场</strong></td>
+      <td>高难数学/代码推理、可验证奖励、超大 RM 蒸馏</td>
+      <td>小团队快速原型、学术基线复现</td>
+      <td>70B–405B 开源旗舰通用对话与全能助手</td>
+      <td>预算有限但追求全技能综合高分的通用对齐</td>
+      <td>显存紧缺的轻量级纯聊天风格微调</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="sec-quiz">6 · 本模块分级自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [机制辨析 · 打破“Llama 3 用 DPO 就不需要 RM”的迷思] 对照 <a class="chip" href="../../lecture_15.pdf#page=59">PDF p.59</a> 的 Llama 3 后训练架构图回答：(1) 既然 \(\DPO\) 损失函数里根本没有显式奖励模型 \(r_\phi\)，为什么 Llama 3 架构图的正左侧依然画着一个巨大的蓝色 <code>Reward Model</code>？它在流水线里承担什么不可替代的职责？(2) 为什么 Llama 3 要坚持多轮迭代而不是只跑一轮离线 \(\DPO\)？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>奖励模型（RM）在 Llama 3 中的核心职责</strong>：原图底部同一份“成对人类标注 + 分能力二元偏好数据”兵分两路——右路喂给 <code>DPO Training</code>，左路专门用来训练 <code>Reward Model</code>。该 RM 并不进入在线 \(\PPO\) 梯度回传，而是负责在每一轮对最新最优模型生成的 \(K\) 条候选回复执行<strong>拒绝采样（Rejection Sampling / 专家迭代）</strong>，挑出得分最高的优胜回答转化为高质量 <code>SFT Data</code>，以提升当轮 \(\SFT\) 锚点模型的能力上限。</li>
+        <li><strong>多轮迭代的必要性</strong>：单轮离线 \(\DPO\) 面对的是静态旧策略采样出的偏好对，一旦策略 \(\pitheta\) 进化到分布外区域就会遭遇严重的<strong>分布偏移（Distribution Shift）</strong>——模型的新缺陷得不到任何负梯度纠正。通过将当轮最优 <code>Final DPO Model</code> 回流顶部重新对提示生成 \(K\) 条新候选、重新筛选并采集新一轮偏好对，Llama 3 用稳健的纯监督工程架构实现了对在线探索（On-policy）的高效逼近。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [定量计算 · SimPO 与 DPO-norm 的 \(\beta\) 尺度与边际推导] 假设一条指令 \(x\) 对应的胜出回复长度为 \(|\yw| = 200\) tokens、落败回复长度为 \(|\yl| = 100\) tokens。在当前策略 \(\pitheta\) 下，总对数概率分别为 \(\log\pitheta(\yw \mid x) = -120\)、\(\log\pitheta(\yl \mid x) = -70\)；在参考模型 \(\piref\) 下，总对数概率分别为 \(\log\piref(\yw \mid x) = -140\)、\(\log\piref(\yl \mid x) = -75\)。(1) 分别计算<strong>标准 \(\DPO\)</strong>（取 \(\beta = 0.1\)）、<strong>DPO-norm</strong>（取 \(\beta = 5.0\)）与 <strong>\(\SimPO\)</strong>（取 \(\beta = 5.0, \gamma/\beta = 0.3\)）送入 \(\log\sigma(\cdot)\) 括号内的精确 logit 数值；(2) 从数值对比中解释为什么标准 \(\DPO\) 与 <code>DPO-norm</code> 的 \(\beta\) 相差高达 50 倍！</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>逐一精确计算</strong>：
+          <ul>
+            <li><strong>标准 \(\DPO\)（\(\beta = 0.1\)）</strong>：
+              \[\Delta_{\DPO} = 0.1 \times \big[(-120 - (-140)) - (-70 - (-75))\big] = 0.1 \times (20 - 5) = \mathbf{1.50}\]</li>
+            <li><strong>DPO-norm（\(\beta = 5.0\)）</strong>：
+              \[\Delta_{\text{norm}} = 5.0 \times \left(\frac{-120 - (-140)}{200} - \frac{-70 - (-75)}{100}\right) = 5.0 \times (0.10 - 0.05) = \mathbf{0.25}\]</li>
+            <li><strong>\(\SimPO\)（\(\beta = 5.0,\; \gamma = 5.0 \times 0.3 = 1.5\)）</strong>：
+              \[\Delta_{\SimPO} = 5.0 \times \left(\frac{-120}{200} - \frac{-70}{100}\right) - 1.5 = 5.0 \times (-0.60 + 0.70) - 1.5 = 0.50 - 1.5 = \mathbf{-1.00}\]
+              （注意：此时胜出回复每 token 平均对数概率仅领先 \(0.10\) nats，尚未达到 \(\gamma/\beta = 0.30\) 的目标边际，因此 \(\Delta_{\SimPO} = -1.00 &lt; 0\)，\(\SimPO\) 会继续施加较大权重 \(\sigma(+1.0) \approx 0.731\) 把差距拉大！）</li>
+          </ul>
+        </li>
+        <li><strong>为何 \(\beta\) 差出 50 倍</strong>：标准 \(\DPO\) 的对数比是整句 100–200 个 token 的累加和（数值量级为 \(O(10)\)），乘以 \(\beta = 0.1\) 刚好落在 \(O(1)\) 灵敏区间；而 <code>DPO-norm</code> 与 \(\SimPO\) 除以了序列长度 \(|y|\)（数值瞬间缩小 100–200 倍至 \(O(0.05\text{--}0.1)\)），若不将 \(\beta\) 同步放大至 \(5\text{--}10\)，logit 将缩水至接近 0，导致 \(\DPO\) 的错误率动态加权机制失效。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [实证法医学 · 精读 Tülu 3 表格的三大反常现象] 审视 <a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61</a> 右侧的 Tülu 3 消融表格（<code>SFT Base = 55.7</code>）：(1) 为什么 \(\SimPO\) 两组配置（51.8 与 52.9）全部显著输给了未经任何偏好优化的 <code>SFT Base</code>（55.7）？(2) 为什么同一算法 <code>DPO-norm</code> 在 <code>LR=5e-7, BS=32, β=5</code> 下跑 <strong>1 epoch 拿 57.3 夺冠</strong>，跑 <strong>3 epochs 却跌至 53.4</strong>，而把 \(\beta\) 调小至 2 更是崩盘到 <strong>46.8</strong>？请用数学机理给出诊断。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>\(\SimPO\) 跌破 SFT 基线的根源</strong>：Tülu 3 的 Average Score 汇总了涵盖数学、代码、知识问答、指令遵循与安全的全套广泛基准，而不仅是开放聊天风格胜率。\(\SimPO\) 彻底移除了参考模型 \(\piref\)，丧失了 \(\KL\) 锚定护栏；在强行拉大目标边际 \(\gamma\) 的过程中，策略分布过度偏离原本博学的 \(\SFT\) 基座，造成客观知识与多任务格式能力退化（对齐税爆发）。</li>
+        <li><strong><code>DPO-norm</code> 超参悬崖的数学诊断</strong>：
+          <ul>
+            <li><strong>Epochs 1 → 3 暴跌（57.3 → 53.4）</strong>：离线偏好数据集规模有限且存在标签噪声；多跑 2 轮会让策略严重过拟合静态偏好对，同时持续的负梯度会拉低似然质量（且离策略程度不断加深）。注意当 LR 降到 <code>1e-7</code> 时，3 epochs 反而能拿到 <code>56.1</code>——说明总有效更新步长 \(\text{LR} \times \text{Epochs}\) 才是过拟合红线！</li>
+            <li><strong>\(\beta = 5 \to 2\) 雪崩（53.4 → 46.8）</strong>：在 \(\DPO\) 家族中，\(\beta\) 恰好是 \(\KL\) 惩罚强度系数！\(\beta\) 越小，允许策略偏离 \(\piref\) 的自由度就越大（相当于放松了牵引绳）。在 <code>DPO-norm</code> 除以长度后，\(\beta = 2\) 相当于极弱的 \(\KL\) 约束，再叠加 3 epochs 强训练，模型迅速偏离 \(\piref\) 发生奖励过度优化与语言退化，跌落至 46.8。</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [跨论文仲裁 · 为什么 Ivison+ 2024 是 PPO 赢，而 Tülu 3 却是 DPO-norm 赢？] 面对同一批 Ai2 / UW 作者在 <a class="chip" href="../../lecture_15.pdf#page=61">PDF p.61</a> 左右两侧给出的不同冠军，如果你的产品总监拿着左图说“快把我们的 DPO 全换成 PPO”，或者拿着右表说“PPO 已经过时了，全面废弃”，你会如何用精确的实验证据有理有据地反驳这两种极端？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>反驳“盲目放弃 DPO 全换 PPO”</strong>：首先，左图（Ivison+ 2024）中<strong>全场最大单步增幅并非 DPO→PPO（+1.2 分），而是偏好数据质量升级（Weak→Better 暴涨 +2.9 分！）</strong>；其次，右表（Tülu 3）证明，当你把标准 \(\DPO\) 升级为长度归一化 <code>DPO-norm</code>（且严控 1 epoch、\(\beta=5\)）并喂入高质量在策略偏好数据时，<code>DPO-norm</code> 以 <strong>57.3</strong> 完胜 \(\PPO\) 的 <strong>55.5</strong>，同时省去了 Critic、在线采样与四模型同步的庞大工程成本。</li>
+        <li><strong>反驳“PPO 已经彻底过时”</strong>：左图清晰展示了 \(\PPO\) 两个离线 \(\DPO\) 难以复制的结构性优势——（1）同等高质量数据下，在线采样打破离线分布偏移（61.0 → 62.2）；（2）<strong>异构大奖励模型红利</strong>（Bigger RM 再推高至 62.8），而 \(\DPO\) 的隐式奖励容量受限于策略自身规模！此外，在可验证的数学、竞赛代码等高难推理任务上，在线探索的价值远超静态偏好模仿。</li>
+        <li><strong>理性结论</strong>：如 Tatsu 在 p.61 强调，\(\RL\) 实证高度依赖具体设定（数据新鲜度、RM 规模、长度归一化与超参预算），正确策略是<strong>“数据优先、按任务分层选型”</strong>。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [架构师实战设计 · 预算受限 vs 旗舰研发的两套对齐蓝图] 假设你同时为两支团队担任技术顾问：<strong>团队 A</strong> 只有 8 张 H100，要微调一个 8B 垂直领域（法律+代码+通用问答）全能助手；<strong>团队 B</strong> 拥有 512 张 H100 与专门的标注/验证基础设施，目标是冲刺 70B 开源推理+通用双料榜单 SOTA。请为两支团队分别设计最合理的偏好优化技术方案（算法选型、参考模型/RM 安排、关键防坑超参）。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>团队 A（8×H100，8B 全能垂直助手）—— 推荐 2 轮轻量迭代 <code>DPO-norm</code>（+ NLL 正则）</strong>：
+          <ul>
+            <li><em>为何不选 \(\PPO\)</em>：8 卡跑四模型在线 \(\PPO\) 吞吐极低、调参试错算力吃紧；</li>
+            <li><em>为何不选 \(\SimPO\)</em>：业务包含法律事实与代码准确率（属于全技能套件），无 \(\piref\) 锚定的 \(\SimPO\) 极易像 Tülu 3 表格那样出现基础能力倒退；</li>
+            <li><em>落地配方</em>：先拿 8B \(\SFT\) 现采回复并用强裁判/领域专家构造高质量在策略偏好对（吃满 +2.9 分数据红利！），采用 <strong><code>DPO-norm</code></strong>（预先离线缓存 \(\piref\) 对数概率省一半显存！），严控 <code>Epochs = 1</code>、<code>LR = 5e-7</code>、网格小扫 \(\beta \in \{3, 5, 10\}\)，加 <code>0.1–0.2</code> 的 chosen NLL 正则；如有余力，用第一轮模型再现采一轮难例做第 2 轮迭代即可。</li>
+          </ul>
+        </li>
+        <li><strong>团队 B（512×H100，70B 通用+强推理旗舰）—— 推荐“Llama 3 迭代拒绝采样 + DPO-norm”底座叠加“在线 RL（PPO/GRPO）”专项冲刺</strong>：
+          <ul>
+            <li><em>通用对话与全能底座</em>：复刻 Llama 3 多轮飞轮——训一个独立的高容量 70B+ Reward Model 驱动 \(K\) 候选拒绝采样刷新 \(\SFT\)，配合多轮 <code>DPO-norm</code>（+ NLL 正则与格式词掩码）稳健抬高全能对话、安全与长文本水平；</li>
+            <li><em>数学/代码高难推理冲刺</em>：在通用底座之上，针对可程序化验证的数学与代码题启用<strong>在线强化学习（\(\PPO\) 或无 Critic 的 GRPO，即下一讲核心主题）</strong>，充分发挥在线采样探索长思维链的绝对上限优势！</li>
+          </ul>
+        </li>
+      </ul>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_06.html"><span class="dir">← 上一模块</span>6 · DPO 完全数学推导：无奖励模型与无在线采样的闭式革命</a>
+  <a class="next" href="module_08.html"><span class="dir">下一模块 →</span>8 · RLHF 两大隐忧（过度优化与模式坍塌）与全讲总复盘</a>
+</div>
+
+</div></main>
+</body>
+</html>

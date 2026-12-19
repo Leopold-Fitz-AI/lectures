@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · 数据配比基础与 Epoch 过拟合陷阱：从基线到 UniMax · CS336 Lecture 14</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L14</a><span>数据清洗、去重、配比与合成数据（Data II）</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 格式转换与模型驱动数据过滤</div>
+    <a href="module_01.html">1 · 格式转换（HTML/PDF）与数据过滤统一框架</a>
+    <a href="module_02.html">2 · 过滤实战全景：语言识别、数学、质量分类、毒性与尺度依赖</a>
+    <div class="nav-group">第二部分 · 大规模线性去重算法：精确哈希、MinHash 与 LSH</div>
+    <a href="module_03.html">3 · 精确去重与哈希函数：从重复灾难到 MapReduce 线性去重</a>
+    <a href="module_04.html">4 · 近似去重数学引擎：Jaccard、MinHash 与 LSH 相变推导</a>
+    <div class="nav-group">第三部分 · 预训练数据配比科学（Data Mixing）</div>
+    <a href="module_05.html" class="active">5 · 数据配比基础与 Epoch 过拟合陷阱：从基线到 UniMax</a>
+    <a href="module_06.html">6 · 回归驱动配比与跨尺度迁移：RegMix 与 Simulated Epoching</a>
+    <div class="nav-group">第四部分 · 后训练合成数据与代码智能体轨迹工程</div>
+    <a href="module_07.html">7 · 推理后训练合成数据：OpenThoughts 深度解剖与反直觉发现</a>
+    <a href="module_08.html">8 · 代码智能体轨迹规模化：SWE-smith / SWE-Zero / 12M 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 14<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=1">可执行 trace · 406 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 5 · 第三部分 · 预训练数据配比科学（Data Mixing）</div>
+  <h1>数据配比基础与 Epoch 过拟合陷阱：从基线到 UniMax</h1>
+  <p class="lede">经历过模块 1–2 的<strong>格式转换与质量过滤</strong>（把每一条数据源内部洗干净）以及模块 3–4 的<strong>线性规模精确与近似去重</strong>（把同一数据源内与跨源的重复冗余删干净）之后，你手里终于攒下了几十个干净、独立的预训练数据池：数万亿词元的通用网页、数千亿词元的 GitHub 代码、上千亿词元的数学与 STEM 合成问答、几十亿词元的维基百科与学术论文、以及数十种多语种语料。此时，一个决定大模型最终能力画像的终极问题浮出水面：<strong>给定固定总训练预算 \(T_{\text{train}}\)，每个数据源应该分到多少采样权重 \(p(s)\)？</strong>千万不要小看这个概率单纯形 \(\Delta^{K-1}\) 上的向量——把高质量源权重调得太低，模型会被平庸网页淹没；把高质量稀缺源权重调得太高，又会在万亿词元级长训中一头撞上<strong> 50 轮 Epoch 过拟合悬崖</strong>！本模块严格对照 <code>lecture_14.py</code> 第 324–372 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=286">step 286</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=318">step 318</a>），精读 Marin 词元分布与 The Pile 多源账本，系统剖析三大朴素基线、两大核心暗礁、讲稿实测的 <strong>50 倍 Epoch 非对称灾难</strong>，并完整推导 Google 经典配比算法 <strong>\(\UniMax\)</strong> 的硬上限水填充（Water-Filling）机制及其最大熵数学本质。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-problem">什么是数据配比？概率单纯形上的能力塑形（Marin 与 The Pile 实景）</a></li>
+      <li><a href="#sec-baselines">三大朴素基线：直觉 Vibes、均匀采样与按量比例采样</a></li>
+      <li><a href="#sec-two-walls">上调高质量源的两堵硬墙：跨领域多样性与 50 倍 Epoch 过拟合陷阱</a></li>
+      <li><a href="#sec-unimax">\(\UniMax\)（2023）深度精读：从温度采样缺陷到硬 Epoch 上限水填充算法</a></li>
+      <li><a href="#sec-misconceptions">三大高频认知误区</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-problem">1 · 什么是数据配比？概率单纯形上的能力塑形</h2>
+
+  <p>在预训练流水线的四道核心工序中，前三步解决的都是<strong>“单条文档留不留”</strong>的二元准入问题：格式转换决定文档是否可读，过滤决定文档质量是否达标，去重决定文档是否冗余。而第四步——<strong>数据配比（Data Mixing）</strong>——解决的是<strong>“跨数据源如何分配有限训练算力”</strong>的宏观资源配置问题（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=286">step 286</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=295">step 295</a>）。</p>
+
+  <p>形式化地，假设我们手头有 \(K\) 个已经清洗去重完毕的候选数据源 \(D_1, D_2, \dots, D_K\)，每个数据源包含的唯一词元总数（pool size）记为 \(|D_s|\)（单位：tokens），且整次预训练的总词元预算固定为 \(T_{\text{train}}\)（由算力预算与缩放律决定，例如 \(1\text{T}\) 或 \(15\text{T}\) tokens）。<strong>数据配比向量</strong> \(p = (p_1, p_2, \dots, p_K)\) 是定义在 \((K-1)\) 维概率单纯形（probability simplex）上的离散概率分布：</p>
+
+  <div class="formula">
+    \[p \;\in\; \Delta^{K-1} \;=\; \left\{\, (p_1, \dots, p_K) \in \mathbb{R}^{K} \;\middle|\; p_s \ge 0,\;\; \sum_{s=1}^{K} p_s = 1 \,\right\}\]
+    <small>在预训练的每一步中，训练引擎按概率分布 \(p\) 从各个数据源抽取训练词元，使得整次训练结束后，数据源 \(s\) 累计贡献的期望训练词元数为 \(n_s = p(s) \cdot T_{\text{train}}\)。讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=294">step 294</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=295">step 295</a> 给出了最简三源示例：<code>sources = {"Wikipedia", "CC", "GitHub"}</code>，配比向量 <code>p = {"Wikipedia": 0.3, "CC": 0.5, "GitHub": 0.2}</code>。</small>
+  </div>
+
+  <p>为什么仅仅改变这组非负实数 \(p_s\)，就能让架构、参数量与总训练 \(\FLOPs\) 完全相同的两个大模型在下游评测中分出云泥之别？因为预训练交叉熵损失本质上是各数据源经验分布的加权平均：</p>
+
+  <div class="formula">
+    \[\mathcal{L}_{\text{mix}}(\theta; p) \;=\; \sum_{s=1}^{K} p_s \cdot \mathbb{E}_{x \sim D_s}\bigl[\,-\log q_{\theta}(x)\,\bigr]\]
+    <small>配比向量 \(p\) 实质上决定了模型在有限参数容量 \(\theta\) 下<strong>如何分配记忆带宽与表示几何</strong>：给代码源分配 20% 还是 5%，直接决定模型能否写出可编译的复杂工程代码，甚至会通过跨领域正向迁移（cross-domain transfer）深刻影响模型的符号逻辑与多步推理能力！</small>
+  </div>
+
+  <h3>1.1 真实前沿全景：精读 Marin Token Viewer（2025–2026 现代语料账本）</h3>
+
+  <p>真实工业界的数据配比远比三源玩具示例庞杂得多。讲稿在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=288">step 288</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=289">step 289</a> 展示了斯坦福开源大模型项目 <strong>Marin</strong> 的实时词元统计面板（<a href="https://huggingface.co/spaces/marin-community/token-count-viewer">marin-community/token-count-viewer</a>）。请仔细观察下面这张课程原图中的每一根柱状条，体会现代预训练池惊人的<strong>结构异质性</strong>与<strong>数量级悬殊</strong>：</p>
+
+  <div class="diagram-box">
+    <img src="images/marin-token-viewer.png" alt="Marin Token Count Viewer: Tokens by Dataset across web, multilingual, code, math, and specialized categories">
+    <div class="diagram-cap">图 5-1：课程原图 <code>images/marin-token-viewer.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=289">step 289</a>）。横轴为词元数（单位：十亿 Tokens (B)，刻度从 0 延展至超过 2,100B），颜色区分五大类别：<strong>web（橙色）</strong>、<strong>multilingual（紫色）</strong>、<strong>code（深青色）</strong>、<strong>math（洋红色）</strong>与 <strong>specialized（亮蓝色）</strong>。</div>
+  </div>
+
+  <p>为了把这张高密度图表读透，我们将图中呈现的全部 30 个核心子数据源按五大类别与量级做一次定量盘点：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>类别（图例颜色）</th>
+          <th>代表性子数据源（按图中词元数降序）</th>
+          <th>词元量级读取</th>
+          <th>对数据配比的直接工程启示</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>web（橙色，13 个池）</strong></td>
+          <td><code>nemotron_cc_v2/medium_quality</code>（~2,115B）、<code>nemotron_cc_v2_1/medium_high_quality_synthetic</code>（~2,065B）、<code>finetranslations/web</code>（~1,520B）、<code>nemotron_cc_v2/high_quality_synthetic</code>（~1,225B）、<code>finepdfs</code>（~1,185B）、<code>common_corpus/english</code>（~1,015B）、<code>nemotron_cc_v2/diverse_qa</code>（~675B）、<code>hplt_v3</code>（~610B）、<code>nemotron_cc_v2/high_quality</code>（~605B）、<code>nemotron_cc_v2/medium_high_quality</code>（~535B）、<code>institutional_books</code>（~205B）、<code>cp/uspto</code>（~140B）、<code>nemotron_cc_v2_1/high_quality_synthetic</code>（~90B）</td>
+          <td>单池从 ~90B 跨至 <strong>~2.1T</strong>，合计超 <strong>12T</strong></td>
+          <td>通用网页与合成改写网页构成了万亿级底座，不仅规模最大，且内部已按质量分层（medium / medium-high / high / synthetic / diverse QA）切分，意味着“网页本身内部也要做细粒度配比”！</td>
+        </tr>
+        <tr>
+          <td><strong>multilingual（紫色，10 个池）</strong></td>
+          <td><code>finetranslations/multilingual</code>（~1,520B）、<code>nemotron_cc_v2/translated_diverse_qa</code>（~590B）、以及 8 个多语种 PDF 切片 <code>finepdfs/spa_Latn</code>（~215B）、<code>deu_Latn</code>（~175B）、<code>fra_Latn</code>（~165B）、<code>high_quality_translated_synthetic</code>（~152B）、<code>rus_Cyrl</code>（~145B）、<code>jpn_Jpan</code>（~115B）、<code>ita_Latn</code>（~95B）、<code>por_Latn</code>（~95B）</td>
+          <td>单池 ~95B 至 <strong>~1.52T</strong></td>
+          <td>多语种语料内部存在剧烈的不平衡（西班牙语 PDF 超过意大利语/葡萄牙语两倍以上；若扩展到长尾低资源语种，差距更可达 \(10^4\times\)），直接催生了后文要学的 \(\UniMax\) 算法。</td>
+        </tr>
+        <tr>
+          <td><strong>code（深青色，3 个池）</strong></td>
+          <td><code>nemotron_cc_code_v1/all</code>（~400B）、<code>cp/stackv2_code</code>（~350B）、<code>nemotron_code_v2/synthetic_qa</code>（~230B）</td>
+          <td>合计近 <strong>~980B</strong></td>
+          <td>高质量代码总库已接近 1T，但相对 12T 网页仍不到十分之一；且源码（Stack v2）与合成代码问答（synthetic QA）承担不同的能力职责。</td>
+        </tr>
+        <tr>
+          <td><strong>math（洋红色，1 个池）</strong></td>
+          <td><code>nemotron_sft/math</code>（~200B）</td>
+          <td><strong>~200B</strong></td>
+          <td>仅有最大网页切片的 <strong>1/10</strong> 大小！在 10T–15T 规模的现代预训练中，即便只给数学分 10% 权重，也意味着 1T–1.5T 词元——瞬间跨越 5–7.5 轮 epoch 警戒线。</td>
+        </tr>
+        <tr>
+          <td><strong>specialized（亮蓝色，3 个池）</strong></td>
+          <td><code>nemotron_specialized/rqa</code>（~135B）、<code>nemotron_sft/general</code>（~85B）、<code>nemotron_specialized/stem_sft</code>（~80B）</td>
+          <td>单池仅 <strong>~80B–135B</strong></td>
+          <td>与最大网页池（~2,115B）相差超过 <strong>26 倍</strong>！而像经典英文维基百科（~5B tokens）在这张横轴以 500B 为一格的图表上甚至短到几乎不可见（相差超过 <strong>400 倍</strong>）！</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>1.2 重温历史标杆：The Pile 的手工多源配比与非对称过采样</h3>
+
+  <p>在 2020–2021 年，当我们尚未拥有 Marin 这样以合成改写与高质量 PDF 构成的十万亿级现代语料库时，开源界第一个系统展示“多源配比威力”的里程碑正是 Lecture 13 介绍过的 <strong>The Pile</strong>（Gao et al., 2020, <a href="https://arxiv.org/pdf/2101.00027">arXiv:2101.00027</a>；讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=290">step 290</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=291">step 291</a>，原图外链：<a href="https://stanford-cs324.github.io/winter2022/lectures/images/the-pile.png">stanford-cs324 / the-pile.png</a>）。</p>
+
+  <p>站在“数据配比科学”的新视角回看 The Pile，会发现一个极其精妙的设计：The Pile 原始采集的 22 个领域总计 <strong>825.18 GiB</strong>，但 EleutherAI 并没有按原始体积做等比采样，而是为每个子源手工指定了从 <strong>\(1.0\times\) 到 \(3.0\times\)</strong> 不等的 epoch 乘子，将其塑形为 <strong>1,254.20 GiB</strong> 的有效训练分布！例如，体量最大的通用网页 <code>Pile-CC</code>（227.1 GiB）和 <code>GitHub</code>（95.2 GiB）仅走 <strong>1.0 轮</strong>，而高价值稀缺源如 <code>Wikipedia (en)</code>（仅 6.38 GiB）、<code>PhilPapers</code>（2.38 GiB）和 <code>HackerNews</code>（3.90 GiB）则被手动上采样至 <strong>2.0–3.0 轮</strong>，从而把 <code>Pile-CC</code> 的有效权重压低到 18.11%，把学术论文、书籍、代码、法律与维基的总权重抬升至超过 80%！</p>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 364" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The Pile 典型数据源原始体量与有效配比权重及过采样轮数对比图">
+  <rect width="860" height="364" rx="8" fill="#faf8f3"/>
+  <text x="430" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">重温 The Pile（2020）：原始体量比例 vs 手工过采样后的有效配比权重</text>
+  <text x="430" y="40" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">原始总池 825.18 GiB → 手工赋予 1.0×–3.0× 轮数乘子 → 有效训练集 1,254.20 GiB（22 个异构子域中的 7 个典型代表）</text>
+
+  <!-- Dedicated Legend Row (zero overlap with column headers) -->
+  <rect x="312" y="50" width="12" height="8" rx="2" fill="#c7c0ae"/>
+  <text x="328" y="58" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">原始体积占比</text>
+  <rect x="424" y="50" width="12" height="8" rx="2" fill="#1f5a4c"/>
+  <text x="440" y="58" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#1f5a4c">有效权重 p(s)（按领域着色）</text>
+
+  <!-- Main card -->
+  <rect x="20" y="68" width="820" height="238" rx="7" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+
+  <!-- Column headers -->
+  <text x="36" y="88" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">数据源（原始体积）</text>
+  <text x="230" y="88" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#78705d">原始占比 vs 有效权重 p(s)</text>
+  <text x="580" y="88" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">Epoch 乘子</text>
+  <text x="675" y="88" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">相对权重变化</text>
+  <line x1="30" y1="96" x2="830" y2="96" stroke="#e5dfd0" stroke-width="1"/>
+
+  <!-- Scale: 30% -> 300px (1% = 10px), start x=230 -->
+  <!-- Row 1: Pile-CC: Raw 27.52% (227.1G), Eff 18.11%, 1.0x -->
+  <text x="36" y="117" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">Pile-CC (227.1 GiB)</text>
+  <rect x="230" y="104" width="275" height="9" rx="2" fill="#c7c0ae"/>
+  <text x="510" y="112" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#78705d">27.5%</text>
+  <rect x="230" y="115" width="181" height="9" rx="2" fill="#4f7c91"/>
+  <text x="416" y="123" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="700" fill="#4f7c91">18.1%</text>
+  <text x="596" y="119" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#4d4736">1.0×</text>
+  <text x="675" y="119" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">下调 −34%（抑制网页主导）</text>
+
+  <!-- Row 2: PubMed Central: Raw 10.94% (90.3G), Eff 14.40%, 2.0x -->
+  <text x="36" y="143" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">PubMed Central (90.3 GiB)</text>
+  <rect x="230" y="130" width="109" height="9" rx="2" fill="#c7c0ae"/>
+  <text x="344" y="138" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#78705d">10.9%</text>
+  <rect x="230" y="141" width="144" height="9" rx="2" fill="#1f5a4c"/>
+  <text x="379" y="149" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">14.4%</text>
+  <text x="596" y="145" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">2.0×</text>
+  <text x="675" y="145" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">上调 +32%（强化生物医学）</text>
+
+  <!-- Row 3: Books3: Raw 12.24% (101.0G), Eff 12.07%, 1.5x -->
+  <text x="36" y="169" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">Books3 (101.0 GiB)</text>
+  <rect x="230" y="156" width="122" height="9" rx="2" fill="#c7c0ae"/>
+  <text x="357" y="164" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#78705d">12.2%</text>
+  <rect x="230" y="167" width="121" height="9" rx="2" fill="#9c7a2a"/>
+  <text x="356" y="175" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="700" fill="#9c7a2a">12.1%</text>
+  <text x="596" y="171" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#9c7a2a">1.5×</text>
+  <text x="675" y="171" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">基本持平（长程叙事支柱）</text>
+
+  <!-- Row 4: GitHub: Raw 11.53% (95.2G), Eff 7.59%, 1.0x -->
+  <text x="36" y="195" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">GitHub (95.2 GiB)</text>
+  <rect x="230" y="182" width="115" height="9" rx="2" fill="#c7c0ae"/>
+  <text x="350" y="190" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#78705d">11.5%</text>
+  <rect x="230" y="193" width="76" height="9" rx="2" fill="#605690"/>
+  <text x="311" y="201" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="700" fill="#605690">7.6%</text>
+  <text x="596" y="197" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#4d4736">1.0×</text>
+  <text x="675" y="197" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">下调 −34%（单轮遍历）</text>
+
+  <!-- Row 5: ArXiv: Raw 6.81% (56.2G), Eff 8.96%, 2.0x -->
+  <text x="36" y="221" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">ArXiv LaTeX (56.2 GiB)</text>
+  <rect x="230" y="208" width="68" height="9" rx="2" fill="#c7c0ae"/>
+  <text x="303" y="216" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#78705d">6.8%</text>
+  <rect x="230" y="219" width="90" height="9" rx="2" fill="#1f5a4c"/>
+  <text x="325" y="227" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">9.0%</text>
+  <text x="596" y="223" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">2.0×</text>
+  <text x="675" y="223" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">上调 +32%（强化科研推导）</text>
+
+  <!-- Row 6: Stack Exchange: Raw 3.90% (32.2G), Eff 5.13%, 2.0x -->
+  <text x="36" y="247" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">Stack Exchange (32.2 GiB)</text>
+  <rect x="230" y="234" width="39" height="9" rx="2" fill="#c7c0ae"/>
+  <text x="274" y="242" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#78705d">3.9%</text>
+  <rect x="230" y="245" width="51" height="9" rx="2" fill="#1f5a4c"/>
+  <text x="286" y="253" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">5.1%</text>
+  <text x="596" y="249" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">2.0×</text>
+  <text x="675" y="249" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">上调 +32%（高质量技术问答）</text>
+
+  <!-- Row 7: Wikipedia (en): Raw 0.77% (6.38G), Eff 1.53%, 3.0x -->
+  <text x="36" y="273" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">Wikipedia en (6.38 GiB)</text>
+  <rect x="230" y="260" width="8" height="9" rx="2" fill="#c7c0ae"/>
+  <text x="243" y="268" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#78705d">0.77%</text>
+  <rect x="230" y="271" width="16" height="9" rx="2" fill="#1f5a4c"/>
+  <text x="251" y="279" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">1.53%</text>
+  <text x="596" y="275" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#a1522c">3.0×</text>
+  <text x="675" y="275" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">上调 +99%（百科事实锚点）</text>
+
+  <!-- Bottom note strip -->
+  <rect x="20" y="315" width="820" height="36" rx="6" fill="#faf4e1" stroke="#d5cbb6" stroke-width="1"/>
+  <text x="430" y="337" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#5c4d22">核心洞察：The Pile 之所以能把 Wikipedia 上采样 3.0× 而不崩盘，是因为其总训练规模仅 ~300B tokens；一旦进入 1T–15T 时代，这种手工配比逻辑将彻底失灵！</text>
+</svg>
+    <div class="diagram-cap">图 5-2：The Pile（2020）代表性子域的原始体积占比与手工过采样后的有效采样权重对比（对应讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=290">step 290</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=291">step 291</a>）。The Pile 通过给稀缺高质源赋予 \(1.5\times\)–\(3.0\times\) 的 epoch 乘子，系统性地压低了 <code>Pile-CC</code> 占比并放大了科研、书籍、百科与代码信号。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=286">step 286</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=287">step 287</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=288">step 288</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=289">step 289</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=290">step 290</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=291">step 291</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=292">step 292</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=293">step 293</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=294">step 294</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=295">step 295</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-baselines">2 · 三大朴素基线：直觉 Vibes、均匀采样与按量比例采样</h2>
+
+  <p>面对这几十个大小相差成百上千倍的数据源，工程师在没有系统优化工具之前，通常会最先想到哪三种方案？讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=296">step 296</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=299">step 299</a> 精准概括了预训练历史上的<strong>三大朴素基线（Baselines）</strong>：</p>
+
+  <h3>2.1 基线一：直觉手工配比（Vibes-Based Mixing，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=297">step 297</a>）</h3>
+
+  <p>讲稿用了一个既幽默又残酷写实的词——<strong>Vibes（凭感觉 / 拍脑袋）</strong>，并特意加注了括号：<em>“quite common（实际上极其常见）”</em>。从早期的 GPT-3（Common Crawl 60%、WebText2 22%、Books1 8%、Books2 8%、Wikipedia 3%）、The Pile 的 22 域 epoch 乘子，到 Gopher、LLaMA-1（67% CommonCrawl、15% C4、4.5% GitHub、4.5% Wikipedia、4.5% Books、2.5% ArXiv、2% StackExchange），相当多载入史册的旗舰模型，其数据配比本质上都是资深研究员盯着样本质量、结合少量手工小试与业务偏好调出来的“老中医配方”。</p>
+  <ul>
+    <li><strong>为何在早期行之有效？</strong> 当数据源只有 5–7 个大类（网页、书籍、维基、代码、论文）时，人类专家很容易凭经验给出一个大致合理的区间（例如“网页占大头、维基和书适度上采样、代码给 5%–15%”）。</li>
+    <li><strong>为何在现代彻底撞墙？</strong> 一旦进入 Marin 这样拥有 <strong>30+ 细粒度数据源</strong>（涵盖不同质量梯度的网页、多种合成改写风格、几十种语言与专业 STEM 池）的时代，人类直觉完全无法预判高维单纯形上复杂的非线性耦合——更糟的是，“拍脑袋”无法科学复现，一旦换了训练总词元数（从 1T 涨到 15T）或新增 5 个数据池，整套经验配比就得推倒重来。</li>
+  </ul>
+
+  <h3>2.2 基线二：均匀采样（Uniform Sampling，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=298">step 298</a>）</h3>
+
+  <p>最“平等主义”的数学基线是不管每个数据源有多大，一律赋予完全相等的采样概率：</p>
+
+  <div class="formula">
+    \[p_{\text{uniform}}(s) \;=\; \frac{1}{K} \;\propto\; 1, \qquad E_s^{\text{uniform}} \;=\; \frac{T_{\text{train}}}{K \cdot |D_s|}\]
+    <small><strong>特征与死穴</strong>：均匀采样最大化了分布的香农熵 \(H(p) = \log K\)，给予稀缺数据源极高的“发声权”。但请看右侧的 epoch 公式 \(E_s \propto 1/|D_s|\)——由于 \(|D_s|\) 跨越 3–4 个数量级，均匀采样会把最小的数据源反复碾压成百上千轮（严重过拟合），同时把拥有数万亿新鲜词元的大型网页池几乎闲置在硬盘里（只看了不到 1%），造成双重灾难！</small>
+  </div>
+
+  <h3>2.3 基线三：按量比例采样（Proportional Mixing，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=299">step 299</a>）</h3>
+
+  <p>站在均匀采样完全对立面的是“自然体积主义”——每个数据源包含的词元越多，采样概率就按线性比例越高，等价于把所有数据源直接首尾拼接成一个大文件再均匀打乱（global shuffle）：</p>
+
+  <div class="formula">
+    \[p_{\text{prop}}(s) \;=\; \frac{|D_s|}{\sum_{j=1}^{K} |D_j|} \;\propto\; |D_s|, \qquad E_s^{\text{prop}} \;=\; \frac{T_{\text{train}}}{\sum_{j=1}^{K} |D_j|} \;=\; \text{const}\]
+    <small><strong>特征与死穴</strong>：按量比例采样有一个极优雅的数学性质——<strong>所有数据源的遍历轮数 \(E_s\) 严格相等</strong>，彻底杜绝了“小源过拟合、大源吃不饱”的 epoch 失衡！但它的代价同样致命：<strong>规模不等于质量，也不等于能力价值</strong>。在总计 15T 的数据池中，英文维基百科（~5B）仅占 \(0.033\%\)，顶尖数学证明语料（~15B）仅占 \(0.1\%\)，高质专业代码与学术论文全被铺天盖地的通用网页稀释到近乎消失，模型将失去精准百科知识与高密度推理信号。</small>
+  </div>
+
+  <h3>2.4 从三大朴素基线到现代方法的全景横向对照</h3>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>配比策略</th>
+          <th>采样权重公式 \(p(s)\)</th>
+          <th>各源 Epoch 行为 \(E_s\)</th>
+          <th>对稀缺高质源的态度</th>
+          <th>核心缺陷 / 适用边界</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. 直觉手工（Vibes）</strong></td>
+          <td>人工指定向量</td>
+          <td>人工粗估，常随规模失控</td>
+          <td>依赖专家偏好手工上调</td>
+          <td>不可扩展至 20+ 源；无法量化跨源协同效应；极难复现</td>
+        </tr>
+        <tr>
+          <td><strong>2. 均匀采样（Uniform）</strong></td>
+          <td>\(p(s) = 1/K\)</td>
+          <td>\(E_s = T_{\text{train}} / (K |D_s|)\)，极度不均</td>
+          <td>过度放大，极易几十到上千轮过拟合</td>
+          <td>浪费大源海量新鲜词元；仅在各源规模相近时可用</td>
+        </tr>
+        <tr>
+          <td><strong>3. 比例采样（Proportional）</strong></td>
+          <td>\(p(s) = |D_s| / \sum_j |D_j|\)</td>
+          <td>所有源严格同轮数 \(E_s = \text{const}\)</td>
+          <td>被大源彻底淹没（百科/数学 &lt; 0.1%）</td>
+          <td>完全无视数据质量密度与领域均衡需求</td>
+        </tr>
+        <tr>
+          <td><strong>4. 温度插值（Temperature）</strong></td>
+          <td>\(p(s) \propto |D_s|^{\alpha},\; \alpha \in (0, 1)\)</td>
+          <td>\(E_s \propto |D_s|^{\alpha - 1}\)，小源仍显著偏高</td>
+          <td>平滑折中，但对 \(T_{\text{train}}\) 毫无感知</td>
+          <td>未绑定总训练预算，长训下极小源依然会严重过拟合</td>
+        </tr>
+        <tr>
+          <td><strong>5. \(\UniMax\)（本模块第 4 节）</strong></td>
+          <td>带硬上限 \(E_s \le C\) 的最大均匀水填充</td>
+          <td>严格封顶 \(\forall s,\, E_s \le C\)</td>
+          <td>在安全轮数内榨干全部价值，绝不越界</td>
+          <td>假设未封顶的大源彼此等价，未建模下游质量差异（→ 模块 6 \(\RegMix\)）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=296">step 296</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=297">step 297</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=298">step 298</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=299">step 299</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-two-walls">3 · 上调高质量源的两堵硬墙：跨领域多样性与 50 倍 Epoch 过拟合陷阱</h2>
+
+  <p>看到按量比例采样把维基百科和数学语料淹没得无影无踪，任何工程师的本能直觉都是讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=300">step 300</a> 说的那句话：<em>“Intuition: should upweight higher quality sources（直觉上，应该大力提高高质量数据源的权重）”</em>。甚至有人会进一步发问：既然教科书、论文、维基百科和精选代码质量那么高，为什么不干脆把低质网页的权重压到接近 0，把 90% 的预算全押在高质量数据源上？</p>
+
+  <p>讲稿紧接着在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=301">step 301</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=303">step 303</a> 竖起了两堵不可逾越的硬墙——任何盲目堆高“高质量源”权重的策略，都会在这两堵墙前撞得头破血流：</p>
+
+  <h3>3.1 第一堵墙：不可通约的跨领域多样性（Diversity Across Incomparable Domains，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=302">step 302</a>）</h3>
+
+  <p>“高质量”从来不是一个可以排成单一序列的一维标量！试着回答这个问题：<strong>莎士比亚的戏剧文学、Linux 内核的 C 语言源码、arXiv 上的代数拓扑论文，以及 Reddit 上关于生活经验的口语化讨论，哪一个“质量更高”？</strong>它们根本是<strong>不可通约（incomparable）</strong>的能力维度：</p>
+  <ul>
+    <li><strong>知识与风格互补</strong>：如果为了追求“百科式严谨”而把口语对话、小说与技术博客全踢出去，模型虽然能背出严谨的维基词条，却会丧失多轮自然对话能力、共情叙事能力以及解决真实世界非正式提问的鲁棒性。</li>
+    <li><strong>跨领域正迁移与分布覆盖</strong>：大量预训练实证（包括 The Pile、Llama 3 与 DCLM）反复证实，高质量代码数据不仅提升编程评测，还会显著强化模型的长程逻辑链与数学推理能力；而多样化的网页与书籍则为模型提供了广泛的常识世界模型。过度押注单一“最高分”子集，会导致模型在分布外（\(\OOD\)）任务上灾难性退化。</li>
+  </ul>
+
+  <h3>3.2 第二堵墙：有限数据源的 Epoch 过拟合陷阱（讲稿实测 50× 算例精析）</h3>
+
+  <p>如果说第一堵墙关乎“质量的多维性”，那么第二堵墙则是<strong>残酷的算术物理限制</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=303">step 303</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=313">step 313</a>）：<strong>每一个高质量数据源的物理容量都是有限的！</strong>当你给一个小体量高质量源赋予高采样权重、同时把总训练词元推向万亿（\(1\text{T}\)）甚至十万亿（\(15\text{T}\)）量级时，数据加载器为了凑足你要求的权重，只能被迫一遍又一遍地把那点高质量数据从头到尾反复喂给模型——这就是<strong>隐性高轮数重复（Epoching）</strong>。</p>
+
+  <p>让我们逐行运行并验算 <code>lecture_14.py</code> 第 357–365 行给出的经典双源数值实验（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=306">step 306</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=313">step 313</a>）：</p>
+
+<pre class="code-block"><code>source_token_counts = {
+    "low":  trillion(10),   # 10T tokens (10^13，充裕但质量一般，例如全量网页)
+    "high": billion(10),    # 10B tokens (10^10，稀缺且极高质量，例如百科/精选论文)
+}
+p = {"low": 0.5, "high": 0.5}  # 看起来十分“合理对称”的 50/50 朴素配比
+train_tokens = trillion(1)     # 总训练预算：1T tokens (10^12)
+
+low_num_epochs  = (p["low"]  * train_tokens) / source_token_counts["low"]   # =&gt; 0.05  (step 311)
+high_num_epochs = (p["high"] * train_tokens) / source_token_counts["high"]  # =&gt; 50.0  (step 312)</code></pre>
+
+  <p>请停下来盯着这两个由真实 trace 精确求值得到的数字（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=311">step 311</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=312">step 312</a>）：</p>
+
+  <div class="formula">
+    \[E_{\text{low}} \;=\; \frac{0.5 \times 10^{12}}{10 \times 10^{12}} \;=\; \mathbf{0.05\text{ epochs}}, \qquad E_{\text{high}} \;=\; \frac{0.5 \times 10^{12}}{10 \times 10^{9}} \;=\; \mathbf{50.0\text{ epochs}}, \qquad \frac{E_{\text{high}}}{E_{\text{low}}} \;=\; \mathbf{1000\times}\]
+    <small>看似“平分秋色”的 50% / 50% 配比，在两个数据源体量相差 \(1000\times\)（10T vs 10B）的现实下，制造出了高达 <strong>1,000 倍的 Epoch 非对称性</strong>！整次 1T 训练消耗了 500B 算力在 <code>low</code> 源上（只看了全库的 5%，95% 崭新文档从未谋面），却同时消耗了整整 500B 算力把同一份 10B 的 <code>high</code> 源硬生生背诵了 <strong>50 整遍</strong>！</small>
+  </div>
+
+  <div class="insight">
+    <span class="tag">跨讲联通 · 回扣 Lecture 9（Muennighoff et al., 2023 数据受限缩放律的 4-Epoch 法则）</span>
+    把一份高质量数据重复训练 50 遍究竟有多惨？在 Lecture 9 学习 <strong>Scaling Data-Constrained Language Models</strong>（Muennighoff et al., NeurIPS 2023）时我们推导过一条里程碑式的经验铁律：<strong>在预训练中，将唯一语料重复高达约 4 个 epoch（\(E \le 4\)）时，重复词元带来的损失下降几乎与全新唯一词元相当；但一旦超过 4 轮，重复词元的边际有效价值便呈指数级衰减！</strong><br>
+    • 直观理解其有效数据公式：若唯一词元数为 \(U_D\)，额外重复轮数为 \(R_D = E - 1\)，模型实际吸收的有效唯一词元数 \(D'\) 会以衰减常数 \(R_D^*\) 迅速趋向渐近饱和上限——第 1 轮贡献 100% 信息增量，第 2–4 轮仍有可观回报，而到了第 20–50 轮，模型早已把这些 10B 词元逐字死记硬背下来（验证损失甚至出现掉头抬升的过拟合拐点与梯度退化）。<br>
+    • 换言之，上述 50/50 配比花在 <code>high</code> 源上的 <strong>500B 训练词元预算</strong> 中，前 4 轮（40B tokens）物超所值，但后 <strong>46 轮（整整 460B tokens，占全部预训练 \(\FLOPs\) 的 46%！）</strong> 几乎是在原地烧毁昂贵的 GPU 算力，甚至会损害模型的泛化与推理多样性！
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="50倍Epoch非对称灾难柱状图与重复轮数边际收益衰减曲线双联图">
+  <defs>
+    <marker id="arr-ep" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+  </defs>
+  <rect width="860" height="360" rx="8" fill="#faf8f3"/>
+  <text x="430" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">50× Epoch 非对称陷阱：1T 训练预算下 50/50 朴素配比的算力黑洞</text>
+  <text x="430" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">左：lecture_14.py L357–365 双源实测对数尺度对比（step 311–312） ｜ 右：随重复轮数增加的边际有效增益与过拟合悬崖</text>
+
+  <!-- Left Panel: Epoch Asymmetry -->
+  <rect x="20" y="56" width="405" height="284" rx="7" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+  <text x="222" y="77" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">左图：源体量、采样量与最终 Epoch 轮数（1000× 失衡）</text>
+
+  <!-- 3 comparison groups inside left panel -->
+  <!-- Group 1: Pool Size -->
+  <text x="38" y="104" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#4d4736">1. 原始数据池规模 |D_s|（相差 1000×）</text>
+  <text x="38" y="124" font-family="ui-monospace, Menlo, monospace" font-size="9.8" fill="#4f7c91">low </text>
+  <rect x="78" y="114" width="275" height="13" rx="3" fill="#4f7c91"/>
+  <text x="359" y="124" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#4f7c91">10T</text>
+
+  <text x="38" y="143" font-family="ui-monospace, Menlo, monospace" font-size="9.8" fill="#a1522c">high</text>
+  <rect x="78" y="133" width="14" height="13" rx="3" fill="#a1522c"/>
+  <text x="98" y="143" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#a1522c">10B（仅为 low 的 0.1%）</text>
+
+  <!-- Group 2: Sampled Tokens under p=(0.5, 0.5) -->
+  <text x="38" y="175" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#4d4736">2. 50/50 配比采样词元 n_s（总预算 1T）</text>
+  <text x="38" y="195" font-family="ui-monospace, Menlo, monospace" font-size="9.8" fill="#4f7c91">low </text>
+  <rect x="78" y="185" width="150" height="13" rx="3" fill="#7da0b0"/>
+  <text x="234" y="195" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#4f7c91">500B (50%)</text>
+
+  <text x="38" y="214" font-family="ui-monospace, Menlo, monospace" font-size="9.8" fill="#a1522c">high</text>
+  <rect x="78" y="204" width="150" height="13" rx="3" fill="#d9895b"/>
+  <text x="234" y="214" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#a1522c">500B (50%)</text>
+
+  <!-- Group 3: Resulting Epochs -->
+  <text x="38" y="247" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">3. 最终遍历轮数 E_s = n_s / |D_s|（爆发 1000× 鸿沟！）</text>
+  <text x="38" y="268" font-family="ui-monospace, Menlo, monospace" font-size="9.8" fill="#4f7c91">low </text>
+  <rect x="78" y="258" width="6" height="14" rx="2" fill="#4f7c91"/>
+  <text x="90" y="269" font-family="ui-monospace, Menlo, monospace" font-size="9.8" font-weight="700" fill="#4f7c91">0.05 epochs（95% 语料从未见过）</text>
+
+  <text x="38" y="291" font-family="ui-monospace, Menlo, monospace" font-size="9.8" fill="#a1522c">high</text>
+  <rect x="78" y="280" width="275" height="16" rx="3" fill="#a1522c"/>
+  <text x="215" y="292" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#ffffff">50.0 epochs（严重重复过拟合！）</text>
+
+  <!-- Safe threshold marker on high bar: 4/50 = 8% of 275px = 22px -> x=100 -->
+  <line x1="100" y1="276" x2="100" y2="303" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="3,2"/>
+  <text x="104" y="317" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">↑ 4-Epoch 安全红线（仅占 40B，后 460B 严重边际衰减）</text>
+
+  <!-- Right Panel: Diminishing returns curve -->
+  <rect x="440" y="56" width="400" height="284" rx="7" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+  <text x="640" y="77" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">右图：重复轮数 vs 边际有效价值（Muennighoff 法则示意）</text>
+
+  <!-- Zone header labels cleanly ABOVE shaded plot area (zero collision with 100% tick or curve) -->
+  <text x="516" y="102" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" font-weight="700" fill="#1f5a4c">高效区</text>
+  <text x="591" y="102" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" font-weight="700" fill="#9c7a2a">边际递减区</text>
+  <text x="730" y="102" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" font-weight="700" fill="#a1522c">死记硬背 / 过拟合区</text>
+
+  <!-- Safe zone shading (0..4 epochs -> x=495..537) -->
+  <rect x="495" y="110" width="42" height="164" fill="#e9f2ee" opacity="0.85"/>
+  <!-- Diminishing zone (4..15 -> x=537..645) -->
+  <rect x="537" y="110" width="108" height="164" fill="#faf4e1" opacity="0.65"/>
+  <!-- Overfitting zone (15..50 -> x=645..815) -->
+  <rect x="645" y="110" width="170" height="164" fill="#fbf0e5" opacity="0.75"/>
+
+  <!-- Axes -->
+  <line x1="495" y1="274" x2="820" y2="274" stroke="#2a251d" stroke-width="1.4"/>
+  <line x1="495" y1="108" x2="495" y2="274" stroke="#2a251d" stroke-width="1.4"/>
+
+  <!-- Y axis labels -->
+  <text x="488" y="124" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">100%</text>
+  <text x="488" y="198" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">50%</text>
+  <text x="488" y="274" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">0%</text>
+  <text x="458" y="194" text-anchor="middle" transform="rotate(-90 458 194)" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#4d4736">单轮新增有效词元价值</text>
+
+  <!-- X axis ticks -->
+  <text x="495" y="289" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">1</text>
+  <text x="537" y="289" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">4</text>
+  <text x="615" y="289" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">15</text>
+  <text x="710" y="289" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">30</text>
+  <text x="802" y="289" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#a1522c">50</text>
+  <text x="658" y="308" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#4d4736">数据源重复遍历轮数（Epochs）</text>
+
+  <!-- Exponential decay curve -->
+  <path d="M 495 121 C 512 123, 526 128, 537 137 C 565 162, 595 208, 645 243 C 695 264, 750 270, 802 272" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+
+  <!-- Highlight points -->
+  <circle cx="537" cy="137" r="4.5" fill="#1f5a4c"/>
+  <text x="546" y="148" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">~4 epochs：性价比拐点</text>
+
+  <circle cx="802" cy="272" r="5" fill="#a1522c"/>
+  <line x1="762" y1="226" x2="798" y2="266" stroke="#a1522c" stroke-width="1.3" marker-end="url(#arr-ep)"/>
+  <rect x="666" y="182" width="144" height="44" rx="5" fill="#ffffff" stroke="#a1522c" stroke-width="1.1"/>
+  <text x="738" y="199" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">本例 high 源落点：50×</text>
+  <text x="738" y="216" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#4d4736">几乎零新信息，徒耗 460B 算力</text>
+
+  <!-- Bottom takeaway in right panel -->
+  <text x="640" y="330" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.4" fill="#78705d">启示：任何配比算法若无视数据源物理容量 |D_s|，都会在长训中踩爆过拟合雷区</text>
+</svg>
+    <div class="diagram-cap">图 5-3：讲稿双源算例（<code>low = 10T</code>、<code>high = 10B</code>、<code>train_tokens = 1T</code>、<code>p = {0.5, 0.5}</code>）的 50× Epoch 非对称灾难（左）与 Muennighoff 重复词元边际收益衰减示意（右）。在总预算放大至万亿级后，单看采样概率 \(p(s)\) 极具欺骗性，必须时刻监控每个源的真实遍历轮数 \(E_s = p(s) \cdot T_{\text{train}} / |D_s|\)。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=300">step 300</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=301">step 301</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=302">step 302</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=303">step 303</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=306">step 306</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=309">step 309</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=310">step 310</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=311">step 311</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=312">step 312</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=313">step 313</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-unimax">4 · \(\UniMax\)（2023）深度精读：从温度采样缺陷到硬 Epoch 上限水填充算法</h2>
+
+  <p>既然“均匀采样”会把小源重复上百轮，而“比例采样”又会把小源彻底淹没，那能不能在“尽量公平照顾所有源”与“严格禁止任何源过度重复”之间，给出一个既数学严谨、又零超参玄学的闭式算法？2023 年，Google Research 团队在多语言大模型预训练场景下提出了里程碑算法——<strong>\(\UniMax\)</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=314">step 314</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=318">step 318</a>）。虽然它诞生于多语言语料平衡，但其核心思想完全适用于任何多源预训练数据配比！</p>
+
+  <div class="paper-card" id="paper-unimax">
+    <h3>UniMax: Fairer and More Effective Language Sampling for Large-Scale Multilingual Pretraining</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Hyung Won Chung, Noah Constant, Xavier Garcia, Adam Roberts, Yi Tay, Sharan Narang, Orhan Firat · ICLR 2023 · <a href="https://arxiv.org/abs/2304.09151">arXiv:2304.09151</a> · 对照 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=314">step 314</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=318">step 318</a></div>
+    <div class="tldr">一针见血地指出统治多语言预训练数年的经典<strong>幂律温度采样（\(p(s) \propto |D_s|^\alpha\)）忽略了总训练词元预算 \(T_{\text{train}}\)</strong>，导致低资源语言/极小数据源在长训中被狂刷数百轮过拟合、高资源语言反而严重欠训。\(\UniMax\) 给出极其优雅的替代法则：<strong>为任意数据源设定硬性重复轮数上限 \(C\)（Epoch Cap），在绝不突破 \(E_s \le C\) 的前提下，尽可能均匀地分配总训练词元预算！</strong></div>
+
+    <h4>背景痛点：为什么经典幂律温度采样 \(p(s) \propto |D_s|^{\alpha}\) 依然逃不过过拟合？</h4>
+    <p>在 \(\UniMax\) 之前，从 mBERT、XLM-R 到 mT5，多语言模型普遍采用<strong>幂律温度采样（Temperature Sampling）</strong>在均匀采样（\(\alpha = 0\)）与比例采样（\(\alpha = 1\)）之间做平滑插值（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=316">step 316</a>）：</p>
+    <div class="formula">
+      \[p_{\alpha}(s) \;=\; \frac{|D_s|^{\alpha}}{\sum_{j=1}^{K} |D_j|^{\alpha}}, \qquad \alpha \in [0, 1] \quad \left(\text{文献中也常记作 } \alpha = \frac{1}{\tau},\; \tau \ge 1\right)\]
+      <small><strong>致命缺陷的代数证明</strong>：任取一大一小两个数据源 \(A\)（如英文，\(|D_A| = 1000\text{B}\)）与 \(B\)（如某低资源语言，\(|D_B| = 0.1\text{B}\)，体量差 \(10^4\times\)）。在经典 mT5 设置 \(\alpha = 0.3\) 下，二者采样概率之比仅为 \((10^4)^{0.3} = 10^{1.2} \approx 15.85\)，于是它们的 <strong>Epoch 轮数之比</strong>高达：
+      \[\frac{E_B}{E_A} \;=\; \frac{p_{\alpha}(B)/|D_B|}{p_{\alpha}(A)/|D_A|} \;=\; \left(\frac{|D_A|}{|D_B|}\right)^{1-\alpha} \;=\; \left(10^4\right)^{0.7} \;\approx\; \mathbf{631\times}!\]
+      这意味着：只要英文刚训满 1 轮，这个极小语种就已经被反复狂刷了 <strong>631 轮</strong>！更本质的是，温度公式 \(p_\alpha(s)\) 里<strong>根本没有出现总训练预算 \(T_{\text{train}}\)</strong>——不管你训 10B 还是 10T，它给出的权重纹丝不动，因而绝不可能同时在短训和长训中避开过拟合悬崖！</small>
+    </div>
+  </div>
+
+  <h3>4.1 \(\UniMax\) 的硬性约束与讲稿 L371 的量纲勘误</h3>
+
+  <p>\(\UniMax\) 的核心洞见反其道而行之：<strong>先显式锚定总训练预算 \(T_{\text{train}}\) 与允许的最大重复轮数上限 \(C\)（例如 \(C = 4\)），再反推唯一最优的均匀分配方案！</strong>对于每一个数据源 \(s \in \{1, \dots, K\}\)，其采样权重 \(p(s)\) 必须满足硬性 Epoch 上界约束：</p>
+
+  <div class="formula">
+    \[E_s \;=\; \frac{p(s) \cdot T_{\text{train}}}{|D_s|} \;\le\; C \qquad \Longleftrightarrow \qquad n_s \;=\; p(s) \cdot T_{\text{train}} \;\le\; C \cdot |D_s|, \qquad \forall s \in \{1, \dots, K\}\]
+    <small>其中 \(n_s = p(s) \cdot T_{\text{train}}\) 是分配给数据源 \(s\) 的训练词元预算，\(|D_s|\)（即 <code>num_tokens(s)</code>）是数据源 \(s\) 的唯一词元池大小，\(C \ge 1\) 是无量纲的最大允许 epoch 上限（例如在通用预训练中取 \(C = 4\)，在 100+ 语种的 mT5 多语言基准实验里 Chung 等人测试了 \(C \in \{1, 2, 5, 10, 50, 100\}\) 并发现低上限远胜高重复温度采样）。</small>
+  </div>
+
+  <div class="warn">
+    <span class="tag">讲稿细节勘误 · lecture_14.py 第 371 行（step 318）公式简写提醒</span>
+    原始讲稿 <code>lecture_14.py</code> 第 371 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=318">step 318</a>）将 \(\UniMax\) 约束简写成了：<code>p(s) * num_training_tokens &lt;= C for all sources s</code>。<br>
+    请读者一眼识别这里的量纲缺失：左侧 <code>p(s) * num_training_tokens</code> 的单位是<strong>词元数（tokens）</strong>，而上下文定义的 \(C\) 是<strong>最大重复轮数（cap on number of epochs，无量纲）</strong>——讲稿漏写了分母 <code>num_tokens(s)</code>（即数据源容量 \(|D_s|\)）。量纲严格无误的写法必须是 <code>(p(s) * num_training_tokens) / num_tokens(s) &lt;= C</code>，等价于词元上限形式 \(p(s) \cdot T_{\text{train}} \le C \cdot |D_s|\)！养成“随手做量纲检查（dimensional analysis）”的习惯，能帮你瞬间捕获工程代码与论文笔误。
+  </div>
+
+  <h3>4.2 \(\UniMax\) 水填充（Water-Filling）算法：精确步骤、伪代码与最大熵证明</h3>
+
+  <p>在硬约束 \(0 \le n_s \le C \cdot |D_s|\) 且 \(\sum_{s=1}^{K} n_s = T_{\text{train}}\) 下（前提是总容量上限足够支撑预算，即 \(T_{\text{train}} \le C \sum_{s=1}^{K} |D_s|\)），\(\UniMax\) 如何实现“<strong>尽可能均匀（as uniform as possible）</strong>”？答案就是信息论与凸优化中最经典优美的<strong>水填充算法（Water-Filling Algorithm）</strong>：</p>
+
+<pre class="code-block"><code>def unimax_allocation(source_sizes: dict[str, float], train_tokens: float, epoch_cap: float):
+    """
+    UniMax 水填充算法 (Chung et al., 2023, arXiv:2304.09151)
+    输入: 各源唯一词元数 |D_s|, 总训练预算 T_train, 硬性最大轮数上限 C
+    输出: 每个数据源分配的训练词元数 n_s 与采样概率 p(s) = n_s / T_train
+    """
+    total_capacity = sum(epoch_cap * sz for sz in source_sizes.values())
+    assert train_tokens &lt;= total_capacity, "总训练预算超过所有数据源 C 轮上限之和！"
+
+    # 第 1 步: 按数据源容量 |D_s| 从小到大排序
+    sorted_sources = sorted(source_sizes.items(), key=lambda kv: kv[1])
+    remaining_budget = train_tokens
+    remaining_count = len(sorted_sources)
+    alloc = {}
+
+    # 第 2 步: 逐一检查最小未分配源是否撞上天花板 C * |D_s|
+    for name, size in sorted_sources:
+        uniform_share = remaining_budget / remaining_count   # 当前剩余源的均分水位线
+        max_allowed   = epoch_cap * size                     # 该源的硬性容量天花板
+        if max_allowed &lt; uniform_share:
+            alloc[name] = max_allowed                        # 撞顶封口！拿满 C 轮即止
+        else:
+            alloc[name] = uniform_share                      # 未撞顶：此后所有更大源均拿此均分水位！
+        remaining_budget -= alloc[name]
+        remaining_count  -= 1
+
+    probs = {name: tok / train_tokens for name, tok in alloc.items()}
+    return alloc, probs</code></pre>
+
+  <div class="insight">
+    <span class="tag">数学深化 · 为什么水填充恰好是“带盒约束的最大熵分布”的唯一全局最优解？</span>
+    不妨把“尽可能均匀”严格写成数学优化目标——最大化采样分布 \(p\) 的香农熵 \(H(p) = -\sum_{s=1}^{K} p_s \log p_s\)（等价于最小化到均匀分布的 \(\KL\) 散度 \(\KL(p \,\|\, u)\)），同时服从单纯形约束与 \(\UniMax\) 盒约束：
+    \[\max_{p \in \Delta^{K-1}} \; -\sum_{s=1}^{K} p_s \log p_s \qquad \text{s.t.} \quad 0 \le p_s \le u_s \;\triangleq\; \frac{C \cdot |D_s|}{T_{\text{train}}}, \quad \forall s\]
+    构造拉格朗日函数 \(\mathcal{J}(p, \lambda, \mu) = -\sum_s p_s \log p_s - \lambda \left(\sum_s p_s - 1\right) - \sum_s \mu_s (p_s - u_s)\)，其中 \(\mu_s \ge 0\)。由 KKT 一阶最优条件 \(\frac{\partial \mathcal{J}}{\partial p_s} = -\log p_s - 1 - \lambda - \mu_s = 0\) 得 \(p_s^\star = e^{-(1+\lambda+\mu_s)}\)：<br>
+    ① 若约束未激活（\(p_s^\star &lt; u_s\)），由互补松弛条件得 \(\mu_s = 0\)，于是<strong>所有未撞顶的数据源必须严格取同一个常数水位 \(p_s^\star = \tau \triangleq e^{-(1+\lambda)}\)</strong>；<br>
+    ② 若约束激活（\(\mu_s &gt; 0\)），则 \(p_s^\star = u_s &lt; \tau\)。<br>
+    综上，唯一全局最优解具有精确闭式水填充形态：\(p_s^\star = \min\bigl(u_s,\; \tau\bigr)\)，其中唯一水位线 \(\tau\) 由归一化方程 \(\sum_{s=1}^{K} \min(u_s, \tau) = 1\) 确定！上面短短 12 行按 \(|D_s|\) 升序遍历的贪心代码，竟然一步不差地精确求解了这道凸优化问题！
+  </div>
+
+  <h3>4.3 双重手算实操：4 源水填充演练 + 回解讲稿双源算例</h3>
+
+  <p>光看伪代码不够过瘾，我们亲自手算两组具体数值，把 \(\UniMax\) 的每一个动作刻进肌肉记忆：</p>
+
+  <p><strong>算例 A（四源教学演练）</strong>：假设拥有 4 个已排序的数据源：<code>Wiki (5B)</code>、<code>Math (20B)</code>、<code>Code (100B)</code>、<code>Web (2,000B)</code>；总训练预算 \(T_{\text{train}} = 400\text{B}\)，设定 Muennighoff 安全硬上限 \(C = 4\) epochs。算法逐轮推进如下：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>轮次（按 \(|D_s|\) 升序）</th>
+          <th>数据源（池容量 \(|D_s|\)）</th>
+          <th>剩余预算 \(B\) / 剩余源数</th>
+          <th>当前均分水位 \(u_i\)</th>
+          <th>硬性上限 \(4 \cdot |D_s|\)</th>
+          <th>决策动作与最终分配 \(n_s\)</th>
+          <th>最终权重 \(p(s)\) &amp; 轮数 \(E_s\)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>第 1 步</td>
+          <td><strong>Wiki</strong>（5B）</td>
+          <td>400B / 4</td>
+          <td>100.00B</td>
+          <td><strong>20.00B</strong></td>
+          <td>\(20 &lt; 100\) → <strong>撞顶封口</strong>，分配 20B</td>
+          <td>\(p = \mathbf{5.0\%}\)，\(E = \mathbf{4.00\times}\)</td>
+        </tr>
+        <tr>
+          <td>第 2 步</td>
+          <td><strong>Math</strong>（20B）</td>
+          <td>380B / 3</td>
+          <td>126.67B</td>
+          <td><strong>80.00B</strong></td>
+          <td>\(80 &lt; 126.67\) → <strong>撞顶封口</strong>，分配 80B</td>
+          <td>\(p = \mathbf{20.0\%}\)，\(E = \mathbf{4.00\times}\)</td>
+        </tr>
+        <tr>
+          <td>第 3 步</td>
+          <td><strong>Code</strong>（100B）</td>
+          <td>300B / 2</td>
+          <td><strong>150.00B</strong></td>
+          <td>400.00B</td>
+          <td>\(400 \ge 150\) → <strong>未撞顶！</strong>水位锁定 150B</td>
+          <td>\(p = \mathbf{37.5\%}\)，\(E = \mathbf{1.50\times}\)</td>
+        </tr>
+        <tr>
+          <td>第 4 步</td>
+          <td><strong>Web</strong>（2,000B）</td>
+          <td>150B / 1</td>
+          <td><strong>150.00B</strong></td>
+          <td>8,000.00B</td>
+          <td>\(8000 \ge 150\) → <strong>同水位！</strong>分配 150B</td>
+          <td>\(p = \mathbf{37.5\%}\)，\(E = \mathbf{0.075\times}\)</td>
+        </tr>
+        <tr>
+          <td><strong>合计校验</strong></td>
+          <td>4 源总池 2,125B</td>
+          <td>—</td>
+          <td>最终水位 \(\tau = 150\text{B}\)</td>
+          <td>总上限 8,500B \(\ge 400\text{B}\)</td>
+          <td>\(20 + 80 + 150 + 150 = \mathbf{400\text{B}}\)</td>
+          <td>\(\sum p = \mathbf{100.0\%}\)，\(\max E_s = \mathbf{4.00\times}\)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><strong>算例 B（立刻回救讲稿第 357–365 行的 50× 灾难！）</strong>：把讲稿中的 <code>low = 10T</code>、<code>high = 10B</code>、<code>train_tokens = 1T</code> 送入 \(\UniMax\)（设 \(C = 4\)）：</p>
+  <ol>
+    <li>第 1 步检查较小源 <code>high</code>（10B）：均分水位为 \(1\text{T} / 2 = 500\text{B}\)，硬上限为 \(4 \times 10\text{B} = 40\text{B} &lt; 500\text{B}\) → <strong>封顶分配 40B</strong>（\(p_{\text{high}} = \mathbf{0.04}\)，\(E_{\text{high}} = \mathbf{4.0}\)）；</li>
+    <li>第 2 步剩余预算 \(960\text{B}\) 全部流入 <code>low</code>（10T），硬上限为 \(40\text{T} \gg 960\text{B}\) → <strong>分配 960B</strong>（\(p_{\text{low}} = \mathbf{0.96}\)，\(E_{\text{low}} = \mathbf{0.096}\)）。</li>
+  </ol>
+  <p>仅仅一行水填充公式，就把 <code>high</code> 源从荒唐的 50 轮过拟合悬崖拉回 4 轮黄金甜点，同时把原本白白浪费的 460B 算力全部释放去吸收 <code>low</code> 源里崭新的未见词元！</p>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 442" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="UniMax水填充预算分配算法4源工作原理图解">
+  <defs>
+    <marker id="arr-wf" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+    <marker id="arr-ov" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+  </defs>
+  <rect width="860" height="442" rx="8" fill="#faf8f3"/>
+  <text x="430" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">UniMax 水填充（Water-Filling）预算分配机制图解</text>
+  <text x="430" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">算例 A：总预算 T_train = 400B · 硬性轮数上限 C = 4 epochs · 四源按 |D_s| 升序排列</text>
+
+  <!-- Main water tank canvas -->
+  <rect x="20" y="56" width="820" height="292" rx="7" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+
+  <!-- Y axis for tokens allocated (0B at y=308, 150B at y=158 -> 1B = 1.0px) -->
+  <line x1="78" y1="104" x2="78" y2="308" stroke="#2a251d" stroke-width="1.4"/>
+  <line x1="78" y1="308" x2="818" y2="308" stroke="#2a251d" stroke-width="1.4"/>
+  <text x="70" y="311" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#4d4736">0B</text>
+  <text x="70" y="261" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#4d4736">50B</text>
+  <text x="70" y="211" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#4d4736">100B</text>
+  <text x="70" y="161" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.2" font-weight="700" fill="#1f5a4c">150B</text>
+  <text x="40" y="208" text-anchor="middle" transform="rotate(-90 40 208)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#4d4736">分配词元预算 n_s (B)</text>
+
+  <!-- Reference lines drawn BEHIND bars so bars stay crisp; labels sit in open left whitespace above Bars 1 & 2 -->
+  <!-- Initial uniform line (100B -> y=208) -->
+  <line x1="78" y1="208" x2="452" y2="208" stroke="#a49a83" stroke-width="1.2" stroke-dasharray="4,4"/>
+  <rect x="88" y="187" width="142" height="17" rx="3" fill="#f3efe5" stroke="#d5cbb6" stroke-width="0.8"/>
+  <text x="94" y="199" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#4d4736">初始均匀线 400B/4 = 100B</text>
+
+  <!-- Final water level line (150B -> y=158) -->
+  <line x1="78" y1="158" x2="818" y2="158" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="6,3"/>
+  <rect x="88" y="135" width="160" height="18" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+  <text x="94" y="148" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.0" font-weight="700" fill="#1f5a4c">最终水位 τ = 150B（均分）</text>
+
+  <!-- Overflow callout pill cleanly in top sky lane y=64..86 -->
+  <rect x="448" y="64" width="248" height="22" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+  <text x="572" y="79" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" font-weight="700" fill="#a1522c">溢出预算 (80B + 20B = 100B) 流向大源</text>
+
+  <!-- Overflow arrows routed cleanly through open channels above y=94..102 into open vessel tops (y=116) -->
+  <path d="M 244 274 C 266 274, 262 102, 286 102 L 502 102 C 516 102, 520 106, 520 116" fill="none" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="4,2" marker-end="url(#arr-ov)"/>
+  <path d="M 358 210 C 358 95, 366 95, 386 95 L 674 95 C 688 95, 692 100, 692 116" fill="none" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="4,2" marker-end="url(#arr-ov)"/>
+
+  <!-- Vessel 1: Wiki (cap 20B -> h=20, y=288) -->
+  <rect x="112" y="288" width="128" height="20" fill="#a1522c" opacity="0.88"/>
+  <line x1="104" y1="288" x2="248" y2="288" stroke="#a1522c" stroke-width="2.5"/>
+  <text x="176" y="302" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.8" font-weight="700" fill="#ffffff">20B (4.0×)</text>
+  <text x="176" y="277" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">封顶盖板 4×5B=20B</text>
+  <text x="176" y="324" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">1. Wiki (5B)</text>
+  <text x="176" y="338" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#a1522c">p = 5.0% · 撞顶</text>
+
+  <!-- Vessel 2: Math (cap 80B -> h=80, y=228) -->
+  <rect x="284" y="228" width="128" height="80" fill="#9c7a2a" opacity="0.88"/>
+  <line x1="276" y1="228" x2="420" y2="228" stroke="#a1522c" stroke-width="2.5"/>
+  <text x="348" y="272" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#ffffff">80B (4.0×)</text>
+  <text x="348" y="218" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">封顶盖板 4×20B=80B</text>
+  <text x="348" y="324" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">2. Math (20B)</text>
+  <text x="348" y="338" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#9c7a2a">p = 20.0% · 撞顶</text>
+
+  <!-- Vessel 3: Code (cap 400B >> 150B -> allocated 150B, y=158; white neck y=120..158) -->
+  <rect x="456" y="158" width="128" height="150" fill="#1f5a4c" opacity="0.86"/>
+  <polyline points="456,120 456,308 584,308 584,120" fill="none" stroke="#1f5a4c" stroke-width="1.6"/>
+  <text x="520" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#ffffff">150B (1.50×)</text>
+  <text x="520" y="143" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" font-weight="600" fill="#1f5a4c">上限 400B（未触顶）</text>
+  <text x="520" y="324" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">3. Code (100B)</text>
+  <text x="520" y="338" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#1f5a4c">p = 37.5% · 均分水位</text>
+
+  <!-- Vessel 4: Web (cap 8000B >> 150B -> allocated 150B, y=158; white neck y=120..158) -->
+  <rect x="628" y="158" width="128" height="150" fill="#4f7c91" opacity="0.88"/>
+  <polyline points="628,120 628,308 756,308 756,120" fill="none" stroke="#4f7c91" stroke-width="1.6"/>
+  <text x="692" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#ffffff">150B (0.075×)</text>
+  <text x="692" y="143" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" font-weight="600" fill="#4f7c91">上限 8000B（未触顶）</text>
+  <text x="692" y="324" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">4. Web (2,000B)</text>
+  <text x="692" y="338" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#4f7c91">p = 37.5% · 均分水位</text>
+
+  <!-- Bottom bridge callout -->
+  <rect x="20" y="360" width="820" height="68" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+  <text x="36" y="380" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#605690">UniMax 的边界（衔接模块 6 的关键提问）：</text>
+  <text x="36" y="399" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">UniMax 完美封死了所有小源的 Epoch 过拟合风险，但它默认把所有未触顶大源（如 Code 与 Web）拉到完全相等的 37.5% 水位。</text>
+  <text x="36" y="417" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">如果下游评测对不同大源的价值偏好并不相同，该如何用数据科学自动求解非均匀最优权重？请看下一模块 RegMix！</text>
+</svg>
+    <div class="diagram-cap">图 5-4：\(\UniMax\) 水填充算法在 4 源算例（<code>Wiki 5B</code>、<code>Math 20B</code>、<code>Code 100B</code>、<code>Web 2000B</code>，预算 400B，上限 \(C = 4\)）上的分配过程。小源先触及各自硬天花板 \(C \cdot |D_s|\) 封口，溢出的 100B 预算自动平摊至未触顶的大源，将其共同抬升至统一水位 \(\tau = 150\text{B}\)。</div>
+  </div>
+
+  <h3>4.4 \(\UniMax\) 的战略局限：从“公平不崩盘”迈向“最优能力寻优”</h3>
+
+  <p>经过上面的剖析，你应该已经看清了 \(\UniMax\) 的伟大与局限：</p>
+  <ul>
+    <li><strong>伟大之处</strong>：\(\UniMax\) 用一个有明确物理含义的超参数 \(C\)（最大允许重复轮数），彻底替代了无视训练规模 \(T_{\text{train}}\) 的幂律温度 \(\alpha\)，在多语言预训练（如 mT5 复现基准）上以极低的工程成本全面击败了温度采样——既不浪费大语种的新鲜词元，又不把小语种刷成过拟合废片。</li>
+    <li><strong>天然局限</strong>：\(\UniMax\) 隐含着一条强对称假设——<strong>“在没撞上 epoch 天花板之前，所有数据源对最终模型能力的单位边际价值完全相等”</strong>。这在多语言平等场景下很合理（你希望英语、法语、中文、德语尽量平等发展）；但在通用大模型的多域配比场景里（例如 <code>Code</code>、<code>FineWeb</code>、<code>USPTO 专利</code>、<code>FreeLaw 判例</code>），如果四个大源体量都超过 100B、都未撞顶，\(\UniMax\) 会给专利文档和精选网页分配<strong>一模一样</strong>的权重！显然，我们还需要一种能够<strong>量化各数据源对下游目标损失的真实边际贡献、并系统优化非均匀配比向量 \(p^\star\)</strong> 的方法——这正是下一模块（模块 6）<strong>回归驱动数据配比（\(\RegMix\)）与 Simulated Epoching</strong> 的历史使命！</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=314">step 314</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=315">step 315</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=316">step 316</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=317">step 317</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=318">step 318</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-misconceptions">5 · 三大高频认知误区</h2>
+
+  <div class="warn">
+    <span class="tag">误区一：“只要把每个数据源各自内部的重复文档用 MinHash 去重清干净，预训练时就不会再出现数据重复与记忆过拟合问题。”</span>
+    <strong>混淆了“数据源内静态重复（Static Duplication）”与“采样配比引发的动态重复（Dynamic Epoching）”！</strong>即便你的 10B 高质量学术语料库内部做到了 100% 绝对零重复，只要你在 1T 总训练预算中给它分配了 50% 的采样权重，训练数据加载器依然会被迫将每一条文档重复喂给模型 <strong>50 整遍</strong>！模块 3–4 的去重消灭的是<em>数据集内部的非受控冗余</em>，而模块 5–6 的配比与 Epoch 控制消灭的是<em>跨源采样权重与训练总预算失配引发的系统性过拟合</em>——二者缺一不可。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“温度采样 \(p(s) \propto |D_s|^{\alpha}\)（如 \(\alpha = 0.3\)）既然在均匀（\(\alpha=0\)）和比例（\(\alpha=1\)）之间平滑折中，那只要调好 \(\alpha\)，就能自然避免极小数据源过拟合。”</span>
+    <strong>数学上这是不可能的——因为温度采样公式里根本不含总训练词元预算 \(T_{\text{train}}\)！</strong>无论你把 \(\alpha\) 调成 \(0.3\)、\(0.5\) 还是 \(0.7\)，只要 \(\alpha &lt; 1\)，小源与大源的 epoch 之比就恒等于 \((|D_{\text{large}}| / |D_{\text{small}}|)^{1-\alpha}\)。当语料库体量横跨 \(10^4\times\) 且训练预算拉长到万亿词元时，任何固定 \(\alpha &lt; 1\) 都会在低资源源上触发几十到数百轮灾难性重复；反过来，若为了压低小源轮数而把 \(\alpha\) 调到接近 1，又退化回自然比例采样、把中等稀缺的高价值源彻底淹没。唯一治本之道是像 \(\UniMax\) 那样把 \(T_{\text{train}}\) 和硬上限 \(C\) 直接写进分配方程。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“看到 The Pile 把维基百科上采样 3 轮、把网页压到 18% 效果拔群，说明我们训 15T 词元的新一代大模型也应该直接抄 The Pile 的采样权重表。”</span>
+    <strong>严重忽视了配比权重对训练总规模 \(T_{\text{train}}\) 的强依赖性！</strong>The Pile 的总训练规模仅约 300B tokens，给 6.38 GiB（约 2B–3B tokens）的英文维基百科分配 \(1.53\%\) 权重只对应约 3 轮安全遍历。如果你把这组权重原封不动照搬到 \(15\text{T}\) tokens 的现代预训练中（放大 50 倍！），\(1.53\% \times 15\text{T} = 229.5\text{B}\) tokens，英文维基百科会被瞬间狂刷 <strong>75–100 轮</strong>！配比向量 \(p\) 永远不能脱离池容量 \(|D_s|\) 与总训练预算 \(T_{\text{train}}\) 孤立谈论（这一深刻教训也将在模块 6 的跨尺度迁移崩盘与 Simulated Epoching 中再次引爆）。
+  </div>
+
+  <!-- ==================== 6 Quiz ==================== -->
+  <h2 id="sec-quiz">6 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析 · 三大基线的数学极性】设共有 \(K = 10\) 个数据源，总词元池之和为 \(10\text{T}\)，其中最大源为通用网页（\(9\text{T}\)），最小源为精选数学证明（\(10\text{B}\)）。若总训练预算为 \(T_{\text{train}} = 2\text{T}\)，请分别计算<strong>均匀采样</strong>与<strong>按量比例采样</strong>下网页源和数学源的采样概率 \(p(s)\) 及各自遍历轮数 \(E_s\)，并说明为什么这两种基线都不可接受。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        • <strong>均匀采样（\(p(s) = 1/10 = 0.10\)）</strong>：<br>
+        &nbsp;&nbsp;- 网页源：分配 \(0.10 \times 2\text{T} = 200\text{B}\)，轮数 \(E_{\text{web}} = 200\text{B} / 9\text{T} \approx \mathbf{0.0222\text{ epochs}}\)（近 98% 新鲜网页被浪费）；<br>
+        &nbsp;&nbsp;- 数学源：分配 \(0.10 \times 2\text{T} = 200\text{B}\)，轮数 \(E_{\text{math}} = 200\text{B} / 10\text{B} = \mathbf{20.0\text{ epochs}}\)（远超 4 轮安全线，严重死记硬背过拟合）。<br>
+        • <strong>按量比例采样（\(p(s) = |D_s| / 10\text{T}\)）</strong>：<br>
+        &nbsp;&nbsp;- 网页源：\(p_{\text{web}} = 9\text{T} / 10\text{T} = \mathbf{90\%}\)，分配 \(1.8\text{T}\)，轮数 \(E_{\text{web}} = \mathbf{0.20\text{ epochs}}\)；<br>
+        &nbsp;&nbsp;- 数学源：\(p_{\text{math}} = 10\text{B} / 10\text{T} = \mathbf{0.1\%}\)，分配仅 \(2\text{B}\)，轮数 \(E_{\text{math}} = \mathbf{0.20\text{ epochs}}\)（连珍贵数学库的五分之一都没看完就被网页彻底淹没，模型数学推理能力惨不忍睹）。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【实数演算 · 50× 陷阱与安全权重边界】在讲稿 <code>lecture_14.py</code> L357–365 的双源设定中（<code>low = 10T</code>，<code>high = 10B</code>），若你计划训练一个 \(T_{\text{train}} = 5\text{T}\) tokens 的前沿大模型，且希望严格遵守 Muennighoff 4-Epoch 安全法则（\(E_{\text{high}} \le 4\)）：(a) <code>high</code> 源允许赋予的<strong>最大安全采样权重</strong> \(p_{\max}(\text{high})\) 是多少？(b) 如果某工程师仍凭直觉给 <code>high</code> 源设了 10% 权重，实际会跑出多少轮 epoch？其中大约多少百分比的 <code>high</code> 源算力落在了 4 轮之后的边际衰减区？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>最大安全采样权重</strong>：由 \(p(\text{high}) \cdot T_{\text{train}} \le 4 \cdot |D_{\text{high}}|\) 得：
+        \[p_{\max}(\text{high}) \;=\; \frac{4 \times 10\text{B}}{5\text{T}} \;=\; \frac{40 \times 10^9}{5 \times 10^{12}} \;=\; \mathbf{0.008} \;=\; \mathbf{0.8\%}!\]
+        这个反直觉的极小数字极其震撼：在 5T 规模的长训中，对一个 10B 稀缺源而言，哪怕只给 <strong>0.8%</strong> 的权重就已经打满了整整 4 轮！<br>
+        (b) <strong>10% 直觉权重的灾难后果</strong>：分配给 <code>high</code> 源的词元为 \(0.10 \times 5\text{T} = 500\text{B}\)，实际轮数 \(E_{\text{high}} = 500\text{B} / 10\text{B} = \mathbf{50.0\text{ epochs}}\)。前 4 轮仅消耗 40B tokens，后 46 轮（460B tokens）高达 <strong>\(46 / 50 = 92\%\)</strong> 的 <code>high</code> 源训练算力都落在了 4 轮之后的严重边际衰减与过拟合区！
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【算法手算 · \(\UniMax\) 水填充实战】设有 5 个数据源：<code>S1 = 2B</code>、<code>S2 = 10B</code>、<code>S3 = 30B</code>、<code>S4 = 200B</code>、<code>S5 = 1,000B</code>。总训练预算为 \(T_{\text{train}} = 500\text{B}\)，硬性重复上限设为 \(C = 5\) epochs。(a) 先检验该预算是否可行；(b) 逐步手算 \(\UniMax\) 水填充算法在每一步的剩余预算、均分水位与封顶判断，写出全部 5 个数据源的最终分配词元数 \(n_s\)、采样权重 \(p(s)\) 与实际轮数 \(E_s\)。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>可行性检验</strong>：总容量上限为 \(C \sum |D_s| = 5 \times (2 + 10 + 30 + 200 + 1000) = 6,210\text{B} \ge 500\text{B}\)，可行。<br>
+        (b) <strong>水填充逐轮演算（已按升序排列）</strong>：<br>
+        • 第 1 步（<code>S1 = 2B</code>）：均分水位 \(500 / 5 = 100\text{B}\)，上限 \(5 \times 2\text{B} = 10\text{B} &lt; 100\text{B}\) → <strong>封顶 \(n_1 = 10\text{B}\)</strong>（\(p_1 = 2.0\%,\; E_1 = 5.0\times\)），剩余 \(B = 490\text{B}\)；<br>
+        • 第 2 步（<code>S2 = 10B</code>）：均分水位 \(490 / 4 = 122.5\text{B}\)，上限 \(5 \times 10\text{B} = 50\text{B} &lt; 122.5\text{B}\) → <strong>封顶 \(n_2 = 50\text{B}\)</strong>（\(p_2 = 10.0\%,\; E_2 = 5.0\times\)），剩余 \(B = 440\text{B}\)；<br>
+        • 第 3 步（<code>S3 = 30B</code>）：均分水位 \(440 / 3 \approx 146.67\text{B}\)，上限 \(5 \times 30\text{B} = 150\text{B} \ge 146.67\text{B}\) → <strong>未撞顶！</strong>水位线锁定在 \(\tau = \mathbf{146.67\text{B}}\)！<br>
+        • 第 3–5 步（<code>S3, S4, S5</code> 共同平分剩余 440B）：<br>
+        &nbsp;&nbsp;- <code>S3</code>：\(n_3 = 146.67\text{B}\)（\(p_3 = 29.33\%,\; E_3 \approx 4.89\times\)）；<br>
+        &nbsp;&nbsp;- <code>S4</code>：\(n_4 = 146.67\text{B}\)（\(p_4 = 29.33\%,\; E_4 \approx 0.733\times\)）；<br>
+        &nbsp;&nbsp;- <code>S5</code>：\(n_5 = 146.67\text{B}\)（\(p_5 = 29.33\%,\; E_5 \approx 0.147\times\)）。<br>
+        核对总和：\(10 + 50 + 440 = 500\text{B}\)，且所有源满足 \(E_s \le 5.0\)！注意 <code>S3</code> 的上限（150B）仅比最终水位（146.67B）高出 3.33B，恰好险险没撞顶！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【数学证明 · 温度采样失灵与讲稿勘误】设多语言语料包含大语种 \(L_1\)（\(|D_1| = 500\text{B}\)）和小语种 \(L_2\)（\(|D_2| = 50\text{M}\)，小 \(10^4\) 倍）。(a) 若采用经典幂律温度采样 \(p(s) \propto |D_s|^{\alpha}\)，为了确保当 \(L_1\) 跑满 1 轮时 \(L_2\) 不超过 10 轮，幂指数 \(\alpha\) 至少必须大于多少？此时 \(L_2\) 获得的采样权重仅占 \(L_1\) 的几分之几？(b) 指出 <code>lecture_14.py</code> 第 371 行约束写法 <code>p(s) * num_training_tokens &lt;= C</code> 的具体量纲缺陷并给出严格修正。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>温度幂指数的下界推导</strong>：由轮数之比公式 \(\frac{E_2}{E_1} = \left(\frac{|D_1|}{|D_2|}\right)^{1-\alpha} = (10^4)^{1-\alpha} \le 10\)，两边取以 10 为底的对数得：
+        \[4(1 - \alpha) \le 1 \;\Longrightarrow\; 1 - \alpha \le 0.25 \;\Longrightarrow\; \alpha \ge \mathbf{0.75}\]
+        当 \(\alpha = 0.75\) 时，\(L_2\) 与 \(L_1\) 的采样权重之比仅为 \(p(L_2)/p(L_1) = (10^{-4})^{0.75} = \mathbf{10^{-3}}\)（千分之一）！而且为了压住最小语种被迫把全局 \(\alpha\) 推高到 0.75 以上，还会同时把大量中等规模语种（例如 \(5\text{B}\) 的语种，原本远未到 10 轮上限！）的采样权重惨烈压扁，这就是全局单参数 \(\alpha\) 顾此失彼的死穴。<br>
+        (b) <strong>第 371 行量纲勘误</strong>：<code>p(s) * num_training_tokens</code> 是分配给源 \(s\) 的训练词元数（单位：tokens），而 \(C\) 是最大 epoch 上限（无量纲）。原式漏除以数据源容量 <code>num_tokens(s)</code>（即 \(|D_s|\)）。严格形式为：
+        \[\frac{p(s) \cdot T_{\text{train}}}{|D_s|} \;\le\; C \quad \Longleftrightarrow \quad p(s) \cdot T_{\text{train}} \;\le\; C \cdot |D_s|\]
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【开放架构设计 · 超越 \(\UniMax\) 的下一步】假设你的团队构建了一个类似 Marin 的 20 源预训练池，其中包含 5 个超大规模数据源（每个都超过 \(1\text{T}\) tokens）：<code>通用高质量网页</code>、<code>通用中等质量网页</code>、<code>机器翻译多语种网页</code>、<code>全量代码</code> 和 <code>美国专利文本 USPTO</code>。现在你的训练预算为 \(T_{\text{train}} = 2\text{T}\)，上限 \(C = 4\)。为什么直接套用标准 \(\UniMax\) 会在这 5 个超大源上产生明显次优的配比？如果不改变“杜绝 Epoch 过拟合”的底线，你应该如何改进（提示：先思考带先验权重的加权水填充，再展望模块 6 的目标驱动优化）？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        1. <strong>标准 \(\UniMax\) 的失明之处</strong>：这 5 个超大源的 4 轮上限全部超过 \(4\text{T} \gg 2\text{T}\)，因此在标准 \(\UniMax\) 水填充中，它们<strong>全都未触顶</strong>，会被拉到完全相等的均分水位——意味着 <code>美国专利文本 USPTO</code> 和 <code>通用中等质量网页</code> 竟获得了与 <code>通用高质量网页</code> 和 <code>全量代码</code> 一模一样的巨额权重！显然，专利文本虽然体量大且不重复，但其语言风格极其八股化，过度倾斜会严重拉低通用对话、常识与推理基准。<br>
+        2. <strong>两条渐进改进路线</strong>：<br>
+        &nbsp;&nbsp;• <em>路线一（加权水填充 / 带先验的最小 \(\KL\) 投影）</em>：把最大熵目标 \(\max H(p)\) 替换为最小化到目标质量先验分布 \(q\) 的 \(\KL\) 散度 \(\min_{p} \KL(p \,\|\, q)\) s.t. \(p_s \le C |D_s| / T_{\text{train}}\)，其最优解为 \(p_s^\star = \min(u_s,\; \gamma \cdot q_s)\)——未触顶源按质量先验 \(q_s\) 比例分配，触顶小源严格封顶！<br>
+        &nbsp;&nbsp;• <em>路线二（数据驱动寻优 → 模块 6）</em>：先验 \(q_s\) 从哪来？与其继续靠 Vibes 拍脑袋，不如用小规模代理模型拟合“配比 \(p \to\) 下游评测损失 \(\hat{f}(p)\)”的回归曲面（<strong>\(\RegMix\)</strong>），并在优化中显式加入重复约束（<strong>OLMIXBASE</strong>）或通过 <strong>Simulated Epoching</strong> 让代理模型真实感知大尺度的过拟合惩罚！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_04.html"><span class="dir">← 上一模块</span>4 · 近似去重数学引擎：Jaccard、MinHash 与 LSH 相变推导</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>6 · 回归驱动配比与跨尺度迁移：RegMix 与 Simulated Epoching</a>
+  </div>
+</div></main>
+</body>
+</html>

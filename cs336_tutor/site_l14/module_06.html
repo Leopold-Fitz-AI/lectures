@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · 回归驱动配比与跨尺度迁移：RegMix 与 Simulated Epoching · CS336 Lecture 14</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L14</a><span>数据清洗、去重、配比与合成数据（Data II）</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 格式转换与模型驱动数据过滤</div>
+    <a href="module_01.html">1 · 格式转换（HTML/PDF）与数据过滤统一框架</a>
+    <a href="module_02.html">2 · 过滤实战全景：语言识别、数学、质量分类、毒性与尺度依赖</a>
+    <div class="nav-group">第二部分 · 大规模线性去重算法：精确哈希、MinHash 与 LSH</div>
+    <a href="module_03.html">3 · 精确去重与哈希函数：从重复灾难到 MapReduce 线性去重</a>
+    <a href="module_04.html">4 · 近似去重数学引擎：Jaccard、MinHash 与 LSH 相变推导</a>
+    <div class="nav-group">第三部分 · 预训练数据配比科学（Data Mixing）</div>
+    <a href="module_05.html">5 · 数据配比基础与 Epoch 过拟合陷阱：从基线到 UniMax</a>
+    <a href="module_06.html" class="active">6 · 回归驱动配比与跨尺度迁移：RegMix 与 Simulated Epoching</a>
+    <div class="nav-group">第四部分 · 后训练合成数据与代码智能体轨迹工程</div>
+    <a href="module_07.html">7 · 推理后训练合成数据：OpenThoughts 深度解剖与反直觉发现</a>
+    <a href="module_08.html">8 · 代码智能体轨迹规模化：SWE-smith / SWE-Zero / 12M 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 14<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=1">可执行 trace · 406 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 6 · 第三部分 · 预训练数据配比科学（Data Mixing）</div>
+  <h1>回归驱动配比与跨尺度迁移：RegMix 与 Simulated Epoching</h1>
+  <p class="lede">在模块 5 中，\(\UniMax\) 用优美的水填充算法给所有稀缺数据源装上了“硬性 Epoch 安全阀”，但它对所有未触顶的大型数据源一视同仁——它并不知道在 17 个甚至 30 个异构数据池之间，把更多预算倾斜给代码、科研论文还是高质量网页，才能把最终大模型的验证损失与下游评测压到最低。本模块正式将“数据配比”从手工启发式推进到<strong>系统化的黑盒代理优化科学（Surrogate-Based Optimization）</strong>：严格对照 <code>lecture_14.py</code> 第 373–407 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=319">step 319</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=352">step 352</a>），完整剖析 <strong>\(\RegMix\)</strong>（2024）的“\(\Dir\) 采样 → 小模型群 → 回归代理 → 寻优迁移”四步闭环，逐项精读 2025–2026 七大前沿配比方法的全景矩阵（<code>data-mixing-methods.png</code>），直面支撑一切小尺度代理方法的<strong>两大脆弱“祈祷（Hopes）”</strong>，揭示为什么直接把小尺度最优配比（<code>{"low": 0.1, "high": 0.9}</code>）放大到 \(1\text{T}\) 会惨遭 <strong>90 轮 Epoch 崩盘</strong>，最后用一行极简却深刻的等比下采样定理——<strong>Simulated Epoching</strong>（<code>ratio = 0.01</code>）——彻底修复跨尺度迁移，贯彻全课程最核心的方法论：“让小尺度实验精确长得像大尺度（Make small scale look like large scale）”！</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-paradigm">从启发式到代理建模：把数据配比转化为缩放律式的优化问题</a></li>
+      <li><a href="#sec-regmix">\(\RegMix\)（2024）深度精读：四步闭环、实测数值与目标过拟合警报</a></li>
+      <li><a href="#sec-landscape">2025–2026 七大数据配比方法全景矩阵深度解剖（OLMIXBASE 启示）</a></li>
+      <li><a href="#sec-two-hopes">两大脆弱假设（🙏）与跨尺度迁移的 90× Epoch 崩盘实录</a></li>
+      <li><a href="#sec-sim-epoch">Simulated Epoching（2025）：等比下采样不变性证明与工程边界</a></li>
+      <li><a href="#sec-summary">第三部分总收束：现代预训练数据配比工程决策蓝图</a></li>
+      <li><a href="#sec-misconceptions">三大高频认知误区</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-paradigm">1 · 从启发式到代理建模：把数据配比转化为缩放律式的优化问题</h2>
+
+  <p>回顾模块 5 末尾留下的悬念：当你拥有 \(K = 17\) 甚至 \(K = 30\) 个数据源（例如 The Pile 的子域或 Marin 的 30 个数据池），目标是训练一个耗资数百万美元、吞吐 \(T_{\text{large}} = 1\text{T}\)–\(15\text{T}\) tokens 的旗舰模型 \(\theta_{\text{large}}\)。你真正想要解的是概率单纯形 \(\Delta^{K-1}\) 上的全局最小化问题：</p>
+
+  <div class="formula">
+    \[p^{\star} \;=\; \arg\min_{p \in \Delta^{K-1}} \; \mathcal{L}_{\text{eval}}\!\Bigl(\,\mathcal{A}\bigl(p;\; N_{\text{large}},\, T_{\text{large}}\bigr)\,\Bigr)\]
+    <small>其中 \(\mathcal{A}(p;\; N, T)\) 表示在配比 \(p\) 下以模型规模 \(N\)、总词元预算 \(T\) 训练得到的最终权重，\(\mathcal{L}_{\text{eval}}\) 是我们关心的留出验证集损失或下游基准综合指标。显然，直接在大尺度 \((N_{\text{large}}, T_{\text{large}})\) 上暴力网格搜索是不可能的——哪怕只试 50 组配比，算力账单就足以让整个实验室破产！</small>
+  </div>
+
+  <p>在 2023–2024 年早期，学术界曾沿着一条“在线动态调权”路线探索自动配比——代表作包括 <strong>DoReMi</strong>（Xie et al., NeurIPS 2023，利用参考模型与代理模型的超额损失运行 Group DRO 在线最小极大优化）以及 <strong>DoGE</strong>（Fan et al., 2024，利用梯度内积对齐跨领域泛化方向）。但在线动态调权往往存在两大痛点：其一，Group DRO 优化的是“最坏领域超额损失”，未必与下游实际评测平均分完全对齐，且对参考模型选择极度敏感；其二，它只给出单次博弈轨迹的静态结果，一旦你改变下游目标任务的偏好权重，就必须把整套代理训练从头重跑！</p>
+
+  <p>于是，2024–2026 年的主流范式迅速汇聚到了讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=319">step 319</a> 与 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=349">step 349</a> 点明的新大陆——<strong>回归驱动数据配比（Regression-Based Data Mixing）</strong>。它的思想与 Lecture 9 的<strong>缩放律（Scaling Laws）</strong>如出一辙：</p>
+  <ol>
+    <li>与其在目标大尺度上直接寻优，不如把黑盒映射 \(p \mapsto \mathcal{L}_{\text{eval}}(p)\) 当作一个未知的连续响应面（response surface）；</li>
+    <li>在<strong>极廉价的小尺度代理模型</strong>上并行撒点训练一批不同配比 \(p^{(1)}, \dots, p^{(M)}\)（组成所谓的 proxy swarm），收集一批监督样本 \(\bigl\{(p^{(i)}, y^{(i)})\bigr\}_{i=1}^{M}\)；</li>
+    <li>用廉价的<strong>表格回归模型 \(\hat{f}(p)\)</strong>（如线性/对数线性模型、幂律公式、梯度提升决策树 LightGBM 或高斯过程）拟合这批采样点，将昂贵的 GPU 训练替换为毫秒级的代理模型预测；</li>
+    <li>在代理曲面 \(\hat{f}(p)\) 上大规模模拟搜索或解析求解最优配比 \(\hat{p}^{\star} = \arg\min_p \hat{f}(p)\)，再将其外推迁移到真正的大规模预训练中！</li>
+  </ol>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-regmix">2 · \(\RegMix\)（2024）深度精读：四步闭环、实测数值与目标过拟合警报</h2>
+
+  <p>回归驱动数据配比浪潮中最具标志性的开山与破圈之作，便是 2024 年 7 月由 Sea AI Lab 发布的 <strong>\(\RegMix\)</strong>（讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=319">step 319</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=324">step 324</a>）。它用一个惊人简洁的实验震撼了整个社区：<strong>仅仅用 1M（一百万参数！）的微型代理模型训练的回归器，预测出的最优配比居然能够有效迁移至千倍参数量（1B 乃至更大）的正式预训练模型上，显著超越手工配比与 DoReMi！</strong></p>
+
+  <div class="paper-card" id="paper-regmix">
+    <h3>RegMix: Data Mixture as Regression for Language Model Pre-training</h3>
+    <div class="paper-meta"><span class="org">Sea AI Lab / NUS / SMU</span> · Qian Liu, Xiaosen Zheng, Niklas Muennighoff, Guangtao Zeng, Longxu Dou, Tianyu Pang, Jing Jiang, Min Lin · 2024.07 / ICLR 2025 · <a href="https://arxiv.org/abs/2407.01492">arXiv:2407.01492</a> · 后续 2026 系统评测 <a href="https://arxiv.org/pdf/2602.12237">arXiv:2602.12237</a> · 对照 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=319">step 319</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=325">step 325</a></div>
+    <div class="tldr">将预训练数据配比问题直接表述为监督回归任务：在单纯形上用自然先验狄利克雷分布采样 <strong>512 组候选配比</strong>（\(m = 17\) 个领域），每组仅训练一个 <strong>1M 参数微型代理 \(\LLM\)</strong> 并记录留出验证损失；用 <strong>LightGBM 梯度提升树</strong>拟合“配比向量 \(\to\) 验证损失”的非线性响应面，随后在单纯形上模拟预测百万组候选配比并取最优（及 Top-\(k\) 平均）迁移至 1B+ 大规模训练。</div>
+
+    <h4>关键实证亮点：Web 权重飙升与跨尺度排序相关性</h4>
+    <p>\(\RegMix\) 在 The Pile 17 个子域（及 RedPajama）上发现，不同配比在 1M 小模型上的验证损失排名与在 1B 大模型上的下游评测排名之间存在极高的 <strong>Spearman 秩相关性（rank correlation）</strong>。此外，\(\RegMix\) 自动搜出的最优配比打破了多项手工经验——例如它显著提高了高质量网页与特定技术语料的比重，同时大幅削减了部分低效小众领域，在同等 1B / 25B–100B 词元训练下实现了比人类手工 The Pile 配比与 DoReMi 更低的验证损失与更高的下游任务平均准确率，并把搜索开销压缩到了正式大模型训练成本的极小零头。</p>
+  </div>
+
+  <h3>2.1 像素级精读课程原图 <code>images/regmix.png</code>：四步流水线全解</h3>
+
+  <p>请仔细对照下面这张课程原图（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=320">step 320</a>），我们把图中给出的三域具体数字与每一步的数学机制逐一拆解：</p>
+
+  <div class="diagram-box">
+    <img src="images/regmix.png" alt="RegMix 4-step pipeline: Train small-scale proxy models, Fit regression model, Simulate new data mixtures on 3D surface, Train large-scale model on simulated best mixture">
+    <div class="diagram-cap">图 6-1：课程原图 <code>images/regmix.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=320">step 320</a>，源自 Liu et al., 2024）。以 <code>Hacker News</code>、<code>Github</code>、<code>Philpapers</code> 三域为例直观呈现 \(\RegMix\) 四步闭环：从 3 组实测代理点（目标损失 <code>5.46</code>、<code>5.57</code>、<code>6.07</code>）出发，经回归曲面模拟搜索出未曾实训过的全新最优点（<code>22.8% / 67.0% / 10.2%</code>，预测最低损失 <code>5.34</code>）。</div>
+  </div>
+
+  <ol>
+    <li><strong>步骤 ①：在概率单纯形上定义配比采样分布，训练小规模代理模型群（Proxy Swarm，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=321">step 321</a>）</strong>：
+      <ul>
+        <li>如何从高维单纯形 \(\Delta^{K-1}\) 上采集既有覆盖面又不至于完全荒谬的候选配比？标准做法是采用<strong>狄利克雷分布（Dirichlet Distribution）</strong>：
+          \[p^{(i)} \;\sim\; \Dir(\alpha_1, \alpha_2, \dots, \alpha_K)\]
+          其中浓度参数 \(\alpha_s\) 通常设为与各数据源自然规模或先验权重成正比（即下节表格中的 <em>Dirichlet with natural prior</em>）。当 \(\alpha_s\) 整体较小时，采样点偏向单纯形边界（稀疏配比）；当 \(\alpha_s\) 较大时，采样点集中在先验均值附近。</li>
+        <li>在图 6-1 的三域示意中，我们实测了多组配比并训练出微型代理模型，记录各自的收敛目标损失（<code>Target ↓</code>，越低越好）：
+          <code>(9.5% Hacker News, 35.9% Github, 54.6% Philpapers) → 5.46</code>；
+          <code>(87.7%, 12.0%, 0.3%) → 5.57</code>；
+          <code>(24.4%, 1.4%, 74.2%) → 6.07</code>。注意这三条记录清晰揭示出“当 <code>Github</code> 被压低到 1.4%、<code>Philpapers</code> 占到 74.2% 时，目标损失剧烈恶化到 6.07”。</li>
+      </ul>
+    </li>
+    <li><strong>步骤 ②：选择回归模型家族，拟合“配比 \(\to\) 目标损失”代理函数 \(\hat{f}(p)\)（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=322">step 322</a>）</strong>：
+      <ul>
+        <li>给定 \(M\) 条代理实训记录 \(\{(p^{(i)}, y^{(i)})\}_{i=1}^{M}\)，需要拟合回归器 \(\hat{f}: \Delta^{K-1} \to \mathbb{R}\)。讲稿与原图指出了两大核心路线：<strong>线性 / 对数线性 / 幂律参数模型</strong>（如 \(\hat{f}(p) = c + \sum_s \beta_s \log(p_s + \epsilon)\) 或缩放律混合公式，参数少、外推平滑、不易过拟合，但难以刻画复杂高阶交互）与<strong>梯度提升决策树（Tree Model，如 LightGBM）</strong>（能自动捕捉非线性饱和与多域协同交互，在 512 个 17 维样本上拟合精度极高，但树模型本质上是分段常数阶梯函数，在样本稀疏区存在外推硬伤！）。</li>
+      </ul>
+    </li>
+    <li><strong>步骤 ③：在代理曲面上大规模模拟候选配比，搜索全局极小值</strong>：
+      <ul>
+        <li>有了毫秒级推理的 \(\hat{f}(p)\)，即可在单纯形上随机生成数百万个全新的候选配比向量，绘制出图 6-1 右下角那样清晰的 3D 预测曲面（横轴 <code>Hacker News (%)</code> 与 <code>Github (%)</code> 各 0–80%，色彩条 <code>Prediction</code> 从 <code>5.4</code> 深蓝低谷延伸至 <code>6.0</code> 深红高地，红点标注预测极小值）。</li>
+        <li><strong>工程防噪秘诀（Top-\(k\) Averaging）</strong>：不要迷信单一绝对最低点！\(\RegMix\) 在实践中通常取代理模型预测分数排名前 \(k\) 个候选配比的均值（例如 Top-100 平均），利用单纯形的凸性对冲单点预测方差。</li>
+      </ul>
+    </li>
+    <li><strong>步骤 ④：将预测最优配比迁移至大规模正式训练</strong>：
+      <ul>
+        <li>图 6-1 右下角曲面定位出的最优配比为：<strong><code>Hacker News = 22.8%</code>、<code>Github = 67.0%</code>、<code>Philpapers = 10.2%</code></strong>（三者之和恰好 <code>100.0%</code>），其预测目标损失降至 <strong><code>5.34</code></strong>——低于步骤 ① 中实训过的全部三个样本（5.46、5.57、6.07）！随后将这组 \(p^{\star}\) 直接喂给 1B–7B+ 的大规模正式预训练。</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">关键工程警报 · 目标指标（Target）的定义与“面向评测集过拟合”（step 323）</span>
+    讲稿第 377 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=323">step 323</a>）特别用感叹号警示：<em>“Define target based on downstream evals (careful not to overfit!)”</em>。为什么回归目标 \(y^{(i)}\) 的选择暗藏玄机？<br>
+    • <strong>如果直接用少量下游基准的验证集（甚至测试集）作为优化目标 \(y^{(i)}\)</strong>：回归器就会沦为一个高精度的“刷榜作弊搜索器”——它会疯狂把与该基准风格或话题高度重合的训练子域权重拉爆，把其他通用领域压成 0，导致模型在榜单上分数飙升、但在真实未见任务上全面失能（典型的 Goodhart 定律）！<br>
+    • <strong>如果只用均匀的验证集平均困惑度</strong>：又可能因为某个高熵领域（如随机网页或杂乱对话）的绝对交叉熵数值特别大，主导了总损失的梯度，掩盖了数学与代码等低熵但高价值任务的退化。<br>
+    • <strong>工业最佳实践</strong>：一是采用<strong>多领域留出验证损失的归一化加权组合</strong>（或在下游任务上使用与基准语义对齐但严格隔离的代理验证集），二是通过<strong>每任务独立回归（Per-Task Regression）</strong>分别建模每个任务 \(t\) 的损失曲面 \(\hat{f}_t(p)\)，再用明确的风险厌恶/公平目标函数综合求权（正是下节 OLMIXBASE 的核心升级！）。
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="RegMix回归驱动数据配比四步闭环架构流程图">
+  <defs>
+    <marker id="arr-rm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d4736"/>
+    </marker>
+    <marker id="arr-rm-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+  <rect width="860" height="315" rx="8" fill="#faf8f3"/>
+  <text x="430" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">RegMix 回归驱动数据配比四步闭环流水线（Offline Surrogate Optimization）</text>
+  <text x="430" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">将昂贵的大规模 GPU 试错压缩为：便宜微型代理群采样 → 毫秒级代理回归 → 百万点单纯形寻优 → 大尺度外推迁移</text>
+
+  <!-- Step 1 -->
+  <rect x="20" y="62" width="184" height="172" rx="7" fill="#ffffff" stroke="#4f7c91" stroke-width="1.5"/>
+  <rect x="20" y="62" width="184" height="28" rx="7" fill="#4f7c91"/>
+  <text x="112" y="80" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#ffffff">1. 单纯形采样 · 代理群</text>
+  <text x="112" y="108" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#2a251d">p^(i) ~ Dir(α_prior)</text>
+  <text x="112" y="128" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">并行训练 M 个微型代理 LLM</text>
+  <rect x="34" y="139" width="156" height="44" rx="5" fill="#f3efe5" stroke="#d5cbb6" stroke-width="1"/>
+  <text x="112" y="156" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" font-weight="700" fill="#4f7c91">RegMix: 512 × 1M</text>
+  <text x="112" y="173" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#78705d">OLMIX: 3(m+1) × 30M</text>
+  <text x="112" y="203" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#4d4736">收集监督样本对</text>
+  <text x="112" y="219" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#2a251d">{ (p^(i), Loss y^(i)) }</text>
+
+  <line x1="206" y1="148" x2="230" y2="148" stroke="#4d4736" stroke-width="1.6" marker-end="url(#arr-rm)"/>
+
+  <!-- Step 2 -->
+  <rect x="234" y="62" width="184" height="172" rx="7" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.5"/>
+  <rect x="234" y="62" width="184" height="28" rx="7" fill="#9c7a2a"/>
+  <text x="326" y="80" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#ffffff">2. 拟合代理回归曲面</text>
+  <text x="326" y="108" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#2a251d">y ≈ f_hat(p)</text>
+  <text x="326" y="128" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">选择回归函数族拟合响应面</text>
+  <rect x="248" y="139" width="156" height="44" rx="5" fill="#faf4e1" stroke="#d5cbb6" stroke-width="1"/>
+  <text x="326" y="156" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" font-weight="700" fill="#9c7a2a">LightGBM (非线性交互)</text>
+  <text x="326" y="173" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.1" fill="#78705d">Log-Linear / Power Law / GP</text>
+  <text x="326" y="203" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#a1522c">⚠ 警惕 Hope 1 风险：</text>
+  <text x="326" y="219" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#a1522c">极小值点外推误差与评测过拟合</text>
+
+  <line x1="420" y1="148" x2="444" y2="148" stroke="#4d4736" stroke-width="1.6" marker-end="url(#arr-rm)"/>
+
+  <!-- Step 3 -->
+  <rect x="448" y="62" width="184" height="172" rx="7" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+  <rect x="448" y="62" width="184" height="28" rx="7" fill="#605690"/>
+  <text x="540" y="80" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#ffffff">3. 模拟搜索与约束寻优</text>
+  <text x="540" y="108" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#2a251d">p* = argmin f_hat(p)</text>
+  <text x="540" y="128" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">毫秒级预测百万级新配比</text>
+  <rect x="462" y="139" width="156" height="44" rx="5" fill="#f0edf8" stroke="#d5cbb6" stroke-width="1"/>
+  <text x="540" y="156" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#605690">RegMix: Top-k 平均降噪</text>
+  <text x="540" y="173" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#78705d">OLMIX: 精确解 + KL + 重复约束</text>
+  <text x="540" y="203" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#4d4736">图 6-1 三域最优示例：</text>
+  <text x="540" y="219" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.1" font-weight="700" fill="#605690">22.8% / 67.0% / 10.2% → 5.34</text>
+
+  <line x1="634" y1="148" x2="658" y2="148" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-rm-g)"/>
+
+  <!-- Step 4 -->
+  <rect x="662" y="62" width="178" height="172" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+  <rect x="662" y="62" width="178" height="28" rx="7" fill="#1f5a4c"/>
+  <text x="751" y="80" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#ffffff">4. 跨尺度大训迁移</text>
+  <text x="751" y="108" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">N_large, T_large</text>
+  <text x="751" y="128" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">用锁定配比 p* 启动旗舰训练</text>
+  <rect x="676" y="139" width="150" height="44" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+  <text x="751" y="156" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">1B–70B+ · 1T–15T tokens</text>
+  <text x="751" y="173" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.0" fill="#4d4736">放大 100×–10,000× 算力</text>
+  <text x="751" y="203" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#a1522c">⚠ 警惕 Hope 2 悬崖：</text>
+  <text x="751" y="219" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#a1522c">有限源在大尺度下触发高轮数过拟合！</text>
+
+  <!-- Bottom summary banner -->
+  <rect x="20" y="250" width="820" height="48" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.1"/>
+  <text x="36" y="270" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">核心类比（Scaling Laws 思维迁移）：</text>
+  <text x="234" y="270" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#2a251d">Chinchilla 用小模型拟合“算力 → 最优参数量/词元数”；RegMix 用小模型拟合“配比向量 p → 验证损失”。</text>
+  <text x="36" y="288" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">但一切小尺度代理优化都面临根本性权衡：代理越小越便宜，但跨尺度保真度（fidelity）越低——详见第 3 节全景矩阵与第 5 节 Simulated Epoching！</text>
+</svg>
+    <div class="diagram-cap">图 6-2：\(\RegMix\) 回归驱动数据配比四步闭环架构，并提前标出了两个最关键的失效风险节点——步骤 ②–③ 交界处的 <strong>Hope 1（代理极小值点外推精度）</strong>与步骤 ④ 的 <strong>Hope 2（跨尺度迁移失效与有限源过拟合）</strong>。</div>
+  </div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-landscape">3 · 2025–2026 七大数据配比方法全景矩阵深度解剖</h2>
+
+  <p>自 \(\RegMix\) 打开回归驱动配比的大门后，2025 至 2026 年间学术界与工业界迅速涌现出一整批围绕“代理群构造、回归模型族、建模粒度、优化求解器”四大维度展开精雕细琢的新方法。讲稿在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=324">step 324</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=325">step 325</a> 直接引用了 2026 年最新系统综述与算法论文（<a href="https://arxiv.org/pdf/2602.12237">arXiv:2602.12237</a>）中的核心横向对比表——<code>images/data-mixing-methods.png</code>：</p>
+
+  <div class="diagram-box">
+    <img src="images/data-mixing-methods.png" alt="Comparison table of 7 regression-based data mixing methods: RegMix, DML, AutoScale, BiMix, ADMIRE-BayesOpt, CLIMB, and OLMIXBASE across Swarm Construction, Regression Model, and Mixture Optimization">
+    <div class="diagram-cap">图 6-3：课程原图 <code>images/data-mixing-methods.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=325">step 325</a>，出自 <a href="https://arxiv.org/pdf/2602.12237">arXiv:2602.12237</a>）。系统对比 2025–2026 七大回归驱动数据配比方法在代理群规模、回归模型族、任务粒度、重复约束与求解器五个关键设计选择上的全景分化。</div>
+  </div>
+
+  <p>这张表的信息密度极高，值得我们逐格转录并做一次彻底的架构级拆解：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>设计维度</th>
+          <th>RegMix<br>（Liu+ 2025a）</th>
+          <th>DML<br>（Ye+ 2025）</th>
+          <th>AutoScale<br>（Kang+ 2025）</th>
+          <th>BiMix<br>（Ge+ 2025b）</th>
+          <th>ADMIRE-BayesOpt<br>（Chen+ 2025b）</th>
+          <th>CLIMB<br>（Diao+ 2025）</th>
+          <th>OLMIXBASE<br>（Alg. 1, 2026）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>代理模型尺寸<br>（Proxy model size）</strong></td>
+          <td><strong>1M</strong></td>
+          <td>70, 160, 305, 410M</td>
+          <td><strong>Target</strong>（目标同尺度！）</td>
+          <td>280M</td>
+          <td>1M, 60M</td>
+          <td>350M</td>
+          <td><strong>30M</strong></td>
+        </tr>
+        <tr>
+          <td><strong>代理群数量<br>（Swarm size vs \(m\) 域）</strong></td>
+          <td><strong>512</strong>（\(m=17\)）</td>
+          <td>20（\(m=7\)）</td>
+          <td>\(2m+1\)</td>
+          <td><strong>4</strong></td>
+          <td>101（\(m=17\)）</td>
+          <td>112（\(m=21\)）</td>
+          <td><strong>\(3(m+1)\)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>代理采样分布<br>（Swarm distribution）</strong></td>
+          <td>Dirichlet with natural prior</td>
+          <td>Exponential grid</td>
+          <td>Exponential grid</td>
+          <td>Entropy-weighted</td>
+          <td><strong>Dynamic</strong>（序列主动采集）</td>
+          <td>Dirichlet with natural prior</td>
+          <td>Dirichlet with natural prior（主题稀疏 / 源稠密）</td>
+        </tr>
+        <tr>
+          <td><strong>回归模型族<br>（Regression family）</strong></td>
+          <td><strong>LightGBM</strong></td>
+          <td>Log-Linear</td>
+          <td>Power Law</td>
+          <td>Power Law</td>
+          <td><strong>Gaussian Process</strong></td>
+          <td>LightGBM</td>
+          <td><strong>Log-Linear</strong></td>
+        </tr>
+        <tr>
+          <td><strong>回归建模粒度<br>（Granularity）</strong></td>
+          <td>Aggregated（汇总标量）</td>
+          <td>Aggregated</td>
+          <td><strong>Per-Task</strong></td>
+          <td><strong>Per-Task</strong></td>
+          <td>Aggregated</td>
+          <td>Aggregated</td>
+          <td><strong>Per-Task</strong>（分任务独立拟合）</td>
+        </tr>
+        <tr>
+          <td><strong>数据重复约束<br>（Repetition constraints）</strong></td>
+          <td>No</td>
+          <td>No</td>
+          <td>No</td>
+          <td>No</td>
+          <td>No</td>
+          <td>No</td>
+          <td><strong>Yes！</strong>（唯一内置）</td>
+        </tr>
+        <tr>
+          <td><strong>优化求解器<br>（Optimization solver）</strong></td>
+          <td>Search（随机搜索）</td>
+          <td>Search</td>
+          <td>Gradient Descent</td>
+          <td>Exact Solver</td>
+          <td>Search</td>
+          <td>Search</td>
+          <td><strong>Exact Solver with KL reg.</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师细读 · 从这张 7×7 矩阵读出当代数据配比科学的四大核心演进律</span>
+    1. <strong>“成本 vs 保真度”的代理规模光谱（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=324">step 324</a>）</strong>：在极左端，\(\RegMix\) 用 <code>1M × 512</code> 极廉价海量撒点；在极右端，AutoScale 直接在 <code>Target</code> 尺度上训练 \(2m+1\) 次——保真度最高但面对 \(m=20\) 时要训 41 次目标大模型，绝大多数团队根本烧不起；而 DML（70M–410M）、CLIMB（350M × 112）与 OLMIXBASE（<strong><code>30M × 3(m+1)</code></strong>）则找到了更甜的帕累托前沿——30M 足以展现真实的语言与领域结构，且 \(3(m+1)\) 随域数线性增长（对 17 域只需 54 次运行，不到 RegMix 数量十分之一）！<br>
+    2. <strong>非参数树（LightGBM） vs 物理先验参数曲线（Log-Linear / Power Law）</strong>：当代理群很大（RegMix 512 个、CLIMB 112 个）时，无参数假设的 LightGBM 表现强劲；而当你想把代理群数量压缩到 \(O(m)\)（如 DML 的 20 个、BiMix 的 4 个、OLMIXBASE 的 \(3(m+1)\) 个）时，必须引入强物理归纳偏置——<strong>对数线性（Log-Linear）</strong>或<strong>幂律混合定律（Power Law）</strong>——用极少自由度换取极稳健的全局泛化与精确解析求解！<br>
+    3. <strong>从 Aggregated 升级到 Per-Task（分任务独立回归）</strong>：RegMix 与 CLIMB 把所有下游任务混成一个平均标量来拟合，一旦业务目标变化（比如临时决定加强数学权重、降低闲聊权重），整套回归就得重做；而 AutoScale、BiMix 与 OLMIXBASE 对每个下游任务 \(t\) 分别拟合代理函数 \(\hat{f}_t(p)\)，不仅精度更高（避免不同尺度任务的损失相互干扰），还能在几秒内自由切换任意下游任务权重组合！<br>
+    4. <strong>全表最震撼的一行——倒数第二行 <code>Data repetition constraints</code>！</strong>请抬头再看一遍：在全部七大 2025–2026 前沿方法中，前六个方法（RegMix、DML、AutoScale、BiMix、ADMIRE-BayesOpt、CLIMB）清一色是 <strong><code>No</code></strong>，<strong>只有 OLMIXBASE 是 <code>Yes</code></strong>（并额外加入了带 \(\KL\) 正则化的精确求解器，防止优化器滑向极端角落解）！为什么忽视数据重复约束会酿成灭顶之灾？请立刻进入第 4 节！
+  </div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-two-hopes">4 · 两大脆弱假设（🙏）与跨尺度迁移的 90× Epoch 崩盘实录</h2>
+
+  <p>看着图 6-1 中那条光鲜平滑的 3D 响应面，很容易让人产生一种错觉：<em>“太棒了！以后只要跑几百个 1M 小模型、拟合一个 LightGBM，就能一键拿到 100B 旗舰模型的完美数据配比！”</em>讲稿在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=326">step 326</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=327">step 327</a> 泼下了一盆极其清醒的冷水—— Percy 用了两个合十祈祷的表情符号（🙏），点破了所有朴素回归配比方法背后默默依赖的<strong>两大脆弱希望（Two Hopes）</strong>：</p>
+
+  <h3>4.1 希望一（Hope 1）：回归模型在极小值点附近足够准确（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=326">step 326</a>）</h3>
+
+  <p>为什么回归器在交叉验证集上的整体 \(\MSE\) 很低，不代表它找到的极小值点 \(\hat{p}^{\star} = \arg\min_p \hat{f}(p)\) 就真的好？因为优化过程会触发统计学中臭名昭著的<strong>优化者诅咒（The Optimizer's Curse）</strong>：</p>
+  <ul>
+    <li>记代理回归器的预测误差为 \(\varepsilon(p) = \hat{f}(p) - f(p)\)。当你用 <code>argmin</code> 扫遍单纯形上的百万个点时，你挑中的点往往不是真实损失 \(f(p)\) 最低的地方，而是<strong>真实损失偏低、同时随机负向估计误差 \(\varepsilon(p) \ll 0\) 异常巨大的“伪极小坑”</strong>！</li>
+    <li>更棘手的是，对于 <strong>LightGBM 等决策树模型</strong>，其预测函数在任何落到采样凸包之外的区域（特别是高维单纯形的尖角与边缘，\(\Dir(\alpha)\) 采样点极度稀疏）都是<strong>分段常数平顶</strong>，根本不具备平滑外推能力！</li>
+    <li><strong>工程防御武器</strong>：这正是为什么 \(\RegMix\) 要做 <strong>Top-\(k\) 平均</strong>、ADMIRE-BayesOpt 引入<strong>高斯过程（Gaussian Process）与不确定性感知的主动序列采样（Dynamic acquisition）</strong>、而 OLMIXBASE 在精确求解器里显式加上了 <strong>\(\KL(p \,\|\, p_{\text{prior}})\) 正则项</strong>——强行把寻优结果拉回代理模型置信度高、有数据支撑的安全信赖域（trust region）之内！</li>
+  </ul>
+
+  <h3>4.2 希望二（Hope 2）：小尺度下的最优配比能无损迁移至大尺度（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=327">step 327</a>）——当场证伪！</h3>
+
+  <p>就算你的回归模型 \(\hat{f}(p)\) 神奇到在每一点上零误差（Hope 1 完美成立），<strong>Hope 2 依然会在一个极其基础的物理效应面前轰然倒塌——那就是模块 5 刚刚剖析过的“尺度依赖的有限源 Epoch 效应”！</strong></p>
+
+  <p>让我们直接跟着 <code>lecture_14.py</code> 第 383–390 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=328">step 328</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=334">step 334</a>）走完这个教科书级别的反例：</p>
+
+<pre class="code-block"><code>source_token_counts = {
+    "low":  trillion(10),  # 10T tokens (充裕低质源，step 329)
+    "high": billion(10),   # 10B tokens (稀缺高质源，step 330)
+}
+# 1. 在小尺度代理实验上（例如仅训练 small_run_tokens = 10B tokens）：
+p = {"low": 0.1, "high": 0.9}   # 代理实验高票选出的“绝对冠军”！(step 333)
+#    此时 high 仅需 0.9 * 10B = 9B tokens =&gt; 0.9 epochs（完全新鲜，零重复！）
+#    low  仅需 0.1 * 10B = 1B tokens =&gt; 0.0001 epochs
+
+# 2. 若盲目将 p = {"low": 0.1, "high": 0.9} 迁移到 large_run_tokens = 1T tokens 大训：
+#    high 需要 0.9 * 1T = 900B tokens =&gt; 900B / 10B = 90.0 epochs!!（灾难性过拟合！）
+#    low  需要 0.1 * 1T = 100B tokens =&gt; 100B / 10T = 0.01 epochs</code></pre>
+
+  <p>请暂停三秒，把这组数字的冲击力彻底消化进脑海：</p>
+  <div class="formula">
+    \[\text{小尺度代理（}T_{\text{small}} = 10\text{B}\text{）}:\quad E_{\text{high}}^{\text{small}} = \frac{0.9 \times 10\text{B}}{10\text{B}} = \mathbf{0.9\text{ epochs}} \quad\text{（零重复，大获全胜！）}\]
+    \[\text{大尺度生产（}T_{\text{large}} = 1\text{T}\text{）}:\quad E_{\text{high}}^{\text{large}} = \frac{0.9 \times 1\text{T}}{10\text{B}} = \mathbf{90.0\text{ epochs}} \quad\text{（毁灭性过拟合！）}\]
+    <small>为什么代理实验“骗了”我们？不是代理模型太小、不是 LightGBM 拟合错了，而是<strong>小尺度实验压根就没有撞上 <code>high</code> 源的 10B 容量墙！</strong>在 10B 代理训练中，90% 的 <code>high</code> 权重只消耗了 9B 词元，每一条词元都是崭新的高质量精品，模型当然爽得飞起、验证损失暴降；于是代理回归器信心满满地把冠军奖杯颁给了 <code>{"low": 0.1, "high": 0.9}</code>。可当你斥巨资把它搬到 1T 集群上跑正式训练时，同一份 10B 精品库被暴力碾压了整整 <strong>90 轮</strong>，最终模型比朴素 50/50 崩得还要惨！</small>
+  </div>
+
+  <div class="note">
+    <span class="tag">全讲暗线呼应 · 回扣模块 2 的“尺度依赖过滤（Scale-Dependent Filtering）”</span>
+    还记得模块 2 结尾的 <code>data-filtering-scale.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=93">step 93</a>）吗？那里的核心结论是：“不存在放之四海而皆准的单一过滤阈值——短训要少而精（只留 top 10%），长训必须放宽阈值避免高重复”。现在你看到了完全相同的物理规律在数据配比舞台上的第二次爆发：<strong>数据过滤阈值与数据配比权重，本质上是同一枚硬币的两面——只要存在有限高质量池与变化的训练总词元数 \(T_{\text{train}}\)，最优数据策略就必然是尺度依赖（scale-dependent）的！</strong>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=319">step 319</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=320">step 320</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=321">step 321</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=322">step 322</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=323">step 323</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=324">step 324</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=325">step 325</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=326">step 326</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=327">step 327</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=328">step 328</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=333">step 333</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=334">step 334</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-sim-epoch">5 · Simulated Epoching（2025）：等比下采样不变性证明与工程边界</h2>
+
+  <p>既然我们无法花天价在 \(1\text{T}\) 大尺度上跑 100 组配比搜索，而直接在 \(10\text{B}\) 小尺度上跑又因为“看不见 90 轮重复过拟合”而给出错误冠军，那怎么办？2025 年初发表的 <strong>Simulated Epoching</strong>（<a href="https://arxiv.org/pdf/2501.11747">arXiv:2501.11747</a>；讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=335">step 335</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=346">step 346</a>）给出了一个美得令人拍案叫绝的第一性原理解法！</p>
+
+  <div class="paper-card" id="paper-sim-epoch">
+    <h3>Simulated Epoching: Aligning Small-Scale Proxy Mixing with Large-Scale Repetition Dynamics</h3>
+    <div class="paper-meta"><span class="org">CS336 推荐精读</span> · 2025.01 · <a href="https://arxiv.org/pdf/2501.11747">arXiv:2501.11747</a> · 对照 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=335">step 335</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=346">step 346</a></div>
+    <div class="tldr">贯彻贯穿整个 CS336 课程的黄金第一性原理——<strong>“让小尺度实验长得像大尺度（Make small scale look like large scale）”</strong>！既然小尺度代理实验的总词元预算缩小为了大尺度目标训练的 \(r = T_{\text{small}} / T_{\text{large}}\) 倍，那么我们只需把<strong>每一个候选数据源的物理池容量也按完全相同的比例 \(r\) 均匀下采样（proportional downsampling）</strong>，即可在不花一分额外算力的前提下，让小尺度代理实验精确复现大尺度生产训练中每一份数据源的真实重复轮数与过拟合惩罚！</div>
+  </div>
+
+  <h3>5.1 严格数学证明：等比下采样的 Epoch 严格不变性定理</h3>
+
+  <p>设大尺度正式训练的词元预算为 \(T_{\text{large}}\)，小尺度代理实验的词元预算为 \(T_{\text{small}}\)，定义<strong>尺度缩放比（Scale Ratio）</strong>：</p>
+
+  <div class="formula">
+    \[r \;=\; \frac{T_{\text{small}}}{T_{\text{large}}} \;\in\; (0, 1]\]
+    <small>在启动小尺度代理群（例如 \(\RegMix\) 的代理实验）之前，对每一个数据源 \(D_s\) 执行均匀随机子采样，构造缩微数据池 \(\tilde{D}_s \subset D_s\)，使其唯一词元容量严格满足 \(|\tilde{D}_s| = r \cdot |D_s|\)。</small>
+  </div>
+
+  <p>现在检验<strong>任意候选配比 \(p \in \Delta^{K-1}\)</strong> 与<strong>任意数据源 \(s \in \{1, \dots, K\}\)</strong> 在小尺度代理实验中的遍历轮数 \(E_s^{\text{small}}(p)\)：</p>
+
+  <div class="formula">
+    \[E_s^{\text{small}}(p) \;=\; \frac{p(s) \cdot T_{\text{small}}}{|\tilde{D}_s|} \;=\; \frac{p(s) \cdot \bigl(r \cdot T_{\text{large}}\bigr)}{r \cdot |D_s|} \;=\; \frac{p(s) \cdot T_{\text{large}}}{|D_s|} \;=\; E_s^{\text{large}}(p), \qquad \forall p \in \Delta^{K-1},\; \forall s\]
+    <small><strong>美妙的分子分母对消！</strong>缩放因子 \(r\) 精确消去，于是对单纯形上的<strong>每一个候选配比</strong>、对池中的<strong>每一个数据源</strong>，小尺度代理实验所经历的 Epoch 轮数与放大 \(1/r\) 倍后的生产大训<strong>丝毫不差、恒等对齐</strong>！</small>
+  </div>
+
+  <h3>5.2 逐行对照讲稿 Trace 实时求值（L395–L401）与 L401 注释勘误</h3>
+
+  <p>让我们严格验算 <code>lecture_14.py</code> 第 395–401 行在真实 trace 中打印出的精确变量值（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=338">step 338</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=346">step 346</a>）：</p>
+
+<pre class="code-block"><code>small_run_tokens = billion(10)                  # 10B tokens (step 338)
+large_run_tokens = trillion(1)                  # 1T  tokens (step 339)
+ratio = small_run_tokens / large_run_tokens     # =&gt; 0.01 (step 340)
+
+downsampled_source_token_counts = {
+    s: count * ratio for s, count in source_token_counts.items()
+}
+# step 343 精确求值：
+# {'low': 100000000000.0 (100B), 'high': 100000000.0 (100M)}
+
+# 在下采样后的 100B / 100M 代理池上重新评估候选配比（T_small = 10B）：
+# - 若尝试激进配比 p = {"low": 0.1, "high": 0.9}:
+#     E_high = (0.9 * 10B) / 100M = 90.0 epochs!! (小模型当场撞墙过拟合，自动淘汰！)
+# - 因此最优配比被迫向充裕的 low 源回摆、变得更均衡：
+p = {"low": 0.7, "high": 0.3}                   # (step 346)</code></pre>
+
+  <div class="warn">
+    <span class="tag">讲稿细节勘误 · lecture_14.py 第 401 行（step 346）注释复制笔误与数值再验算</span>
+    细读原始讲稿 <code>lecture_14.py</code> 第 401 行，你会发现它写着：<code>p = {"low": 0.7, "high": 0.3}  # More mass on high quality data</code>。<br>
+    ① <strong>行尾注释笔误</strong>：这个注释显然是直接从第 389 行（<code>p = {"low": 0.1, "high": 0.9}  # More mass on high quality data</code>）复制粘贴下来的！第 401 行紧接在第 400 行 <em>“So the optimum will be more balanced”</em> 之后，它实际是把 <strong>70% 的大部分权重放回了充裕的 <code>low</code> 源</strong>（而非 <code>high</code> 源），从而大幅降低 <code>high</code> 源的重复轮数。<br>
+    ② <strong>敏锐的定量延伸</strong>：哪怕把 <code>high</code> 降到 <code>0.3</code>，在 <code>100M</code> 下采样池上跑 <code>10B</code> 依然会产生 \(0.3 \times 10\text{B} / 100\text{M} = \mathbf{30.0\text{ epochs}}\)（相比 90 轮已经砍掉三分之二，但在真实极端质量差下，最优平衡点甚至会进一步降到 <code>{"low": 0.96, "high": 0.04}</code> 附近——对应 4 轮安全线——具体落点取决于 <code>high</code> 与 <code>low</code> 的质量差距有多悬殊，以及小模型在多高轮数下验证损失开始恶化！）。能主动多算这一步，你就真正把数据配比的定量直觉练通了！
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 395" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="朴素代理迁移失效与Simulated Epoching等比下采样Epoch严格不变性对比架构图">
+  <defs>
+    <marker id="arr-se-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+    <marker id="arr-se-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+  <rect width="860" height="395" rx="8" fill="#faf8f3"/>
+  <text x="430" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">跨尺度迁移失效 vs Simulated Epoching 等比下采样不变性对比</text>
+  <text x="430" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">原始池：low = 10T, high = 10B ｜ 代理预算 T_small = 10B ｜ 生产预算 T_large = 1T ｜ 缩放比 r = 0.01（step 328–346）</text>
+
+  <!-- Left panel: Naive Proxy (Broken) -->
+  <rect x="20" y="56" width="400" height="320" rx="7" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+  <rect x="20" y="56" width="400" height="28" rx="7" fill="#a1522c"/>
+  <text x="220" y="75" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">✗ 朴素代理实验（未下采样：尺度幻觉导致迁移崩盘）</text>
+
+  <!-- Naive Small Run Box -->
+  <rect x="36" y="98" width="368" height="94" rx="6" fill="#faf4e1" stroke="#d5cbb6" stroke-width="1"/>
+  <text x="50" y="116" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">1. 小尺度代理运行（T_small = 10B，直接用全量原池）</text>
+  <text x="50" y="135" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">池容量: low = 10T, high = 10B（未缩放！）</text>
+  <text x="50" y="154" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">测试激进配比 p = {low: 0.1, high: 0.9}:</text>
+  <text x="50" y="175" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">E_high = 9B / 10B = 0.9 epochs → 零重复，误判夺冠！</text>
+
+  <!-- Broken transfer arrow -->
+  <line x1="220" y1="194" x2="220" y2="226" stroke="#a1522c" stroke-width="2" marker-end="url(#arr-se-r)"/>
+  <rect x="108" y="200" width="224" height="20" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+  <text x="220" y="214" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">盲目外推 p = (0.1, 0.9) 至 100× 大训</text>
+
+  <!-- Naive Large Run Box -->
+  <rect x="36" y="232" width="368" height="128" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+  <text x="50" y="252" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">2. 大尺度生产训练（T_large = 1T，灾难爆发！）</text>
+  <text x="50" y="272" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">low 消耗 100B / 10T  = 0.01 epochs</text>
+  <text x="50" y="292" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#a1522c">high 消耗 900B / 10B = 90.0 epochs !!</text>
+  <rect x="50" y="305" width="340" height="42" rx="4" fill="#ffffff" stroke="#a1522c" stroke-width="1"/>
+  <text x="220" y="322" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">根因诊断：E_small (0.9×) ≠ E_large (90.0×)</text>
+  <text x="220" y="339" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.1" fill="#4d4736">小尺度压根未触及 10B 容量墙，完全感受不到过拟合惩罚</text>
+
+  <!-- Right panel: Simulated Epoching (Fixed) -->
+  <rect x="440" y="56" width="400" height="320" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+  <rect x="440" y="56" width="400" height="28" rx="7" fill="#1f5a4c"/>
+  <text x="640" y="75" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">✓ Simulated Epoching（等比下采样 r = 0.01：精确复现）</text>
+
+  <!-- SE Small Run Box -->
+  <rect x="456" y="98" width="368" height="106" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+  <text x="470" y="116" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">1. 按 r = 10B / 1T = 0.01 等比缩微所有数据源池</text>
+  <text x="470" y="135" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#2a251d">下采样池: low = 100B (1e11), high = 100M (1e8)</text>
+  <text x="470" y="154" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">• 试 p = (0.1, 0.9): E_high = 9B/100M = 90.0× → 淘汰!</text>
+  <text x="470" y="173" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">• 代理自动回摆至更均衡配比（如 p = (0.7, 0.3) 或更低）</text>
+  <text x="470" y="193" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#4d4736">在小尺度低成本下，提前真实体验了大尺度的重复惩罚！</text>
+
+  <!-- Faithful transfer arrow -->
+  <line x1="640" y1="206" x2="640" y2="236" stroke="#1f5a4c" stroke-width="2" marker-end="url(#arr-se-g)"/>
+  <rect x="524" y="211" width="232" height="20" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+  <text x="640" y="225" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">安全迁移均衡配比 p* 至全量 10T / 10B 池</text>
+
+  <!-- SE Invariance Proof Box -->
+  <rect x="456" y="242" width="368" height="118" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+  <text x="470" y="262" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">2. Epoch 严格不变性定理（对一切 p 与一切源 s 成立）</text>
+  <rect x="470" y="272" width="340" height="32" rx="4" fill="#f3efe5" stroke="#d5cbb6" stroke-width="1"/>
+  <text x="640" y="292" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2a251d">E_small = (p_s · r·T_L) / (r·|D_s|) = E_large</text>
+  <text x="470" y="323" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">✓ 缩放因子 r 分子分母精确对消，零额外算力开销</text>
+  <text x="470" y="341" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c">✓ 若模型参数量也按 N_small = r·N_large 同步缩放，</text>
+  <text x="482" y="354" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" fill="#1f5a4c">连“每唯一词元的参数记忆容量 N/|D_s|”也保持不变！</text>
+</svg>
+    <div class="diagram-cap">图 6-4：朴素小尺度代理实验（左）与 <strong>Simulated Epoching</strong> 等比下采样方案（右）的对比。当总词元预算缩小 \(r = 0.01\) 倍时，同步把每个数据源池按 \(r = 0.01\) 等比缩微（<code>10T → 100B</code>、<code>10B → 100M</code>），即可把隐藏在大尺度里的 90× 过拟合地雷提前在小尺度代理运行中引爆，迫使寻优算法自动转向更均衡、可迁移的配比。</div>
+  </div>
+
+  <h3>5.3 深水区思考：Simulated Epoching 的三个精妙工程边界</h3>
+
+  <p>作为一名严谨的算法导师，我们既要欣赏 Simulated Epoching 的极简之美，也要看透它在极端条件下潜藏的三道物理边界——这正是区分“背会公式的学生”与“能把千卡集群跑稳的专家”的分水岭：</p>
+
+  <ol>
+    <li><strong>边界一：模型记忆容量与池容量的耦合（如何同步缩放 \(N\)？）</strong>
+      <p>想一个很深的问题：一个 <strong>30M 参数</strong> 的代理模型在 <code>100M</code> 下采样数据上跑 10 轮，和一个 <strong>70B 参数</strong> 的旗舰模型在 <code>10B</code> 原始数据上跑 10 轮，二者的“过拟合严重程度”真的完全一样吗？<strong>取决于每个唯一词元摊到了多少个模型参数！</strong>记住：模型靠参数来死记硬背训练样本——记<strong>“参数-唯一词元比”</strong>为 \(N / |D_s|\)。在上面这个不匹配对比中，30M / 100M = <code>0.3 params/token</code>（模型容量远小于数据，较难背下），而 70B / 10B = <code>7.0 params/token</code>（参数比唯一词元多 7 倍，几轮之内就能逐字死背）！</p>
+      <div class="formula">
+        \[\text{若同时按比例缩放模型参数量 } \; N_{\text{small}} = r \cdot N_{\text{large}} \quad \Longrightarrow \quad \frac{N_{\text{small}}}{|\tilde{D}_s|} \;=\; \frac{r \cdot N_{\text{large}}}{r \cdot |D_s|} \;=\; \frac{N_{\text{large}}}{|D_s|}, \quad \frac{T_{\text{small}}}{N_{\text{small}}} \;=\; \frac{T_{\text{large}}}{N_{\text{large}}}\]
+        <small><strong>惊人的三重不变量！</strong>只要你沿着 Chinchilla 等比例路径同时把 \((N,\; T,\; |D_s|)\) 三者同步乘以 \(r\)（例如从 7B/1T/10B 等比缩微 \(r = 0.01\) 到 70M/10B/100M），就能同时守住三大动力学不变量：① <strong>Epoch 轮数 \(E_s\)</strong> 不变；② <strong>词元-参数比 \(T/N\)</strong>（过训练倍数）不变；③ <strong>每唯一词元对应的记忆参数密度 \(N/|D_s|\)</strong> 不变！这就是“让小尺度长得像大尺度”的终极数学形态。</small>
+      </div>
+    </li>
+    <li><strong>边界二：极小源下采样后的随机抽样方差（Minimum Pool Floor）</strong>
+      <p>如果某个专业小源原本只有 <code>200M</code> tokens，而缩放比达到 \(r = 0.001\)（例如用 1B 代理模拟 1T 训练），等比下采样后的缩微池就只剩区区 <strong><code>200K</code> tokens</strong>（不到几百篇文档）！这么小的子样本极易因为随机抽样种子不同而产生巨大的质量方差，导致代理损失噪声飙升。因此工程上 \(r\) 不能无限小（通常保持 \(r \ge 0.01\)，或在微源上采用分层抽样与多种子平均）。</p>
+    </li>
+    <li><strong>边界三：涌现能力门槛（Emergent Capability Threshold）</strong>
+      <p>哪怕 Epoch 与容量比全都严格对齐，1M–30M 的微型代理模型依然无法真正学会复杂多步数学证明、大型代码库跨文件架构理解或长程指令遵循。如果某个高价值推理数据源的增益只有在模型跨过 1B–7B 门槛后才“涌现”出来，过小的代理模型就会系统性低估该数据源的真实大尺度价值——这也是为什么现代前沿团队往往把 <strong>30M–350M 代理群 + Simulated Epoching + OLMIXBASE 显式重复约束</strong> 与<strong>中后期退火阶段（Mid-training / Annealing，模块 7–8）</strong>的高质量数据上采样结合使用！</p>
+    </li>
+  </ol>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=335">step 335</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=336">step 336</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=337">step 337</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=338">step 338</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=339">step 339</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=340">step 340</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=343">step 343</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=344">step 344</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=345">step 345</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=346">step 346</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-summary">6 · 第三部分总收束：现代预训练数据配比工程决策蓝图</h2>
+
+  <p>至此，我们已经完整打通了 Lecture 14 第三部分 <code>data_mixing()</code> 的全部脉络。讲稿在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=347">step 347</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=350">step 350</a>（第 403–406 行）给出了极其凝练的三句收官总结：</p>
+  <ul>
+    <li><strong>问题定义</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=348">step 348</a>）：如何为异构数据源（维基百科、通用网页、代码、多语种、STEM 等）求解最优概率单纯形权重 \(p \in \Delta^{K-1}\)；</li>
+    <li><strong>核心范式</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=349">step 349</a>）：<strong>回归驱动配比（Regression-Based Mixing）</strong>——在小尺度估计“配比 \(\to\) 损失”响应面并寻优，在方法论上与缩放律（Scaling Laws）一脉相承；</li>
+    <li><strong>关键制约</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=350">step 350</a>）：<strong>有限数据源的重复轮数（Epoching）与过拟合</strong>——两大标准解法分别对应<strong>显式硬上限封顶（\(\UniMax\) / OLMIXBASE 重复约束）</strong>与<strong>隐式动力学对齐（Simulated Epoching 等比下采样）</strong>！</li>
+  </ul>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="第三部分预训练数据配比工程全景决策蓝图">
+  <defs>
+    <marker id="arr-dm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d4736"/>
+    </marker>
+    <marker id="arr-dm-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+  <rect width="860" height="330" rx="8" fill="#faf8f3"/>
+  <text x="430" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">预训练数据配比科学（模块 5–6）全景演进与工程决策蓝图</text>
+  <text x="430" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">从直觉基线出发，两条技术主线（Epoch 防过拟合 + 代理寻优）最终合流为现代跨尺度配比引擎</text>
+
+  <!-- Stage 0: Left input -->
+  <rect x="20" y="108" width="148" height="122" rx="7" fill="#ffffff" stroke="#4f7c91" stroke-width="1.5"/>
+  <text x="94" y="129" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#4f7c91">输入：K 个干净池</text>
+  <text x="94" y="148" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">|D_1| ... |D_K|</text>
+  <text x="94" y="166" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">总预算 T_large</text>
+  <line x1="34" y1="178" x2="154" y2="178" stroke="#e5dfd0" stroke-width="1"/>
+  <text x="94" y="196" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#78705d">朴素基线全部失效：</text>
+  <text x="94" y="213" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.0" fill="#a1522c">Vibes / Uniform / Prop</text>
+
+  <!-- Split arrows to Upper and Lower tracks -->
+  <path d="M 170 144 L 210 108 L 236 108" fill="none" stroke="#4d4736" stroke-width="1.5" marker-end="url(#arr-dm)"/>
+  <path d="M 170 194 L 210 230 L 236 230" fill="none" stroke="#4d4736" stroke-width="1.5" marker-end="url(#arr-dm)"/>
+
+  <!-- Upper track: Epoch Control (Module 5) -->
+  <rect x="240" y="64" width="286" height="96" rx="7" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+  <text x="383" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#9c7a2a">主线 A：有限源 Epoch 过拟合防控（模块 5）</text>
+  <text x="256" y="106" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">• 识别 50× 过拟合陷阱与 Muennighoff 4-Epoch 红线</text>
+  <text x="256" y="124" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">• 抛弃无视预算的幂律温度采样 p(s) ∝ |D_s|^α</text>
+  <text x="256" y="142" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">• UniMax 水填充：硬上限 E_s ≤ C 下最大熵均分</text>
+
+  <!-- Lower track: Surrogate Optimization (Module 6) -->
+  <rect x="240" y="182" width="286" height="96" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+  <text x="383" y="203" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#605690">主线 B：下游目标驱动代理寻优（模块 6）</text>
+  <text x="256" y="224" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">• RegMix：Dirichlet 采样 → 微型代理群 → LightGBM</text>
+  <text x="256" y="242" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">• 升级：30M × 3(m+1) · Log-Linear · Per-Task 回归</text>
+  <text x="256" y="260" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#605690">• 痛点：朴素代理无视大尺度重复，触发 90× 崩盘！</text>
+
+  <!-- Merge arrows into Modern Synthesis -->
+  <path d="M 528 112 L 564 112 L 594 152" fill="none" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-dm-g)"/>
+  <path d="M 528 230 L 564 230 L 594 190" fill="none" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-dm-g)"/>
+
+  <!-- Right convergence box: Modern Frontier -->
+  <rect x="598" y="88" width="242" height="164" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="2"/>
+  <rect x="598" y="88" width="242" height="28" rx="7" fill="#1f5a4c"/>
+  <text x="719" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#ffffff">现代合流：跨尺度最优配比引擎</text>
+  <text x="612" y="135" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">1. Simulated Epoching（隐式对齐）</text>
+  <text x="622" y="151" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.1" fill="#2a251d">按 r = T_small/T_large 等比缩微全池，</text>
+  <text x="622" y="165" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.1" fill="#2a251d">让代理实验真实承受大尺度重复惩罚</text>
+  <text x="612" y="189" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">2. OLMIXBASE（显式约束求解）</text>
+  <text x="622" y="205" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.1" fill="#2a251d">Per-Task Log-Linear + 数据重复约束</text>
+  <text x="622" y="219" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.1" fill="#2a251d">+ KL 先验正则精确求解器防外推漂移</text>
+  <text x="612" y="241" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">→ 下一步：中期/后训练合成数据（模块 7）</text>
+
+  <!-- Bottom footer strip -->
+  <rect x="20" y="290" width="820" height="28" rx="5" fill="#ffffff" stroke="#d5cbb6" stroke-width="1"/>
+  <text x="430" y="308" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#4d4736">预训练数据四道管线（格式转换 → 过滤 → 去重 → 配比）至此全部闭环；下一站（模块 7–8）正式进入后训练推理与代码智能体合成轨迹前沿！</text>
+</svg>
+    <div class="diagram-cap">图 6-5：第三部分预训练数据配比科学全景决策蓝图（对应 <code>data_mixing()</code> 结语 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=347">step 347</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=352">step 352</a>）。模块 5 的 Epoch 过拟合控制与模块 6 的代理回归寻优最终合流为“Simulated Epoching 等比对齐 + 显式重复与 \(\KL\) 约束精确求解”的现代配比范式。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=347">step 347</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=348">step 348</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=349">step 349</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=350">step 350</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=351">step 351</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=352">step 352</a></div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-misconceptions">7 · 三大高频认知误区</h2>
+
+  <div class="warn">
+    <span class="tag">误区一：“只要 RegMix 的 LightGBM 代理回归模型在留出交叉验证集上的 R² 达到 0.98，直接取 argmin 搜出来的全局最低点就一定是最优配比。”</span>
+    <strong>落入了经典的“优化者诅咒（Optimizer's Curse）”与决策树外推陷阱！</strong>交叉验证分数衡量的是<em>在采样分布内部（interpolation）的平均拟合精度</em>，但全局 <code>argmin</code> 专挑代理预测值最低的极端区域——这些点往往落在高维单纯形边缘或采样稀疏区，恰恰是 LightGBM 负向估计误差最大、分段常数结构最容易失真的位置！这也是为什么 \(\RegMix\) 必须用 <strong>Top-\(k\) 平均</strong>来平滑寻优，而 OLMIXBASE 改用具备平滑物理归纳偏置的 <strong>Log-Linear 回归 + \(\KL\) 先验正则精确求解</strong>。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“为了最准确地预测最终大模型的 MMLU / GSM8K 能力，回归驱动配比应该直接把公开基准测试集的准确度设为回归目标 y。”</span>
+    <strong>严重违背了讲稿 step 323 的红线警告——这是披着科学外衣的“评测集过拟合（Target Overfitting）”！</strong>在 17–30 个数据源的高维单纯形上做自由优化，如果直接以少量公开评测集为目标，回归器会精准找出与考题措辞或子领域高度沾边的语料切片并拉爆权重，制造出“榜单暴涨、通用能力塌方”的虚假繁荣；更糟的是，1M–30M 的微型代理模型在 MMLU 等高门槛多选题上准确率接近随机猜测（25%），根本没有平滑梯度信号！正确做法是采用与目标能力对齐、但严格留出隔离的<strong>连续交叉熵验证损失（Per-Task Validation Loss）</strong>作为代理目标。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“做了 Simulated Epoching 等比下采样，就保证了 1M 微型代理模型找到的最优配比可以直接 100% 完美迁移到 70B 旗舰模型。”</span>
+    <strong>把“必要条件”当成了“充分条件”！</strong>Simulated Epoching 完美消除了跨尺度迁移中<strong>最致命的尺度失真源——有限数据源的 Epoch 轮数错位</strong>（保证 \(E_s^{\text{small}} = E_s^{\text{large}}\)），但它并不能凭空消除另外两类尺度效应：① 如果代理参数量 \(N_{\text{small}}\) 没按比例缩放，模型对重复数据的记忆能力（\(N / |D_s|\)）仍与大尺度有偏差；② 1M 微型模型跨不过某些高阶推理/长程代码能力的<strong>涌现门槛</strong>，可能低估高深数学或仓库级代码在 70B 时的真实价值。因此现代工业界倾向采用中等规模代理（如 <code>30M–350M</code>）叠加 Simulated Epoching，并在大训末期辅以专门的退火（Annealing）配比。
+  </div>
+
+  <!-- ==================== 8 Quiz ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【流水线与原图精读 · \(\RegMix\) 核心机制】结合图 6-1（<code>images/regmix.png</code>）与 \(\RegMix\) 原论文设计，回答：(a) 为什么步骤 ① 要从带自然先验的狄利克雷分布 \(\Dir(\alpha)\) 采样，而不是在单纯形上做等间距全网格搜索？(b) 为什么 \(\RegMix\) 用 1M 代理模型就能预测 1B 大模型的相对优劣，且在步骤 ③ 中通常要对预测最优的 Top-\(k\) 个配比取平均而非只取单个 <code>argmin</code> 点？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>规避维度灾难</strong>：当数据源数 \(m = 17\) 时，哪怕每个维度只取 5 个网格点，全网格组合也高达 \(5^{16} \approx 1.5 \times 10^{11}\) 组，完全不可计算；而 \(\Dir(\alpha)\) 以自然先验为中心随机撒点，只需 512 组样本就能覆盖高维单纯形的核心有效区域。<br>
+        (b) <strong>跨尺度秩相关性与抗优化者诅咒</strong>：虽然 1M 模型的绝对困惑度远高于 1B 模型，但实证表明不同配比在 1M 与 1B 间的验证损失排序保持高度正相关（高 Spearman \(\rho\)），足以指导寻优方向；而在步骤 ③ 中对 Top-\(k\) 候选配比取平均，利用概率单纯形的凸性对冲了 LightGBM 单点预测误差与“优化者诅咒”，防止落入采样稀疏区的伪极小尖峰。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【全景矩阵洞察 · <code>images/data-mixing-methods.png</code>】对照第 3 节的七大方法对比矩阵（RegMix、DML、AutoScale、BiMix、ADMIRE-BayesOpt、CLIMB、OLMIXBASE）：(a) 为什么 OLMIXBASE 把代理群规模从 RegMix 的 <code>512 × 1M</code> 调整为 <code>3(m+1) × 30M</code>，并把回归器从 <code>LightGBM</code> 换成 <code>Log-Linear</code>？(b) 相比前六种方法，OLMIXBASE 在“回归粒度”与“优化约束/求解器”上做出了哪三项决定性升级？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>更高保真度 + 强物理归纳偏置换样本效率</strong>：把代理从 1M 提升至 30M，能显著缩小与大模型的表示差距并减少涌现盲区；但单个 30M 代理比 1M 贵约 30 倍，因此必须压缩代理数量——通过将非参数、高数据需求的 LightGBM 替换为低自由度、贴合损失缩放律的 <code>Log-Linear</code> 参数模型，只需随域数线性增长的 \(3(m+1)\) 次实验就能稳健拟合曲面。<br>
+        (b) <strong>三项决定性升级</strong>：① <strong><code>Per-Task</code> 分任务回归粒度</strong>（为每个下游评测独立建模，避免高熵任务掩盖低熵任务，且允许事后无重训自由调权）；② <strong>唯一显式内置 <code>Data repetition constraints = Yes</code></strong>（直接封堵有限源大尺度 Epoch 过拟合）；③ <strong><code>Exact Solver with KL reg.</code></strong>（用解析精确求解器替代随机暴力搜索，并用 \(\KL\) 先验正则约束防止优化器滑向单纯形角落的病态外推解）。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【定量反例 · Hope 2 崩盘与 Simulated Epoching 实战】某团队拥有三个数据源：<code>Web = 8T</code>、<code>Code = 400B</code>、<code>Math = 20B</code>。他们计划正式训练 \(T_{\text{large}} = 2\text{T}\) tokens，但打算先用廉价代理模型在 \(T_{\text{small}} = 10\text{B}\) tokens 上做配比寻优。(a) 若不做下采样，候选配比 <code>p = (0.30, 0.30, 0.40)</code> 在小尺度代理与大尺度生产中对 <code>Math</code> 源各产生多少轮 epoch？(b) 若启用 Simulated Epoching，缩放比 \(r\) 是多少？三个源的下采样池大小各是多少？此时 <code>p = (0.30, 0.30, 0.40)</code> 在小尺度代理中的 <code>Math</code> 轮数变为多少？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>未下采样时的跨尺度裂口</strong>：<br>
+        &nbsp;&nbsp;• 小尺度代理（10B）：<code>Math</code> 分配 \(0.40 \times 10\text{B} = 4\text{B}\)，轮数 \(E_{\text{math}}^{\text{small}} = 4\text{B} / 20\text{B} = \mathbf{0.20\text{ epochs}}\)（完全新鲜！）；<br>
+        &nbsp;&nbsp;• 大尺度生产（2T）：<code>Math</code> 分配 \(0.40 \times 2\text{T} = 800\text{B}\)，轮数 \(E_{\text{math}}^{\text{large}} = 800\text{B} / 20\text{B} = \mathbf{40.0\text{ epochs}}\)（整整相差 200 倍，灾难性过拟合！）。<br>
+        (b) <strong>Simulated Epoching 精确对齐</strong>：<br>
+        &nbsp;&nbsp;• 缩放比 \(r = T_{\text{small}} / T_{\text{large}} = 10\text{B} / 2\text{T} = \mathbf{0.005}\)（千分之五）；<br>
+        &nbsp;&nbsp;• 下采样池容量：<code>Web</code> \(= 8\text{T} \times 0.005 = \mathbf{40\text{B}}\)，<code>Code</code> \(= 400\text{B} \times 0.005 = \mathbf{2\text{B}}\)，<code>Math</code> \(= 20\text{B} \times 0.005 = \mathbf{100\text{M}}\)；<br>
+        &nbsp;&nbsp;• 此时在小尺度代理中评估 <code>p = (0.30, 0.30, 0.40)</code>：<code>Math</code> 消耗 \(4\text{B}\) 于 \(100\text{M}\) 下采样池上，轮数 \(E_{\text{math}}^{\text{small}} = 4\text{B} / 100\text{M} = \mathbf{40.0\text{ epochs}} = E_{\text{math}}^{\text{large}}\)，与大尺度生产严丝合缝！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【源码精查与批判 · <code>lecture_14.py</code> L401】在 <code>lecture_14.py</code> 第 401 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=346">step 346</a>），讲稿写下 <code>p = {"low": 0.7, "high": 0.3}  # More mass on high quality data</code>。(a) 请指出这行注释中的笔误；(b) 在第 398 行生成的下采样池 <code>{'low': 100B, 'high': 100M}</code> 与 <code>small_run_tokens = 10B</code> 下，严格算出 <code>p = {"low": 0.7, "high": 0.3}</code> 对应的 <code>low</code> 与 <code>high</code> 遍历轮数；(c) 如果希望 <code>high</code> 源严格守住 4-Epoch 安全红线，配比向量大约应落在什么位置？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>注释笔误</strong>：<code># More mass on high quality data</code> 是从第 389 行（<code>{"low": 0.1, "high": 0.9}</code>）误复制下来的；第 401 行实际上是把更多权重（<code>0.7</code> vs <code>0.3</code>）分配给了充裕的 <code>low</code> 源，以减少对 <code>high</code> 源的过度重复。<br>
+        (b) <strong>精确轮数验算</strong>：<br>
+        &nbsp;&nbsp;• \(E_{\text{low}} = (0.7 \times 10\text{B}) / 100\text{B} = \mathbf{0.07\text{ epochs}}\)；<br>
+        &nbsp;&nbsp;• \(E_{\text{high}} = (0.3 \times 10\text{B}) / 100\text{M} = \mathbf{30.0\text{ epochs}}\)（虽比 0.9 权重时的 90 轮下降了三分之二，但依然远高于 4 轮）。<br>
+        (c) <strong>4-Epoch 红线对应配比</strong>：要令 \(E_{\text{high}} \le 4\)，需要 \(p_{\text{high}} \cdot 10\text{B} \le 4 \times 100\text{M} = 400\text{M}\)，即 \(p_{\text{high}} \le \mathbf{0.04}\)（对应 <code>p = {"low": 0.96, "high": 0.04}</code>，恰好与模块 5 的 \(\UniMax\) \(C=4\) 解吻合！）。在实际训练中，若 <code>high</code> 源质量远胜 <code>low</code> 源，Simulated Epoching 找到的真实最优点通常会略高于 4 轮（例如 5–10 轮，在“重复衰减”与“高质量密度”间取得精确边际平衡），而绝不会停在 90 轮悬崖上。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【第一性原理深化 · 三重缩放不变量】假设你要正式训练一个 <strong>70B 参数、\(T_{\text{large}} = 10\text{T}\) tokens</strong> 的旗舰模型（过训练比 \(T/N \approx 143\)），手头有一个关键稀缺高质量池 <code>high</code>（\(|D_{\text{high}}| = 50\text{B}\)）。现在预算只够让你用 <strong>700M 参数</strong> 的代理模型做 Simulated Epoching 配比实验。(a) 为了同时保持 <strong>Epoch 轮数 \(E_s\)</strong>、<strong>过训练比 \(T/N\)</strong> 以及 <strong>每唯一词元的记忆参数密度 \(N/|D_s|\)</strong> 三大动力学不变量严格一致，你的代理训练词元预算 \(T_{\text{small}}\) 和下采样后的 <code>high</code> 池大小 \(|\tilde{D}_{\text{high}}|\) 应该精确设为多少？(b) 如果某极小高质量源原本只有 <code>100M</code> tokens，按该缩放比下采样后会引发什么工程隐患，如何缓解？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>三重不变量精确求解</strong>：<br>
+        &nbsp;&nbsp;• 由参数量缩放比锁定全局缩放系数：\(r = N_{\text{small}} / N_{\text{large}} = 700\text{M} / 70\text{B} = \mathbf{0.01}\)；<br>
+        &nbsp;&nbsp;• 代理训练词元预算：\(T_{\text{small}} = r \cdot T_{\text{large}} = 0.01 \times 10\text{T} = \mathbf{100\text{B}\text{ tokens}}\)（检验过训练比 \(100\text{B}/700\text{M} \approx 143\)，严格不变！）；<br>
+        &nbsp;&nbsp;• 下采样后的 <code>high</code> 池容量：\(|\tilde{D}_{\text{high}}| = r \cdot |D_{\text{high}}| = 0.01 \times 50\text{B} = \mathbf{500\text{M}\text{ tokens}}\)（检验记忆参数密度 \(700\text{M}/500\text{M} = 1.4 = 70\text{B}/50\text{B}\)，且任意 \(p\) 下 \(E_{\text{high}}^{\text{small}} = E_{\text{high}}^{\text{large}}\)，三大物理量全部严格守恒！）。<br>
+        (b) <strong>极小源抽样方差隐患与缓解策略</strong>：将 <code>100M</code> 源乘以 \(r = 0.01\) 会缩水成仅 <strong><code>1M</code> tokens</strong>（约几百至上千篇文档），极易受单次随机抽样种子波动影响而扭曲代理评估。缓解方法包括：① 对微源按主题/长度做<strong>分层抽样（stratified sampling）</strong>保证分布代表性；② 在多个独立下采样种子上取均值以压缩方差；③ 在优化求解器中直接配合 OLMIXBASE 式的<strong>显式重复上限约束</strong>（或将极微稀缺精品留至大训末期退火 / SFT 阶段再集中注入，详见模块 7–8！）。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_05.html"><span class="dir">← 上一模块</span>5 · 数据配比基础与 Epoch 过拟合陷阱：从基线到 UniMax</a>
+    <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · 推理后训练合成数据：OpenThoughts 深度解剖与反直觉发现</a>
+  </div>
+</div></main>
+</body>
+</html>

@@ -1,0 +1,829 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · 精确去重与哈希函数：从重复灾难到 MapReduce 线性去重 · CS336 Lecture 14</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L14</a><span>数据清洗、去重、配比与合成数据（Data II）</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 格式转换与模型驱动数据过滤</div>
+    <a href="module_01.html">1 · 格式转换（HTML/PDF）与数据过滤统一框架</a>
+    <a href="module_02.html">2 · 过滤实战全景：语言识别、数学、质量分类、毒性与尺度依赖</a>
+    <div class="nav-group">第二部分 · 大规模线性去重算法：精确哈希、MinHash 与 LSH</div>
+    <a href="module_03.html" class="active">3 · 精确去重与哈希函数：从重复灾难到 MapReduce 线性去重</a>
+    <a href="module_04.html">4 · 近似去重数学引擎：Jaccard、MinHash 与 LSH 相变推导</a>
+    <div class="nav-group">第三部分 · 预训练数据配比科学（Data Mixing）</div>
+    <a href="module_05.html">5 · 数据配比基础与 Epoch 过拟合陷阱：从基线到 UniMax</a>
+    <a href="module_06.html">6 · 回归驱动配比与跨尺度迁移：RegMix 与 Simulated Epoching</a>
+    <div class="nav-group">第四部分 · 后训练合成数据与代码智能体轨迹工程</div>
+    <a href="module_07.html">7 · 推理后训练合成数据：OpenThoughts 深度解剖与反直觉发现</a>
+    <a href="module_08.html">8 · 代码智能体轨迹规模化：SWE-smith / SWE-Zero / 12M 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 14<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=1">可执行 trace · 406 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 3 · 第二部分 · 大规模线性去重算法：精确哈希、MinHash 与 LSH</div>
+  <h1>精确去重与哈希函数：从重复灾难到 MapReduce 线性去重</h1>
+  <p class="lede">在第一部分（模块 1–2）里，我们解决的是<strong>“单文档视角”</strong>的问题：把单篇 HTML 或 PDF 转换为纯文本，再由分类器独立打分决定“留还是删”。然而，就算每一篇单独来看都语法通顺、质量达标，只要把数百亿篇网页汇聚成一个语料库，互联网最隐蔽的灾难就会立刻浮现——<strong>大规模重复（Duplication）</strong>。从全球镜像站、GitHub 复刻仓库、千篇一律的 MIT 开源协议，到 T5 的 C4 数据集中某条荒诞的亚马逊婚礼/防毒面具商品介绍竟然被原封不动重复了 <strong>61,036 次</strong>，海量重复不仅白白焚烧昂贵的 GPU 算力，更会诱发严重的逐字记忆化、版权纠纷与隐私泄漏。本模块严格对照 <code>lecture_14.py</code> 第 145–215 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=99">step 99</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=149">step 149</a>），系统建立去重的<strong>三维设计空间</strong>，用<strong>生日悖论</strong>定量解剖哈希函数的位宽陷阱，完整走查 <code>mmh3.hash</code> 与 <strong>MapReduce 线性精确去重</strong>代码，并深入警示 <strong>C4 三句跨度去重</strong>破坏文档连贯性的惨痛教训。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-dup-disaster">重复灾难全景：精确重复、近似重复与 C4 61,036 次商品文案惨案</a></li>
+      <li><a href="#sec-lee-paper">论文深读 · Lee et al. (2021)：为什么去重同时提升训练效率并抑制记忆化？</a></li>
+      <li><a href="#sec-design-space">去重的三维设计空间（Item × Match × Action）与复杂度高墙</a></li>
+      <li><a href="#sec-hash-functions">哈希函数数学原理：压缩、生日悖论碰撞界与密码学/非密码学权衡</a></li>
+      <li><a href="#sec-exact-dedup">精确去重实战与 MapReduce 分布式流水线剖析</a></li>
+      <li><a href="#sec-c4-case">案例深剖：C4 三句跨度精确去重与文档连贯性破坏陷阱</a></li>
+      <li><a href="#sec-misconceptions">三大高频认知误区剖析</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-dup-disaster">1 · 重复灾难全景：精确重复、近似重复与 C4 61,036 次商品文案惨案</h2>
+
+  <p>过滤（Filtering）处理的是 \(x \mapsto \{0, 1\}\) 的<strong>一元判定</strong>——每篇文档只需看它自己，天然完全可并行；而<strong>去重（Deduplication）</strong>在本质上跃迁为了<strong>二元乃至全局集合关系</strong>——一篇文档该不该留，取决于它在整个数百亿文档的海洋里是不是“已经出现过”（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=118">step 118</a>）。在实际的互联网语料（Common Crawl、GitHub、新闻聚合、电商页面）中，重复样本主要呈现出两大形态（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=100">step 100</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=106">step 106</a>）：</p>
+
+  <h3>1.1 精确重复（Exact Duplicates）vs 近似重复（Near Duplicates）</h3>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>对比维度</th>
+          <th>精确重复（Exact Duplicates）</th>
+          <th>近似重复（Near Duplicates）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>定义</strong></td>
+          <td>两个条目在字节或字符序列上<strong>一字不差、完全一致</strong>（\(x = y\)）</td>
+          <td>主体文本高度重合，但存在<strong>少量词元、标点、数字或排版差异</strong>（\(x \neq y\) 但语义/片段重叠度极高）</td>
+        </tr>
+        <tr>
+          <td><strong>典型来源（讲稿案例）</strong></td>
+          <td>
+            • <strong>全球镜像站</strong>：如 <a href="https://www.gutenberg.org/MIRRORS.ALL">Project Gutenberg Mirrors</a> 把同一批公版书分发到全球数十个镜像域名（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=101">step 101</a>）<br>
+            • <strong>GitHub 复刻仓库（Forks）</strong>：同一个热门开源项目被成千上万开发者 fork，未改动的源文件完全一致<br>
+            • <strong>跨快照重复抓取</strong>：Common Crawl 连续几十个月抓到同一个从未更新的静态网页
+          </td>
+          <td>
+            • <strong>服务条款与开源协议</strong>：如 <a href="https://opensource.org/license/mit">MIT License</a>，仅把版权年份与作者姓名替换（如 <code>2024 Alice</code> vs <code>2025 Bob</code>），其余 160+ 个词完全一致（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=104">step 104</a>）<br>
+            • <strong>模板化/公式化文本（Formulaic writing）</strong>：房产列表、体育战报、天气预报、SEO 批量生成页（仅替换城市/价格/SKU，参见讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=105">step 105</a> 引用的 <a href="https://d3i71xaburhd42.cloudfront.net/4566c0d22ebf3c31180066ab23b6c445aeec78d5/5-Table1-1.png">Lee et al. Table 1 模板示例表</a>）<br>
+            • <strong>复制粘贴的微小格式差异</strong>：全角/半角空格、换行符、页眉时间戳、多了一个感叹号（如 <code>"hello"</code> vs <code>"Hello!"</code>，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=106">step 106</a>）
+          </td>
+        </tr>
+        <tr>
+          <td><strong>检测难度与算法</strong></td>
+          <td>语义清晰、零歧义；通过<strong>精确哈希 + 排序分组（MapReduce）</strong>在 \(O(N \log N)\) 或哈希表 \(O(N)\) 时间内完美捕获</td>
+          <td>精确哈希彻底失效（改一个字节就会触发雪崩效应使哈希值面目全非）；必须依赖<strong>\(k\)-Shingling + \(\MinHash\) + \(\LSH\)</strong>（模块 4）或<strong>后缀数组子串匹配</strong></td>
+        </tr>
+        <tr>
+          <td><strong>在真实语料中的占比</strong></td>
+          <td>通常占原始 Common Crawl 文档的 10%–30%（跨快照聚合时更高）</td>
+          <td>极为庞大——例如 SlimPajama 在 RedPajama 上做全局 \(\MinHash\text{-}\LSH\) 直接砍掉了 <strong>49.6%</strong>；GitHub 代码库去重率甚至超过 <strong>70%–85%</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>1.2 震撼全行业的真实惨案：C4 中重复了 61,036 次的“婚礼防毒面具”文案</h3>
+
+  <p>很多人以为，“T5 的 C4 数据集不是已经做过启发式清洗和三句跨度去重了吗？怎么还会剩下夸张的重复？”Lee et al. (2021) 对公开的 C4 语料做了深度法医审计，结果翻出了一段令人啼笑皆非、却又触目惊心的电商垃圾文案（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=107">step 107</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=109">step 109</a>）：</p>
+
+  <div class="formula formula-quote">
+    “by combining fantastic ideas, interesting arrangements, and follow the current trends in the field of that make you more inspired and give artistic touches. We’d be honored if you can apply some or all of these design in your wedding.  believe me, brilliant ideas would be perfect if it can be applied in real and make the people around you amazed!”
+    <small>—— 在公开 C4 数据集中出现高达 <strong>61,036 次</strong> 的产品模板文案（原始亚马逊页面示例：<a href="https://www.amazon.co.uk/suryagede-100-Graffiti-Gas-Mask/dp/B07CRHT3RG">suryagede-100-Graffiti-Gas-Mask</a>，一件“涂鸦防毒面具”的商品页居然挂着“欢迎把这些设计应用在你的婚礼上”的机器拼接文案！）。</small>
+  </div>
+
+  <p>请停下来想一想，<strong>为什么连 C4 的精确去重都没能拦住这 61,036 条几乎一模一样的垃圾广告？</strong>答案直击近似重复的命门：跨境电商和 SEO 站群软件在批量生成商品页时，会把固定的两三句营销话术嵌在动态替换的槽位里——比如上一句是 <em>“100 Graffiti Gas Mask Ideas...”</em>，下一句换成了 <em>“100 Backyard Patio Ideas...”</em>，或者在句首/句尾插入不同的商品编号、品牌词与随机标点。C4 采用的“严格 3 句精确哈希去重”要求<strong>连续 3 个完整句子逐字节完全相同</strong>，只要第一句或第三句换了一个商品名，整组 3 句窗口的哈希值就瞬间彻底改变，从而像隐形轰炸机一样大摇大摆地穿透精确去重防线，在训练集里繁殖出 61,036 个克隆体！</p>
+
+  <div class="insight">
+    <span class="tag">导师点睛 · 61,036 次重复在梯度下降里究竟意味着什么？</span>
+    在预训练阶段，标准单轮遍历（1 epoch）让每条正常人类知识只获得 1 次梯度更新机会；而一条重复了 61,036 次的垃圾文案，等价于在训练中偷偷对这段“婚礼防毒面具”废话做了 <strong>61,036 个 epochs 的极端过采样</strong>！结合第 9 讲（以及本讲模块 5）的 Muennighoff 重复数据收益递减律：同一段文本重复超过 4 个 epochs 之后边际信息收益就几乎归零，而重复数万次则会强行扭曲词表分布、把这段垃圾话死死烙印进前馈网络（MLP）的键值记忆槽中。你只要给模型输入前半句 <em>“by combining fantastic ideas”</em>，模型就能像坏掉的复读机一样原封不动吐出后半句。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=99">step 99</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=100">step 100</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=101">step 101</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=102">step 102</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=104">step 104</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=105">step 105</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=107">step 107</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=108">step 108</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=109">step 109</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-lee-paper">2 · 论文深读 · Lee et al. (2021)：为什么去重同时提升训练效率并抑制记忆化？</h2>
+
+  <p>在 2021 年之前，尽管 GPT-3 等少数团队已经开始尝试模糊去重，但学界对于“在大规模语言模型语料上花巨大工程代价做严格去重到底值不值”仍缺乏受控定量证据。2021 年夏天，Google Research 与宾夕法尼亚大学联合发表的里程碑论文彻底终结了争论，并确立了之后整个大模型数据工程界的去重黄金标准（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=110">step 110</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=112">step 112</a>）：</p>
+
+  <div class="paper-card" id="paper-lee2021">
+    <h3>Deduplicating Training Data Makes Language Models Better</h3>
+    <div class="paper-meta"><span class="org">Google Research / UPenn</span> · Katherine Lee, Daphne Ippolito, Andrew Nystrom, Chiyuan Zhang, Douglas Eck, Chris Callison-Burch, Nicholas Carlini · 2021.07（ACL 2022）· <a href="https://arxiv.org/pdf/2107.06499">arXiv:2107.06499</a> · 对照 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=110">step 110</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=112">step 112</a></div>
+    <div class="tldr">首次在 C4、RealNews、LM1B、Wiki-40B 等主流预训练语料上系统量化了重复数据的触目惊心比例，并构建了 <strong>ExactSubstr（后缀数组精确子串去重）</strong> 与 <strong>NearDup（文档级 \(\MinHash\text{-}\LSH\) 近似去重）</strong> 两套工业级算法。受控实验证明：去重后的语料不仅让模型用<strong>更少的 token、更短的训练步数</strong>达到同等甚至更低的困惑度，还把模型的<strong>逐字记忆吐出率（Verbatim Memorization）暴降超过 10 倍</strong>！</div>
+
+    <h4>两大核心红利（讲稿提炼的两条铁律）</h4>
+    <ul>
+      <li><strong>红利一 · 显著更高的训练效率（Train more efficiently）</strong>：去除冗余重复样本后，总词元数大幅缩减（例如 C4 经 ExactSubstr 剔除约 3.04%、经 NearDup 剔除约 13.6%，而 RealNews 与网页集重叠更高）。在同等验证集困惑度下，去重模型所需的训练步数显著减少，且完全没有损伤下游泛化能力；同时它还揭穿了旧基准的<strong>“验证集泄漏幻觉”</strong>——原始 C4 验证集中超过 <strong>4.6%</strong> 的文本竟然能在训练集中找到精确 50-token 匹配（而在未去重版本上训练的模型正是靠背诵这些泄漏样本虚高了验证成绩！）。</li>
+      <li><strong>红利二 · 大幅抑制逐字记忆化（Avoid memorization）</strong>：论文联合了隐私安全权威 Nicholas Carlini，定量评测模型在给定 50-token 前缀后逐字背诵出训练集原文的频率。结果显示，去重后的 1.5B 语言模型<strong>逐字复制训练语料的频次骤降 10 倍以上</strong>！由于语言模型对一条文本的记忆概率大致随其在训练集中出现次数的对数乃至超线性急剧攀升（Carlini et al., 2022 进一步证实记忆化呈对数-线性陡升），消除重复样本直接成为缓解<strong>版权逐字输出侵权</strong>（如新闻稿、小说段落原样复现）与<strong>个人隐私（\(\PII\)：电话、地址、秘钥）泄漏</strong>最便宜、最治本的第一道防线。</li>
+    </ul>
+
+    <h4>两套算法对比与讲稿后续呼应</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead>
+          <tr>
+            <th>方法名称</th>
+            <th>核心数据结构</th>
+            <th>去重粒度与判定准则</th>
+            <th>优势与代价</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>ExactSubstr</strong></td>
+            <td>后缀数组（Suffix Array）</td>
+            <td>跨全语料查找任意长度 \(\ge 50\) tokens（约 100 字节）的精确重复子串并删除冗余出现</td>
+            <td>能像手术刀一样精准揪出嵌套在长文档中的 61,036 次商品模板片段；但内存占用高、实现复杂，且同样存在局部拼接断层风险</td>
+          </tr>
+          <tr>
+            <td><strong>NearDup（\(\MinHash\text{-}\LSH\)）</strong></td>
+            <td>文档 5-gram + \(\MinHash\text{-}\LSH\)</td>
+            <td>以整篇文档为粒度，采用极具代表性的工业参数 <strong>\(n = 9000, b = 20, r = 450\)</strong>（相变阈值 \(t \approx 0.9934\)，模块 4 将完整推导！）</td>
+            <td>文档级整篇移除，绝不破坏保留文档的内部上下文连贯性；可扩展至万亿词元级分布式 MapReduce 流水线</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="note">
+    <span class="tag">源码勘误微注 · lecture_14.py 第 159 行</span>
+    细读原讲稿 <code>lecture_14.py</code> 第 159 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=110">step 110</a>），文字写的是 <code>"Deduplication training data makes language models better"</code>，此处系笔误（将动名词 <em>Deduplicating</em> 写成了名词 <em>Deduplication</em>），原论文正式标题为 <em>Deduplicating Training Data Makes Language Models Better</em>（Lee et al., 2021）。我们在笔记中尊重原论文准确书名，同时保留此对照供查阅 trace 时留意。
+  </div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-design-space">3 · 去重的三维设计空间（Item × Match × Action）与复杂度高墙</h2>
+
+  <p>面对林林总总的去重论文与开源工具（C4 3-sentence dedup、CCNet 行级哈希、RefinedWeb 模糊去重、Dolma Bloom Filter、SlimPajama 全局 \(\MinHash\text{-}\LSH\)、Lee et al. 后缀数组），初学者很容易迷失在工程名词的丛林里。Percy Liang 在讲稿第 163–166 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=113">step 113</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=116">step 116</a>）用一把极其锋利的手术刀，把一切去重系统统一抽象为了一个<strong>正交的三维设计空间（3-Axis Design Space）</strong>：</p>
+
+  <ol>
+    <li><strong>维度一 · 条目粒度（What is an item?）</strong>：我们把什么看作一个独立比较单元？可以是<strong>行（line）</strong>、<strong>句子（sentence）</strong>、<strong>固定句数跨度（如 3-sentence span）</strong>、<strong>段落（paragraph）</strong>、<strong>任意字节/词元子串（substring）</strong>，或<strong>整篇文档（document）</strong>。粒度越细，压缩率越高、越能剔除嵌套样板，但也越容易“把正常文章掏空成支离破碎的拼凑品”。</li>
+    <li><strong>维度二 · 匹配准则（How to match?）</strong>：怎样才算“两个条目重复”？从严格到宽松依次有三档：① <strong>精确匹配（Exact match）</strong>，要求 \(x = y\)；② <strong>存在公共子项（Existence of common subitem）</strong>，例如两篇文档只要共享任意一个长度 \(\ge 50\) tokens 的精确子串，或者与评测集共享一个 13-gram 即判重；③ <strong>公共子项比例（Fraction of common subitems）</strong>，即把文档拆成 \(k\)-shingle 集合后计算 \(\Jaccard(A, B) = |A \cap B| / |A \cup B| \ge \tau\)。</li>
+    <li><strong>维度三 · 处置动作（What action to take?）</strong>：找到一个包含 \(k \ge 2\) 个重复条目的等价类（或连通分量）后怎么处理？有两种截然不同的选择：① <strong>保留一份、删除其余（Remove all but one）</strong>——最经典的做法，保留一份知识副本（工业界常优先保留元数据最优、最新或来自最可信域名的一份）；② <strong>全部删除（Remove all）</strong>——当某个片段重复次数极高（如导航栏 <code>"Subscribe to our newsletter"</code>、法律免责声明、机器生成的垃圾模板）或者命中了评测集污染检测时，连那唯一一份也不值得留，全部清零反而更干净！</li>
+  </ol>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 445" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="去重三维设计空间：Item粒度 × Match匹配准则 × Action处置动作全景图">
+  <rect width="860" height="445" rx="8" fill="#faf8f3"/>
+  <text x="430" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#2a251d">大规模语料去重的三维正交设计空间（Item × Match × Action）</text>
+  <text x="430" y="47" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#78705d">任何工业级去重流水线都对应这三条坐标轴上的一个具体坐标点（对照 lecture_14.py L163–166）</text>
+
+  <!-- Axis 1: Item -->
+  <rect x="24" y="66" width="256" height="196" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+  <rect x="24" y="66" width="256" height="32" rx="8" fill="#1f5a4c"/>
+  <rect x="24" y="88" width="256" height="10" fill="#1f5a4c"/>
+  <text x="152" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">轴 1 · Item（比较粒度）</text>
+
+  <rect x="40" y="110" width="224" height="28" rx="5" fill="#e9f2ee" stroke="#b7d4ca" stroke-width="1"/>
+  <text x="52" y="128" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">子串 / 行（Substring / Line）</text>
+  <text x="254" y="128" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">最细粒度</text>
+
+  <rect x="40" y="146" width="224" height="28" rx="5" fill="#e9f2ee" stroke="#b7d4ca" stroke-width="1"/>
+  <text x="52" y="164" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">句子 / 3-句跨度 / 段落</text>
+  <text x="254" y="164" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">中等粒度</text>
+
+  <rect x="40" y="182" width="224" height="28" rx="5" fill="#e9f2ee" stroke="#b7d4ca" stroke-width="1"/>
+  <text x="52" y="200" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">整篇文档（Document）</text>
+  <text x="254" y="200" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">保连贯性</text>
+
+  <text x="152" y="232" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">权衡：粒度越细越省空间，</text>
+  <text x="152" y="248" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">但删去中间片段易破坏行文连贯</text>
+
+  <!-- Axis 2: Match -->
+  <rect x="302" y="66" width="256" height="196" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.5"/>
+  <rect x="302" y="66" width="256" height="32" rx="8" fill="#9c7a2a"/>
+  <rect x="302" y="88" width="256" height="10" fill="#9c7a2a"/>
+  <text x="430" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">轴 2 · Match（匹配准则）</text>
+
+  <rect x="318" y="110" width="224" height="28" rx="5" fill="#faf4e1" stroke="#dfd0a0" stroke-width="1"/>
+  <text x="330" y="128" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#7c5e17">精确匹配（Exact: x = y）</text>
+  <text x="532" y="128" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">精度100%</text>
+
+  <rect x="318" y="146" width="224" height="28" rx="5" fill="#faf4e1" stroke="#dfd0a0" stroke-width="1"/>
+  <text x="330" y="164" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#7c5e17">存在公共子项（如 50-tok）</text>
+  <text x="532" y="164" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">后缀数组</text>
+
+  <rect x="318" y="182" width="224" height="28" rx="5" fill="#faf4e1" stroke="#dfd0a0" stroke-width="1"/>
+  <text x="330" y="200" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#7c5e17">公共子项比例（Jaccard ≥ t）</text>
+  <text x="532" y="200" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">MinHash</text>
+
+  <text x="430" y="232" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">权衡：精确匹配抗扰动极弱，</text>
+  <text x="430" y="248" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">模糊匹配需 LSH 控制假阳性/假阴性</text>
+
+  <!-- Axis 3: Action -->
+  <rect x="580" y="66" width="256" height="196" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+  <rect x="580" y="66" width="256" height="32" rx="8" fill="#605690"/>
+  <rect x="580" y="88" width="256" height="10" fill="#605690"/>
+  <text x="708" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">轴 3 · Action（处置动作）</text>
+
+  <rect x="596" y="114" width="224" height="44" rx="5" fill="#f0edf8" stroke="#cac2e2" stroke-width="1"/>
+  <text x="608" y="132" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#4a407a">保留一份，删去其余</text>
+  <text x="608" y="149" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#4d4736">Remove all but one（标准去重）</text>
+
+  <rect x="596" y="168" width="224" height="44" rx="5" fill="#fbf0e5" stroke="#e4bfa8" stroke-width="1"/>
+  <text x="608" y="186" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">全部删除，一份不留</text>
+  <text x="608" y="203" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#4d4736">Remove all（高频模板 / 评测防污染）</text>
+
+  <text x="708" y="232" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">进阶技巧：按来源权威性或时间戳</text>
+  <text x="708" y="248" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">排序后再取首份作为权威代表</text>
+
+  <!-- Bottom panel: Concrete Coordinates Mapping -->
+  <rect x="24" y="280" width="812" height="148" rx="8" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+  <text x="40" y="303" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">四大经典工业系统在三维空间中的精确落点对照</text>
+  <line x1="36" y1="312" x2="824" y2="312" stroke="#e5dfd0" stroke-width="1"/>
+
+  <!-- Column headers -->
+  <text x="40" y="330" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#78705d">系统 / 论文</text>
+  <text x="235" y="330" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">Item 粒度</text>
+  <text x="405" y="330" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">Match 准则</text>
+  <text x="620" y="330" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#605690">Action 策略</text>
+
+  <!-- Row 1 -->
+  <text x="40" y="352" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="600" fill="#2a251d">1. 讲稿 MapReduce 示例</text>
+  <text x="235" y="352" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">字符串 / 整篇文档</text>
+  <text x="405" y="352" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">精确匹配（MurmurHash3）</text>
+  <text x="620" y="352" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">保留一份（next(group)）</text>
+
+  <!-- Row 2 -->
+  <text x="40" y="374" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="600" fill="#a1522c">2. T5 / C4 去重（2019）</text>
+  <text x="235" y="374" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">3-句滑动跨度</text>
+  <text x="405" y="374" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">精确匹配</text>
+  <text x="620" y="374" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#a1522c">保留一份（警告：文档断层！）</text>
+
+  <!-- Row 3 -->
+  <text x="40" y="396" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="600" fill="#2a251d">3. Lee+ ExactSubstr（2021）</text>
+  <text x="235" y="396" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">50+ token 任意子串</text>
+  <text x="405" y="396" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">公共子串存在（后缀数组）</text>
+  <text x="620" y="396" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">删除多余出现（或置遮罩）</text>
+
+  <!-- Row 4 -->
+  <text x="40" y="418" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="600" fill="#1f5a4c">4. 现代 MinHash-LSH（模块 4）</text>
+  <text x="235" y="418" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">整篇文档（k-shingles）</text>
+  <text x="405" y="418" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">Jaccard 比例 ≥ 阈值 t</text>
+  <text x="620" y="418" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">每个连通分量保留一份代表</text>
+</svg>
+    <div class="diagram-cap"><strong>图 3-1 · 去重的三维正交设计空间与四大系统坐标映射</strong>：通过 Item、Match、Action 三个轴，你可以瞬间定位任意一篇新论文的去重方案，并预判它的精度、召回率、算力开销以及是否会破坏文档内部连贯性。</div>
+  </div>
+
+  <h3>3.1 不可逾越的复杂度高墙：为什么绝不能做两两比较 \(O(N^2)\)？</h3>
+
+  <p>三维空间确立了“做什么”，而讲稿第 168–170 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=117">step 117</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=119">step 119</a>）一针见血地指出了核心算法挑战：<strong>去重本质上是把每个条目与其他所有条目做比较，因此必须依赖线性（或近线性）时间算法才能扩展到万亿词元规模。</strong>我们来算一笔最直观的算力账：</p>
+
+  <div class="formula">
+    \[\text{朴素两两比较总对数} \;=\; \binom{N}{2} \;=\; \frac{N(N-1)}{2} \;=\; \Theta(N^2)\]
+    <small>代入真实 Common Crawl 规模 \(N = 10^{10}\)（100 亿篇网页）：两两文档对高达 \(5 \times 10^{19}\) 对！即使你动用 1,000 台高端服务器集群、合起来每秒完成 \(10^9\) 次文档对比较，跑完一轮也需要 \(5 \times 10^{10}\) 秒 \(\approx\) <strong>1,585 年</strong>（若是单核每秒 \(10^6\) 次，则需要 <strong>158 万年</strong>）！</small>
+  </div>
+
+  <p>因此，在预训练数据工程中，任何时间复杂度为 \(O(N^2)\) 的算法都是彻底不可执行的死路。我们必须通过<strong>哈希映射（Hashing）</strong>把“两两全局比较”降维为“按哈希桶局部分组”：让时间复杂度从致命的 \(O(N^2)\) 断崖式跌落到 <strong>\(O(N)\)（哈希表/布隆过滤器）</strong> 或 <strong>\(O(N \log N)\)（分布式排序分组 MapReduce）</strong>——在 \(N = 10^{10}\) 时，\(N \log_2 N \approx 3.3 \times 10^{11}\)，相比 \(5 \times 10^{19}\) 整整加速了 <strong>1.5 亿倍</strong>！</p>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-hash-functions">4 · 哈希函数数学原理：压缩、生日悖论碰撞界与密码学/非密码学权衡</h2>
+
+  <p>理解了为什么必须用哈希把 \(O(N^2)\) 压缩到线性量级，我们进入讲稿的 <code>hash_functions()</code> 函数（<code>lecture_14.py</code> 第 178–189 行，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=121">step 121</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=129">step 129</a>）。</p>
+
+  <h3>4.1 哈希函数的三条核心性质与鸽巢原理</h3>
+
+  <p>一个确定性哈希函数（Hash Function）是一个将任意长度的输入条目（字符串、文档、字节流）映射到固定长度短指纹的映射：</p>
+
+  <div class="formula">
+    \[h : \mathcal{U} \longrightarrow \{0, 1\}^m \quad \bigl(\text{值域大小 } M = 2^m,\;\text{典型值 } m \in \{32, 64, 128, 256\}\bigr)\]
+    <small>三大基本特征（对照 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=122">step 122</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=124">step 124</a>）：① <strong>确定性</strong>：\(x = y \implies h(x) = h(y)\)（绝不漏判精确重复）；② <strong>极致压缩</strong>：一篇 10 KB 的网页被压缩成一个仅 4–16 字节的定长整数，使排序与网络 Shuffle 开销暴降千倍；③ <strong>哈希碰撞（Collision）</strong>：由于输入空间 \(|\mathcal{U}| \gg 2^m\)，由<strong>鸽巢原理（Pigeonhole Principle）</strong>必然存在 \(x \neq y\) 但 \(h(x) = h(y)\)。</small>
+  </div>
+
+  <h3>4.2 关键数学推导：生日悖论（Birthday Paradox）与哈希位宽选择陷阱</h3>
+
+  <p>工程实践中一个极其常见、却又极容易酿成惨案的问题是：<strong>“我有 10 亿篇网页，直接用讲稿里的 32 位 <code>mmh3.hash(doc)</code> 做精确去重，如果仅靠哈希值判等（不核对原文），会误删多少无辜文档？”</strong>下面我们用经典随机预言机（均匀独立哈希）假设，给出精确的生日悖论推导！</p>
+
+  <p>假设语料库中有 \(N\) 篇<strong>两两不同</strong>的文档，均匀随机落入 \(M = 2^m\) 个哈希槽中。所有 \(N\) 篇文档<strong>完全不发生任何碰撞</strong>的概率为：</p>
+
+  <div class="formula">
+    \[P(\text{无碰撞}) \;=\; \prod_{k=0}^{N-1} \left(1 - \frac{k}{M}\right) \;\approx\; \prod_{k=0}^{N-1} \exp\!\left(-\frac{k}{M}\right) \;=\; \exp\!\left(-\frac{N(N-1)}{2M}\right)\]
+    <small>这里利用了当 \(k \ll M\) 时的泰勒一阶近似 \(1 - x \approx e^{-x}\)。于是，至少发生一次碰撞的概率为 \(P(\text{碰撞}) \approx 1 - \exp\!\bigl(-\frac{N(N-1)}{2M}\bigr)\)，而发生碰撞的期望文档对数恰为 \(\lambda = \frac{N(N-1)}{2M} \approx \frac{N^2}{2 \cdot 2^m}\)。</small>
+  </div>
+
+  <p>令 \(P(\text{碰撞}) = 0.5\)，立刻解出著名的<strong>50% 碰撞临界文档数（生日界）</strong>：</p>
+
+  <div class="formula">
+    \[N_{0.5} \;\approx\; \sqrt{2 \ln 2 \cdot M} \;\approx\; 1.1774 \cdot 2^{m/2}\]
+    <small>注意那个致命的指数 <strong>\(m/2\)</strong>！由于碰撞发生在所有 \(\binom{N}{2} \propto N^2\) 个文档对之间，只要文档数达到值域大小的<strong>平方根</strong>量级，碰撞就会从零骤升至必然发生！</small>
+  </div>
+
+  <p>把真实数字代入 32 位、64 位、128 位与 256 位哈希，你会瞬间明白为什么生产系统绝不能直接拿 32 位哈希做无验证去重：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>哈希位宽 \(m\)</th>
+          <th>50% 碰撞临界数 \(N_{0.5}\)</th>
+          <th>\(N = 10^6\)（百万篇）期望碰撞对 \(\lambda\) / 概率</th>
+          <th>\(N = 10^9\)（10 亿篇）期望碰撞对 \(\lambda\) / 概率</th>
+          <th>\(N = 10^{10}\)（百亿篇）期望碰撞对 \(\lambda\) / 概率</th>
+          <th>工业界精确去重适用性</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>32-bit</strong>（如 <code>mmh3.hash</code>）</td>
+          <td><strong>\(7.72 \times 10^4\)</strong>（仅 7.7 万篇！）</td>
+          <td>\(\lambda \approx 116.4\) / <strong>\(P \approx 100\%\)</strong></td>
+          <td>\(\lambda \approx 1.16 \times 10^8\) / <strong>\(100\%\)</strong></td>
+          <td>\(\lambda \approx 1.16 \times 10^{10}\) / <strong>\(100\%\)</strong></td>
+          <td><strong>仅适合教学演示或桶内再核对原文</strong>；直接盲去重在 10 亿文档上会误杀上亿无辜文档！</td>
+        </tr>
+        <tr>
+          <td><strong>64-bit</strong>（如 <code>xxHash64</code> / <code>CityHash64</code>）</td>
+          <td><strong>\(5.06 \times 10^9\)</strong>（约 50 亿篇）</td>
+          <td>\(\lambda \approx 2.71 \times 10^{-8}\) / \(2.71 \times 10^{-8}\)</td>
+          <td>\(\lambda \approx 0.0271\) / <strong>\(2.67\%\)</strong></td>
+          <td>\(\lambda \approx 2.71\) / <strong>\(93.35\%\)</strong></td>
+          <td>单快照去重勉强够用；但在百亿网页规模下几乎必然出现数次碰撞（不过只误杀极少数文档）</td>
+        </tr>
+        <tr>
+          <td><strong>128-bit</strong>（如 <code>mmh3.hash128</code> / <code>xxHash128</code>）</td>
+          <td><strong>\(2.17 \times 10^{19}\)</strong></td>
+          <td>\(\lambda \approx 1.47 \times 10^{-27}\) / \(\approx 0\)</td>
+          <td>\(\lambda \approx 1.47 \times 10^{-21}\) / \(\approx 0\)</td>
+          <td>\(\lambda \approx 1.47 \times 10^{-19}\) / <strong>\(\approx 0\)</strong></td>
+          <td><strong>生产级非密码学精确去重黄金甜点</strong>：速度极快且百亿级碰撞率远低于宇宙射线翻转内存的概率！</td>
+        </tr>
+        <tr>
+          <td><strong>256-bit</strong>（如 <code>SHA-256</code>）</td>
+          <td><strong>\(4.01 \times 10^{38}\)</strong></td>
+          <td>\(\approx 0\)</td>
+          <td>\(\approx 0\)</td>
+          <td>\(\approx 0\)</td>
+          <td>抗恶意对抗构造碰撞；吞吐比非密码学慢一个量级，适合审计/防篡改而非高频扫描</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>4.3 效率与抗碰撞性的权衡：密码学哈希 vs 非密码学哈希</h3>
+
+  <p>讲稿第 183–186 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=125">step 125</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=127">step 127</a>，附 <a href="https://softwareengineering.stackexchange.com/questions/49550/which-hashing-algorithm-is-best-for-uniqueness-and-speed">StackExchange 哈希算法对比经典讨论</a>）将工业界常用的哈希函数清晰划分为两大阵营：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>特性维度</th>
+          <th>密码学哈希（Cryptographic Hashes）</th>
+          <th>非密码学哈希（Non-Cryptographic Hashes）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>代表算法</strong></td>
+          <td><code>SHA-256</code>、<code>SHA-3</code>、<code>BLAKE3</code></td>
+          <td><code>DJB2</code>、<code>MurmurHash3</code>（<code>mmh3</code>）、<code>CityHash</code>、<code>xxHash</code></td>
+        </tr>
+        <tr>
+          <td><strong>安全性保证</strong></td>
+          <td>满足<strong>单向原像抗性</strong>、<strong>第二原像抗性</strong>与<strong>强抗碰撞性</strong>：即使敌手拥有国家级算力，也无法人为构造出 \(x \neq y\) 使 \(h(x) = h(y)\)</td>
+          <td><strong>不具备密码学抗碰撞性</strong>：内部混合轮数少、结构可逆，敌手可以轻易构造“哈希碰撞对”发动 Hash-Flooding DoS 攻击</td>
+        </tr>
+        <tr>
+          <td><strong>单核吞吐速率</strong></td>
+          <td>较慢（<code>SHA-256</code> 约 0.2–0.6 \(\GB/\text{s}\)，硬件 SHA-NI 加速后约 2 \(\GB/\text{s}\)）</td>
+          <td>极快（<code>MurmurHash3</code> 约 3–6 \(\GB/\text{s}\)，<code>xxHash3</code>/<code>CityHash</code> 可达 15–30+ \(\GB/\text{s}\)，直接打满内存带宽）</td>
+        </tr>
+        <tr>
+          <td><strong>核心适用场景</strong></td>
+          <td>比特币工作量证明（PoW）、TLS 数字签名、代码提交完整性校验（Git）、防投毒安全审计</td>
+          <td>内存哈希表、布隆过滤器、<strong>大规模离线语料精确去重</strong>、以及下一模块高频调用数百次的 <strong>\(\MinHash\) 签名生成</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>4.4 逐行走查 <code>mmh3.hash("hello")</code> 与雪崩效应</h3>
+
+  <p>在讲稿第 187–188 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=128">step 128</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=129">step 129</a>），Percy Liang 选用了著名的 <strong>MurmurHash3</strong>（名称源自其核心操作 <strong>Mu</strong>ltiply 和 <strong>R</strong>otate，由 Austin Appleby 设计）：</p>
+
+  <pre class="code-block"><code>h = mmh3.hash("hello")  # @inspect h  →  613153351  (step 129 精确执行值)</code></pre>
+
+  <p>为什么 <code>mmh3.hash("hello")</code> 返回了看似毫无规律的 32 位有符号整数 <code>613153351</code>（十六进制 <code>0x248bfa47</code>），而只差一个大写字母和感叹号的 <code>mmh3.hash("Hello!")</code> 却跳到了 <code>2116455968</code>？这是因为 MurmurHash3 在处理完所有 4 字节块和尾部字节后，最后执行了一步精巧的 <strong>雪崩终结器（Avalanche Finalizer, <code>fmix32</code>）</strong>——通过连续两次右移异或（<code>h ^= h &gt;&gt; 16</code>）与两个精心筛选的 32 位大奇数乘法（<code>0x85ebca6b</code> 与 <code>0xc2b2ae35</code>），确保<strong>输入任意翻转 1 个比特，输出 32 个比特中平均有 50%（16 个比特）发生独立翻转</strong>。这种极强的雪崩效应（Avalanche Effect）正是 <code>mmh3</code> 既适合精确去重又适合做 \(\MinHash\) 随机置换模拟的底层原因！</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=120">step 120</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=121">step 121</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=124">step 124</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=126">step 126</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=127">step 127</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=129">step 129</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-exact-dedup">5 · 精确去重实战与 MapReduce 分布式流水线剖析</h2>
+
+  <p>进入 <code>exact_deduplication()</code>（<code>lecture_14.py</code> 第 191–208 行，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=132">step 132</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=142">step 142</a>），讲稿用仅仅 3 行极其凝练的 Python 代码，演示了一个<strong>天然符合 MapReduce 分布式范式</strong>的精确去重核心引擎：</p>
+
+  <pre class="code-block"><code># 三维设计坐标：1. Item = string  |  2. Match = exact match  |  3. Action = remove all but one
+items = ["Hello!", "hello", "hello there", "hello", "hi", "bye"]  # step 137
+
+# Map + Shuffle/Sort + GroupBy：按 mmh3.hash(item) 排序并将同哈希条目归入同一组
+hash_items = itertools.groupby(sorted(items, key=mmh3.hash), key=mmh3.hash)  # step 138
+
+# Reduce：每个同哈希组只保留第一个代表元素
+deduped_items = [next(group) for h, group in hash_items]  # step 139
+# trace 精确输出: ['hi', 'bye', 'hello', 'hello there', 'Hello!']</code></pre>
+
+  <h3>5.1 逐字节解谜：为什么输出顺序突然变成了 <code>['hi', 'bye', 'hello', 'hello there', 'Hello!']</code>？</h3>
+
+  <p>很多同学第一次看 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=139">step 139</a> 的输出时都会一愣：输入列表明明是 <code>"Hello!"</code> 打头、<code>"bye"</code> 垫底，为什么去重后的 <code>deduped_items</code> 竟然变成了 <code>"hi"</code> 排第一、<code>"bye"</code> 排第二、<code>"Hello!"</code> 反而掉到了最后？答案全藏在 <code>mmh3.hash</code> 返回的<strong>32 位有符号整数（区间 \([-2^{31}, 2^{31}-1]\)）</strong>的升序排序里！让我们把全部 6 个输入字符串的精确哈希值一张表摊开：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>排序后序号</th>
+          <th>原始字符串 <code>item</code></th>
+          <th>精确 <code>mmh3.hash(item)</code>（32-bit signed）</th>
+          <th><code>groupby</code> 分组归属</th>
+          <th>Reduce（<code>next(group)</code>）结果</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>1</td>
+          <td><code>"hi"</code></td>
+          <td><code>-948991206</code>（最小负整数）</td>
+          <td>Group 1（大小 1）</td>
+          <td><strong>保留</strong> → <code>deduped_items[0]</code></td>
+        </tr>
+        <tr>
+          <td>2</td>
+          <td><code>"bye"</code></td>
+          <td><code>-431532868</code></td>
+          <td>Group 2（大小 1）</td>
+          <td><strong>保留</strong> → <code>deduped_items[1]</code></td>
+        </tr>
+        <tr>
+          <td>3</td>
+          <td><code>"hello"</code>（原第 2 项）</td>
+          <td><code>613153351</code></td>
+          <td rowspan="2" style="vertical-align:middle; background:#e9f2ee;"><strong>Group 3（大小 2，命中精确重复！）</strong></td>
+          <td><strong>保留</strong> → <code>deduped_items[2]</code></td>
+        </tr>
+        <tr>
+          <td>4</td>
+          <td><code>"hello"</code>（原第 4 项）</td>
+          <td><code>613153351</code></td>
+          <td style="color:#a1522c;"><strong>丢弃</strong>（被 <code>next(group)</code> 跳过）</td>
+        </tr>
+        <tr>
+          <td>5</td>
+          <td><code>"hello there"</code></td>
+          <td><code>1681954381</code></td>
+          <td>Group 4（大小 1）</td>
+          <td><strong>保留</strong> → <code>deduped_items[3]</code></td>
+        </tr>
+        <tr>
+          <td>6</td>
+          <td><code>"Hello!"</code></td>
+          <td><code>2116455968</code>（最大正整数）</td>
+          <td>Group 5（大小 1）</td>
+          <td><strong>保留</strong> → <code>deduped_items[4]</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>这张表同时用肉眼可见的方式揭示了精确去重最鲜明的<strong>一体两面</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=140">step 140</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=141">step 141</a>）：</p>
+  <ul>
+    <li><strong>优势（Pro）</strong>：语义极度清晰（两个完全相同的 <code>"hello"</code> 必然撞进同一个 <code>613153351</code> 桶）、精度极高（配合 128-bit 哈希几乎零误删）、工程代码寥寥数行。</li>
+    <li><strong>致命短板（Con）</strong>：<code>"hello"</code>（<code>613153351</code>）、<code>"Hello!"</code>（<code>2116455968</code>）与 <code>"hello there"</code>（<code>1681954381</code>）在人类眼里高度近似，但在精确哈希空间里却被雪崩效应炸到了十万八千里之外，<strong>精确去重对近似重复完全束手无策</strong>！</li>
+  </ul>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="MapReduce 精确去重分布式流水线：Hash映射、Shuffle排序分组与Reduce去重">
+  <defs>
+    <marker id="arr-mr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#78705d"/>
+    </marker>
+    <marker id="arr-mr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+
+  <rect width="860" height="390" rx="8" fill="#faf8f3"/>
+  <text x="430" y="27" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.8" font-weight="700" fill="#2a251d">MapReduce 范式精确去重全流程（精确复现 lecture_14.py step 137–139）</text>
+  <text x="430" y="45" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">为何不用单机 Python set()？因为 Map → Shuffle/Sort → Reduce 可在百台机器上横向扩展至 PB 级语料</text>
+
+  <!-- Stage 1: Input / Map -->
+  <rect x="20" y="64" width="215" height="252" rx="7" fill="#ffffff" stroke="#4f7c91" stroke-width="1.4"/>
+  <rect x="20" y="64" width="215" height="28" rx="7" fill="#4f7c91"/>
+  <rect x="20" y="84" width="215" height="8" fill="#4f7c91"/>
+  <text x="127" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">1. Map（无状态并行哈希）</text>
+
+  <text x="32" y="109" font-family="ui-monospace, Menlo, monospace" font-size="9.6" fill="#78705d">item → (mmh3.hash, item)</text>
+
+  <rect x="30" y="118" width="195" height="26" rx="4" fill="#f3efe5" stroke="#dfd7c4"/>
+  <text x="38" y="135" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">"Hello!" →  2116455968</text>
+
+  <rect x="30" y="149" width="195" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="38" y="166" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">"hello"  →   613153351</text>
+
+  <rect x="30" y="180" width="195" height="26" rx="4" fill="#f3efe5" stroke="#dfd7c4"/>
+  <text x="38" y="197" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">"hello there" → 1681954381</text>
+
+  <rect x="30" y="211" width="195" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="38" y="228" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">"hello"  →   613153351</text>
+
+  <rect x="30" y="242" width="195" height="26" rx="4" fill="#f3efe5" stroke="#dfd7c4"/>
+  <text x="38" y="259" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">"hi"     →  -948991206</text>
+
+  <rect x="30" y="273" width="195" height="26" rx="4" fill="#f3efe5" stroke="#dfd7c4"/>
+  <text x="38" y="290" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">"bye"    →  -431532868</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="238" y1="190" x2="270" y2="190" stroke="#78705d" stroke-width="1.8" marker-end="url(#arr-mr)"/>
+  <text x="254" y="180" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#78705d">分区</text>
+
+  <!-- Stage 2: Shuffle & Sort / GroupBy -->
+  <rect x="275" y="64" width="290" height="252" rx="7" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.4"/>
+  <rect x="275" y="64" width="290" height="28" rx="7" fill="#9c7a2a"/>
+  <rect x="275" y="84" width="290" height="8" fill="#9c7a2a"/>
+  <text x="420" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">2. Shuffle / Sort / GroupBy（按哈希升序归桶）</text>
+
+  <text x="288" y="109" font-family="ui-monospace, Menlo, monospace" font-size="9.6" fill="#78705d">sorted(key=mmh3.hash) → itertools.groupby</text>
+
+  <rect x="286" y="118" width="268" height="28" rx="4" fill="#faf4e1" stroke="#dfd0a0"/>
+  <text x="296" y="136" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">G1 [-948991206]: ["hi"]</text>
+
+  <rect x="286" y="152" width="268" height="28" rx="4" fill="#faf4e1" stroke="#dfd0a0"/>
+  <text x="296" y="170" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">G2 [-431532868]: ["bye"]</text>
+
+  <rect x="286" y="186" width="268" height="44" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+  <text x="296" y="204" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">G3 [ 613153351]: ["hello", "hello"]</text>
+  <text x="296" y="222" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c">↑ 同哈希聚合！第 1 个保留，其余全部丢弃</text>
+
+  <rect x="286" y="236" width="268" height="28" rx="4" fill="#faf4e1" stroke="#dfd0a0"/>
+  <text x="296" y="254" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">G4 [1681954381]: ["hello there"]</text>
+
+  <rect x="286" y="270" width="268" height="28" rx="4" fill="#faf4e1" stroke="#dfd0a0"/>
+  <text x="296" y="288" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">G5 [2116455968]: ["Hello!"]</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="568" y1="190" x2="600" y2="190" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-mr-g)"/>
+  <text x="584" y="180" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">取首项</text>
+
+  <!-- Stage 3: Reduce -->
+  <rect x="605" y="64" width="235" height="252" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+  <rect x="605" y="64" width="235" height="28" rx="7" fill="#1f5a4c"/>
+  <rect x="605" y="84" width="235" height="8" fill="#1f5a4c"/>
+  <text x="722" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">3. Reduce（next(group)）</text>
+
+  <text x="618" y="109" font-family="ui-monospace, Menlo, monospace" font-size="9.6" fill="#78705d">deduped_items（5 项精确输出）</text>
+
+  <rect x="617" y="122" width="211" height="26" rx="4" fill="#e9f2ee" stroke="#b7d4ca"/>
+  <text x="627" y="139" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">[0] "hi"</text>
+
+  <rect x="617" y="155" width="211" height="26" rx="4" fill="#e9f2ee" stroke="#b7d4ca"/>
+  <text x="627" y="172" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">[1] "bye"</text>
+
+  <rect x="617" y="188" width="211" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+  <text x="627" y="205" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">[2] "hello"  (2 → 1)</text>
+
+  <rect x="617" y="221" width="211" height="26" rx="4" fill="#e9f2ee" stroke="#b7d4ca"/>
+  <text x="627" y="238" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">[3] "hello there"</text>
+
+  <rect x="617" y="254" width="211" height="26" rx="4" fill="#e9f2ee" stroke="#b7d4ca"/>
+  <text x="627" y="271" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">[4] "Hello!"</text>
+
+  <text x="722" y="302" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#a1522c">注意："Hello!" 未与 "hello" 合并</text>
+
+  <!-- Bottom scalability banner -->
+  <rect x="20" y="330" width="820" height="46" rx="7" fill="#f3efe5" stroke="#d5cbb6" stroke-width="1.1"/>
+  <text x="36" y="350" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">分布式横向扩展原理解析（P 台工作节点处理 N 篇文档）：</text>
+  <text x="36" y="367" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#4d4736">按 hash(x) mod P 将键值对路由到对应 Reducer；每个 Reducer 只需对约 N/P 条记录做本地外排序与流式扫描，单机无需装下全局哈希表！</text>
+</svg>
+    <div class="diagram-cap"><strong>图 3-2 · MapReduce 精确去重完整数据流</strong>：严格对照 <code>lecture_14.py</code> 第 198–204 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=137">step 137</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=139">step 139</a>）。利用 <code>sorted(..., key=mmh3.hash)</code> + <code>itertools.groupby</code> 不仅把两个 <code>"hello"</code> 准确归入同一哈希组 <code>613153351</code>，更直接展示了大规模分布式集群上无需共享全局内存的 Shuffle-Sort-Reduce 架构。</div>
+  </div>
+
+  <h3>5.2 为什么必须写成 MapReduce 风格，而不是简单的 Python <code>list(set(items))</code>？</h3>
+
+  <p>你可能会疑惑：在 Python 里给列表去重，直接写 <code>list(set(items))</code> 不是更短、而且期望时间还是 \(O(N)\) 吗？为什么讲稿要刻意写成 <code>itertools.groupby(sorted(items, key=mmh3.hash), key=mmh3.hash)</code>，并在第 208 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=142">step 142</a>）郑重强调 <em>“This code is written in a MapReduce way, can easily parallelize and scale”</em>？</p>
+
+  <p>当你把规模从 6 个字符串放大到 <strong>100 亿（\(10^{10}\)）篇 Common Crawl 文档</strong>（总原始文本约 50–100 \(\TB\)）时，三类架构的生死差距瞬间拉爆：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>架构方案</th>
+          <th>核心机制</th>
+          <th>单机内存需求（\(N = 10^{10}\)）</th>
+          <th>横向扩展性与工业评价</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>单机哈希集合（<code>set()</code>）</strong></td>
+          <td>在单台机器 RAM 中维护所有已见字符串的哈希表</td>
+          <td>即便只存 128-bit 哈希 + Python 槽位开销也需 <strong>320 \(\GB\)–1 \(\TB\) 连续 RAM</strong>（直接 OOM 崩溃）</td>
+          <td><strong>无法横向扩展</strong>，单核串行扫描 100 \(\TB\) 文本耗时数周</td>
+        </tr>
+        <tr>
+          <td><strong>MapReduce / Spark 哈希分片外排序</strong></td>
+          <td>Map 阶段 \(P\) 台机器并行算 <code>(h(x), doc_id)</code>；Shuffle 按 <code>h(x) mod P</code> 路由；Reduce 阶段本地外排序 + <code>groupby</code> 流式去重</td>
+          <td>每台机器仅需几 GB 内存缓冲区（超限自动溢写磁盘执行外部归并排序）</td>
+          <td><strong>工业界标准主力</strong>（Spark / Ray / DataTrove / Hadoop）：计算复杂度每节点 \(O(\frac{N}{P}\log\frac{N}{P})\)，100 台节点几小时扫完百 TB；还可在组内顺手比对原文彻底杜绝 32/64-bit 碰撞误删！</td>
+        </tr>
+        <tr>
+          <td><strong>流式布隆过滤器（\(\Bloom\) Filter，如 Dolma）</strong></td>
+          <td>用 \(k\) 个哈希函数把条目映射到一个定长 \(m\)-bit 位数组，在线判定是否已出现</td>
+          <td>固定位图空间（如 \(\FPR = 10^{-4}\) 时每条目仅需 \(\approx 19.2\) bits，100 亿条约 24 \(\GB\)）</td>
+          <td><strong>\(O(N)\) 极速流式单遍扫描</strong>，极省内存；但存在单向<strong>假阳性率 \(\FPR &gt; 0\)</strong>（可能少量误删非重复文档，但绝不漏判精确重复），且难以按元数据择优保留代表文档</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">工程细节 · 生产中 MapReduce 传递的是什么，而不是整篇文档？</span>
+    在真实 PB 级集群上，如果在 Shuffle 阶段把几十 KB 的原始文档全文通过网络来回搬运，网络带宽会瞬间被打爆。成熟的数据框架（如 HuggingFace <code>datatrove</code>、AI2 <code>dolma</code>、Spark 流水线）都采用<strong>两阶段轻量化 Shuffle</strong>：第一阶段只通过网络传输极小的三元组 <code>(hash128, doc_id, quality_score)</code>（每条仅 ~32 字节），Reduce 阶段在组内挑出唯一赢家 <code>keep_id</code>，输出一张极轻量的 <code>drop_id</code> 黑名单；第二阶段各分片本地扫描原始 Parquet/WARC 文件，按黑名单直接剔除重复文档。网络流量立刻暴降 <strong>100 倍以上</strong>！
+  </div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-c4-case">6 · 案例深剖：C4 三句跨度精确去重与文档连贯性破坏陷阱</h2>
+
+  <p>在讲稿第 210–214 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=143">step 143</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=147">step 147</a>），Percy Liang 紧接着用 T5 论文（Raffel et al., 2019，<a href="https://arxiv.org/pdf/1910.10683v4">arXiv:1910.10683v4</a>）构建 <strong>C4（Colossal Clean Crawled Corpus）</strong> 的去重规则，作为对三维设计空间最发人深省的反面教材级警示：</p>
+
+  <ul>
+    <li><strong>Item（条目）</strong>：<strong>连续 3 个句子的跨度（3-sentence spans）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=144">step 144</a>）；</li>
+    <li><strong>Match（匹配）</strong>：<strong>精确匹配（exact match）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=145">step 145</a>）；</li>
+    <li><strong>Action（动作）</strong>：<strong>保留一份、删除其余全部出现（remove all but one）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=146">step 146</a>）。</li>
+  </ul>
+
+  <h3>6.1 动机很美好，现实很残酷：文档内部“手术切除”引发的语义断层</h3>
+
+  <p>Raffel 等人的初衷非常容易理解：互联网上大量不同网页只是尾部附带了相同的版权声明、或者正文中共同引用了一段新闻通稿/名人语录；如果整篇文档一刀切删掉未免可惜，不如只把重复的那 3 句话精准挖掉！然而，讲稿第 214 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=147">step 147</a>）敲响了震耳欲聋的警钟：</p>
+
+  <div class="warn">
+    <span class="tag">核心警示 · C4 局部跨度删除破坏文档连贯性（Document Incoherence）</span>
+    <strong>“Warning: when a 3-sentence span is removed from the middle of a document, the resulting document might not be coherent.”</strong><br>
+    一旦文章中段恰好有连续 3 句话（例如一段常见的历史背景引述、标准技术定义、或新闻通讯社通用段落）与语料库里另一篇更早处理的网页完全重合，C4 的去重脚本就会像拿着剪刀直接从一页书正中央挖走三句话，再把前文和后文硬生生粘在一起！其结果是：后文里的代词（<em>“这一决定”</em>、<em>“上述实验表明”</em>）彻底失去先行词，因果逻辑凭空断裂，语言模型在下一个词元预测（Next-Token Prediction）时被迫去学习<strong>毫无逻辑的荒诞上下文跳转</strong>——这直接毒害了模型的长程推理与篇章连贯能力！
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="C4 三句跨度精确去重导致文档中段切除与上下文断层示意图">
+  <defs>
+    <marker id="arr-c4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+  </defs>
+
+  <rect width="860" height="315" rx="8" fill="#faf8f3"/>
+  <text x="430" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">C4 三句跨度（3-Sentence Span）精确去重的副作用：文档中段手术切除与连贯性崩坏</text>
+  <text x="430" y="44" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">当文档中段恰好命中其他网页出现过的 3 句跨度时，直接拼接前后文会制造大量代词悬空与逻辑断层</text>
+
+  <!-- Left: Original coherent document -->
+  <rect x="24" y="62" width="380" height="232" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+  <rect x="24" y="62" width="380" height="28" rx="8" fill="#1f5a4c"/>
+  <rect x="24" y="82" width="380" height="8" fill="#1f5a4c"/>
+  <text x="214" y="81" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">原始连贯文档（Doc B · 7 个句子）</text>
+
+  <rect x="38" y="102" width="352" height="46" rx="5" fill="#e9f2ee" stroke="#b7d4ca"/>
+  <text x="48" y="120" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">S1–S2（引入与铺垫）</text>
+  <text x="48" y="138" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">某研究团队近日复现了经典扩散实验。团队首先回顾了原始假设：</text>
+
+  <rect x="38" y="156" width="352" height="68" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="5,3"/>
+  <text x="48" y="174" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">S3–S5（被精确命中的 3 句引述跨度 → 被切除！）</text>
+  <text x="48" y="192" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#4d4736">“标准协议规定温度须维持在 300 K。若超过该阈值则样品失活。</text>
+  <text x="48" y="209" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#4d4736">因此所有对照组均采用液氮闭环控温。”（已在 Doc A 出现）</text>
+
+  <rect x="38" y="232" width="352" height="48" rx="5" fill="#e9f2ee" stroke="#b7d4ca"/>
+  <text x="48" y="250" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">S6–S7（承接后文结论）</text>
+  <text x="48" y="268" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">然而，新结果彻底推翻了上述控温阈值，证明液氮方案完全多余。</text>
+
+  <!-- Middle arrow -->
+  <line x1="408" y1="184" x2="450" y2="184" stroke="#a1522c" stroke-width="2.2" marker-end="url(#arr-c4)"/>
+  <text x="429" y="170" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">挖除</text>
+  <text x="429" y="202" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">S3–S5</text>
+
+  <!-- Right: Fractured document -->
+  <rect x="456" y="62" width="380" height="232" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.4"/>
+  <rect x="456" y="62" width="380" height="28" rx="8" fill="#a1522c"/>
+  <rect x="456" y="82" width="380" height="8" fill="#a1522c"/>
+  <text x="646" y="81" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">C4 去重后的残缺文档（硬拼接断层！）</text>
+
+  <rect x="470" y="102" width="352" height="46" rx="5" fill="#e9f2ee" stroke="#b7d4ca"/>
+  <text x="480" y="120" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">S1–S2</text>
+  <text x="480" y="138" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">某研究团队近日复现了经典扩散实验。团队首先回顾了原始假设：</text>
+
+  <!-- Jagged fracture bar -->
+  <rect x="470" y="152" width="352" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+  <text x="646" y="168" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">⚡ 冒号后凭空跳到“然而”，上下文彻底断裂！⚡</text>
+
+  <rect x="470" y="180" width="352" height="48" rx="5" fill="#e9f2ee" stroke="#b7d4ca"/>
+  <text x="480" y="198" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">S6–S7（先行词悬空）</text>
+  <text x="480" y="216" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">然而，新结果彻底推翻了“上述控温阈值”，证明“液氮方案”多余。</text>
+
+  <!-- Modern solution box -->
+  <rect x="470" y="238" width="352" height="44" rx="5" fill="#f3efe5" stroke="#d5cbb6"/>
+  <text x="480" y="255" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#2a251d">现代工业界解法（FineWeb / Dolma / DCLM）：</text>
+  <text x="480" y="272" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#4d4736">改为文档级模糊去重（整篇去留），或仅在行级清理首尾样板页眉页脚</text>
+</svg>
+    <div class="diagram-cap"><strong>图 3-3 · C4 三句跨度精确去重的语义断层病理剖析</strong>：局部删除虽然节省了字节，但强行拼接 S2 与 S6 会让自回归语言模型被迫拟合无意义的逻辑跳跃，同时它还漏掉了像 61,036 次亚马逊商品模板那样首尾略有不同的海量近似重复——可谓“两头不讨好”。</div>
+  </div>
+
+  <p>回顾 C4 去重的双重教训，它正好为下一模块铺平了最完美的红毯：一方面，<strong>文档内部不能乱动手术</strong>，最好在<strong>文档级别（Document-level）</strong>做完整去留；另一方面，<strong>精确哈希一改即碎</strong>，抓不住 MIT 协议、模板广告、微小排版变体。如何以<strong>近线性时间复杂度</strong>，在百亿篇完整文档中精准揪出所有高度相似的近似重复文档？这就是下一模块（模块 4）的主角——<strong>\(\Jaccard\) 相似度、\(\MinHash\) 与局部敏感哈希（\(\LSH\)）</strong>！</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=132">step 132</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=137">step 137</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=138">step 138</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=139">step 139</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=142">step 142</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=143">step 143</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=147">step 147</a></div>
+
+  <!-- ==================== 7 Misconceptions ==================== -->
+  <h2 id="sec-misconceptions">7 · 三大高频认知误区剖析</h2>
+
+  <div class="warn">
+    <span class="tag">误区一：“在大规模去重时，为了绝对安全不误删无辜文档，必须全程使用 SHA-256，绝不能用非密码学哈希 MurmurHash3。”</span>
+    <strong>混淆了“随机碰撞概率（生日界）”与“抗敌手恶意攻击碰撞”！</strong>碰撞概率只取决于哈希输出位宽 \(m\) 和均匀性，而不取决于它是否是密码学哈希。对于百亿级（\(N = 10^{10}\)）无敌手静态网页去重，128 位的非密码学哈希（<code>mmh3.hash128</code> / <code>xxHash128</code>）发生哪怕一次偶然碰撞的概率仅为 \(1.47 \times 10^{-19}\)（比数据中心同时发生一百次硬件静默比特翻转还低无数个量级），而吞吐速度却比 <code>SHA-256</code> 快 10–30 倍！真正危险的是拿 <strong>32 位</strong>哈希（\(N_{0.5} \approx 7.7\text{ 万}\)）去做十亿级盲去重，而不是因为它是 MurmurHash。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“只要先做字符串归一化（全小写、去标点）再做精确哈希去重，就能完全取代 MinHash-LSH 解决所有近似重复。”</span>
+    <strong>文本归一化只能消除大小写、空格和标点差异，对“插入/替换少量词元”毫无招架之力！</strong>比如两份 MIT License 仅仅把年份 <code>2023</code> 改成 <code>2024</code>、作者名 <code>Alice</code> 改成 <code>Bob</code>，或者 61,036 份亚马逊商品页面仅仅把开头商品名从 <code>Gas Mask</code> 换成 <code>Wedding Lights</code>——归一化之后它们依然相差若干个词元，精确哈希的雪崩效应会把整篇文档的指纹彻底打乱成两个毫无关联的随机数。要捕获词元级别的局部替换与增删，必须引入基于集合重叠度的 \(\Jaccard\) + \(\MinHash\text{-}\LSH\)。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“去重只是为了省点磁盘和训练算力，如果我 GPU 算力极其充裕，不去重多训几步效果也是一样的。”</span>
+    <strong>严重低估了重复数据对模型安全、泛化与评测可信度的三重系统性破坏！</strong>Lee et al. (2021) 的受控实验已经明确证伪了这一想法：不去重不仅让模型在同等计算预算下收敛更慢、困惑度更差，更致命的是——① <strong>逐字记忆化飙升 10 倍以上</strong>，直接放大版权文本原样吐出和用户隐私 \(\PII\) 泄漏风险；② <strong>严重污染验证集</strong>，让你以为模型泛化变强了，其实只是背下了训练集里泄露的 4.6% 验证片段；③ <strong>高频模板劫持梯度</strong>，像 61,036 次重复的垃圾商品描述会把隐式权重严重拉偏。算力越贵、模型越大（参数容量越强），记忆化效应越剧烈，去重就越不可替代！
+  </div>
+
+  <!-- ==================== 8 Quiz ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【基础概念 · 精确 vs 近似重复】请判断下列 4 个真实数据现象分别属于精确重复还是近似重复，并说明为什么 T5 C4 已经做过“3 句跨度精确去重”，却依然残留了 61,036 次那段著名的“婚礼/防毒面具”商品描述？<br>(1) Project Gutenberg 全球镜像站上的同一本《傲慢与偏见》纯文本；(2) 两份分别属于 2023 年和 2025 年不同开发者的 MIT License；(3) GitHub 上 5,000 个未修改的 fork 仓库中的 <code>README.md</code>；(4) 同一新闻通稿被两家媒体转载，一家在结尾加了“（本报记者整理）”。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        • <strong>精确重复</strong>：(1) Gutenberg 镜像站原样副本、(3) GitHub 未修改的 fork 源文件——它们逐字节完全一致，精确哈希即可 100% 清除。<br>
+        • <strong>近似重复</strong>：(2) MIT License 仅替换了年份与版权人姓名；(4) 转载新闻仅在末尾追加了一小段署名括号——哪怕只差几个字节，精确哈希的雪崩效应也会让两者哈希值完全不同。<br>
+        • <strong>C4 61,036 次漏网原因</strong>：C4 精确去重以“连续 3 个完整句子的精确字符串”作为哈希键。电商模板生成器在批量生成商品页时，通常把两句固定的婚礼营销套话与前后包含不同商品名/SKU 的动态句子拼在一起，或插入不同标点与空格，导致以 3 句为窗口的精确哈希键随商品变化而不同，从而系统性地绕过了精确去重，在语料中大量复制。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【数学推导 · 生日悖论与哈希位宽设计】假设你需要为一个包含 \(N = 4 \times 10^9\)（40 亿）篇互不相同网页的语料库设计精确去重系统，且要求<strong>仅凭哈希值判等（不在桶内回读原文核对）</strong>。(a) 请利用近似公式 \(\lambda = \frac{N(N-1)}{2 \cdot 2^m}\) 与 \(P(\text{碰撞}) \approx 1 - e^{-\lambda}\)，分别计算使用 32 位、64 位和 128 位哈希时的期望碰撞对数 \(\lambda\) 与至少发生一次碰撞的概率；(b) 如果你的系统只能用 64 位哈希，怎样在几乎不增加平均开销的前提下彻底消灭“因哈希碰撞误删无辜文档”的风险？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>定量代入计算</strong>（\(N = 4 \times 10^9 \implies N^2 / 2 \approx 8 \times 10^{18}\)）：<br>
+        • <strong>32-bit</strong>（\(2^{32} \approx 4.295 \times 10^9\)）：\(\lambda \approx \frac{8 \times 10^{18}}{4.295 \times 10^9} \approx \mathbf{1.86 \times 10^9}\) 对，\(P(\text{碰撞}) \approx \mathbf{100\%}\)（彻底灾难，平均每篇文档都在碰撞！）；<br>
+        • <strong>64-bit</strong>（\(2^{64} \approx 1.845 \times 10^{19}\)）：\(\lambda \approx \frac{8 \times 10^{18}}{1.845 \times 10^{19}} \approx \mathbf{0.4337}\) 对，\(P(\text{碰撞}) \approx 1 - e^{-0.4337} \approx \mathbf{35.2\%}\)（有超过三分之一的概率出现至少一次误删！）；<br>
+        • <strong>128-bit</strong>（\(2^{128} \approx 3.403 \times 10^{38}\)）：\(\lambda \approx \frac{8 \times 10^{18}}{3.403 \times 10^{38}} \approx \mathbf{2.35 \times 10^{-20}}\)，\(P(\text{碰撞}) \approx \mathbf{2.35 \times 10^{-20}}\)（工程上绝对安全，可视为零）。<br>
+        (b) <strong>64 位哈希的零误删改造</strong>：在 MapReduce 的 Reduce 阶段，绝大多数 64 位哈希桶的大小仅为 1（直接保留，零核对开销）；只有当某个哈希桶内出现 \(\ge 2\) 篇文档时，再按文档长度快速预筛并对等长文档执行<strong>逐字节原文比对（Exact Byte Verification）</strong>（或在原哈希外附带第二个独立种子的 64 位哈希，等价升级为 128 位双哈希）。这样均摊开销极小，同时实现数学上的 100% 零误删。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【代码追踪 · MapReduce 精确去重与哈希排序】请回顾 <code>lecture_14.py</code> 第 198–204 行的精确去重代码：<br><code>hash_items = itertools.groupby(sorted(items, key=mmh3.hash), key=mmh3.hash)</code><br>(a) 为什么必须先调用 <code>sorted(items, key=mmh3.hash)</code> 才能把结果传给 <code>itertools.groupby</code>？如果漏掉 <code>sorted</code> 直接调用 <code>itertools.groupby(items, key=mmh3.hash)</code>，对 <code>items = ["Hello!", "hello", "hello there", "hello", "hi", "bye"]</code> 会发生什么错误？(b) 为什么说这种写法比直接用全局 Python <code>dict/set</code> 更符合大规模分布式计算的要求？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong><code>itertools.groupby</code> 的流式相邻分组特性</strong>：Python 标准库的 <code>itertools.groupby</code> 不会在内部构建哈希表，而是只将<strong>连续相邻</strong>且键值相同的元素合并为一组！如果漏掉 <code>sorted</code>，原列表中的两个 <code>"hello"</code> 中间被 <code>"hello there"</code> 隔开，<code>groupby</code> 会把它们拆成两个独立的组，结果输出全部 6 个元素，<strong>一个重复也没去掉</strong>！先按 <code>mmh3.hash</code> 排序，就能保证所有同哈希条目必然物理相邻。<br>
+        (b) <strong>分布式横向扩展优势</strong>：全局 <code>set()</code> 要求把全语料所有唯一键同时塞进单台机器的内存，在百亿文档规模下必然 OOM 且无法多机并行；而 <code>map(hash) → sort/shuffle → stream groupby → reduce</code> 是标准的 <strong>MapReduce</strong> 流水线——哈希计算完全无状态可在百台节点并行，Shuffle 按哈希分区将键空间切分到各个 Reducer，每个 Reducer 借助磁盘外部归并排序（External Merge Sort）与流式 <code>groupby</code> 仅用恒定小内存即可处理 TB 级数据。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【三维设计空间 · 场景决策】请运用“Item × Match × Action”三维设计空间，为以下两种截然不同的工业需求分别制定合理的去重策略，并解释为何在 Action 轴上二者的选择恰恰相反：<br>(a) <strong>场景 A</strong>：从 50 个 Common Crawl 月度快照中合并出干净的通用网页预训练语料；<br>(b) <strong>场景 B</strong>：清理爬取到的网页中大量重复出现的 50 词级“Cookie 弹窗 / 法律免责声明”与任何命中下游评测集（如 MMLU）的 13-gram 片段。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>场景 A（跨快照通用网页去重）</strong>：<br>
+        • <strong>Item</strong>：整篇文档（避免像 C4 3-sentence 那样破坏文档连贯性）；<br>
+        • <strong>Match</strong>：先做 128-bit 精确哈希去重，再做文档级 \(\Jaccard \ge 0.8\) 的 \(\MinHash\text{-}\LSH\) 模糊去重；<br>
+        • <strong>Action</strong>：<strong>保留一份、删除其余（Remove all but one）</strong>——因为一篇优质新闻或维基百科被多个快照重复抓取时，它本身是极高价值的人类知识，只需保留一份（最好按时间最新或质量最高择优保留），绝不能全部删光。<br>
+        (b) <strong>场景 B（高频样板与评测污染清理）</strong>：<br>
+        • <strong>Item</strong>：行/段落或 13-gram 子串（或含污染片段的整篇文档）；<br>
+        • <strong>Match</strong>：精确匹配（或公共 13-gram 子串存在性匹配）；<br>
+        • <strong>Action</strong>：<strong>全部删除（Remove all）</strong>——对于在全网重复数万次的 Cookie 弹窗/模板废话，连留 1 份都是噪声；对于命中评测集污染的训练文档，哪怕保留 1 份也会导致基准测试作弊失真，因此必须彻底清零！
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【研究批判 · C4 3-Sentence 去重 vs 文档级去重 vs 后缀数组】结合 Lee et al. (2021) 与讲稿对 C4 的批评，请系统对比以下三种方案在（1）文档连贯性、（2）对嵌套广告/模板（如 61,036 次商品文案）的捕获力、（3）计算与内存开销三个维度上的利弊：<strong>方案 I：C4 3-sentence 精确去重</strong>；<strong>方案 II：文档级精确哈希去重</strong>；<strong>方案 III：后缀数组 ExactSubstr（50-token）</strong>。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        • <strong>方案 I（C4 3-sentence 精确去重）</strong>：① <strong>连贯性最差</strong>：切除文档中段 3 句后强行拼接前后文，制造代词悬空与逻辑断层；② <strong>模板捕获力有限</strong>：只要 3 句窗口内嵌入一个动态商品名就会改变整段哈希，因此放过了 61,036 次的亚马逊商品文案；③ <strong>开销低</strong>：简单哈希分组，\(O(N \log N)\)。<br>
+        • <strong>方案 II（文档级精确哈希去重）</strong>：① <strong>连贯性完美（100% 保持原貌）</strong>：要么整篇留，要么整篇删，绝不破坏行文；② <strong>模板捕获力最弱</strong>：对任何微小改写、前缀/后缀替换或嵌套模板完全盲区；③ <strong>开销最低</strong>：每篇文档只算一次 128-bit 哈希，速度极快。<br>
+        • <strong>方案 III（后缀数组 ExactSubstr）</strong>：① <strong>连贯性受损风险</strong>：与方案 I 类似，若直接切除中间子串会造成拼接断层（改进做法是对重复子串在训练 Loss 上加 0 权重遮罩而非物理删除）；② <strong>模板捕获力极强</strong>：无视句界与前后动态商品名，只要任意 50+ tokens 精确重合就能精准揪出那 61,036 次广告核心段落；③ <strong>开销最高</strong>：构造百 GB 级全局后缀数组需要巨大的内存/磁盘 I/O 与复杂分治归并工程。<br>
+        <strong>工业界最佳实践</strong>：先用方案 II（低成本清理精确副本），再用<strong>文档级 \(\MinHash\text{-}\LSH\)</strong>（模块 4，兼顾连贯性与近似重复高召回），必要时在尾部叠加行级首尾样板清理或 Loss 遮罩式子串去重。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_02.html"><span class="dir">← 上一模块</span>2 · 过滤实战全景：语言识别、数学、质量分类、毒性与尺度依赖</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>4 · 近似去重数学引擎：Jaccard、MinHash 与 LSH 相变推导</a>
+  </div>
+</div></main>
+</body>
+</html>

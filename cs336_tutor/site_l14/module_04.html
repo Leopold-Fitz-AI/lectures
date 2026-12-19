@@ -1,0 +1,945 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · 近似去重数学引擎：Jaccard、MinHash 与 LSH 相变推导 · CS336 Lecture 14</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L14</a><span>数据清洗、去重、配比与合成数据（Data II）</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 格式转换与模型驱动数据过滤</div>
+    <a href="module_01.html">1 · 格式转换（HTML/PDF）与数据过滤统一框架</a>
+    <a href="module_02.html">2 · 过滤实战全景：语言识别、数学、质量分类、毒性与尺度依赖</a>
+    <div class="nav-group">第二部分 · 大规模线性去重算法：精确哈希、MinHash 与 LSH</div>
+    <a href="module_03.html">3 · 精确去重与哈希函数：从重复灾难到 MapReduce 线性去重</a>
+    <a href="module_04.html" class="active">4 · 近似去重数学引擎：Jaccard、MinHash 与 LSH 相变推导</a>
+    <div class="nav-group">第三部分 · 预训练数据配比科学（Data Mixing）</div>
+    <a href="module_05.html">5 · 数据配比基础与 Epoch 过拟合陷阱：从基线到 UniMax</a>
+    <a href="module_06.html">6 · 回归驱动配比与跨尺度迁移：RegMix 与 Simulated Epoching</a>
+    <div class="nav-group">第四部分 · 后训练合成数据与代码智能体轨迹工程</div>
+    <a href="module_07.html">7 · 推理后训练合成数据：OpenThoughts 深度解剖与反直觉发现</a>
+    <a href="module_08.html">8 · 代码智能体轨迹规模化：SWE-smith / SWE-Zero / 12M 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 14<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=1">可执行 trace · 406 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 4 · 第二部分 · 大规模线性去重算法：精确哈希、MinHash 与 LSH</div>
+  <h1>近似去重数学引擎：Jaccard、MinHash 与 LSH 相变推导</h1>
+  <p class="lede">在模块 3 中我们看到，精确哈希就像一把过于敏感的玻璃尺——只要两份 MIT 协议改了一个年份，或者两篇新闻稿末尾多了一句版权署名，雪崩效应就会把它们的指纹炸到完全无关的哈希槽里。然而，要在 100 亿篇文档中找出所有<strong>近似重复（Near Duplicates）</strong>，朴素两两比对又会撞上 \(O(N^2) \approx 5 \times 10^{19}\) 的算力死墙。本模块完整拆解现代大模型预训练语料（GPT-3、Gopher、SlimPajama、FineWeb、Dolma、DCLM）共同依赖的数学心脏——严格对照 <code>lecture_14.py</code> 第 217–323 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=150">step 150</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=285">step 285</a>），从 <strong>\(k\)-Shingling 与 \(\Jaccard\) 相似度</strong>出发，用<strong>特征矩阵随机置换</strong>严密证明 <strong>\(\MinHash\) 碰撞定理</strong>，再借助 <strong>\(\LSH\)（Locality Sensitive Hashing）的 AND-OR 分带放大结构</strong>精确推导 S 形相变曲线 \(P(s) = 1 - (1 - s^r)^b\)，逐项核验讲稿中的全部 4 组灵敏度数值表，最终完成对 <strong>Lee et al. (2021) \(n=9000, b=20, r=450\)</strong> 工业级悬崖相变点与 <strong>Union-Find 连通分量聚类系统</strong>的全景解剖。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-jaccard">从精确匹配到近似集合相似度：\(k\)-Shingling 与 \(\Jaccard\) 系数</a></li>
+      <li><a href="#sec-minhash">\(\MinHash\) 算法：翻转哈希设计哲学与特征矩阵随机置换严密证明</a></li>
+      <li><a href="#sec-lsh-band">局部敏感哈希（\(\LSH\)）：AND-OR 分带架构与 S 形曲线精确推导</a></li>
+      <li><a href="#sec-sensitivity">超参数敏感度全景分析：\((b, r)\) 如何操控相变阈值与斜率？</a></li>
+      <li><a href="#sec-lee-phase">工业级相变数学：Lee et al. (2021) \(n=9000, b=20, r=450\) 深度推导</a></li>
+      <li><a href="#sec-e2e-pipeline">工业级端到端 \(\MinHash\text{-}\LSH\) 系统：通用哈希、分桶与 Union-Find 聚类</a></li>
+      <li><a href="#sec-misconceptions">三大高频认知误区剖析</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-jaccard">1 · 从精确匹配到近似集合相似度：\(k\)-Shingling 与 \(\Jaccard\) 系数</h2>
+
+  <p>要把“两篇长文章看起来几乎一样”转化为计算机可以精确度量的数学对象，我们首先必须完成一步<strong>表示转换（Representation）</strong>：把每篇连续的文本流转换为一个离散的<strong>特征集合（Set）</strong>，再定义集合之间的重合度（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=150">step 150</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=165">step 165</a>）。</p>
+
+  <h3>1.1 如何把文档变成集合？\(k\)-Shingling（\(n\)-gram 切片）</h3>
+
+  <p>在信息检索与数据工程（MMDS 第 3 章）中，标准做法是 <strong>\(k\)-Shingling</strong>：用一个长度为 \(k\) 的滑动窗口扫过整篇文档，提取出所有连续的 \(k\) 个字符（character \(k\)-shingles）或连续 \(k\) 个词（word \(n\)-grams），将它们去重后汇入集合 \(S(d)\)。例如对句子 <code>"the quick brown fox jumps"</code> 取词级 3-gram（3-shingle）集合：</p>
+
+  <div class="formula formula-code">
+    S(d) = { ("the", "quick", "brown"), ("quick", "brown", "fox"), ("brown", "fox", "jumps") }
+    <small>工程选参直觉：为什么不直接用单个词（1-gram 词袋）？因为“狗咬人”和“人咬狗”拥有完全相同的 1-gram 集合，完全丢失了词序！而当 \(k\) 取太大（如 30-gram）时，整篇文档里只要每隔 25 个词改一个标点，就会导致所有 shingle 都不匹配、过度敏感。大模型工业界最常采用 <strong>word 5-gram</strong>（如 FineWeb、Lee et al. 2021）或 <strong>word 13-gram</strong>（如 GPT-3、SlimPajama）——既锁定局部语序，又对零星词元替换具备稳健容错力。</small>
+  </div>
+
+  <h3>1.2 \(\Jaccard\) 相似度定义、度量性质与讲稿代码追踪</h3>
+
+  <p>给定两篇文档对应的 shingle 集合 \(A\) 与 \(B\)，它们的 <strong>\(\Jaccard\) 相似度（Jaccard Similarity）</strong> 定义为交集大小与并集大小之比（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=154">step 154</a>）：</p>
+
+  <div class="formula">
+    \[\Jaccard(A, B) \;=\; \frac{|A \cap B|}{|A \cup B|} \;\in\; [0, 1]\]
+    <small>基本性质：① <strong>归一有界</strong>：当 \(A = B\)（非空）时 \(\Jaccard(A, B) = 1\)；当 \(A \cap B = \varnothing\) 时 \(\Jaccard(A, B) = 0\)；② <strong>对称性</strong>：\(\Jaccard(A, B) = \Jaccard(B, A)\)；③ <strong>严格度量空间</strong>：\(\Jaccard\) 距离 \(d_J(A, B) = 1 - \Jaccard(A, B)\) 严格满足非负性、同一性、对称性与<strong>三角不等式</strong> \(d_J(A, C) \le d_J(A, B) + d_J(B, C)\)（这一性质在评估聚类传递性时至关重要！）。</small>
+  </div>
+
+  <p>对照 <code>lecture_14.py</code> 第 223–230 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=155">step 155</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=163">step 163</a>），讲稿给出了一个贯穿整个 \(\MinHash\) 证明的极简玩具集合示例：</p>
+
+  <pre class="code-block"><code>A = {"1", "2", "3", "4"}                 # step 155
+B = {"1", "2", "3", "5"}                 # step 156
+
+def compute_jaccard(A, B):
+    intersection = len(A &amp; B)            # step 160: |{"1", "2", "3"}| = 3
+    union = len(A | B)                   # step 161: |{"1", "2", "3", "4", "5"}| = 5
+    return intersection / union
+
+jaccard = compute_jaccard(A, B)          # step 163: 3 / 5 = 0.6</code></pre>
+
+  <p>于是，我们正式赋予“近似重复”以精确的数学定义（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=164">step 164</a>）：若 \(\Jaccard(A, B) \ge \tau\)（其中 \(\tau\) 是预设相似度阈值，常见取 0.8 或 0.99），则判定文档 \(A\) 与 \(B\) 为<strong>近似重复（Near Duplicates）</strong>。然而，算法高墙依然巍然耸立（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=165">step 165</a>）：直接两两计算集合交并比的时间复杂度是 \(O(N^2 \cdot \bar{L})\)（\(\bar{L}\) 为平均文档 shingle 数），在 100 亿篇网页上比精确去重还要慢几百倍！我们必须在<strong>线性时间 \(O(N)\)</strong> 内，把“高 \(\Jaccard\) 相似度文档对”自动撞进同一个哈希桶里。</p>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-minhash">2 · \(\MinHash\) 算法：翻转哈希设计哲学与特征矩阵随机置换严密证明</h2>
+
+  <p>为了跨越这道鸿沟，Andrei Broder（1997，最初为 AltaVista 搜索引擎去重发明）提出了计算机科学史上最优雅的随机算法之一——<strong>\(\MinHash\)（最小哈希）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=166">step 166</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=187">step 187</a>）。</p>
+
+  <h3>2.1 颠覆常识的核心翻转：从“消灭碰撞”到“精准定制碰撞概率”</h3>
+
+  <p>请停下来体会讲稿第 239–240 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=168">step 168</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=169">step 169</a>）点破的哲学级反转：</p>
+  <ul>
+    <li><strong>传统哈希（模块 3）</strong>：拼尽全力让任何两个不完全相同的对象（哪怕只差 1 个字符）<strong>绝不发生碰撞</strong>（\(\Pr[h(A) = h(B)] \approx 2^{-m} \approx 0\)）；</li>
+    <li><strong>\(\MinHash\)（局部敏感哈希的基石）</strong>：反其道而行之！我们刻意设计一个随机哈希函数族 \(h\)，使得两个集合 \(A, B\) 发生哈希碰撞的概率<strong>精确等于它们的 \(\Jaccard\) 相似度</strong>：</li>
+  </ul>
+
+  <div class="formula">
+    \[\Pr_{h}\bigl[\, h(A) = h(B) \,\bigr] \;=\; \Jaccard(A, B) \;=\; \frac{|A \cap B|}{|A \cup B|}\]
+    <small>令人拍案叫绝的是，满足这一神奇概率恒等式的算法代码在 <code>lecture_14.py</code> 第 242–243 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=170">step 170</a>）只有区区一行！</small>
+  </div>
+
+  <pre class="code-block"><code>def minhash(S: set[str], seed: int) -> int:
+    return min(mmh3.hash(x, seed) for x in S)   # 用给定随机种子对集合内所有元素哈希，取最小值！</code></pre>
+
+  <h3>2.2 特征矩阵（Characteristic Matrix）+ 随机置换严密证明</h3>
+
+  <p>为什么仅仅“对集合里每个元素算一遍随机哈希再取 <code>min</code>”，碰撞概率就分毫不差地等于 \(\Jaccard(A, B)\)？下面我们严格遵循讲稿第 245–257 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=171">step 171</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=182">step 182</a>），用<strong>特征矩阵（Characteristic Matrix）</strong>给出无懈可击的四步数学证明：</p>
+
+  <ol>
+    <li><strong>构造特征矩阵与行分类</strong>：把全集 \(\mathcal{U}\) 中的所有可能 shingle 排成行，把文档 \(A, B\) 排成两列（若元素 \(u \in A\) 则填 <code>1</code>，否则填 <code>0</code>）。对任意一对集合 \((A, B)\)，全集中的所有行严格划分为三类互斥集合：
+      <ul>
+        <li><strong>Type \(X\) 行（<code>[1, 1]</code>）</strong>：同时属于 \(A\) 和 \(B\) 的元素，即 \(A \cap B\)。在讲稿例子中是元素 <code>1, 2, 3</code>，行数为 \(|X| = |A \cap B| = 3\)；</li>
+        <li><strong>Type \(Y\) 行（<code>[1, 0]</code> 或 <code>[0, 1]</code>）</strong>：仅属于 \(A\) 或仅属于 \(B\) 的对称差元素 \(A \triangle B\)。在讲稿例子中是元素 <code>4</code>（<code>[1, 0]</code>）与 <code>5</code>（<code>[0, 1]</code>），行数为 \(|Y| = |A \cup B| - |A \cap B| = 2\)；</li>
+        <li><strong>Type \(Z\) 行（<code>[0, 0]</code>）</strong>：既不在 \(A\) 也不在 \(B\) 中的所有其他宇宙 shingle（例如元素 <code>6, 7, ...</code>）。</li>
+      </ul>
+    </li>
+    <li><strong>随机哈希等价于随机行置换 \(\pi\)</strong>：假设随机哈希函数 \(g_{\text{seed}}(x)\) 无碰撞且将全集 \(\mathcal{U}\) 均匀随机映射到整数轴上，那么按 \(g_{\text{seed}}(x)\) 从小到大给所有行重新排序，就等价于对特征矩阵的所有行施加了一个<strong>均匀随机置换（Uniform Random Permutation）\(\pi\)</strong>！此时，\(\min_{x \in A} g_{\text{seed}}(x)\) 对应的元素，恰恰就是置换后<strong>在列 \(A\) 中从上往下扫到的第一个值为 <code>1</code> 的行</strong>（记作 \(h_\pi(A)\)）。</li>
+    <li><strong>忽略 Type \(Z\) 行，锁定首个非零行</strong>：从置换后矩阵的顶端逐行向下扫描。遇到任何 Type \(Z\)（<code>[0, 0]</code>）行时，\(A\) 和 \(B\) 都不包含它，扫描直接跳过，<strong>完全不影响结果</strong>！因此，决定命运的唯一瞬间，是我们从上往下遇到的<strong>第一个非 \(Z\) 行</strong>——即集合 \(A \cup B = X \cup Y\) 中排在最前面的那个元素 \(u^* = \arg\min_{x \in A \cup B} \pi(x)\)。</li>
+    <li><strong>两分天下，证毕</strong>：
+      <ul>
+        <li>若 \(u^* \in X\)（<code>[1, 1]</code>，对应例子中的 <code>1, 2, 3</code>）：因为 \(u^*\) 同时在 \(A\) 和 \(B\) 里，它是 \(A\) 中第一个 <code>1</code>，也是 \(B\) 中第一个 <code>1</code> \(\implies h_\pi(A) = h_\pi(B) = u^*\)，<strong>必然碰撞！</strong></li>
+        <li>若 \(u^* \in Y\)（<code>[1, 0]</code> 或 <code>[0, 1]</code>，对应例子中的 <code>4, 5</code>）：不妨设 \(u^*\) 是 <code>[1, 0]</code>（即 \(u^* \in A \setminus B\)），那么 \(h_\pi(A) = u^*\)，而列 \(B\) 在这一行是 <code>0</code>，必须继续往下找别的非 \(u^*\) 元素，故 \(h_\pi(B) \neq u^* \implies h_\pi(A) \neq h_\pi(B)\)，<strong>必然不碰撞！</strong></li>
+      </ul>
+      由于 \(\pi\) 是均匀随机置换，\(A \cup B\) 中的全部 \(|X| + |Y|\) 个元素以完全相等的概率 \(\frac{1}{|X| + |Y|}\) 成为首个非零行 \(u^*\)。因此：
+    </li>
+  </ol>
+
+  <div class="formula">
+    \[\Pr_{\pi}\bigl[\, h_\pi(A) = h_\pi(B) \,\bigr] \;=\; \Pr_{\pi}\bigl[\, u^* \in X \,\bigr] \;=\; \frac{|X|}{|X| + |Y|} \;=\; \frac{|A \cap B|}{|A \cup B|} \;=\; \Jaccard(A, B) \qquad \blacksquare\]
+    <small>这就是 \(\MinHash\) 定理的完整证明——不依赖任何近似、不依赖集合大小，对任意有限非空集合严格精确成立！（唯一微小工程误差来自 32 位哈希内部极罕见的单元素哈希冲突，实战中用 64 位哈希可完全忽略。）</small>
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 410" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="特征矩阵与MinHash随机置换证明图解：Type X/Y/Z行分类与seed=0命中、seed=2未命中实例">
+  <defs>
+    <marker id="arr-mh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#78705d"/>
+    </marker>
+  </defs>
+
+  <rect width="860" height="410" rx="8" fill="#faf8f3"/>
+  <text x="430" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.8" font-weight="700" fill="#2a251d">MinHash 碰撞定理可视化证明：特征矩阵（Characteristic Matrix）与随机置换</text>
+  <text x="430" y="45" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" fill="#78705d">严格对应 lecture_14.py A = {1,2,3,4}, B = {1,2,3,5} 及 mmh3 真实随机种子排序结果</text>
+
+  <!-- Left panel: Original Characteristic Matrix -->
+  <rect x="20" y="64" width="238" height="270" rx="8" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.3"/>
+  <rect x="20" y="64" width="238" height="28" rx="8" fill="#2a251d"/>
+  <rect x="20" y="84" width="238" height="8" fill="#2a251d"/>
+  <text x="139" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">原始特征矩阵（行类型划分）</text>
+
+  <!-- Table headers -->
+  <text x="42" y="112" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#78705d">item</text>
+  <text x="98" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#2a251d">A</text>
+  <text x="132" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#2a251d">B</text>
+  <text x="200" y="112" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#78705d">行类型</text>
+  <line x1="30" y1="119" x2="248" y2="119" stroke="#e5dfd0" stroke-width="1"/>
+
+  <!-- Row 1, 2, 3: Type X -->
+  <rect x="30" y="125" width="218" height="26" rx="4" fill="#e9f2ee"/>
+  <text x="48" y="142" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">"1"</text>
+  <text x="98" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">1</text>
+  <text x="132" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">1</text>
+  <text x="200" y="142" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Type X [1,1]</text>
+
+  <rect x="30" y="155" width="218" height="26" rx="4" fill="#e9f2ee"/>
+  <text x="48" y="172" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">"2"</text>
+  <text x="98" y="172" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">1</text>
+  <text x="132" y="172" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">1</text>
+  <text x="200" y="172" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Type X [1,1]</text>
+
+  <rect x="30" y="185" width="218" height="26" rx="4" fill="#e9f2ee"/>
+  <text x="48" y="202" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">"3"</text>
+  <text x="98" y="202" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">1</text>
+  <text x="132" y="202" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">1</text>
+  <text x="200" y="202" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Type X [1,1]</text>
+
+  <!-- Row 4, 5: Type Y -->
+  <rect x="30" y="216" width="218" height="26" rx="4" fill="#fbf0e5"/>
+  <text x="48" y="233" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#a1522c">"4"</text>
+  <text x="98" y="233" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#a1522c">1</text>
+  <text x="132" y="233" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">0</text>
+  <text x="200" y="233" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">Type Y [1,0]</text>
+
+  <rect x="30" y="246" width="218" height="26" rx="4" fill="#fbf0e5"/>
+  <text x="48" y="263" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#a1522c">"5"</text>
+  <text x="98" y="263" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#78705d">0</text>
+  <text x="132" y="263" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#a1522c">1</text>
+  <text x="200" y="263" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">Type Y [0,1]</text>
+
+  <!-- Row Z -->
+  <rect x="30" y="277" width="218" height="24" rx="4" fill="#f3efe5"/>
+  <text x="48" y="293" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">"6"..</text>
+  <text x="98" y="293" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0</text>
+  <text x="132" y="293" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0</text>
+  <text x="200" y="293" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">Type Z (跳过)</text>
+
+  <text x="139" y="322" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">|X| = 3,  |Y| = 2,  |X|+|Y| = 5</text>
+
+  <!-- Arrows from Left to Right panels -->
+  <path d="M 262 155 L 296 155" stroke="#78705d" stroke-width="1.6" marker-end="url(#arr-mh)"/>
+  <path d="M 262 245 L 296 245" stroke="#78705d" stroke-width="1.6" marker-end="url(#arr-mh)"/>
+  <text x="279" y="144" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#78705d">随机</text>
+  <text x="279" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#78705d">置换</text>
+
+  <!-- Middle panel: Case 1 (seed=0 -> MATCH!) -->
+  <rect x="302" y="64" width="262" height="270" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+  <rect x="302" y="64" width="262" height="28" rx="8" fill="#1f5a4c"/>
+  <rect x="302" y="84" width="262" height="8" fill="#1f5a4c"/>
+  <text x="433" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">实例 1：mmh3(seed=0) 升序置换 → 碰撞!</text>
+
+  <text x="314" y="110" font-family="ui-monospace, Menlo, monospace" font-size="9.3" fill="#78705d">按 mmh3.hash(x, 0) 从小到大排列：</text>
+
+  <rect x="312" y="119" width="242" height="32" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+  <text x="320" y="139" font-family="ui-monospace, Menlo, monospace" font-size="9.2" font-weight="700" fill="#1f5a4c">1st: "1" [1,1] (-1810453357) ★</text>
+
+  <rect x="312" y="156" width="242" height="24" rx="4" fill="#faf8f3"/>
+  <text x="320" y="172" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#78705d">2nd: "4" [1,0] ( -516830072)</text>
+
+  <rect x="312" y="184" width="242" height="24" rx="4" fill="#faf8f3"/>
+  <text x="320" y="200" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#78705d">3rd: "2" [1,1] (  +19522071)</text>
+
+  <rect x="312" y="212" width="242" height="24" rx="4" fill="#faf8f3"/>
+  <text x="320" y="228" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#78705d">4th: "3" [1,1] ( +264741300)</text>
+
+  <rect x="312" y="240" width="242" height="24" rx="4" fill="#faf8f3"/>
+  <text x="320" y="256" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#78705d">5th: "5" [0,1] (+1394226660)</text>
+
+  <rect x="312" y="274" width="242" height="48" rx="5" fill="#e9f2ee" stroke="#b7d4ca"/>
+  <text x="433" y="293" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" font-weight="700" fill="#1f5a4c">首行命中 Type X ("1")</text>
+  <text x="433" y="311" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.4" fill="#1f5a4c">h(A) = h(B) = -1810453357  ✓ 相等</text>
+
+  <!-- Right panel: Case 2 (seed=2 -> MISMATCH!) -->
+  <rect x="578" y="64" width="262" height="270" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+  <rect x="578" y="64" width="262" height="28" rx="8" fill="#a1522c"/>
+  <rect x="578" y="84" width="262" height="8" fill="#a1522c"/>
+  <text x="709" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">实例 2：mmh3(seed=2) 升序置换 → 不碰撞!</text>
+
+  <text x="590" y="110" font-family="ui-monospace, Menlo, monospace" font-size="9.3" fill="#78705d">按 mmh3.hash(x, 2) 从小到大排列：</text>
+
+  <rect x="588" y="119" width="242" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+  <text x="596" y="139" font-family="ui-monospace, Menlo, monospace" font-size="8.9" font-weight="700" fill="#a1522c">1st: "5" [0,1] (-1465390754) ←B</text>
+
+  <rect x="588" y="156" width="242" height="26" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.1"/>
+  <text x="596" y="173" font-family="ui-monospace, Menlo, monospace" font-size="8.9" font-weight="700" fill="#7c5e17">2nd: "2" [1,1] ( -623552190) ←A</text>
+
+  <rect x="588" y="186" width="242" height="24" rx="4" fill="#faf8f3"/>
+  <text x="596" y="202" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#78705d">3rd: "4" [1,0] ( +791285798)</text>
+
+  <rect x="588" y="214" width="242" height="24" rx="4" fill="#faf8f3"/>
+  <text x="596" y="230" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#78705d">4th: "1" [1,1] ( +875522973)</text>
+
+  <rect x="588" y="242" width="242" height="24" rx="4" fill="#faf8f3"/>
+  <text x="596" y="258" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#78705d">5th: "3" [1,1] (+1695794743)</text>
+
+  <rect x="588" y="274" width="242" height="48" rx="5" fill="#fbf0e5" stroke="#e4bfa8"/>
+  <text x="709" y="293" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" font-weight="700" fill="#a1522c">首行命中 Type Y ("5")</text>
+  <text x="709" y="311" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.9" fill="#a1522c">h(A)=-623552190 ≠ h(B)=-1465390754 ✗</text>
+
+  <!-- Bottom summary bar -->
+  <rect x="20" y="348" width="820" height="46" rx="7" fill="#f3efe5" stroke="#d5cbb6" stroke-width="1.2"/>
+  <text x="430" y="368" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">定理结论：Pr[ h(A) = h(B) ] = Pr[ 首个非 Z 行为 Type X ] = |X| / (|X| + |Y|) = 3 / (3 + 2) = 0.60 = Jaccard(A, B)</text>
+  <text x="430" y="385" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">在 lecture_14.py step 185 中运行 seed = 0..99 共 100 次独立试验，精确出现 60 次碰撞 → estimated_jaccard = 0.60</text>
+</svg>
+    <div class="diagram-cap"><strong>图 4-1 · 特征矩阵与 \(\MinHash\) 随机置换证明图解</strong>：对比真实 <code>mmh3.hash(x, seed)</code> 在 <code>seed=0</code>（首个非零行为 <code>"1"</code>，Type \(X\)，碰撞成功）与 <code>seed=2</code>（首个非零行为 <code>"5"</code>，Type \(Y\)，碰撞失败）上的排序行为，一眼看穿“最小哈希值即随机置换首行”的几何本质。</div>
+  </div>
+
+  <h3>2.3 蒙特卡洛验算与二项分布标准误差剖析</h3>
+
+  <p>在 <code>lecture_14.py</code> 第 260–263 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=183">step 183</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=186">step 186</a>），讲稿用 <code>n = 100</code> 个独立随机种子验证了 \(\MinHash\) 定理：</p>
+
+  <pre class="code-block"><code>n = 100                                                              # step 183
+matches = [minhash(A, seed) == minhash(B, seed) for seed in range(n)] # step 184 (精确命中 60 次!)
+estimated_jaccard = len([m for m in matches if m]) / len(matches)    # step 185 → 0.6
+assert abs(estimated_jaccard - jaccard) &lt; 0.01                       # step 186 通过!</code></pre>
+
+  <p>从数理统计视角看，每个指示随机变量 \(I_i = \mathbb{I}[h_i(A) = h_i(B)] \stackrel{\IID}{\sim} \operatorname{Bernoulli}(J)\)（其中 \(J = \Jaccard(A, B)\)），因此 \(n\) 次试验的经验估计量 \(\hat{J}_n = \frac{1}{n}\sum_{i=1}^n I_i\) 是<strong>严格无偏</strong>的，且其方差与标准误差满足：</p>
+
+  <div class="formula">
+    \[\mathbb{E}[\hat{J}_n] = J, \qquad \Var(\hat{J}_n) = \frac{J(1 - J)}{n}, \qquad \mathrm{SE}(\hat{J}_n) = \sqrt{\frac{J(1 - J)}{n}}\]
+    <small>代入 \(J = 0.6, n = 100\)，标准误差为 \(\mathrm{SE} = \sqrt{\frac{0.6 \times 0.4}{100}} = \sqrt{0.0024} \approx \mathbf{0.0490}\)（约 \(\pm 5\%\)）。</small>
+  </div>
+
+  <div class="note">
+    <span class="tag">导师细读 · 为什么 step 186 的 <code>assert &lt; 0.01</code> 在 n=100 时是一次“美丽的巧合”？</span>
+    既然 \(n = 100\) 时的二项分布标准误差高达 \(0.049\)，那么要求 \(|\hat{J}_{100} - 0.6| &lt; 0.01\)（实际上只能是恰好命中 60 次！）的概率其实只有 \(\binom{100}{60} 0.6^{60} 0.4^{40} \approx 8.12\%\)！讲稿里的断言之所以顺利通过，是因为确定性种子 <code>range(100)</code> 配合 MurmurHash3 恰好不偏不倚命中了 <strong>60 / 100 = 0.6</strong>。在工程里如果要以 95% 置信度把 \(\Jaccard\) 估计误差压到 \(\pm 0.01\) 以内，由 \(1.96 \sqrt{0.25 / n} \le 0.01\) 可知，所需签名长度高达 \(n \approx 9{,}600\)——这恰恰解释了为什么下文的 Lee et al. (2021) 要用多达 <strong>\(n = 9{,}000\)</strong> 个哈希函数！
+  </div>
+
+  <h3>2.4 尚未解决的最后一道坎：单个 \(\MinHash\) 噪声太大，直接比较签名依然是 \(O(N^2)\)！</h3>
+
+  <p>讲稿在第 265 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=187">step 187</a>）及时抛出转折：<em>“Now we can hash our items, but a collision doesn't tell us Jaccard(A, B) &gt; threshold.”</em> 仔细想想我们此刻的窘境：</p>
+  <ul>
+    <li>如果我们为每篇文档生成长签名（比如 \(n = 100\) 个 \(\MinHash\) 整数）再两两比对，虽然文档体积压缩了，但两两比较对数依然是 \(O(N^2 \cdot n)\)，<strong>线性时间问题仍未解决</strong>；</li>
+    <li>如果我们直接拿<strong>单个 \(\MinHash\) 值</strong>建哈希桶分群，时间复杂度确实降到了 \(O(N)\)，但碰撞概率是一条平坦的直线 \(P(s) = s\)（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=192">step 192</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=194">step 194</a>）：两篇几乎毫无关系的文章（\(s = 0.25\)）居然有 25% 的概率撞进同一桶产生海量假阳性；而两篇 85% 重合的近似重复文档（\(s = 0.85\)）却仍有 15% 的概率漏网！</li>
+  </ul>
+  <p>我们真正渴望的，是一个<strong>接近阶跃函数（Step Function）的碰撞概率曲线</strong>：当 \(s &lt; \tau\) 时碰撞概率趋近于 0，一旦跨过阈值 \(s \ge \tau\)，碰撞概率瞬间跃升至 1！把一条松垮的斜线 \(P = s\) 暴力“掰弯”成一把锋利的悬崖阶跃函数，正是 <strong>\(\LSH\)（局部敏感哈希）分带技术</strong>的惊人魔力！</p>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-lsh-band">3 · 局部敏感哈希（\(\LSH\)）：AND-OR 分带架构与 S 形曲线精确推导</h2>
+
+  <p>进入 <code>locality_sensitive_hashing()</code>（<code>lecture_14.py</code> 第 268–299 行，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=190">step 190</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=215">step 215</a>，教材参考 Stanford 经典著作 Leskovec, Rajaraman &amp; Ullman <a href="http://infolab.stanford.edu/~ullman/mmds/ch3n.pdf"><em>Mining of Massive Datasets (MMDS)</em> Chapter 3</a>）。</p>
+
+  <h3>3.1 核心构造：把 \(n = b \cdot r\) 个 \(\MinHash\) 切分为 \(b\) 个波段（Bands）</h3>
+
+  <p>假设我们对每篇文档独立计算 \(n = b \times r\) 个 \(\MinHash\) 值，组成一个长度为 \(n\) 的签名向量。接着，把这 \(n\) 个哈希值纵向均匀切成 <strong>\(b\) 个波段（Bands）</strong>，每个波段恰好包含 <strong>\(r\) 行（Rows，即 \(r\) 个哈希函数）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=197">step 197</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=203">step 203</a>）。例如讲稿取 \(n = 12, b = 3, r = 4\)：</p>
+
+  <div class="formula formula-code">
+    Band 1: [ h1  h2  h3  h4 ]  |  Band 2: [ h5  h6  h7  h8 ]  |  Band 3: [ h9  h10  h11  h12 ]
+    <small>对每个波段 \(j \in \{1, \dots, b\}\)，将文档 \(d\) 在该波段内的 \(r\) 元组 \(\bigl(h_{(j-1)r+1}(d), \dots, h_{jr}(d)\bigr)\) 整体哈希进第 \(j\) 张专属哈希表（Bucket Table \(j\)）！</small>
+  </div>
+
+  <p>于是，文档 \(A\) 与文档 \(B\) 被 \(\LSH\) 判定为<strong>候选重复对（Candidate Pair / Collide）</strong>的充要条件呈现出极其对称的 <strong>“带内逻辑与（AND）+ 跨带逻辑或（OR）”</strong>结构（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=204">step 204</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=205">step 205</a>）：</p>
+  <p style="text-align:center;"><strong>\(\exists\) 至少一个波段 \(j \in \{1, \dots, b\}\)（OR），使得该波段内的全部 \(r\) 个 \(\MinHash\) 值完全相等（AND）！</strong></p>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 365" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LSH AND-OR 分带哈希架构图：n=12, b=3, r=4 波段切分与碰撞判定">
+  <defs>
+    <marker id="arr-lsh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#78705d"/>
+    </marker>
+    <marker id="arr-lsh-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+
+  <rect width="860" height="365" rx="8" fill="#faf8f3"/>
+  <text x="430" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.8" font-weight="700" fill="#2a251d">LSH 波段切分与 AND-OR 概率放大架构（n = 12, b = 3 波段, r = 4 行/波段）</text>
+  <text x="430" y="45" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" fill="#78705d">带内 AND 严苛过滤低相似度假阳性（s^r），跨带 OR 极速拉升高于阈值的召回率（1 - (1 - s^r)^b）</text>
+
+  <!-- Signature matrix for A and B -->
+  <!-- Band 1 box -->
+  <rect x="24" y="68" width="236" height="122" rx="7" fill="#ffffff" stroke="#a1522c" stroke-width="1.3"/>
+  <rect x="24" y="68" width="236" height="24" rx="7" fill="#fbf0e5"/>
+  <text x="142" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">Band 1 (h1, h2, h3, h4)</text>
+
+  <text x="36" y="112" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2a251d">Doc A:</text>
+  <rect x="86" y="98" width="34" height="20" rx="3" fill="#e9f2ee"/><text x="103" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">17</text>
+  <rect x="125" y="98" width="34" height="20" rx="3" fill="#e9f2ee"/><text x="142" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">84</text>
+  <rect x="164" y="98" width="34" height="20" rx="3" fill="#fbf0e5" stroke="#a1522c"/><text x="181" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#a1522c">31</text>
+  <rect x="203" y="98" width="34" height="20" rx="3" fill="#e9f2ee"/><text x="220" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">59</text>
+
+  <text x="36" y="142" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2a251d">Doc B:</text>
+  <rect x="86" y="128" width="34" height="20" rx="3" fill="#e9f2ee"/><text x="103" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">17</text>
+  <rect x="125" y="128" width="34" height="20" rx="3" fill="#e9f2ee"/><text x="142" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">84</text>
+  <rect x="164" y="128" width="34" height="20" rx="3" fill="#fbf0e5" stroke="#a1522c"/><text x="181" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#a1522c">92</text>
+  <rect x="203" y="128" width="34" height="20" rx="3" fill="#e9f2ee"/><text x="220" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">59</text>
+
+  <text x="142" y="176" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">h3 不等 → AND 失败（进不同桶 ✗）</text>
+
+  <!-- Band 2 box (ALL MATCH!) -->
+  <rect x="282" y="68" width="236" height="122" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="2"/>
+  <rect x="282" y="68" width="236" height="24" rx="7" fill="#1f5a4c"/>
+  <text x="400" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#ffffff">Band 2 (h5, h6, h7, h8) ★</text>
+
+  <text x="294" y="112" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2a251d">Doc A:</text>
+  <rect x="344" y="98" width="34" height="20" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="361" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">42</text>
+  <rect x="383" y="98" width="34" height="20" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="400" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">08</text>
+  <rect x="422" y="98" width="34" height="20" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="439" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">63</text>
+  <rect x="461" y="98" width="34" height="20" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="478" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">11</text>
+
+  <text x="294" y="142" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2a251d">Doc B:</text>
+  <rect x="344" y="128" width="34" height="20" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="361" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">42</text>
+  <rect x="383" y="128" width="34" height="20" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="400" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">08</text>
+  <rect x="422" y="128" width="34" height="20" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="439" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">63</text>
+  <rect x="461" y="128" width="34" height="20" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/><text x="478" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#1f5a4c">11</text>
+
+  <text x="400" y="176" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">全部 4 行一致 → AND 命中（撞入同桶 ✓）</text>
+
+  <!-- Band 3 box -->
+  <rect x="540" y="68" width="296" height="122" rx="7" fill="#ffffff" stroke="#a1522c" stroke-width="1.3"/>
+  <rect x="540" y="68" width="296" height="24" rx="7" fill="#fbf0e5"/>
+  <text x="688" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">Band 3 (h9, h10, h11, h12)</text>
+
+  <text x="562" y="112" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2a251d">Doc A:</text>
+  <rect x="614" y="98" width="44" height="20" rx="3" fill="#fbf0e5" stroke="#a1522c"/><text x="636" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#a1522c">05</text>
+  <rect x="665" y="98" width="44" height="20" rx="3" fill="#e9f2ee"/><text x="687" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">77</text>
+  <rect x="716" y="98" width="44" height="20" rx="3" fill="#e9f2ee"/><text x="738" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">20</text>
+  <rect x="767" y="98" width="44" height="20" rx="3" fill="#e9f2ee"/><text x="789" y="112" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">94</text>
+
+  <text x="562" y="142" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2a251d">Doc B:</text>
+  <rect x="614" y="128" width="44" height="20" rx="3" fill="#fbf0e5" stroke="#a1522c"/><text x="636" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#a1522c">49</text>
+  <rect x="665" y="128" width="44" height="20" rx="3" fill="#e9f2ee"/><text x="687" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">77</text>
+  <rect x="716" y="128" width="44" height="20" rx="3" fill="#e9f2ee"/><text x="738" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">20</text>
+  <rect x="767" y="128" width="44" height="20" rx="3" fill="#e9f2ee"/><text x="789" y="142" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c">94</text>
+
+  <text x="688" y="176" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">h9 不等 → AND 失败（进不同桶 ✗）</text>
+
+  <!-- Arrows down to bucket tables -->
+  <line x1="142" y1="194" x2="142" y2="226" stroke="#78705d" stroke-width="1.5" marker-end="url(#arr-lsh)"/>
+  <line x1="400" y1="194" x2="400" y2="226" stroke="#1f5a4c" stroke-width="2" marker-end="url(#arr-lsh-g)"/>
+  <line x1="688" y1="194" x2="688" y2="226" stroke="#78705d" stroke-width="1.5" marker-end="url(#arr-lsh)"/>
+
+  <!-- Per-band bucket boxes -->
+  <rect x="44" y="232" width="196" height="44" rx="6" fill="#ffffff" stroke="#d5cbb6"/>
+  <text x="142" y="250" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#78705d">Table 1：分处不同桶</text>
+  <text x="142" y="267" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">P(单带匹配) = s^r</text>
+
+  <rect x="302" y="232" width="196" height="44" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+  <text x="400" y="250" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">Table 2：同桶碰撞 [A, B]!</text>
+  <text x="400" y="267" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#1f5a4c">hash(42,08,63,11) 一致</text>
+
+  <rect x="590" y="232" width="196" height="44" rx="6" fill="#ffffff" stroke="#d5cbb6"/>
+  <text x="688" y="250" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#78705d">Table 3：分处不同桶</text>
+  <text x="688" y="267" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">P(单带匹配) = s^r</text>
+
+  <!-- Converging arrows into OR gate -->
+  <path d="M 142 276 L 142 296 L 340 315" fill="none" stroke="#78705d" stroke-width="1.3" stroke-dasharray="4,3"/>
+  <path d="M 400 276 L 400 296" fill="none" stroke="#1f5a4c" stroke-width="2" marker-end="url(#arr-lsh-g)"/>
+  <path d="M 688 276 L 688 296 L 460 315" fill="none" stroke="#78705d" stroke-width="1.3" stroke-dasharray="4,3"/>
+
+  <!-- OR output box -->
+  <rect x="176" y="302" width="508" height="48" rx="8" fill="#1f5a4c"/>
+  <text x="430" y="322" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">跨带 OR 逻辑门：至少 1 个波段命中 → 输出候选重复对 (Doc A, Doc B)!</text>
+  <text x="430" y="340" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#e9f2ee">总碰撞概率：P(collide | s) = 1 - (1 - s^r)^b   （总计算复杂度仅 O(N · b) 线性级！）</text>
+</svg>
+    <div class="diagram-cap"><strong>图 4-2 · \(\LSH\) 签名矩阵与 AND-OR 分带哈希架构</strong>：本例中 12 个 \(\MinHash\) 值里有 10 个一致（相似度 \(s \approx 0.83\)）；尽管 Band 1 和 Band 3 各自因 1 行不等而落空，但只要 Band 2 的 4 行全部一致（AND），就足以通过跨带 OR 门把 \((A, B)\) 在 \(O(1)\) 桶查询中瞬间撮合为候选重复对！</div>
+  </div>
+
+  <h3>3.2 S 形碰撞概率公式的五步精确推导与代码实测</h3>
+
+  <p>设两篇文档的真实 \(\Jaccard\) 相似度为 \(s = \Jaccard(A, B) \in [0, 1]\)，且 \(n = b \cdot r\) 个 \(\MinHash\) 哈希函数彼此独立（由独立随机种子生成）。我们像搭积木一样分五步精确推导出碰撞概率（严格对应 <code>get_prob_collision(sim, b, r)</code>，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=207">step 207</a>）：</p>
+
+  <ol>
+    <li><strong>单行匹配概率</strong>：任意单个 \(\MinHash\) 函数碰撞的概率为 \(P(h_i(A) = h_i(B)) = s\)；</li>
+    <li><strong>固定波段全中概率（AND）</strong>：某一固定波段内的全部 \(r\) 行同时匹配的概率为 \(P_{\text{match}} = s^r\)；</li>
+    <li><strong>固定波段失手概率</strong>：该波段至少有一行不匹配的概率为 \(1 - s^r\)；</li>
+    <li><strong>全部 \(b\) 个波段全军覆没的概率</strong>：由于 \(b\) 个波段彼此独立，所有波段同时不匹配的概率为 \((1 - s^r)^b\)；</li>
+    <li><strong>至少一个波段命中的总碰撞概率（OR）</strong>：取补集即得经典的 \(\LSH\) S 形相变曲线方程：</li>
+  </ol>
+
+  <div class="formula">
+    \[P_{\LSH}(s;\, b, r) \;=\; 1 - \bigl(1 - s^r\bigr)^b\]
+    <small>精确核对讲稿示例（<code>lecture_14.py</code> 第 298 行，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=209">step 209</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=214">step 214</a>，外链示意图参考 <a href="https://cdn.sanity.io/images/vr8gru94/production/b470799575b8e77911bacb8500977afef06d6c85-1280x720.png">Sanity LSH 单曲线图</a>）：取 <code>sim = 0.8, b = 5, r = 10</code>：<br>
+    • <code>prob_match = 0.8 ** 10 = 0.1073741824</code>（单个波段全中概率约 <strong>10.74%</strong>，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=211">step 211</a>）；<br>
+    • <code>prob_collision = 1 - (1 - 0.1073741824) ** 5 = 0.4333078204</code>（5 个波段至少中一个的概率约 <strong>43.33%</strong>，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=214">step 214</a>）！</small>
+  </div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-sensitivity">4 · 超参数敏感度全景分析：\((b, r)\) 如何操控相变阈值与斜率？</h2>
+
+  <p>为什么仅仅调节两个整数 \(b\) 与 \(r\)，就能随心所欲地左右移动相变阈值并控制曲线陡峭度？下面我们先将 <code>lecture_14.py</code> 第 302–309 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=216">step 216</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=273">step 273</a>）现场运行得到的<strong>全部三组精确 <code>probs</code> 字典数值</strong>完整对照呈现（保留至小数点后 4 位并与 trace 全精度浮点一致）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>真实相似度 \(s = \Jaccard(A,B)\)</th>
+          <th>配置 ①：<code>b=10, r=10</code><br>（\(n=100,\; t \approx 0.7943\)）<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=234">step 234</a></th>
+          <th>配置 ②：<code>b=10, r=20</code><br>（\(n=200,\; t \approx 0.8913\)）<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=253">step 253</a></th>
+          <th>配置 ③：<code>b=20, r=20</code><br>（\(n=400,\; t \approx 0.8609\)）<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=272">step 272</a></th>
+          <th>对比解读（①→② 增 \(r\)；②→③ 增 \(b\)）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>\(s = 0.70\)</strong></td>
+          <td><code>0.2491</code>（24.91%）</td>
+          <td><code>0.0080</code>（0.80%）</td>
+          <td><code>0.0158</code>（1.58%）</td>
+          <td>增 \(r\) 把低相似度误撞率猛砍 <strong>31 倍</strong>！</td>
+        </tr>
+        <tr>
+          <td><strong>\(s = 0.75\)</strong></td>
+          <td><code>0.4399</code>（43.99%）</td>
+          <td><code>0.0313</code>（3.13%）</td>
+          <td><code>0.0615</code>（6.15%）</td>
+          <td>单带匹配从 5.63% 跌至 0.317%</td>
+        </tr>
+        <tr>
+          <td><strong>\(s = 0.80\)</strong></td>
+          <td><strong><code>0.6789</code>（67.89%）</strong></td>
+          <td><code>0.1095</code>（10.95%）</td>
+          <td><code>0.2070</code>（20.70%）</td>
+          <td>配置 ① 已越过阈值 \(0.7943\)；配置 ②/③ 仍在左侧</td>
+        </tr>
+        <tr>
+          <td><strong>\(s = 0.85\)</strong></td>
+          <td><code>0.8884</code>（88.84%）</td>
+          <td><code>0.3265</code>（32.65%）</td>
+          <td><strong><code>0.5464</code>（54.64%）</strong></td>
+          <td>增 \(b\)（10→20）把 \(s=0.85\) 召回率拉升 +22.0pp</td>
+        </tr>
+        <tr>
+          <td><strong>\(s = 0.90\)</strong></td>
+          <td><code>0.9863</code>（98.63%）</td>
+          <td><strong><code>0.7264</code>（72.64%）</strong></td>
+          <td><strong><code>0.9252</code>（92.52%）</strong></td>
+          <td>配置 ② 刚跨过 \(t=0.8913\)；配置 ③ 已达 92.5%！</td>
+        </tr>
+        <tr>
+          <td><strong>\(s = 0.95\)</strong></td>
+          <td><code>0.9999</code>（99.99%）</td>
+          <td><code>0.9882</code>（98.82%）</td>
+          <td><code>0.9999</code>（99.99%）</td>
+          <td>高相似度下三者均接近 100% 召回</td>
+        </tr>
+        <tr>
+          <td><strong>\(s = 0.98\)</strong></td>
+          <td><code>1.0000</code>（99.999996%）</td>
+          <td><code>1.0000</code>（99.9984%）</td>
+          <td><code>1.0000</code>（99.99999997%）</td>
+          <td>几乎零漏判（假阴性率 \(&lt; 2 \times 10^{-5}\)）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>4.1 偏导数定理：严格证明 \(r\) 与 \(b\) 对 S 曲线的单调操控方向</h3>
+
+  <p>把讲稿第 305 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=235">step 235</a>）与第 308 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=254">step 254</a>）的两条黄金直觉上升为严谨的微积分结论：对 \(P(s; b, r) = 1 - (1 - s^r)^b\) 在 \(s \in (0, 1)\) 上分别对 \(r\) 和 \(b\) 求偏导：</p>
+
+  <div class="formula">
+    \[\frac{\partial P}{\partial r} \;=\; b\,(1 - s^r)^{b-1}\, s^r \ln s \;&lt;\; 0, \qquad\qquad \frac{\partial P}{\partial b} \;=\; -(1 - s^r)^b \ln(1 - s^r) \;&gt;\; 0\]
+    <small>符号一目了然（因 \(s \in (0,1) \implies \ln s &lt; 0\) 且 \(\ln(1 - s^r) &lt; 0\)）：<br>
+    ① <strong>增大 \(r\)（带内行数，AND 更严苛）</strong>：整条曲线在每一点严格下降 \(\implies\) <strong>曲线向右移动</strong>（更难匹配，阈值 \(t = (1/b)^{1/r}\) 右移，大幅削减假阳性 FP），且下文将证明相变最大斜率近似与 \(r\) 成正比，<strong>过渡带更陡峭锋利</strong>（从配置 ① 的最大斜率 4.90 飙升到配置 ② 的 8.70）！<br>
+    ② <strong>增大 \(b\)（波段数，OR 机会更多）</strong>：整条曲线在每一点严格上升 \(\implies\) <strong>曲线向左移动</strong>（更容易匹配，阈值 \(t\) 左移，大幅削减假阴性 FN、提高召回率）！<br>
+    ③ <strong>同时按比例放大 \(b\) 和 \(r\)（消耗更多签名预算 \(n = b \cdot r\)）</strong>：可以精准锁死目标阈值 \(t\) 不变，同时把 S 曲线打磨得无限逼近垂直阶跃函数——这就是用<strong>签名计算量换取判定锐度</strong>的数学本质！</small>
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 405" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="多组(b,r)配置LSH S形相变曲线族与Lee et al. (b=20,r=450)局部放大悬崖图">
+  <rect width="860" height="405" rx="8" fill="#faf8f3"/>
+  <text x="430" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">LSH S 形相变曲线族 P(s) = 1 - (1 - s^r)^b 全景与 Lee et al. (2021) 悬崖放大</text>
+  <text x="430" y="43" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">左图：全区间 s ∈ [0, 1]（精确绘制全部 5 组 trace 参数 + 单哈希基线）；右图：Lee et al. (b=20, r=450) 在 [0.975, 1.000] 的相变悬崖</text>
+
+  <!-- LEFT PANEL: Main Plot [70..500] x [70..330] -->
+  <rect x="70" y="70" width="430" height="260" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+
+  <!-- Horizontal gridlines (Main & Zoom share y=70..330) -->
+  <!-- P = 1.0 (y=70), 0.8 (122), 0.632 (165.6), 0.5 (200), 0.2 (278), 0.0 (330) -->
+  <line x1="70" y1="122" x2="500" y2="122" stroke="#eee8da" stroke-width="1"/>
+  <line x1="70" y1="165.6" x2="500" y2="165.6" stroke="#c8b998" stroke-width="1" stroke-dasharray="4,3"/>
+  <line x1="70" y1="200" x2="500" y2="200" stroke="#eee8da" stroke-width="1"/>
+  <line x1="70" y1="278" x2="500" y2="278" stroke="#eee8da" stroke-width="1"/>
+
+  <!-- Vertical gridlines Main: s=0.2 (156), 0.4 (242), 0.6 (328), 0.8 (414) -->
+  <line x1="156" y1="70" x2="156" y2="330" stroke="#eee8da" stroke-width="1"/>
+  <line x1="242" y1="70" x2="242" y2="330" stroke="#eee8da" stroke-width="1"/>
+  <line x1="328" y1="70" x2="328" y2="330" stroke="#eee8da" stroke-width="1"/>
+  <line x1="414" y1="70" x2="414" y2="330" stroke="#eee8da" stroke-width="1"/>
+
+  <!-- Y axis ticks & labels -->
+  <text x="62" y="74" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">1.0</text>
+  <text x="62" y="126" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">0.8</text>
+  <text x="62" y="169" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.2" font-weight="700" fill="#9c7a2a">0.63</text>
+  <text x="62" y="204" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">0.5</text>
+  <text x="62" y="282" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">0.2</text>
+  <text x="62" y="334" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">0.0</text>
+  <text x="22" y="200" text-anchor="middle" transform="rotate(-90 22 200)" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">碰撞概率 P(collide | s)</text>
+
+  <!-- X axis ticks & labels (Main) -->
+  <text x="70" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">0.0</text>
+  <text x="156" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">0.2</text>
+  <text x="242" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">0.4</text>
+  <text x="328" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">0.6</text>
+  <text x="414" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">0.8</text>
+  <text x="500" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">1.0</text>
+  <text x="285" y="365" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">真实 Jaccard 相似度 s</text>
+
+  <!-- Main Curves (exact computed polylines) -->
+  <!-- Single MinHash (b=1, r=1) dashed gray -->
+  <polyline fill="none" stroke="#9b9380" stroke-width="1.5" stroke-dasharray="5,4"
+    points="70.0,330.0 500.0,70.0"/>
+
+  <!-- (b=10, r=10) teal -->
+  <polyline fill="none" stroke="#1f5a4c" stroke-width="2.2"
+    points="70.0,330.0 199.0,330.0 231.2,329.9 252.8,329.5 274.2,328.5 295.8,325.9 317.2,319.9 328.0,314.7 338.8,307.3 349.5,297.0 360.2,283.2 371.0,265.2 381.8,242.6 392.5,215.6 403.2,185.2 414.0,153.5 424.8,123.6 435.5,99.0 446.2,82.3 457.0,73.6 467.8,70.6 478.5,70.0 500.0,70.0"/>
+
+  <!-- (b=5, r=10) steel blue -->
+  <polyline fill="none" stroke="#4f7c91" stroke-width="1.9" stroke-dasharray="6,2"
+    points="70.0,330.0 231.2,329.9 274.2,329.2 306.5,326.7 328.0,322.2 349.5,313.0 360.2,305.5 371.0,295.3 381.8,281.9 392.5,264.6 403.2,243.1 414.0,217.3 424.8,188.1 435.5,156.9 446.2,126.5 457.0,100.5 467.8,82.1 478.5,72.7 489.3,70.1 500.0,70.0"/>
+
+  <!-- (b=20, r=20) violet -->
+  <polyline fill="none" stroke="#605690" stroke-width="2.2"
+    points="70.0,330.0 317.2,329.9 349.5,329.1 371.0,325.9 381.8,321.8 392.5,314.0 403.2,300.0 414.0,276.2 424.8,238.9 435.5,187.9 446.2,131.9 457.0,89.5 467.8,72.3 478.5,70.0 500.0,70.0"/>
+
+  <!-- (b=10, r=20) gold -->
+  <polyline fill="none" stroke="#b6871f" stroke-width="2.2"
+    points="70.0,330.0 338.8,329.8 360.2,329.0 371.0,327.9 392.5,321.9 403.2,314.5 414.0,301.5 424.8,279.6 435.5,245.1 446.2,196.9 457.0,141.1 467.8,94.5 478.5,73.1 489.3,70.0 500.0,70.0"/>
+
+  <!-- (b=20, r=450) crimson -->
+  <polyline fill="none" stroke="#a1522c" stroke-width="2.4"
+    points="70.0,330.0 487.1,330.0 491.4,329.4 493.6,324.3 495.7,279.0 496.6,220.6 497.2,161.6 497.9,98.4 498.7,70.7 500.0,70.0"/>
+
+  <!-- Threshold dots on main curves -->
+  <circle cx="411.6" cy="160.7" r="3.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1"/>
+  <circle cx="440.2" cy="163.2" r="3.5" fill="#605690" stroke="#ffffff" stroke-width="1"/>
+  <circle cx="453.2" cy="160.7" r="3.5" fill="#b6871f" stroke="#ffffff" stroke-width="1"/>
+
+  <!-- Legend box inside Main Plot top-left (plenty of empty space!) -->
+  <rect x="82" y="80" width="218" height="128" rx="6" fill="#faf8f3" fill-opacity="0.94" stroke="#e0d8c6" stroke-width="1"/>
+  <line x1="92" y1="97" x2="114" y2="97" stroke="#9b9380" stroke-width="1.5" stroke-dasharray="4,3"/>
+  <text x="120" y="101" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">单 MinHash (b=1, r=1): P = s</text>
+
+  <line x1="92" y1="116" x2="114" y2="116" stroke="#1f5a4c" stroke-width="2.2"/>
+  <text x="120" y="120" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="600" fill="#1f5a4c">b=10, r=10 (t=0.794)</text>
+
+  <line x1="92" y1="135" x2="114" y2="135" stroke="#4f7c91" stroke-width="1.9" stroke-dasharray="5,2"/>
+  <text x="120" y="139" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="600" fill="#4f7c91">b=5,  r=10 (t=0.851)</text>
+
+  <line x1="92" y1="154" x2="114" y2="154" stroke="#605690" stroke-width="2.2"/>
+  <text x="120" y="158" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="600" fill="#605690">b=20, r=20 (t=0.861)</text>
+
+  <line x1="92" y1="173" x2="114" y2="173" stroke="#b6871f" stroke-width="2.2"/>
+  <text x="120" y="177" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="600" fill="#9c7a2a">b=10, r=20 (t=0.891)</text>
+
+  <line x1="92" y1="192" x2="114" y2="192" stroke="#a1522c" stroke-width="2.4"/>
+  <text x="120" y="196" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">Lee+ b=20, r=450 (t=0.9934)</text>
+
+  <!-- Zoom highlight bracket on Main -->
+  <rect x="488" y="68" width="14" height="264" fill="none" stroke="#a1522c" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <line x1="502" y1="70" x2="565" y2="70" stroke="#a1522c" stroke-width="1" stroke-dasharray="3,3"/>
+  <line x1="502" y1="330" x2="565" y2="330" stroke="#a1522c" stroke-width="1" stroke-dasharray="3,3"/>
+
+  <!-- RIGHT PANEL: Zoomed Inset [565..825] x [70..330] for s in [0.975, 1.000] -->
+  <rect x="565" y="70" width="260" height="260" fill="#ffffff" stroke="#a1522c" stroke-width="1.4"/>
+  <text x="695" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#a1522c">局部放大：Lee et al. (b=20, r=450)</text>
+
+  <!-- Gridlines Zoom -->
+  <line x1="565" y1="122" x2="825" y2="122" stroke="#eee8da" stroke-width="1"/>
+  <line x1="565" y1="163.2" x2="825" y2="163.2" stroke="#c8b998" stroke-width="1" stroke-dasharray="4,3"/>
+  <line x1="565" y1="200" x2="825" y2="200" stroke="#eee8da" stroke-width="1"/>
+  <line x1="565" y1="278" x2="825" y2="278" stroke="#eee8da" stroke-width="1"/>
+
+  <!-- Vertical ticks Zoom: 0.975 (565), 0.980 (617), 0.985 (669), 0.990 (721), 0.995 (773), 1.000 (825) -->
+  <line x1="617" y1="70" x2="617" y2="330" stroke="#eee8da" stroke-width="1"/>
+  <line x1="669" y1="70" x2="669" y2="330" stroke="#eee8da" stroke-width="1"/>
+  <line x1="721" y1="70" x2="721" y2="330" stroke="#eee8da" stroke-width="1"/>
+  <line x1="773" y1="70" x2="773" y2="330" stroke="#eee8da" stroke-width="1"/>
+  <!-- Vertical threshold line t = 0.993365 (x=756.0) -->
+  <line x1="756.0" y1="70" x2="756.0" y2="330" stroke="#a1522c" stroke-width="1.2" stroke-dasharray="4,3"/>
+
+  <!-- Zoom curve (exact polyline) -->
+  <polyline fill="none" stroke="#a1522c" stroke-width="2.6"
+    points="565.0,329.9 585.8,329.9 606.6,329.6 617.0,329.4 637.8,328.5 658.6,326.4 669.0,324.3 679.4,321.0 689.8,316.0 700.2,308.2 710.6,296.4 721.0,279.0 731.4,254.1 741.8,220.6 747.0,200.8 752.2,179.4 756.0,163.2 762.6,135.4 767.8,115.4 773.0,98.4 778.2,85.5 783.4,77.1 788.6,72.6 793.8,70.7 804.2,70.0 825.0,70.0"/>
+
+  <!-- Key points on Zoom curve -->
+  <circle cx="669.0" cy="324.3" r="3.5" fill="#4d4736"/>
+  <circle cx="756.0" cy="163.2" r="4.8" fill="#a1522c" stroke="#ffffff" stroke-width="1.4"/>
+  <circle cx="773.0" cy="98.4" r="3.5" fill="#1f5a4c"/>
+
+  <!-- Callout annotations inside Zoom (cleanly separated!) -->
+  <rect x="574" y="84" width="166" height="58" rx="5" fill="#fbf0e5" stroke="#e4bfa8"/>
+  <text x="582" y="101" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" font-weight="700" fill="#a1522c">相变拐点 t = 0.9934</text>
+  <text x="582" y="117" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">P(t) = 0.6415 (≈ 1-1/e)</text>
+  <text x="582" y="133" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#4d4736">最大斜率 ≈ 170.9 !</text>
+
+  <text x="665" y="313" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#4d4736">0.985 → 2.2%</text>
+  <text x="779" y="114" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">89.1%</text>
+  <text x="779" y="126" font-family="ui-monospace, Menlo, monospace" font-size="8.4" fill="#1f5a4c">(0.995)</text>
+
+  <!-- Zoom X axis labels -->
+  <text x="565" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#4d4736">.975</text>
+  <text x="617" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#4d4736">.980</text>
+  <text x="669" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#4d4736">.985</text>
+  <text x="721" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#4d4736">.990</text>
+  <text x="773" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#4d4736">.995</text>
+  <text x="825" y="346" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#4d4736">1.00</text>
+  <text x="695" y="365" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">高相似度放大区间 s ∈ [0.975, 1.000]</text>
+
+  <!-- Bottom note -->
+  <text x="430" y="392" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">黄金规律：增大 r → 曲线右移且变陡（少误杀）；增大 b → 曲线左移（少漏判）；所有相变点 t = (1/b)^(1/r) 均落在 P ≈ 1 - 1/e ≈ 0.632 水平虚线附近！</text>
+</svg>
+    <div class="diagram-cap"><strong>图 4-3 · 多组 \((b, r)\) 配置的 \(\LSH\) S 形相变曲线族与 Lee et al. (2021) 悬崖放大图</strong>：所有曲线坐标均由精确公式 \(1 - (1 - s^r)^b\) 数值生成（替代讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=273">step 273</a> 的外链 <a href="https://cdn.sanity.io/images/vr8gru94/production/aace49fa240778e8ecf6e85ad08a2de7f5385566-1280x720.png">Sanity 多曲线图</a>）。注意水平虚线 \(P \approx 1 - 1/e \approx 0.632\) 如何像一条神奇的基准线穿过每一条 S 曲线的相变阈值点！</div>
+  </div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-lee-phase">5 · 工业级相变数学：Lee et al. (2021) \(n=9000, b=20, r=450\) 深度推导</h2>
+
+  <p>在 <code>lecture_14.py</code> 第 312–321 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=274">step 274</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=282">step 282</a>），Percy Liang 直接给出了 Lee et al. (2021, <a href="https://arxiv.org/pdf/2107.06499">arXiv:2107.06499</a>) 论文中的重磅工业级参数：<strong>\(n = 9{,}000\) 个 \(\MinHash\) 函数，拆分为 \(b = 20\) 个波段、每波段 \(r = 450\) 行</strong>。让我们从第一性原理出发，把相变阈值、普适碰撞常数 \(1 - 1/e\)、以及微积分精确拐点 \(s^*\) 一次性推透！</p>
+
+  <h3>5.1 相变阈值 \(t = (1/b)^{1/r}\) 与普适常数 \(1 - e^{-1}\) 的由来</h3>
+
+  <p>在 S 形曲线中，决定“从几乎不碰撞跳变到几乎必然碰撞”的临界条件，是让<strong>单个波段命中概率恰好等于波段数的倒数</strong>（从而期望命中的波段数 \(\mathbb{E}[\text{命中波段数}] = b \cdot s^r = 1\)）：</p>
+
+  <div class="formula">
+    \[s^r \;=\; \frac{1}{b} \quad\Longleftrightarrow\quad t \;=\; \left(\frac{1}{b}\right)^{1/r}\]
+    <small>代入 <strong>Lee et al. (2021)</strong> 的参数 \(b = 20,\; r = 450\)（逐一核对 trace 精确数值）：<br>
+    ① <strong>相变阈值</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=278">step 278</a>）：<code>threshold = (1 / 20) ** (1 / 450)</code> \(=\) <strong><code>0.9933649271...</code></strong>（约 <strong>99.34%</strong> 相似度！）；<br>
+    ② <strong>阈值处的单波段匹配概率</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=280">step 280</a>）：<code>prob_match = 1 / 20 = 0.05</code>（恰好 <strong>5%</strong>）；<br>
+    ③ <strong>阈值处的总碰撞概率</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=282">step 282</a>）：</small>
+  </div>
+
+  <div class="formula">
+    \[P_{\LSH}(t;\, b, r) \;=\; 1 - \left(1 - \frac{1}{b}\right)^b \;\xrightarrow{\;b \to \infty\;}\; 1 - e^{-1} \;\approx\; 0.63212\]
+    <small>在 \(b = 20\) 处精确求值：<code>1 - (1 - 1/20)**20 = 0.6415140776...</code>（约 <strong>64.15%</strong>，距离极限常数 \(1 - 1/e \approx 63.21\%\) 仅差 0.94 个百分点！）。令人惊叹的是，这个结论<strong>与 \(r\) 完全无关</strong>——无论 \(r\) 是 10、20 还是 450，只要 \(s = (1/b)^{1/r}\)，总碰撞概率永远稳稳钉在 \(1 - 1/e \approx 63.2\%\) 附近！</small>
+  </div>
+
+  <h3>5.2 进阶微积分校验：精确拐点 \(s^*\)、50% 穿越点 \(s_{0.5}\) 与最大斜率</h3>
+
+  <p>很多教材直接把 \(t = (1/b)^{1/r}\) 称作“S 曲线的拐点（Inflection Point）”或“50% 阈值”。作为追求严谨的 CS336 读者，我们不妨亲自求一次二阶导数，看看 \(t\) 离真正的微积分拐点 \(s^*\) 和 50% 点 \(s_{0.5}\) 究竟差多远！</p>
+
+  <p>对 \(P(s) = 1 - (1 - s^r)^b\) 求一阶导数（曲线斜率）和二阶导数：</p>
+
+  <div class="formula">
+    \[P'(s) \;=\; b r\, s^{r-1} \bigl(1 - s^r\bigr)^{b-1}, \qquad P''(s) \;=\; 0 \;\Longleftrightarrow\; s^* \;=\; \left(\frac{r - 1}{b r - 1}\right)^{1/r}\]
+    <small>同样，令 \(P(s_{0.5}) = 0.5\)，立刻解出精确的 50% 穿越点：\(s_{0.5} = \bigl(1 - 0.5^{1/b}\bigr)^{1/r}\)。把全部五组经典配置代入验算：</small>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>配置 \((b, r)\)</th>
+          <th>总哈希 \(n = br\)</th>
+          <th>经典阈值 \(t = (1/b)^{1/r}\)</th>
+          <th>精确微积分拐点 \(s^*\)</th>
+          <th>精确 50% 穿越点 \(s_{0.5}\)</th>
+          <th>阈值碰撞率 \(P(t)\)</th>
+          <th>最大相变斜率 \(P'(s^*)\)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>(5, 10)</code></td>
+          <td>50</td>
+          <td><code>0.851340</code></td>
+          <td><code>0.844121</code></td>
+          <td><code>0.815098</code></td>
+          <td><code>0.6723</code></td>
+          <td><code>4.83</code></td>
+        </tr>
+        <tr>
+          <td><code>(10, 10)</code></td>
+          <td>100</td>
+          <td><code>0.794328</code></td>
+          <td><code>0.786793</code></td>
+          <td><code>0.763108</code></td>
+          <td><code>0.6513</code></td>
+          <td><code>4.90</code></td>
+        </tr>
+        <tr>
+          <td><code>(10, 20)</code></td>
+          <td>200</td>
+          <td><code>0.891251</code></td>
+          <td><code>0.889191</code></td>
+          <td><code>0.873561</code></td>
+          <td><code>0.6513</code></td>
+          <td><code>8.70</code></td>
+        </tr>
+        <tr>
+          <td><code>(20, 20)</code></td>
+          <td>400</td>
+          <td><code>0.860892</code></td>
+          <td><code>0.858794</code></td>
+          <td><code>0.844529</code></td>
+          <td><code>0.6415</code></td>
+          <td><code>8.78</code></td>
+        </tr>
+        <tr>
+          <td><strong><code>(20, 450)</code>（Lee+）</strong></td>
+          <td><strong>9,000</strong></td>
+          <td><strong><code>0.993365</code></strong></td>
+          <td><strong><code>0.993360</code></strong></td>
+          <td><strong><code>0.992518</code></strong></td>
+          <td><strong><code>0.6415</code></strong></td>
+          <td><strong><code>170.94</code></strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>请欣赏最后一行 <strong><code>(20, 450)</code></strong> 的惊人数字：当 \(r\) 大到 450 时，近似公式 \(t = 0.993365\) 与精确微积分拐点 \(s^* = 0.993360\) 仅仅相差 <strong>\(5 \times 10^{-6}\)</strong>！而且它在相变处的斜率高达 <strong>170.94</strong>——这意味着相似度仅仅从 \(s = 0.985\) 微挪 1 个百分点到 \(s = 0.995\)，碰撞概率就从 <strong>2.20%</strong> 垂直攀升至 <strong>89.08%</strong>，而在 \(s = 0.998\) 处直接飙到 <strong>99.997%</strong>！</p>
+
+  <div class="insight">
+    <span class="tag">工业界选参对比 · 为什么 Lee et al. 选 t ≈ 0.9934，而 FineWeb / SlimPajama 选 t ≈ 0.75–0.80？</span>
+    在 Lee et al. (2021) 的实验设计中，作者使用的是<strong>文档 5-gram</strong>且为了追求极高的精准度（绝不误杀两篇“主题接近但内容独立”的文章），专门在 \(t \approx 0.9934\) 处拉起了一堵极其苛刻的悬崖墙（实际论文中还配合了额外的 0.8 精确复核阶段）；而在 2023–2026 年面向超大规模网页清洗的 <strong>SlimPajama</strong>（13-gram, \(\tau = 0.8\)）、<strong>FineWeb</strong>（5-gram, \(b = 14, r = 8, n = 112 \implies t \approx 0.719\)，或 \(b = 20, r = 8\)）以及 <strong>Dolma</strong> 中，由于计算预算有限（算 9,000 次 \(\MinHash\) 比算 112 次慢 80 倍！）且希望更激进地清除带广告侧边栏/评论区变体的同源网页，工业界普遍采用 <strong>\(n \in [100, 256],\; t \in [0.72, 0.85]\)</strong> 的高性价比甜蜜区间！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=190">step 190</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=207">step 207</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=214">step 214</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=234">step 234</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=253">step 253</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=272">step 272</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=278">step 278</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=280">step 280</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=282">step 282</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-e2e-pipeline">6 · 工业级端到端 \(\MinHash\text{-}\LSH\) 系统：通用哈希、分桶与 Union-Find 聚类</h2>
+
+  <p>把讲稿里的数学核心变成能在 100 亿篇 Common Crawl 网页上昼夜狂奔的生产级系统（如 HuggingFace <code>datatrove</code>、NVIDIA NeMo Curator、SlimPajama / FineWeb 流水线），还需要补齐最后三块关键工程拼图：</p>
+
+  <h3>6.1 工业五阶段流水线全景</h3>
+  <ol>
+    <li><strong>阶段 1 · 文本轻度归一化与 \(k\)-Shingling</strong>：统一 Unicode（NFKC）、小写化、折叠连续空白、去除无意义标点，再切出词级 5-gram（或 13-gram）集合。</li>
+    <li><strong>阶段 2 · 向量化通用哈希（Universal Hashing）替代 \(n\) 次 <code>mmh3</code></strong>：如果对每篇文档里的 1,000 个 shingle 分别调用 200 次 <code>mmh3.hash(x, seed)</code>，字符串哈希开销高达 20 万次！工业界采用经典的<strong>一次基础哈希 + 向量化线性同余置换</strong>：先用 <code>xxHash64</code> 或 <code>SHA1</code> 把每个 shingle \(x\) 一次性映为 64 位整数 \(v_x\)，再用预生成的随机参数对 \((a_i, c_i)_{i=1}^n\) 与梅森素数 \(p = 2^{61} - 1\) 在 NumPy/C++/GPU 上批量计算：
+      <div class="formula">
+        \[h_i(S) \;=\; \min_{x \in S} \Bigl(\bigl(a_i \cdot v_x + c_i\bigr) \bmod p\Bigr), \qquad i = 1, \dots, n\]
+        <small>利用 SIMD / GPU 广播一次算完所有 \(n\) 个签名，速度相比循环调用字符串哈希暴涨 <strong>20–50 倍</strong>！</small>
+      </div>
+    </li>
+    <li><strong>阶段 3 · MapReduce 按波段分桶（Band Bucketing）</strong>：将每篇文档的 \(n = b \cdot r\) 签名切成 \(b\) 段，对每个波段 \(j\) 发射键值对 <code>((j, hash_band_j), doc_id)</code>，通过分布式 Shuffle 将同波段同签名的文档聚合到一个桶内。如果一个桶内有 \(k\) 篇文档 \([d_1, d_2, \dots, d_k]\)，切忌傻傻地发射 \(\binom{k}{2}\) 条全连接边（一个包含 61,036 篇垃圾广告的巨桶会瞬间产生 <strong>18.6 亿条边</strong>把集群打爆！）——只需用<strong>星形连接（Star Topology）</strong>发射 \(k - 1\) 条边 \((d_1, d_2), (d_1, d_3), \dots, (d_1, d_k)\)，即可保持完全等价的连通性！</li>
+    <li><strong>阶段 4 · 并查集（Union-Find / Connected Components）聚类</strong>：由于两篇近似重复文档可能在任意一个波段碰撞，且可能出现“\(A\) 像 \(B\)、\(B\) 像 \(C\)”的链式传递，我们将所有 \(b\) 个波段产生的候选边送入分布式<strong>并查集（Union-Find）</strong>求取全部<strong>连通分量（Connected Components）</strong>。每个连通分量代表一簇近似重复文档。</li>
+    <li><strong>阶段 5 · 权威代表择优保留（Canonical Selection）</strong>：在每个连通分量内（对应三维空间 Action = <em>Remove all but one</em>），按质量分最高、爬取时间最新、文本最完整或来源域名最权威的规则挑出唯一代表文档保留，其余全部标记删除！</li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">工业界血泪暗礁 · 并查集的“雪球效应（Giant Component / Snowballing）”</span>
+    注意：虽然 \(\Jaccard\) 距离满足三角不等式，但“\(\Jaccard \ge \tau\)”<strong>本身不具备传递性</strong>！假设 \(A\) 与 \(B\) 相似度 0.82，\(B\) 与 \(C\) 相似度 0.82，\(C\) 与 \(D\) 相似度 0.82……经过几步桥接后，链条两端的 \(A\) 与 \(Z\) 可能完全风马牛不相及，却被 Union-Find 误并进同一个超大连通分量并全部删光！工程界（如 FineWeb 与 SlimPajama）常通过三条对策防雪球：① 提高阈值 \(\tau \ge 0.8\) 并在必要时做<strong>精确 \(\Jaccard\) 二次核验</strong>；② 对超大桶（如桶大小 \(k &gt; 10{,}000\) 的高频模板）单独处理而非盲目传递合并；③ 限制单轮合并跳数或改用带中心点约束的贪心聚类。
+  </div>
+
+  <h3>6.2 第二部分全景算法复杂度与适用场景终极对照表</h3>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>去重算法</th>
+          <th>时间复杂度（\(N\) 篇文档）</th>
+          <th>空间 / 通信开销</th>
+          <th>能否捕获近似重复</th>
+          <th>是否破坏文档连贯性</th>
+          <th>典型工业代表</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>朴素两两比较</strong></td>
+          <td>\(O(N^2 \cdot \bar{L})\)（不可执行）</td>
+          <td>\(O(N \cdot \bar{L})\)</td>
+          <td>是（精确 \(\Jaccard\)）</td>
+          <td>否（文档级）</td>
+          <td>仅限 \(N &lt; 10^4\) 玩具测试</td>
+        </tr>
+        <tr>
+          <td><strong>MapReduce 精确文档哈希</strong></td>
+          <td>\(O(N \log N)\)（线性分片）</td>
+          <td>每文档 16B（128-bit）</td>
+          <td><strong>否</strong>（一字改动即失效）</td>
+          <td><strong>否</strong>（完全保连贯）</td>
+          <td>URL/Doc 精确初筛（标配第一步）</td>
+        </tr>
+        <tr>
+          <td><strong>C4 3-Sentence 精确去重</strong></td>
+          <td>\(O(N_{\text{span}} \log N_{\text{span}})\)</td>
+          <td>每 3 句 16B</td>
+          <td>极有限（跨句修改失效）</td>
+          <td><strong>是（严重断层！）</strong></td>
+          <td>T5 C4（2019，现代已弃用）</td>
+        </tr>
+        <tr>
+          <td><strong>后缀数组 ExactSubstr</strong></td>
+          <td>\(O(L_{\text{tot}} \log L_{\text{tot}})\)</td>
+          <td>极高（数倍于语料字节）</td>
+          <td>能抓局部嵌套精确模板</td>
+          <td>直接删除会断层（建议 Loss 遮罩）</td>
+          <td>Lee et al. (2021)</td>
+        </tr>
+        <tr>
+          <td><strong>文档级 \(\MinHash\text{-}\LSH\) + Union-Find</strong></td>
+          <td><strong>\(O(N \cdot (\bar{L} + b \log N))\)</strong>（近线性！）</td>
+          <td>每文档 \(b\) 个波段键（~160–320B）</td>
+          <td><strong>强（精确可调 S 曲线阈值）</strong></td>
+          <td><strong>否</strong>（文档级整篇去留）</td>
+          <td>GPT-3、Gopher、SlimPajama、FineWeb、Dolma、DCLM</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- ==================== 7 Misconceptions ==================== -->
+  <h2 id="sec-misconceptions">7 · 三大高频认知误区剖析</h2>
+
+  <div class="warn">
+    <span class="tag">误区一：“MinHash-LSH 里的相变阈值 \(t = (1/b)^{1/r}\) 就是碰撞概率恰好等于 50% 的位置。”</span>
+    <strong>这是一个流传甚广的近似误解！</strong>当你把 \(s = t = (1/b)^{1/r}\) 精确代入 \(P(s) = 1 - (1 - s^r)^b\) 时，得到的是 \(P(t) = 1 - (1 - 1/b)^b\)——它随着 \(b\) 增大单调趋近于 <strong>\(1 - 1/e \approx 63.21\%\)</strong>（在 \(b=20\) 时为 <strong>64.15%</strong>，在 \(b=5\) 时甚至高达 <strong>67.23%</strong>），绝不是 50%！真正的 50% 穿越点是 \(s_{0.5} = (1 - 0.5^{1/b})^{1/r}\)，总是略微位于 \(t\) 的左侧（因为 \(\ln 2 \approx 0.693 &lt; 1\)）。之所以工程界习惯用 \(t = (1/b)^{1/r}\)，是因为它在大 \(r\) 时与真正的微积分最大斜率拐点 \(s^* = (\frac{r-1}{br-1})^{1/r}\) 几乎重合！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“只要总哈希预算 \(n = b \cdot r\) 固定不变（比如都是 \(n = 200\)），无论怎么拆 \(b\) 和 \(r\)，去重效果都差不多。”</span>
+    <strong>大错特错！固定 \(n = 200\) 时，拆法不同会让相变阈值跨越大半个坐标轴！</strong>动手算两组极端拆法：若取 <code>b = 10, r = 20</code>，相变阈值 \(t = (1/10)^{1/20} \approx \mathbf{0.8913}\)（非常严格，只抓极高相似度文档）；若反过来取 <code>b = 20, r = 10</code>，相变阈值暴跌至 \(t = (1/20)^{1/10} \approx \mathbf{0.7411}\)（宽松得多，大量中度相似文章都会撞在一起）；若取 <code>b = 50, r = 4</code>，阈值更是掉到 <strong>0.376</strong>（灾难性狂删）！<strong>\(n = b \cdot r\) 决定曲线陡峭度的上限（预算），而 \(b\) 与 \(r\) 的比例决定你把这把锋利的刀切在哪个相似度位置！</strong>
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“MinHash 是基于词袋集合重合度的，如果两篇文档共享 90% 的单个高频词（如 the、and、is），MinHash 就会把它们错判为近似重复。”</span>
+    <strong>混淆了 1-gram 词袋与 \(k\)-shingling！</strong>工业界在计算 \(\MinHash\) 前<strong>绝不会</strong>把文档拆成单个词（1-gram），而是提取长度 \(k = 5\) 至 \(13\) 的连续词序列（5-gram / 13-gram shingles）。两篇主题完全不同的英文文章虽然共享几乎全部常见停用词，但它们共享完全一致的连续 5 个词乃至 13 个词的概率极低，其 5-gram \(\Jaccard\) 相似度通常接近 0.00–0.02，绝不会被 \(\LSH\) 误撞！
+  </div>
+
+  <!-- ==================== 8 Quiz ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【核心证明 · MinHash 特征矩阵与 Type Z 行的作用】设有两个文档集合 \(A = \{\text{a}, \text{b}, \text{c}, \text{d}, \text{e}\}\) 与 \(B = \{\text{a}, \text{b}, \text{f}, \text{g}, \text{h}\}\)，而全集 \(\mathcal{U}\) 包含 1,000,000 个其他未出现在 \(A\) 或 \(B\) 中的 shingle。(a) 计算精确 \(\Jaccard(A, B)\)；(b) 请用特征矩阵的 Type \(X\) / Type \(Y\) / Type \(Z\) 三类行严密解释：为什么这 1,000,000 个 Type \(Z\) 行无论在随机置换中被排到多靠前的位置，都丝毫不会改变 \(\Pr[h_\pi(A) = h_\pi(B)]\)？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>精确 \(\Jaccard\) 计算</strong>：交集 \(A \cap B = \{\text{a}, \text{b}\}\)，故 \(|A \cap B| = 2\)；并集 \(A \cup B = \{\text{a}, \text{b}, \text{c}, \text{d}, \text{e}, \text{f}, \text{g}, \text{h}\}\)，故 \(|A \cup B| = 8\)。因此 \(\Jaccard(A, B) = 2 / 8 = \mathbf{0.25}\)。<br>
+        (b) <strong>Type \(Z\) 行的完全无关性证明</strong>：每个 Type \(Z\) 行在列 \(A\) 和列 \(B\) 上的取值均为 <code>[0, 0]</code>（即该元素既不在 \(A\) 中也不在 \(B\) 中）。根据定义，\(h_\pi(A) = \arg\min_{x \in A} \pi(x)\) 只在集合 \(A\) 内部取最小值，根本不会考虑 Type \(Z\) 元素！从随机置换 \(\pi\) 的限制（Restriction）来看，一个在 1,000,008 个元素上的均匀随机置换，限制到大小仅为 8 的子集 \(A \cup B\) 上时，其诱导出的相对先后顺序<strong>依然是 \(A \cup B\) 上的严格均匀随机置换</strong>。因此，决定碰撞与否的依然只有 \(A \cup B\) 中排在最前面的那个元素是否属于 Type \(X\)（概率恒为 \(|X|/(|X|+|Y|) = 2/8 = 0.25\)），与 1,000,000 个 Type \(Z\) 行完全无关！
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【精确计算 · LSH 碰撞公式与单/双参数调优】给定两篇文档的真实 \(\Jaccard\) 相似度为 \(s = 0.80\)：(a) 请手算验证在讲稿示例 \((b = 5, r = 10)\) 与配置 ① \((b = 10, r = 10)\) 下的单波段匹配概率 \(s^r\) 及总碰撞概率 \(1 - (1 - s^r)^b\)；(b) 若你的团队发现 \((b = 10, r = 10)\) 在 \(s = 0.70\) 处仍有 24.91% 的假阳性碰撞率太高了，但又希望把 \(s = 0.90\) 的召回率保持在 90% 以上，参考本文表 4-1 中的 \((10, 20)\) 与 \((20, 20)\)，哪一组更符合要求？请用精确数值说明理由。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>逐项代入验算（\(s = 0.80\)）</strong>：<br>
+        • 单波段全中概率：\(s^{10} = 0.8^{10} \approx \mathbf{0.107374}\)（10.74%）；<br>
+        • 当 \(b = 5, r = 10\)：\(P = 1 - (1 - 0.107374)^5 = 1 - 0.892626^5 \approx 1 - 0.566692 = \mathbf{0.4333}\)（43.33%，与 step 214 吻合）；<br>
+        • 当 \(b = 10, r = 10\)：\(P = 1 - (1 - 0.107374)^{10} = 1 - 0.566692^2 \approx 1 - 0.321140 = \mathbf{0.6789}\)（67.89%，与 step 234 吻合）。<br>
+        (b) <strong>工程选参决策</strong>：应选择 <strong><code>(b = 20, r = 20)</code></strong>！<br>
+        • 对比 \((10, 20)\)：虽然 \(s=0.70\) 的假阳性率压到了极低的 0.80%，但它在 \(s=0.90\) 处的召回率掉到了 <strong>72.64%</strong>，未达到 90% 目标；<br>
+        • 对比 \((20, 20)\)：把 \(b\) 翻倍到 20 后，\(s=0.70\) 的假阳性率依然只有极低的 <strong>1.58%</strong>（比 \((10,10)\) 的 24.91% 狂降近 16 倍！），同时 \(s=0.90\) 的召回率跃升至 <strong>92.52%</strong>，完美双达标——这正是“用更大的总签名数 \(n=400\) 换取更锋利 S 曲线”的经典范例！
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【相变微积分 · 反向设计 \((b, r)\) 参数】假设你的团队要构建一个新的网页预训练语料库，明确要求 \(\LSH\) 的相变阈值精准落在 \(t = (1/b)^{1/r} = 0.80\)，同时总哈希计算预算固定在约 \(n = b \cdot r \approx 160\) 左右。(a) 请利用方程 \((1/b)^{1/r} = 0.80\) 推导出 \(r\) 关于 \(b\) 的闭式表达式，并给出一组满足 \(b \cdot r \approx 160\) 的整数解 \((b, r)\)；(b) 在你设计的这组参数下，\(s = t = 0.80\) 处的单波段匹配概率和总碰撞概率分别是多少？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>闭式反解与整数搜寻</strong>：对 \((1/b)^{1/r} = 0.80\) 两边取自然对数：<br>
+        \[-\frac{\ln b}{r} = \ln(0.80) \;\implies\; r = \frac{\ln b}{\ln(1/0.80)} = \frac{\ln b}{\ln 1.25} \approx 4.4814 \ln b\]
+        同时要求 \(b \cdot r \approx 160\)，即 \(4.4814\, b \ln b \approx 160 \implies b \ln b \approx 35.70\)。试算几个相邻整数：<br>
+        • \(b = 14\)：\(r \approx 4.4814 \times \ln 14 \approx 11.83 \to\) 取 \(r = 12\)，则 \(n = 168\)，实际阈值 \(t = (1/14)^{1/12} \approx \mathbf{0.8026}\)；<br>
+        • \(b = 13\)：\(r \approx 4.4814 \times \ln 13 \approx 11.49 \to\) 取 \(r = 11\) 或 \(12\)（取 \(b=13, r=12\) 得 \(n = 156,\; t = (1/13)^{1/12} \approx \mathbf{0.8075}\)；取 \(b=15, r=12\) 得 \(n=180,\; t = (1/15)^{1/12} \approx \mathbf{0.7980}\)）。<br>
+        因此 <strong>\((b = 14, r = 12, n = 168)\)</strong>（或 \((15, 12)\)）是极其精准的整数解！<br>
+        (b) <strong>阈值处碰撞率核验</strong>（以 \(b = 14, r = 12\) 为例）：单波段匹配概率 \(1/b = 1/14 \approx \mathbf{7.14\%}\)；总碰撞概率 \(1 - (1 - 1/14)^{14} \approx \mathbf{0.6458}\)（64.58%，紧贴普适极限 \(1 - 1/e \approx 63.21\%\)）。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【极限数学 · 为什么阈值处碰撞率恒逼近 \(1 - 1/e\)？】在 Lee et al. (2021) 的 \(b = 20, r = 450\) 配置中，讲稿指出在阈值 \(t = (1/b)^{1/r}\) 处，总碰撞概率 \(P_{\LSH}(t) = 1 - (1 - 1/b)^b \approx 1 - 1/e \approx 0.6321\)。(a) 请从泊松近似（或重要极限）直观解释为什么它等于 \(1 - 1/e\)；(b) 如果某工程师把 \(b = 20, r = 450\) 改成 \(b = 200, r = 450\)（波段数扩大 10 倍），阈值 \(t\) 会怎么变？在新的阈值 \(t'\) 处，总碰撞概率 \(P_{\LSH}(t')\) 是变得更接近 1，还是变得更接近 0.6321？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>泊松近似与重要极限直觉</strong>：我们进行了 \(b\) 次相互独立的波段试验，每次成功（波段内 \(r\) 行全中）的概率恰为 \(p = s^r = 1/b\)，因此成功次数的数学期望恒为 \(\lambda = b \cdot p = 1\)。当 \(b\) 较大时，命中波段数 \(K \sim \operatorname{Binomial}(b, 1/b)\) 趋近于参数 \(\lambda = 1\) 的泊松分布 \(\operatorname{Poisson}(1)\)！零次命中的概率为 \(\Pr[K = 0] = (1 - 1/b)^b \to e^{-1} \approx 0.3679\)，因此至少命中 1 个波段的概率为 \(1 - e^{-1} \approx \mathbf{0.6321}\)。<br>
+        (b) <strong>增大 \(b\) 时的双变化</strong>：<br>
+        • 新阈值左移至 \(t' = (1/200)^{1/450} \approx \mathbf{0.9883}\)（相比原先的 0.9934 更宽松、更容易碰撞）；<br>
+        • 但在<strong>新的阈值 \(t'\) 处</strong>，总碰撞概率 \(P(t') = 1 - (1 - 1/200)^{200} \approx \mathbf{0.6330}\)——它非但没有趋近 1，反而从原先 \(b=20\) 时的 0.6415 <strong>更加贴近极限常数 \(1 - 1/e \approx 0.6321\)</strong>！（只有在原先的旧点 \(s = 0.9934\) 处，碰撞概率才会飙升到 \(1 - (1 - 0.05)^{200} \approx 99.996\%\)。）
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【系统架构 · 大规模 MinHash-LSH 工程踩坑】假设你负责在 100 台 CPU 节点上对 50 亿篇 Common Crawl 网页执行端到端 \(\MinHash\text{-}\LSH\) 文档去重。请针对以下三个真实生产事故给出精确诊断与修复方案：<br>(1) 签名生成阶段耗时高达 5 天，性能剖析显示 92% 的 CPU 时间花在循环调用 <code>mmh3.hash(shingle, seed)</code> 上；<br>(2) Shuffle 阶段某台 Reducer 内存瞬间 OOM 崩溃，日志显示一个波段桶里落入了 80,000 篇几乎相同的电商广告页，代码对桶内文档两两输出了候选边；<br>(3) 运行完 Union-Find 后，发现有一个包含 200 万篇不同新闻的巨型连通分量被一口气删掉了 1,999,999 篇！</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        • <strong>事故 (1) 诊断与修复（重复字符串哈希瓶颈）</strong>：对每个 shingle 反复做 \(n\) 次完整字符串哈希极度浪费 CPU。修复方案：改用<strong>一次基础 64 位哈希 + 向量化通用哈希（Universal Hashing）</strong>，先用 <code>xxHash64</code> 将每个 shingle 一次性映为整数 \(v_x\)，再通过 NumPy/C++ SIMD 向量化计算 \(\min_x ((a_i v_x + c_i) \bmod p)\) 批量产出全部 \(n\) 个签名，提速 20–50 倍。<br>
+        • <strong>事故 (2) 诊断与修复（巨桶二次边爆炸）</strong>：80,000 篇文档若两两连边会产生 \(\binom{80000}{2} \approx 3.2 \times 10^9\) 条边，直接打爆网络与内存！修复方案：在每个波段桶内采用<strong>星形连边（Star Topology）</strong>，只选桶内最小 <code>doc_id</code> 作为枢纽 \(d_0\)，发射 \(k - 1 = 79{,}999\) 条边 \((d_0, d_i)\)，连通分量完全不变，边数暴降 <strong>40,000 倍</strong>！<br>
+        • <strong>事故 (3) 诊断与修复（并查集雪球效应）</strong>：由于 \(\Jaccard \ge \tau\) 不具传递性，加上可能存在低阈值或高频共享样板页充当“桥梁节点”，Union-Find 把大量只有局部重叠的新闻串成了巨型连通分量。修复方案：① 提高 \((b, r)\) 对应的相变阈值（如 \(\tau \ge 0.8\)）并采用更长 shingle（5-gram/13-gram）；② 对候选边（尤其是高度数枢纽节点）增加<strong>精确 \(\Jaccard\) 二次验证</strong>过滤假阳性桥边；③ 限制单桶最大度数或改用带中心代表约束的非传递聚类（确保簇内每篇文档与中心代表的直接相似度均 \(\ge \tau\)）。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_03.html"><span class="dir">← 上一模块</span>3 · 精确去重与哈希函数：从重复灾难到 MapReduce 线性去重</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>5 · 数据配比基础与 Epoch 过拟合陷阱：从基线到 UniMax</a>
+  </div>
+</div></main>
+</body>
+</html>

@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · 推理后训练合成数据：OpenThoughts 深度解剖与反直觉发现 · CS336 Lecture 14</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L14</a><span>数据清洗、去重、配比与合成数据（Data II）</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 格式转换与模型驱动数据过滤</div>
+    <a href="module_01.html">1 · 格式转换（HTML/PDF）与数据过滤统一框架</a>
+    <a href="module_02.html">2 · 过滤实战全景：语言识别、数学、质量分类、毒性与尺度依赖</a>
+    <div class="nav-group">第二部分 · 大规模线性去重算法：精确哈希、MinHash 与 LSH</div>
+    <a href="module_03.html">3 · 精确去重与哈希函数：从重复灾难到 MapReduce 线性去重</a>
+    <a href="module_04.html">4 · 近似去重数学引擎：Jaccard、MinHash 与 LSH 相变推导</a>
+    <div class="nav-group">第三部分 · 预训练数据配比科学（Data Mixing）</div>
+    <a href="module_05.html">5 · 数据配比基础与 Epoch 过拟合陷阱：从基线到 UniMax</a>
+    <a href="module_06.html">6 · 回归驱动配比与跨尺度迁移：RegMix 与 Simulated Epoching</a>
+    <div class="nav-group">第四部分 · 后训练合成数据与代码智能体轨迹工程</div>
+    <a href="module_07.html" class="active">7 · 推理后训练合成数据：OpenThoughts 深度解剖与反直觉发现</a>
+    <a href="module_08.html">8 · 代码智能体轨迹规模化：SWE-smith / SWE-Zero / 12M 与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 14<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=1">可执行 trace · 406 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 7 · 第四部分 · 后训练合成数据与代码智能体轨迹工程</div>
+  <h1>推理后训练合成数据：OpenThoughts 深度解剖与反直觉发现</h1>
+  <p class="lede">在前六个模块中，我们走完了现代大模型预训练数据工厂的四道大关——从原始 HTML/PDF 的<strong>格式转换</strong>、基于分类器与语言模型的<strong>大规模过滤</strong>、线性时间 \(\MinHash\text{-}\LSH\) 的<strong>近似去重</strong>，到 \(\UniMax\)、\(\RegMix\) 与 Simulated Epoching 的<strong>预训练数据配比科学</strong>。然而，一个只吃过互联网自然文本的基座模型，即便拥有渊博的世界知识，仍不会像顶尖数学家或工程师那样展开严谨的多步反思、自我纠错与工具调用。从本模块开始，Lecture 14 正式切入决定当代前沿推理模型上限的关键战场——<strong>中期训练与监督微调的合成数据工程（<code>post_training_data()</code>，steps 353–366）</strong>。你将看到一个令人拍案叫绝的统一洞察：<strong>后训练数据在结构上正是“评测（Evaluation）”的镜像</strong>；并通过逐像素解剖 2025 年最系统的开源推理数据科学实验 <strong>OpenThoughts（1.2M 轨迹，Guha et al., 2025）</strong>，彻底看穿四条推翻绝大多数工程师直觉的硬核实验规律。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-recipe">后训练合成数据三步配方：为什么说它是“评测的镜像”？（Steps 353–357）</a></li>
+      <li><a href="#sec-openthoughts-card">论文精读卡：OpenThoughts 全流程与双原图逐像素解码（Steps 358–366）</a></li>
+      <li><a href="#sec-four-discoveries">四大反直觉实证发现的深度数学与优化剖析（Steps 362–365）</a></li>
+      <li><a href="#sec-bridge-m8">从单轮推理到多步代码智能体：通往模块 8 的工程鸿沟</a></li>
+      <li><a href="#sec-quiz">本模块自测题（5 题 · 阶梯式深度检验）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== SECTION 1 ==================== -->
+  <h2 id="sec-recipe">1 · 后训练合成数据三步配方：为什么说它是“评测的镜像”？</h2>
+
+  <p>在 <code>lecture_14.py</code> 的开篇蓝图（step 9）与收官总结（step 405）中，讲师用一句极其凝练的话概括了中期训练（Mid-training）与监督微调（SFT）阶段的数据范式转移：<strong>“Post-training data: looks like evaluations, use of synthetic data（后训练数据看起来就像评测集，核心武器是合成数据）。”</strong></p>
+
+  <p>这句话为什么直击要害？回顾我们在预训练阶段（模块 1–6）做的全部工作：面对的是几十万亿 token 的<strong>无结构、被动采集的互联网文档流</strong>（网页、书籍、代码快照），我们只能做减法（清洗、过滤、去重）和再加权（配比）。而在后训练阶段，我们的目标不再是让模型泛泛地预测下一个网页词元，而是赋予它<strong>解决高难度目标任务的能力</strong>——解奥数题、写通过全部单元测试的算法代码、分析物理化学推导、或在真实 Git 仓库里排查并修复缺陷。此时，数据生产的形态发生了根本逆转：<strong>构造一套高质量后训练数据集，与构造一套高信度评测基准（Benchmark），在系统架构上几乎是完全对称的镜像！</strong></p>
+
+  <p><code>post_training_data()</code> 开宗明义给出了现代后训练合成数据的<strong>三步统一配方（Recipe，steps 354–357）</strong>：</p>
+
+  <ol>
+    <li><strong>第一步：定义环境集合（Define a set of environments，step 355）</strong>。任务究竟在什么交互边界里展开？对于数学证明或理化推导，环境可以是极简的<strong>无状态单轮文本问答环境</strong>（可选配符号计算器或规则判题器）；对于算法竞赛编程，环境是<strong>轻量级代码沙箱</strong>（编译运行并比对标准输入输出用例）；而对于模块 8 即将剖析的真实软件工程任务，环境则是包含特定 Python 版本、C 扩展库、操作系统依赖与完整 Git 仓库的 <strong>Docker 容器 + Bash 终端</strong>。</li>
+    <li><strong>第二步：定义任务与提示词集合（Define a set of tasks / prompts，step 356）</strong>。在既定环境之上，构造覆盖目标能力谱系的高质量问题池 \(\mathcal{X} = \{x_1, x_2, \dots, x_M\}\)。问题可以来自真实人类历史积累（如 StackExchange 问答、竞赛题库、GitHub Pull Requests），也可以由强语言模型改写演化（如从 LeetCode 演化或从源码自动注入 Bug），还可以由强模型纯合成生成。</li>
+    <li><strong>第三步：从强教师模型采集响应轨迹（Collect responses from a strong model (teacher)，step 357）</strong>。有了问题 \(x \in \mathcal{X}\) 与环境，我们不再雇佣成千上万名人类博士生逐行手写几千 token 长的思考过程，而是调用一个具备强大推理能力的<strong>教师模型（Teacher Model）</strong> \(\pi_{T}\)，对每个问题采样一条或多条完整的思维链与最终答案（或智能体工具交互轨迹）\((r, y) \sim \pi_{T}(\cdot \mid x)\)，经筛选组织后用于训练更小、更快或更专精的<strong>学生模型（Student Model）</strong> \(\pi_{\theta}\)。</li>
+  </ol>
+
+  <h3>1.1 为什么现代推理后训练必须依赖“合成蒸馏”而非纯人工标注？</h3>
+
+  <p>很多初学者会问：既然互联网上已经有大量人类写的数学解答和代码教程，为什么还要用教师模型合成百万级思维链（Chain-of-Thought, CoT）？从信息论与优化几何看，至少存在四道人类标注难以逾越的鸿沟：</p>
+
+  <ul>
+    <li><strong>人类只写“美化后的终稿”，不写“真实的搜索过程”</strong>：教科书与论坛帖子呈现的是精简后的优雅证明，删去了作者尝试错误路径、发现矛盾、回溯修正、边界验算的内部心智活动。但推理模型（如 o1、DeepSeek-R1、QwQ）之所以强大，恰恰在于学会了<strong>试探 → 验证 → 自我纠错（Backtracking &amp; Self-Verification）</strong>的动态搜索算法；强教师模型生成的显式思考轨迹把这种“慢思考算法”以可微分的 token 序列暴露给了学生。</li>
+    <li><strong>成本与吞吐量的数量级差距</strong>：让一位受过专业训练的 STEM 博士手写一条 4,000 token、含详尽验算步骤的竞赛题解需要 30–60 分钟，百万条样本将耗费数亿美元且质量方差极大；而用 32B 级别的开源推理教师模型批量推理，单卡集群在数天内即可稳定吐出 <strong>120 万条（1.2M）</strong>格式高度一致的长思维链。</li>
+    <li><strong>格式与认知分布的一致性</strong>：不同人类作者的符号习惯、跳步幅度、排版风格千差万别，学生模型需要浪费大量容量去拟合无关的文风噪声；单一优秀教师模型输出的轨迹具有高度一致的推理脚手架结构，极大降低了交叉熵优化的方差。</li>
+    <li><strong>可验证与多路径放大</strong>：针对同一道难题，人类通常只给一种标准解法，而教师模型可以轻易以非零温度独立采样 \(K = 16\) 条甚至上百条截然不同的推理路径，为学生提供丰沛的多视角监督信号。</li>
+  </ul>
+
+  <h3>1.2 合成蒸馏的数学本质：前向 \(\KL\) 散度与模式覆盖</h3>
+
+  <p>从概率建模角度看，用教师模型 \(\pi_T\) 在提示词分布 \(p_{\text{prompt}}(x)\) 上生成的合成轨迹 \(z = (r, y)\)（其中 \(r\) 为中间思维链，\(y\) 为最终答案）对学生模型 \(\pi_{\theta}\) 做监督微调（SFT），其最小化的经验损失函数为：</p>
+
+  <div class="formula">\[
+    \mathcal{L}_{\text{SFT}}(\theta)
+    = -\mathbb{E}_{x \sim p_{\text{prompt}}} \;\mathbb{E}_{z \sim \pi_{T}(\cdot \mid x)}
+      \left[ \sum_{t=1}^{|z|} \log \pi_{\theta}\!\bigl(z_t \mid x, z_{&lt;t}\bigr) \right]
+    = \mathbb{E}_{x \sim p_{\text{prompt}}}\!\Bigl[ H\!\bigl(\pi_T(\cdot \mid x)\bigr) + \KL\!\bigl(\pi_T(\cdot \mid x) \,\|\, \pi_{\theta}(\cdot \mid x)\bigr) \Bigr]
+  \]<small>由于教师分布的熵 \(H(\pi_T(\cdot \mid x))\) 与学生参数 \(\theta\) 无关，基于教师合成轨迹的 SFT 严格等价于在提示词分布上最小化教师到学生的<strong>前向 \(\KL\) 散度（Forward KL Divergence）</strong>。请牢记这一等式——它是理解下文 OpenThoughts 四大反直觉发现（尤其是“每题采样 16 条”与“更强模型未必是更好教师”）的数学钥匙！</small></div>
+
+  <p>前向 \(\KL(\pi_T \| \pi_{\theta})\) 具有一个著名统计性质：<strong>模式覆盖（Mode-Covering / Mean-Seeking）</strong>。只要教师分布 \(\pi_T(z \mid x)\) 在某条轨迹 \(z\) 上有非零概率，而学生模型给它分配了极低概率 \(\pi_{\theta}(z \mid x) \to 0\)，损失项 \(-\pi_T(z \mid x) \log \pi_{\theta}(z \mid x)\) 就会剧烈爆炸。这意味着：</p>
+
+  <ul>
+    <li>当每题只采样 \(K=1\) 条轨迹时，经验估计 \(\hat{\pi}_T(\cdot \mid x)\) 坍缩为单点狄拉克分布，学生被迫死记硬背单一偶然路径，梯度方差极高；增大每题采样数 \(K\) 能够更忠实地逼近真实的教师条件分布 \(\pi_T(\cdot \mid x)\)。</li>
+    <li>反过来，如果教师模型 \(\pi_T\) 的推理分布远远超出了小容量学生 \(\pi_{\theta}\) 的表征流形（例如 671B 超大模型做出“一步跃迁”的直觉跳跃），强行用前向 \(\KL\) 逼迫 7B 学生去覆盖它无法内部推演出的跳跃步骤，学生只能退化为“表面背诵口癖”或产生高方差崩溃梯度！</li>
+  </ul>
+
+  <!-- 原创高清 SVG 7-1：评测镜像与后训练三步合成数据统一配方 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 375" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="后训练合成数据三步通用配方与评测镜像双向对称架构图">
+      <defs>
+        <marker id="arr-m7-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="arr-m7-o" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+        </marker>
+        <marker id="arr-m7-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="840" height="375" rx="10" fill="#faf8f3"/>
+      <text x="420" y="28" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">后训练合成数据三步统一配方：评测（Evaluation）的完美镜像</text>
+      <text x="420" y="46" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#78705d">对应 lecture_14.py post_training_data() steps 353–357：环境 × 提示词 × 教师蒸馏轨迹</text>
+
+      <!-- 上半区：三步核心主干 -->
+      <!-- Step 1 -->
+      <rect x="24" y="70" width="224" height="148" rx="9" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="36" y="82" width="66" height="20" rx="10" fill="#1f5a4c"/>
+      <text x="69" y="96" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#ffffff">STEP 1</text>
+      <text x="112" y="96" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">定义交互环境</text>
+      <line x1="36" y1="110" x2="236" y2="110" stroke="#bdd6cc" stroke-width="1"/>
+      <text x="36" y="130" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#2a251d">• 单轮推理环境（M7 OpenThoughts）</text>
+      <text x="46" y="145" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">纯文本数学 / 科学 / 算法题解</text>
+      <text x="36" y="166" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#2a251d">• 多步工具沙箱（M8 SWE Agents）</text>
+      <text x="46" y="181" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">Docker 仓库 / Bash / 单元测试反馈</text>
+      <text x="36" y="204" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#1f5a4c">决定数据生成的系统工程上限与成本</text>
+
+      <path d="M 248 144 L 296 144" fill="none" stroke="#1f5a4c" stroke-width="2" marker-end="url(#arr-m7-g)"/>
+
+      <!-- Step 2 -->
+      <rect x="304" y="70" width="232" height="148" rx="9" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+      <rect x="316" y="82" width="66" height="20" rx="10" fill="#9c7a2a"/>
+      <text x="349" y="96" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#ffffff">STEP 2</text>
+      <text x="392" y="96" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#9c7a2a">构造任务与提示池</text>
+      <line x1="316" y1="110" x2="524" y2="110" stroke="#e4d6ac" stroke-width="1"/>
+      <text x="316" y="130" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#2a251d">三大来源谱系（贯穿 M7 与 M8）：</text>
+      <text x="318" y="148" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">1. 人类题库：StackExchange / GitHub PR</text>
+      <text x="318" y="165" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">2. 半合成任务：真实仓库 + LM 注入缺陷</text>
+      <text x="318" y="182" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">3. 全合成提示：LM 改写演化与题干生成</text>
+      <text x="316" y="204" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#9c7a2a">必须先严筛质量与去重，再进入昂贵生成！</text>
+
+      <path d="M 536 144 L 584 144" fill="none" stroke="#9c7a2a" stroke-width="2" marker-end="url(#arr-m7-o)"/>
+
+      <!-- Step 3 -->
+      <rect x="592" y="70" width="224" height="148" rx="9" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <rect x="604" y="82" width="66" height="20" rx="10" fill="#605690"/>
+      <text x="637" y="96" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#ffffff">STEP 3</text>
+      <text x="680" y="96" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#605690">强教师轨迹采集</text>
+      <line x1="604" y1="110" x2="804" y2="110" stroke="#d5cee8" stroke-width="1"/>
+      <text x="604" y="130" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#2a251d">• 教师选型：可学性 &gt; 绝对榜单分</text>
+      <text x="614" y="145" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">如 QwQ-32B 蒸馏效果胜过 DeepSeek-R1</text>
+      <text x="604" y="166" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#2a251d">• 多路放大：每题独立采样 K 条轨迹</text>
+      <text x="614" y="181" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">OpenThoughts 用 75k × 16 = 1.2M</text>
+      <text x="604" y="204" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#605690">产出 Mid-training / SFT 核心推理语料</text>
+
+      <!-- 下半区：评测 vs 后训练 镜像对比带 -->
+      <rect x="24" y="242" width="792" height="114" rx="9" fill="#ffffff" stroke="#d5cfc0" stroke-width="1.2"/>
+      <text x="420" y="264" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">结构镜像：为什么“会造评测的人，最会造后训练数据”？</text>
+      <line x1="42" y1="274" x2="798" y2="274" stroke="#e5dfd0" stroke-width="1"/>
+
+      <!-- 左侧评测 -->
+      <rect x="42" y="284" width="346" height="58" rx="7" fill="#f5f1e6" stroke="#c8bfa8" stroke-width="1"/>
+      <text x="56" y="303" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">评测基准（Evaluation, Lecture 12）</text>
+      <text x="56" y="320" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" fill="#4c4636">固定环境 + 几百至几千道保留题 + 待测模型生成 → 打分衡量能力</text>
+      <text x="56" y="334" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">核心追求：零污染、高区分度、真实代表性（如 AIME / SWE-bench）</text>
+
+      <!-- 中间双向箭头 -->
+      <path d="M 394 313 L 446 313" fill="none" stroke="#605690" stroke-width="2" marker-start="url(#arr-m7-v)" marker-end="url(#arr-m7-v)"/>
+      <text x="420" y="305" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#605690">镜像对称</text>
+
+      <!-- 右侧后训练 -->
+      <rect x="452" y="284" width="346" height="58" rx="7" fill="#e9f2ee" stroke="#9ec4b8" stroke-width="1"/>
+      <text x="466" y="303" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">后训练合成数据（Post-Training Data, Lecture 14）</text>
+      <text x="466" y="320" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" fill="#4c4636">规模化同构环境 + 万至百万级训练题 + 强教师生成 → 蒸馏塑造能力</text>
+      <text x="466" y="334" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#1f5a4c">核心追求：大规模可扩展、高密度推理过程、严格与评测集防泄漏</text>
+    </svg>
+    <div class="diagram-cap"><strong>原理图 7-1 · 后训练合成数据三步配方与“评测镜像”架构</strong> · 对比 Lecture 12 的评测体系与 Lecture 14 的后训练合成数据：两者共享同一套“环境 → 任务提示 → 模型轨迹”三元骨架，唯一区别在于<strong>用途与规模</strong>——评测把几百道题用来给学生打分，而后训练把同构架构放大 \(100\times\) 到 \(10{,}000\times\)，让强教师先跑一遍再把高质量推理轨迹喂给学生学习（同时必须与评测集做严格的去重与防污染隔离）。</div>
+  </div>
+
+  <!-- ==================== SECTION 2 ==================== -->
+  <h2 id="sec-openthoughts-card">2 · 论文精读卡：OpenThoughts 全流程与双原图逐像素解码</h2>
+
+  <p>在 2025 年初 DeepSeek-R1 引爆开源推理模型浪潮之后，社区涌现了大量号称“复现 R1 蒸馏”的数据集，但绝大多数配方都是凭直觉拼凑的“玄学炼丹”——究竟该选哪些题源？该抽多少题？该用 DeepSeek-R1 还是 QwQ-32B 当教师？每题该采样几次？需不需要用标准答案把做错的样本过滤掉？这些问题此前几乎没有受控消融实验能给出确凿答案。</p>
+
+  <p>2025 年 6 月发布的 <strong>OpenThoughts</strong>（Guha et al., 2025，<a href="https://arxiv.org/abs/2506.04178">arXiv:2506.04178</a>，对应 <code>lecture_14.py</code> steps 358–366）就像推理后训练数据界的 <strong>\(\DCLM\)</strong>：研究团队固定标准学生训练管线，开展了上千次严格受控的消融实验，横向评测了 <strong>27 个人类与合成问题来源</strong>、多种过滤与去重策略、不同强弱教师模型与采样倍数，最终锤炼出了当时开源界最强的公开推理数据集 <strong>OpenThoughts3-1.2M</strong>。</p>
+
+  <div class="paper-card">
+    <h3>论文精读卡 · OpenThoughts: Data Recipes for Reasoning Models</h3>
+    <div class="paper-meta"><span class="org">OpenThoughts / Stanford / UW / UT Austin / Toyota Research Institute 等联合团队</span> · Etash Guha, Ryan Marten, Sedrick Keh, Negin Raoof, Georgios Smyrnis, Hritik Bansal, Marianna Nezhurina, Niklas Muennighoff, Ludwig Schmidt, Alexandros G. Dimakis 等 (2025) · <a href="https://arxiv.org/abs/2506.04178">arXiv:2506.04178</a></div>
+    <div class="tldr">核心突破：把推理后训练数据构造从“拍脑袋大杂烩”升级为<strong>受控变量数据科学</strong>——系统横评 27 个人类与合成数据源，最终精选高信噪比头部题源经严厉清洗（<code>4.07M → 300k</code>）与去重（<code>300k → 190k</code>）后随机抽样 <strong>75,000 道唯一难题</strong>，以 <strong>QwQ-32B</strong> 为教师对每题采样 <strong>16 条推理轨迹</strong>生成 <strong>120 万（1.2M）</strong>条样本，并揭示了四条颠覆直觉的实证铁律。</div>
+
+    <h4>一、核心配方与关键参数总览（steps 358–366）</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead>
+          <tr><th>配方维度</th><th>OpenThoughts3-1.2M 最终选型</th><th>关键设计逻辑与证据</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>最终总规模</strong></td><td><strong>1,200,000（1.2M）条推理轨迹</strong></td><td>并非 120 万道不同的题，而是 <strong>75,000 道精选唯一问题 × 16 条独立回答</strong></td></tr>
+          <tr><td><strong>教师模型</strong></td><td><strong>QwQ-32B</strong>（32B 开源推理模型）</td><td>受控对比中蒸馏给小学生的下游精度反超更强的 <strong>DeepSeek-R1（671B）</strong></td></tr>
+          <tr><td><strong>候选问题来源池</strong></td><td>横评 <strong>27 个人类与合成数据源</strong></td><td>覆盖数学（如 NuminaMath、OpenMath-2-Math）、代码（11+ 源见下图）、科学（化学、物理、StackExchange 等）</td></tr>
+          <tr><td><strong>最终入选聚焦源</strong></td><td>仅保留各领域最顶尖的小规模精锐源</td><td>数学 <code>OpenMath</code>（2.9M）、代码 <code>OpenCode</code>（459k）+ <code>CodeGolf</code>（116k）、科学 <code>Physics</code>（547k）+ <code>Chem</code>（46k）</td></tr>
+          <tr><td><strong>领域配比（75k 题）</strong></td><td>Math <strong>53k</strong>（70.7%）/ Code <strong>16k</strong>（21.3%）/ Science <strong>6k</strong>（8.0%）</td><td>数学作为通用抽象推理引擎占据七成，代码与科学提供互补的符号执行与多学科迁移</td></tr>
+          <tr><td><strong>答案正确性过滤</strong></td><td><strong>不启用</strong>朴素答案过滤（No Answer Filtering）</td><td>实证表明按最终答案真伪筛除样本无助于提升学生表现，反而扭曲难度分布</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>二、原图 ① 逐像素解码：多源异构题库生态（<code>images/openthoughts-sources.png</code>，step 361）</h4>
+    <p>课堂展示的第一张原图截取自 OpenThoughts 论文的候选数据源清单（代码领域子集），它极其直观地体现了真实后训练数据工程的日常工作量：<strong>每一条候选数据源都必须逐一核查题量、来源形态（真实人类论坛 vs 演化合成 vs 全合成）以及底层构造方式</strong>，绝不能闭着眼睛全部倒进训练锅里。</p>
+  </div>
+
+  <!-- 本地原图 7-1：OpenThoughts 候选代码数据源清单 -->
+  <div class="diagram-box">
+    <img src="images/openthoughts-sources.png" alt="OpenThoughts paper excerpt listing candidate coding question sources with question counts and generation descriptions" style="max-width:620px;">
+    <div class="diagram-cap"><strong>课堂原图 · <code>images/openthoughts-sources.png</code>（OpenThoughts 代码候选数据源清单 · step 361）</strong> · 完整列出了 OpenThoughts 消融实验中纳入考察的 11 个代码问题来源，横跨“真实人类极客社区”、“竞赛题演化”、“LLM 过滤混合”与“文档/报错合成”四大谱系——这正是步骤 360 所言“来自 27 个人类与合成数据源”的真实写照。</div>
+  </div>
+
+  <p>为方便你在工程实践中直接检索复用，我们将 <code>images/openthoughts-sources.png</code> 中的<strong>全部 11 个代码候选源及其精确题量与构造机制</strong>逐条结构化归档如下：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>候选代码数据源名称</th><th>原图精确题量</th><th>来源类型</th><th>核心特征与构造细节（原图直译精析）</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>StackExchange CodeGolf</code></td><td><strong>85.9K</strong></td><td>真实人类社区</td><td>StackExchange 编程高尔夫谜题论坛，专攻“用尽可能少的字符数解决精巧编程难题”，思维密度极高</td></tr>
+        <tr><td><code>OpenCodeReasoning</code></td><td><strong>459K</strong></td><td>推理合成 / 竞赛</td><td>大规模代码推理合成集，包含横跨 <strong>28,319 道唯一竞赛编程题</strong>的 <strong>735,255 条 Python 样本</strong></td></tr>
+        <tr><td><code>cognitivecomputations/dolphin-coder</code></td><td><strong>101K</strong></td><td>演化合成</td><td>基于 LeetCode 经典算法题通过提示词演化（Evolved）生成的合成题目</td></tr>
+        <tr><td><code>m-a-p/CodeFeedback-Filtered-Instruction</code></td><td><strong>150K</strong></td><td>真实+合成混合</td><td>真实与合成编程题的混合集，经由 LLM 质量评分器预过滤</td></tr>
+        <tr><td><code>KodCode/KodCode-V1</code></td><td><strong>384K</strong></td><td>全合成多样化</td><td>全合成编程题集，覆盖面从经典算法延伸至特定第三方包（package-specific）用法知识</td></tr>
+        <tr><td><code>Multilingual-Multimodal-NLP/McEval-Instruct</code></td><td><strong>35.8K</strong></td><td>多编程语言</td><td>多语言代码数据集，覆盖代码理解、补全与生成三类任务</td></tr>
+        <tr><td><code>christopher/rosetta-code</code></td><td><strong>75.4K</strong></td><td>多语言人类百科</td><td>经典 Rosetta Code 多语言基础编程习题对照集</td></tr>
+        <tr><td><code>glaiveai/glaive-code-assistant-v3</code></td><td><strong>946K</strong></td><td>商业平台合成</td><td>借助 Glaive 合成数据生成平台批量产出的近百万级代码问题与解答（体量最大但未必最优！）</td></tr>
+        <tr><td><code>StackExchange CodeReview</code></td><td><strong>183K</strong></td><td>真实人类评审</td><td>来自 <code>codereview.meta.stackexchange.com</code> 的真实代码审查与重构讨论问题</td></tr>
+        <tr><td><code>prithivMLmods/Coder-Stat</code></td><td><strong>41.9K</strong></td><td>报错转化合成</td><td>面向代码模式、错误类型与性能分析的语料；作者用 <strong>GPT-4o-mini</strong>（按论文 Figure 16 提示词）将“源码 + 关联报错”转化为可供 LLM 求解的调试题</td></tr>
+        <tr><td><code>OpenCoder-LLM/opc-sft-stage2</code>（含 <code>stage1</code>）</td><td>多子集合集</td><td>文档/教材合成</td><td>由 Python 官方文档与教学材料合成的题库；具体选用 <code>stage2</code> 的 <code>package_instruct</code> 子集，以及 <code>stage1</code> 的 <code>filtered_infinity_instruct</code>、<code>largescale_diverse_instruct</code> 与 <code>realuser_instruct</code> 子集</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note"><span class="tag">细微数字对照提示</span>仔细对照上面两张课堂原图你会发现一个极有意思的细节：在清单图 <code>openthoughts-sources.png</code> 中 <code>StackExchange CodeGolf</code> 标注原始题量为 <strong>85.9K</strong>，而在下一张桑基流程图 <code>openthoughts-pipeline.png</code> 左侧输入端 <code>CodeGolf</code> 标注为 <strong>116k</strong>（源于不同清洗切分版本/多分支题干展开）。养成“交叉核对论文正文清单与主流程图口径”的习惯，是顶尖数据工程师的必备素养。</div>
+
+  <h3>2.1 原图 ② 逐像素解码：OpenThoughts3-1.2M 四级桑基漏斗与精确算术（<code>images/openthoughts-pipeline.png</code>，step 366）</h3>
+
+  <p>如果说 <code>openthoughts-sources.png</code> 展示了“海选阶段琳琅满目的 27 路原料”，那么课堂第二张原图 <code>images/openthoughts-pipeline.png</code> 则是整个 OpenThoughts3-1.2M 最终赢家配方的<strong>精确工程施工图</strong>！请仔细追踪图中每一条色带的粗细变化——你会立刻被其中<strong>极端残酷的前置过滤</strong>与<strong>尾端的 16 倍爆炸放大</strong>所震撼：</p>
+
+  <!-- 本地原图 7-2：OpenThoughts 桑基数据流水线图 -->
+  <div class="diagram-box">
+    <img src="images/openthoughts-pipeline.png" alt="OpenThoughts3-1.2M Sankey pipeline diagram from 4.07M source questions through Filter, Deduplicate, Random Sample to 75k x 16 = 1.2M final examples" style="max-width:740px;">
+    <div class="diagram-cap"><strong>课堂原图 · <code>images/openthoughts-pipeline.png</code>（OpenThoughts3-1.2M 四阶段桑基流水线 · step 366）</strong> · 清晰展示了从 5 个最终胜出的高质量聚焦源（<code>Chem 46k</code>、<code>Physics 547k</code>、<code>OpenCode 459k</code>、<code>CodeGolf 116k</code>、<code>OpenMath 2.9M</code>，合计约 <strong>4.07M</strong> 原始题目）出发，依次经历 <strong>① Filter Questions</strong>（灰色巨幅截断，仅保留 <code>Science 60k + Code 60k + Math 180k = 300k</code>，淘汰率高达 <strong>92.6%</strong>！）、<strong>② Deduplicate Questions</strong>（数学题从 <code>180k</code> 锐减至 <code>80k</code>，科学题从 <code>60k</code> 减至 <code>50k</code>，代码保持 <code>60k</code>，合计 <strong>190k</strong>）、<strong>③ Randomly Sample Questions</strong>（按精心调优的领域配比采样出 <code>Science 6k + Code 16k + Math 53k = 75k</code> 唯一难题），最后在 <strong>④ Generate Multiple Answers</strong> 阶段由 <strong>QwQ-32B</strong> 以 <strong>\(\times 16\)</strong> 放大生成最终 <strong>1.2M</strong> 条推理轨迹！</div>
+  </div>
+
+  <p>让我们把 <code>openthoughts-pipeline.png</code> 中隐藏的每一级精确流量、留存率与领域占比全部算出来，列成一张一目了然的<strong>桑基漏斗账本</strong>：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>流水线阶段</th><th>Science（科学）</th><th>Code（代码）</th><th>Math（数学）</th><th>阶段总计</th><th>本阶段留存率 / 放大倍数</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>0. 原始精选源（Source Datasets）</strong></td><td>Chem <code>46k</code> + Physics <code>547k</code> = <strong>593k</strong></td><td>OpenCode <code>459k</code> + CodeGolf <code>116k</code> = <strong>575k</strong></td><td>OpenMath <strong>2,900k</strong>（2.9M）</td><td><strong>4,068k</strong>（约 4.07M）</td><td>基线 100%（已从 27 源中优中选优）</td></tr>
+        <tr><td><strong>1. 题目过滤（Filter Questions）</strong></td><td><strong>60k</strong>（留存 10.1%）</td><td><strong>60k</strong>（留存 10.4%）</td><td><strong>180k</strong>（留存 6.2%）</td><td><strong>300k</strong></td><td>总留存仅 <strong>7.37%</strong>（砍掉 92.6%！）</td></tr>
+        <tr><td><strong>2. 题目去重（Deduplicate Questions）</strong></td><td><strong>50k</strong>（去重 16.7%）</td><td><strong>60k</strong>（基本无重复）</td><td><strong>80k</strong>（去重 <strong>55.6%</strong>！）</td><td><strong>190k</strong></td><td>本步留存 <strong>63.3%</strong>（累计 4.67%）</td></tr>
+        <tr><td><strong>3. 领域配比随机抽样（Random Sample）</strong></td><td><strong>6k</strong>（占比 <strong>8.0%</strong>）</td><td><strong>16k</strong>（占比 <strong>21.3%</strong>）</td><td><strong>53k</strong>（占比 <strong>70.7%</strong>）</td><td><strong>75k</strong></td><td>本步留存 <strong>39.5%</strong>（累计仅 <strong>1.84%</strong>！）</td></tr>
+        <tr><td><strong>4. 教师多路生成（QwQ-32B × 16）</strong></td><td>\(6\text{k} \times 16 = \) <strong>96k</strong></td><td>\(16\text{k} \times 16 = \) <strong>256k</strong></td><td>\(53\text{k} \times 16 = \) <strong>848k</strong></td><td><strong>1,200k（1.2M）</strong></td><td>每题独立放大 <strong>\(\times 16\)</strong>！</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight"><span class="tag">架构师洞察 · 把 Lecture 14 前六讲的武器全用在了“提问端”！</span>请停下来欣赏这张账本的惊人对称性：整条 OpenThoughts 流水线把 <strong>407 万道题一路压缩到仅剩 7.5 万道（不到 1.9%！）</strong>，才肯启动昂贵的教师模型做 \(\times 16\) 推理生成！它完美复用了你在本讲模块 1–6 学过的三大核心支柱：<strong>① 模块 2 的数据过滤</strong>（剔除表述模糊、过易或低质题目，淘汰 92.6%）、<strong>② 模块 3–4 的去重算法</strong>（仅数学题就挖出超过一半的重复与改写题，180k → 80k，直接省下 100k × 16 = 160 万次无意义的教师长链推理算力！）、<strong>③ 模块 5–6 的领域配比</strong>（以 70.7% Math : 21.3% Code : 8.0% Science 锁定最优泛化配比）。<strong>先在廉价的“问题端”做极致提纯，再在昂贵的“生成端”做高倍放大</strong>——这是后训练合成数据工程的最高性价比法则。</div>
+
+  <!-- ==================== SECTION 3 ==================== -->
+  <h2 id="sec-four-discoveries">3 · 四大反直觉实证发现的深度数学与优化剖析</h2>
+
+  <p><code>lecture_14.py</code> 在 steps 362–365 中特意提炼了 OpenThoughts 论文中最震撼社区的<strong>四条反直觉经验发现（Four Counter-Intuitive Empirical Discoveries）</strong>。每一条都精准击中了工程师初涉后训练合成数据时最容易踩的思维定势。下面我们逐条拆穿表象，深入到概率分布、优化几何与教师–学生动力学层面，把它们的底层机理彻底讲透。</p>
+
+  <h3>3.1 反直觉发现 ①：每题采样 16 条回答，显著胜过用同样预算覆盖更多独立题目（step 362）</h3>
+
+  <p><strong>直觉陷阱</strong>：假如你的 GPU 推理预算恰好够生成 <strong>120 万（1.2M）条</strong>教师回答，而手头有数百万道原始题库，直觉几乎会立刻告诉你：“当然是选 <strong>120 万道各不相同的题目、每题生成 1 条回答</strong>啊！覆盖面广 16 倍，样本之间完全不重复，怎么可能每题重复生成 16 遍还更好？”</p>
+
+  <p><strong>实证反转</strong>：OpenThoughts 在严格控制总训练样本量（甚至控制总生成预算）的消融中发现：<strong>对少量极致精选的难题每题采样多条（\(K = 16\)）推理轨迹，在 AIME、GPQA、LiveCodeBench 等高难推理基准上大幅碾压每题只采样 1 条的方案！</strong>（最终配方正是 \(75{,}000 \times 16 = 1.2\text{M}\)。）</p>
+
+  <p><strong>深层机理剖析（三重叠加效应）</strong>：</p>
+  <ol>
+    <li><strong>目标分布的蒙特卡洛方差缩减（Monte Carlo Variance Reduction）</strong>：回到第 1.2 节的蒸馏损失公式。对于一道复杂难题 \(x\)，教师的条件分布 \(\pi_T(r, y \mid x)\) 是一个高度多峰（Multi-modal）的推理空间——一道数论题既可以用同余分类讨论，也可以用生成函数或数学归纳法。若仅采样 \(K=1\) 条轨迹，学生收到的梯度估计量 \(\hat{g}_1(x) = -\nabla_\theta \log \pi_\theta(z^{(1)} \mid x)\) 方差极大，容易过拟合这条偶然路径中的枝节表达；采样 \(K=16\) 条独立轨迹时，单题梯度估计的方差按 \(1/K\) 缩减，均值方向稳定指向教师真正具备普适性的“解题策略流形”：
+      <div class="formula">\[
+        \Var\!\left(\frac{1}{K}\sum_{k=1}^{K} \nabla_\theta \log \pi_{\theta}\!\bigl(z^{(k)} \mid x\bigr)\right)
+        = \frac{1}{K}\,\Var_{z \sim \pi_T(\cdot \mid x)}\!\Bigl(\nabla_\theta \log \pi_{\theta}(z \mid x)\Bigr)
+      \]<small>多路采样让优化器看清同一问题在不同解法间<strong>共享的核心数学定理、拆解策略与自我检验习惯</strong>，而把单次采样的偶然遣词造句噪声平均掉。</small></div>
+    </li>
+    <li><strong>教会学生“多视角搜索与验证”而非“死背题库”</strong>：在 16 条轨迹中，模型在同一个题干 \(x\) 下反复看到截然不同的切入点、不同的中间尝试与不同的回溯纠错方式。这相当于在监督信号中隐式编码了一棵<strong>推理搜索树（Reasoning Search Tree）</strong>的多个分支，极大增强了学生模型在测试时（Test-time Scaling）的自主探索与反思韧性。</li>
+    <li><strong>质量悬崖效应（Avoid Scraping the Barrel）</strong>：高质量、高难度的独特问题本身是极度稀缺资源（从上节桑基图可知，407 万原始题经严苛清洗去重后仅剩 19 万道合格题！）。为了凑齐 120 万道“互不相同”的题，你被迫放宽过滤阈值、塞进大量低质、重复或过于浅显的尾部水题——<strong>在 \(75\text{k}\) 顶尖宝石上深挖 16 遍，远胜过用 112 万块劣质砂砾把宝石稀释掉！</strong></li>
+  </ol>
+
+  <h3>3.2 反直觉发现 ②：基准分数更高的模型未必是更好的教师——QwQ-32B 击败 DeepSeek-R1（step 363）</h3>
+
+  <p><strong>直觉陷阱</strong>：“蒸馏嘛，当然是找当前地球上榜单分数最高的顶级大模型当老师！DeepSeek-R1（671B 总参 / 37B 激活 MoE）在各项推理榜单上都压过 QwQ-32B 一头，用 DeepSeek-R1 生成的 1.2M 数据去微调 7B 学生，肯定比用 QwQ-32B 强得多吧？”</p>
+
+  <p><strong>实证反转</strong>：OpenThoughts 在严格固定完全相同的问题集与训练超参的对比实验中测得了一个令全行业震动的结论：<strong>用 QwQ-32B 作为教师蒸馏出的学生模型（如 OpenThinker-7B），在多个高难推理基准上的表现系统性地超越了用更强的 DeepSeek-R1 作为教师蒸馏出的学生！</strong></p>
+
+  <p><strong>深层机理剖析（“教师–学生容量鸿沟”与交叉熵几何）</strong>：</p>
+  <p>这一现象在经典知识蒸馏文献（如 Mirzadeh et al., 2020 的 Teacher Assistant 理论）中被称为<strong>教师–学生容量鸿沟（Teacher–Student Capacity Gap）</strong>，而在长思维链推理蒸馏中，这一效应被进一步放大了三个维度：</p>
+
+  <div class="formula">\[
+    \underbrace{\CE\!\bigl(\pi_T(\cdot \mid x),\, \pi_\theta(\cdot \mid x)\bigr)}_{\text{学生实际最小化的训练损失}}
+    = H(\pi_T) + \underbrace{\min_{\theta \in \Theta_{\text{student}}} \KL\!\bigl(\pi_T \,\|\, \pi_\theta\bigr)}_{\text{不可约近似误差（容量鸿沟）}}
+    + \underbrace{\text{优化与泛化误差}}_{\text{随鸿沟增大而恶化}}
+  \]<small>当教师 \(\pi_T\) 的推理跳跃步幅超出学生参数空间 \(\Theta_{\text{student}}\) 可表达的因果推导范围时，不可约近似误差剧增，导致学生无法习得真正的逻辑因果，只能死记表面 token 共现模式。</small></div>
+
+  <ul>
+    <li><strong>维度 A · 推理粒度与“可模仿的思考步幅”</strong>：就像让一位思维跳跃的菲尔兹奖大师给中学生讲奥数，大师顺手写下“由同调代数显然可得”便跳过了五个关键引理，中学生根本跟不上，只能生硬背诵结论；而一位水平高出中学生两档、但每一步推导都老老实实拆开细算的金牌教练（QwQ-32B），输出的思维链更加详尽、显式且步骤连贯。小模型（7B）的注意力头与前馈网络深度有限，<strong>只有在每一步的局部条件熵足够低、前后逻辑跨度落入学生可计算的流形内部时，SFT 梯度才能真正教会它推理算法</strong>。</li>
+    <li><strong>维度 B · 推理长度、自我验证密度与反思习惯</strong>：QwQ-32B 在生成轨迹时倾向于输出更充分的“多角度核验、特例代入检验、错路反思与显式重算”段落。对于学生模型而言，即便这些长链显得略微啰嗦，它们却提供了<strong>极高密度的过程级监督（Process-level Supervision）</strong>，教会学生在测试阶段多花算力去反复检查自己的中间结果。</li>
+    <li><strong>维度 C · 预训练先验与同族模型对齐（Model Family Alignment）</strong>：OpenThoughts 许多核心消融以 Qwen2.5-7B-Instruct 作为学生基座，而 QwQ-32B 本身就是基于 Qwen2.5-32B 训练的同族推理模型。同族师生之间共享高度一致的<strong>词表切分（Tokenizer）、内部知识表示流形与语言风格先验</strong>，使得教师轨迹在学生初始化分布下的初始困惑度（Perplexity）远低于跨族超大规模教师（DeepSeek-R1），微调过程不再需要剧烈破坏学生原有的预训练表示即可平滑吸收推理能力。</li>
+  </ul>
+
+  <div class="warn"><span class="tag">工程铁律 · 选教师必须跑“小规模学生蒸馏消融”，绝不唯排行榜论！</span>正如 <code>lecture_14.py</code> 在后训练总结（step 396）中所强调的：<em>“Responses: from capable models (that are also good teachers)”</em>——<strong>“能做对题”和“能把学生教会”是两种不同的能力！</strong>在花费数万 GPU 小时批量生成百万级合成轨迹之前，务必先在 5k–10k 道代表性题目上用候选教师各跑一轮快速学生 SFT 评测，直接以<strong>蒸馏后学生的真实下游分数</strong>作为挑选教师的唯一黄金标准。</div>
+
+  <h3>3.3 反直觉发现 ③：按最终答案正确性过滤，竟然没有帮助甚至可能有害（step 364）</h3>
+
+  <p><strong>直觉陷阱</strong>：这是最让工程师目瞪口呆的一条发现。“既然数学和编程题都有标准答案或单元测试，那教师生成的 16 条轨迹里肯定有一部分算错了啊！难道不应该用验证器（Verifier）把最终答案错的样本统统扔掉，只保留 100% 正确的样本（Rejection Sampling / Answer Filtering）吗？把错答案喂给学生，难道不会把学生教坏吗？”</p>
+
+  <p><strong>实证反转</strong>：OpenThoughts 专门对比了“对教师回答执行最终答案正确性过滤”与“直接保留全部教师轨迹（不做答案过滤）”，结果发现：<strong>朴素的答案正确性过滤并没有带来性能提升（Answer filtering wasn't helpful），在不少受控设置下甚至略逊于保留全部样本！</strong></p>
+
+  <p><strong>深层机理剖析（贝叶斯难度分布偏移 + 过程监督价值 + 判题器假阴性）</strong>：</p>
+  <p>为什么扔掉错题反而没变好？用一行极其优美的贝叶斯条件概率公式就能让你瞬间豁然开朗！设原始精心筛选后的题目分布为 \(p_{\text{prompt}}(x)\)，教师在题目 \(x\) 上能给出通过判题器验证答案的概率为 \(p_{\text{pass}}(x) \in [0, 1]\)。如果你暴力执行“仅保留判题通过的轨迹”，那么学生实际看到的<strong>有效题目分布 \(q_{\text{filt}}(x)\)</strong> 会发生剧烈的<strong>协变量偏移（Covariate Shift）</strong>：</p>
+
+  <div class="formula">\[
+    q_{\text{filt}}(x)
+    = \Pr\!\bigl(x \mid \text{verified} = 1\bigr)
+    = \frac{p_{\text{prompt}}(x) \cdot p_{\text{pass}}(x)}{\mathbb{E}_{x' \sim p_{\text{prompt}}}\!\bigl[p_{\text{pass}}(x')\bigr]}
+    \;\propto\; p_{\text{prompt}}(x) \cdot p_{\text{pass}}(x)
+  \]<small><strong>致命后果一目了然</strong>：对于平庸简单题（\(p_{\text{pass}}(x) \approx 1.0\)），全部 16 条样本被悉数保留，权重被<strong>人为拔高</strong>；对于真正能拉开能力差距的顶级奥数/科研难题（\(p_{\text{pass}}(x) \approx 0.05\) 甚至 \(0\)），样本被砍掉 95%–100%，整道题从训练集里<strong>彻底消失</strong>！</small></div>
+
+  <p>除了这道致命的<strong>“向简单题坍缩”的难度偏移</strong>之外，还有两个极易被忽视的工程现实共同导致了朴素答案过滤的失效：</p>
+  <ol>
+    <li><strong>强教师在难题上的“错解”，依然蕴含 90%+ 高价值正确推理过程</strong>：当 QwQ-32B 面对一道极难的竞赛题时，它的前 3,500 个 token 往往展示了极其精妙的题意转化、辅助变量构造、子问题拆解和定理调用，仅仅在最后几步出现了一个符号抄错或微小算术失误。在 token 级交叉熵监督下，这 3,500 个 token 的高质量推理结构对学生的正向收益，远远大于最后那 5 个错算 token 的微弱负向噪声——把它整条扔掉，等于为了倒掉半滴脏水而把整盆黄金推理过程泼掉了！</li>
+    <li><strong>自动化判题器的高假阴性率（Verifier False Negatives）</strong>：在真实多学科题库（尤其是开放式符号化简数学题、物理公式推导、化学机理题和带格式的科学问答）中，基于正则或轻量级 LLM-as-a-Judge 的答案比对器存在大量误判（例如将等价表达式 \(\frac{\sqrt{2}}{2}\) 与 \(\frac{1}{\sqrt{2}}\) 判为不等，或因标准答案本身格式残缺而误杀正确长推演）。这些假阴性恰恰集中出现在最复杂、最具表达多样性的高价值题目上。</li>
+    <li><strong>训练样本总量的静默缩水</strong>：在固定生成算力下，过滤会直接砍掉 30%–50% 的总 token 量，导致模型实际看到的推理步骤总数大幅缩水，进一步削弱了数据缩放收益。</li>
+  </ol>
+
+  <div class="note"><span class="tag">深入辨析 · 这是否意味着所有场景都不该做结果过滤？</span><strong>绝非如此！</strong>请精准区分<strong>“单轮纯文本强教师 CoT 蒸馏（OpenThoughts）”</strong>与<strong>“多步有状态智能体交互（模块 8 的 SWE Agents）”</strong>以及<strong>“强化学习（RLVR）”</strong>的本质差异：
+    <ul>
+      <li>在 <strong>OpenThoughts</strong> 中，QwQ-32B 已经是一个极强且推理过程高度规范的教师，主要矛盾是保持高难度题目的覆盖与推理过程密度，因此朴素最终答案过滤弊大于利；</li>
+      <li>在 <strong>模块 8 的 SWE-Zero / 12M 轨迹</strong>（尤其是用仅 <code>1.7B</code> 弱模型高频采样）中，失败轨迹常常表现为陷入死循环、改烂语法或根本找不到相关文件，此时合理的执行过滤（或有机会就测一遍单元测试）就能筛出真正有效的修复策略；</li>
+      <li>在 <strong>RLVR（可验证奖励强化学习）</strong> 阶段，正确性验证器提供的是精确的策略梯度奖惩信号（答错给负奖励而非当作正样本模仿），那里的定位与 SFT 截然不同。</li>
+    </ul>
+  </div>
+
+  <h3>3.4 反直觉发现 ④：小而精的高质量单一源，碾压庞大而多样化的混合大杂烩（step 365）</h3>
+
+  <p><strong>直觉陷阱</strong>：在预训练阶段我们反复强调“多样性是生命线”（模块 5），因此许多团队在构造后训练推理题库时，本能地把网上能找到的所有 27 个题库全部合并进来，心想：“来源越多、题量越大、风格越丰富，泛化能力肯定越强！”</p>
+
+  <p><strong>实证反转</strong>：OpenThoughts 逐一测试了 27 个候选数据源及它们的各种组合，结果再次打破常规——<strong>精选少数高质量、高难度、表述清晰的专注数据源（例如数学领域的 <code>OpenMath-2-Math</code>），远胜于把几十个良莠不齐的大规模数据源拼成“多样化大杂烩”！</strong></p>
+
+  <p>回看第 2.1 节的桑基图 <code>openthoughts-pipeline.png</code>，你会发现 OpenThoughts3-1.2M 最终在 27 个候选源中果断舍弃了绝大多数来源：数学维度几乎<strong>全押 <code>OpenMath</code>（2.9M 精选清洗至 53k）</strong>，代码维度只锁定 <strong><code>OpenCode</code> + <code>CodeGolf</code></strong> 两大高智力密度硬核源（甚至果断放弃了体量高达 946K 的 <code>glaive-code-assistant-v3</code>！），科学维度聚焦 <strong><code>Physics</code> + <code>Chem</code></strong>。</p>
+
+  <p><strong>深层机理剖析（为什么后训练阶段的“质量 > 广度”比预训练更极端？）</strong>：</p>
+  <ol>
+    <li><strong>“垃圾题干 → 幻觉思维链”的放大污染（Garbage-In, Hallucinated-CoT-Out）</strong>：预训练文档即使某段质量平庸，顶多只占几个无关紧要的 token；但在后训练合成管线里，一道<strong>条件缺失、语义含糊、或者本身无解的劣质问题</strong>送入教师模型后，会诱发教师花费数千个 token 进行漫长的胡编乱造、循环纠结与强行自圆其说！一条坏题经过 \(\times 16\) 放大后，就会变成 16 条剧毒的“幻觉长思维链”，直接毒害学生的推理校准能力。</li>
+    <li><strong>推理能力具有强烈的跨域正迁移性</strong>：后训练阶段学生已经通过十万亿 token 预训练掌握了宽广的世界知识（见模块 1–6）。此时 SFT 的核心任务不是再背一遍百科全书，而是<strong>激活并锐化通用深度推理回路（规划、拆解、反证、检验）</strong>。<code>OpenMath-2-Math</code>、<code>OpenCodeReasoning</code> 与 <code>CodeGolf</code> 这类高信噪比、高认知负荷的难题，单位 token 的推理梯度信噪比远高于泛泛的“多样化浅层问答集”。</li>
+    <li><strong>完美呼应本讲核心主线</strong>：这与我们在模块 2 见过的 <strong><code>phi-1</code></strong>（教科书级高纯度过滤让 1.3B 模型步数减少 2.67 倍且 HumanEval 反超 5.49 个百分点）以及 <strong><code>OpenMathText</code></strong>（14.7B 高纯数学语料击败 20 倍数据量基线）构成了跨越 Pre-training → Mid-training → Post-training 的同一条黄金法则：<strong>当算力或样本预算有限时，数据信噪比（Purity）的边际杠杆远远大于盲目的表面多样性。</strong></li>
+  </ol>
+
+  <div class="note"><span class="tag">原始讲义文本勘误微注（lecture_14.py L422）</span>细心对照 <code>lecture_14.py</code> 第 422 行（step 365）的原文，你会发现一句轻微的主谓一致语法小笔误：<code>"Smaller high quality sources (e.g., OpenMath-2-Math) is better than large diverse sources"</code>——主语 <code>sources</code> 为复数，规范英语应作 <code>are better</code>。讲义中这类口语化幻灯片速记丝毫不影响其深刻洞见，但记录下来能让你对照原始 trace 复读时心中有数。</div>
+
+  <!-- 原创高清 SVG 7-2：OpenThoughts 四大反直觉发现全景原理图 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 432" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="OpenThoughts 四大反直觉实证发现与底层机理全景图">
+      <defs>
+        <marker id="arr-d-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="arr-d-w" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="840" height="432" rx="10" fill="#faf8f3"/>
+      <text x="420" y="28" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">OpenThoughts 四大反直觉实证发现：直觉误区 vs 底层科学机理</text>
+      <text x="420" y="46" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#78705d">对应 lecture_14.py steps 362–365 · 每一条都在受控消融中改写了后训练合成数据工程范式</text>
+
+      <!-- 象限 1：左上 - 多样本放大 -->
+      <rect x="20" y="64" width="392" height="170" rx="9" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <rect x="20" y="64" width="392" height="28" rx="9" fill="#e9f2ee"/>
+      <rect x="20" y="84" width="392" height="8" fill="#e9f2ee"/>
+      <text x="34" y="83" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">发现 ① · 多样本放大：75k × 16 胜过 1.2M × 1</text>
+
+      <!-- 象限 1 示意图 -->
+      <rect x="34" y="104" width="100" height="46" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="84" y="123" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#9c7a2a">精选难题 x</text>
+      <text x="84" y="139" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">仅 75k 唯一题</text>
+
+      <path d="M 134 116 L 176 108" fill="none" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-d-g)"/>
+      <path d="M 134 127 L 176 127" fill="none" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-d-g)"/>
+      <path d="M 134 138 L 176 146" fill="none" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-d-g)"/>
+
+      <rect x="182" y="100" width="216" height="58" rx="6" fill="#e9f2ee" stroke="#9ec4b8" stroke-width="1"/>
+      <text x="192" y="116" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#1f5a4c">路径 1：代数化简 + 边界验算</text>
+      <text x="192" y="132" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#1f5a4c">路径 2：反证法 + 错路回溯修正</text>
+      <text x="192" y="148" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#1f5a4c">路径 ...16：共 16 条独立思考分支</text>
+
+      <text x="34" y="178" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">机理：前向 KL 梯度方差按 1/K 缩减</text>
+      <text x="34" y="195" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">• 教会学生“多视角搜索树”而非死背单一偶然路径</text>
+      <text x="34" y="211" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">• 避免为凑 1.2M 唯一题而引入海量低质尾部水题</text>
+      <text x="34" y="226" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">结果：75k × 16 = 1.2M 全面领先 1× 广铺方案</text>
+
+      <!-- 象限 2：右上 - 教师容量鸿沟 -->
+      <rect x="428" y="64" width="392" height="170" rx="9" fill="#ffffff" stroke="#605690" stroke-width="1.4"/>
+      <rect x="428" y="64" width="392" height="28" rx="9" fill="#f0edf8"/>
+      <rect x="428" y="84" width="392" height="8" fill="#f0edf8"/>
+      <text x="442" y="83" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#605690">发现 ② · 强榜单 ≠ 好教师：QwQ-32B 击败 DeepSeek-R1</text>
+
+      <!-- 象限 2 示意图：师生鸿沟标尺 -->
+      <rect x="442" y="106" width="84" height="44" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="484" y="124" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">学生 7B</text>
+      <text x="484" y="139" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#4c4636">容量有限</text>
+
+      <rect x="562" y="104" width="102" height="48" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.6"/>
+      <text x="613" y="122" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#605690">QwQ-32B ✓</text>
+      <text x="613" y="137" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">同族 · 步幅细腻</text>
+      <text x="613" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#605690">最佳蒸馏增益</text>
+
+      <rect x="702" y="106" width="104" height="44" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1" stroke-dasharray="4 3"/>
+      <text x="754" y="124" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">DeepSeek-R1</text>
+      <text x="754" y="139" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#78705d">671B · 鸿沟过大</text>
+
+      <path d="M 562 128 L 532 128" fill="none" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-d-g)"/>
+      <path d="M 702 128 L 670 128" fill="none" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="3 2"/>
+
+      <text x="442" y="178" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">机理：教师–学生容量鸿沟与分布可学性</text>
+      <text x="442" y="195" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">• 超大教师的直觉跳步超出 7B 近似能力，易诱发机械模仿</text>
+      <text x="442" y="211" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">• QwQ-32B 推理显式详尽、且与同族学生先验高度对齐</text>
+      <text x="442" y="226" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">铁律：选教师必看“学生蒸馏后分数”，而非教师自身榜单</text>
+
+      <!-- 象限 3：左下 - 答案过滤无效 -->
+      <rect x="20" y="248" width="392" height="168" rx="9" fill="#ffffff" stroke="#a1522c" stroke-width="1.4"/>
+      <rect x="20" y="248" width="392" height="28" rx="9" fill="#fbf0e5"/>
+      <rect x="20" y="268" width="392" height="8" fill="#fbf0e5"/>
+      <text x="34" y="267" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#a1522c">发现 ③ · 答案过滤无效：警惕贝叶斯难度分布偏移</text>
+
+      <!-- 象限 3 示意图：条形对比（易题暴涨 vs 难题被砍） -->
+      <text x="34" y="297" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="600" fill="#4c4636">简单题（通过率 ≈ 95%）</text>
+      <rect x="172" y="287" width="218" height="14" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="281" y="297" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#1f5a4c">保留 15–16 条 → 权重暴涨！</text>
+
+      <text x="34" y="320" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="600" fill="#4c4636">顶级难题（通过率 ≈ 5%）</text>
+      <rect x="172" y="310" width="28" height="14" rx="3" fill="#a1522c"/>
+      <rect x="204" y="310" width="186" height="14" rx="3" fill="#f5f1e6" stroke="#c8bfa8" stroke-width="1" stroke-dasharray="3 2"/>
+      <text x="297" y="320" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#a1522c">95% 被丢弃 → 难题被“洗出”训练集</text>
+
+      <text x="34" y="348" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">机理：q_filt(x) ∝ p(x) × p_pass(x) 扭曲分布</text>
+      <text x="34" y="365" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">• 难题错解的前 90% 推理过程仍含宝贵拆解与检验信号</text>
+      <text x="34" y="381" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">• 规则判题器对等价符号与科学开放题存在高假阴性误杀</text>
+      <text x="34" y="397" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">结果：保留强教师全部轨迹反而在综合推理上更稳健</text>
+
+      <!-- 象限 4：右下 - 小而精胜大而杂 -->
+      <rect x="428" y="248" width="392" height="168" rx="9" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.4"/>
+      <rect x="428" y="248" width="392" height="28" rx="9" fill="#faf4e1"/>
+      <rect x="428" y="268" width="392" height="8" fill="#faf4e1"/>
+      <text x="442" y="267" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#9c7a2a">发现 ④ · 小而精碾压大而杂：信噪比决定合成上限</text>
+
+      <!-- 象限 4 示意图：漏斗压缩 -->
+      <rect x="442" y="286" width="80" height="44" rx="5" fill="#f5f1e6" stroke="#c8bfa8" stroke-width="1"/>
+      <text x="482" y="305" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#78705d">27 个候选源</text>
+      <text x="482" y="319" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#78705d">良莠不齐</text>
+
+      <path d="M 522 308 L 548 308" fill="none" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-d-g)"/>
+
+      <rect x="554" y="286" width="112" height="44" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="610" y="305" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#9c7a2a">仅留 5 精锐源</text>
+      <text x="610" y="319" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#4c4636">OpenMath 等 4.07M</text>
+
+      <path d="M 666 308 L 692 308" fill="none" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-d-g)"/>
+
+      <rect x="698" y="286" width="108" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="752" y="305" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">清洗去重抽样</text>
+      <text x="752" y="319" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#1f5a4c">仅 1.84% → 75k</text>
+
+      <text x="442" y="348" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">机理：劣质题干 × 16 = 幻觉长链毒药放大器</text>
+      <text x="442" y="365" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">• 含糊或无解的坏题诱发教师漫长胡编，严重污染梯度</text>
+      <text x="442" y="381" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">• 后训练重在激活深度推理回路，纯粹难题跨域迁移极强</text>
+      <text x="442" y="397" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">呼应 M2（phi-1 / OpenMathText）：高纯度精料杠杆最大</text>
+    </svg>
+    <div class="diagram-cap"><strong>原理图 7-2 · OpenThoughts 四大反直觉发现全景解析</strong> · 这四条发现并非孤立的琐碎技巧，而是由同一条底层逻辑串联起来的闭环：<strong>① 严筛极少量高纯度题源（发现 ④）</strong> → <strong>② 在精选难题上多路放大采集（发现 ①）</strong> → <strong>③ 挑选容量与步幅最契合学生的教师（发现 ②）</strong> → <strong>④ 保护高难度题目的过程监督密度不被朴素结果过滤误杀（发现 ③）</strong>。</div>
+  </div>
+
+  <!-- ==================== SECTION 4 ==================== -->
+  <h2 id="sec-bridge-m8">4 · 从单轮推理到多步代码智能体：通往模块 8 的工程鸿沟</h2>
+
+  <p>看完 OpenThoughts 优雅而清晰的 1.2M 流水线，你或许会产生一种错觉：“后训练合成数据好像也没那么难嘛——找一批好题目，上 GPU 跑 16 遍 QwQ-32B 就齐活了！”</p>
+
+  <p>先别高兴太早！OpenThoughts 覆盖的数学、物理、化学与独立算法题，全部属于<strong>单轮静态文本环境（Single-Turn / Stateless Environment）</strong>——输入是一段几百字的纯文本题干，不需要安装任何操作系统包，不需要拉取几百 MB 的真实 Git 仓库，也不需要维护上千个互不兼容的 Docker 运行时镜像。</p>
+
+  <p>一旦我们从“做竞赛题”跨入真实世界的<strong>软件工程智能体（Software Engineering / \(\SWE\) Agents）</strong>——让模型像人类高级工程师一样进入一个陌生的开源代码仓库、浏览跨目录调用链、复现用户报告的 Issue、编辑多个源码文件并跑通全套单元测试——后训练配方中的<strong>第一步“定义环境（Define environments）”</strong>会瞬间从最轻松的配角变成令人窒息的<strong>头号基础设施噩梦</strong>！</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>工程维度</th><th>单轮推理合成数据（本模块 · OpenThoughts）</th><th>多步软件工程智能体数据（模块 8 · SWE 生态）</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>步骤 1 · 交互环境</strong></td><td>近乎零成本的纯文本单轮上下文</td><td><strong>噩梦级基础设施</strong>：数千个异构 Python/C/OS 依赖的脆弱 Docker 镜像</td></tr>
+        <tr><td><strong>步骤 2 · 任务来源</strong></td><td>已有海量公开数学/竞赛题库（<code>OpenMath</code> 等）</td><td>真实 GitHub PR 需耗时复现历史环境；或需在既有容器内<strong>反向注入 Bug</strong>（SWE-smith）</td></tr>
+        <tr><td><strong>步骤 3 · 轨迹形态</strong></td><td>单次长输出 <code>(Prompt → CoT → Answer)</code></td><td>几十轮交互轨迹 <code>(Thought → Bash/Edit Tool → Env Obs)</code>，防“Git 历史作弊”</td></tr>
+        <tr><td><strong>规模瓶颈与破局</strong></td><td>瓶颈在“高质量题目提纯与教师选型”（75k × 16 = 1.2M）</td><td>瓶颈在“容器环境搭建成本”——模块 8 将见证 <strong>SWE-smith、SWE-rebench、SWE-Zero 与 12M 轨迹</strong>如何四大奇招破局！</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>带着这份对照，让我们先用 5 道阶梯式自测题把 OpenThoughts 的四重精髓彻底内化，随后在<strong>模块 8</strong> 中迎战当代大模型后训练数据工程的终极深水区——代码智能体轨迹规模化与 Lecture 14 全讲总复盘！</p>
+
+  <!-- ==================== SECTION 5: QUIZZES ==================== -->
+  <h2 id="sec-quiz">5 · 本模块自测题（5 题 · 阶梯式深度检验）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [基础概念 · 评测镜像与三步配方] 讲师为什么说“后训练数据看起来就像评测（Post-training data looks like evaluations）”？请写出 <code>post_training_data()</code> 的三步统一配方，并指出与预训练数据管线（模块 1–6）最本质的结构差异。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>三步统一配方（steps 354–357）</strong>：① 定义交互环境集合（Environments）；② 定义任务与提示词集合（Tasks / Prompts）；③ 从强教师模型采集推理响应或交互轨迹（Teacher Responses）。</li>
+          <li><strong>与评测的镜像对称性</strong>：评测基准同样由“固定环境 + 任务题集 + 模型生成并评估”构成；差别在于评测用几百到几千道严格保留的题目给目标模型打分，而后训练数据则把同构环境与题库放大数个量级，由强教师先产出高质量轨迹用于蒸馏训练学生模型（同时必须对评测集严格去重防污染）。</li>
+          <li><strong>与预训练数据的本质差异</strong>：预训练面对海量被动抓取的无结构自然文档，核心操作是“减法清洗 + 去重 + 混合配比”；后训练数据则是面向目标能力的“主动构造 + 强教师合成蒸馏”，直接将显式的慢思考搜索与纠错算法编码进训练序列。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [定量计算 · 桑基流水线账本] 结合 <code>images/openthoughts-pipeline.png</code>，完成以下精确核算：<br>
+      (a) OpenThoughts3-1.2M 在进入教师生成阶段前，从 5 个聚焦源（<code>Chem 46k</code>、<code>Physics 547k</code>、<code>OpenCode 459k</code>、<code>CodeGolf 116k</code>、<code>OpenMath 2.9M</code>）一路过滤、去重、抽样后，最终只保留了多少道唯一题目？总累计留存率是多少？<br>
+      (b) 数学领域在“去重（Deduplicate Questions）”一步从 180k 降到 80k，假设每条 QwQ-32B 回答平均消耗 4,000 个输出 token，仅“先去重再生成”这一步就为数学分支节省了多少亿（B）个昂贵的教师推理生成 token？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) 唯一题目数与累计留存率</strong>：原始 5 个聚焦源合计 \(46\text{k} + 547\text{k} + 459\text{k} + 116\text{k} + 2{,}900\text{k} = 4{,}068\text{k}\)（约 4.07M）道题目；经 Filter 剩 <code>300k</code>（留存 7.37%）、经 Deduplicate 剩 <code>190k</code>、经随机抽样最终仅保留 \(6\text{k} + 16\text{k} + 53\text{k} = \mathbf{75\text{k}}\) 道唯一难题。累计留存率仅为 \(75 / 4068 \approx \mathbf{1.84\%}\)，最终通过 \(\times 16\) 多路采样得到 \(75\text{k} \times 16 = \mathbf{1.2\text{M}}\) 条样本。</li>
+          <li><strong>(b) 数学去重节省的推理算力</strong>：数学分支去重剔除了 \(180\text{k} - 80\text{k} = 100\text{k}\) 道重复题（去重率 55.6%）。如果未经去重就直接按 16 倍生成，单这 10 万道重复题就会白白消耗：
+            \[
+              100{,}000 \times 16 \times 4{,}000 = 6.4 \times 10^{9}\text{ tokens} = \mathbf{6.4\text{ B tokens}}
+            \]
+            而且重复题还会破坏后续随机抽样时的真实难度与题型分布（相当于给重复题隐式加权）。这就是为什么模块 3–4 的去重算法必须在教师生成之前执行！</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [深度原理 · 教师选择反直觉] 某团队准备用 7B 的开源基座模型蒸馏一个数学与代码推理模型，负责人坚持认为：“DeepSeek-R1 在 AIME 上的分数比 QwQ-32B 高一大截，因此闭着眼睛选 DeepSeek-R1 当教师肯定最优。”请结合 OpenThoughts 的实证发现与前向 \(\KL\) 蒸馏几何，从三个技术维度有理有据地反驳这一观点，并给出工程上挑选教师的正确流程。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>教师–学生容量鸿沟（Capacity Gap）</strong>：SFT 蒸馏等价于最小化前向 \(\KL(\pi_T \| \pi_\theta)\)。671B 级别的超强教师经常依赖其庞大参数内隐含的高阶直觉完成“多步合一的逻辑跃迁”，7B 学生受限于参数容量无法在内部推演出这种跳跃，强行拟合只会导致高不可约近似误差与表面口癖死记。</li>
+          <li><strong>推理链粒度与过程监督密度</strong>：QwQ-32B 输出的思维链步幅更细腻、显式验算与回溯过程更完整，每一步的局部条件熵更低，刚好落在 7B 学生的可学流形内，能真正教会学生“如何一步步验证和纠错”。</li>
+          <li><strong>同族预训练流形与词表对齐</strong>：若学生是 Qwen2.5-7B，那么同族的 QwQ-32B 与之共享词表与底层表示先验，微调时分布迁移平滑、梯度方差远小于跨族超大模型。</li>
+          <li><strong>正确工程流程</strong>：绝不以教师自身的榜单排名定胜负，而应在 5k–10k 代表性题目上对多个候选教师各生成一小批轨迹、分别微调目标学生，直接以<strong>蒸馏后学生的真实下游评测分数</strong>作为最终教师选型依据。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [数学推导 · 为什么答案过滤反而帮倒忙] 假设题库中有 50% 是教师通过率为 \(90\%\) 的中等题，50% 是教师通过率为 \(10\%\) 的高难竞赛题。每题均由教师独立采样 \(K = 16\) 条推理轨迹。<br>
+      (a) 若不做答案正确性过滤，训练集中中等题与高难题的样本占比各是多少？<br>
+      (b) 若执行朴素的“只保留答案正确轨迹（Answer Filtering）”，请用条件概率公式精确计算过滤后训练集中中等题与高难题的样本占比分别变成了多少！并解释这为何会损害学生在高难基准上的表现。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) 不过滤时的分布</strong>：每题无论难易均贡献 16 条轨迹，因此中等题与高难题在训练集中的样本占比严格保持 <strong>50% : 50%</strong>。</li>
+          <li><strong>(b) 答案过滤后的贝叶斯重加权分布</strong>：由 \(q_{\text{filt}}(x) \propto p_{\text{prompt}}(x) \cdot p_{\text{pass}}(x)\)，总期望通过率为 \(0.5 \times 0.90 + 0.5 \times 0.10 = 0.50\)，因此：
+            <ul>
+              <li>中等题占比飙升至：\(\dfrac{0.5 \times 0.90}{0.50} = \mathbf{90\%}\)（期望每题保留 14.4 条）；</li>
+              <li>高难题占比暴跌至：\(\dfrac{0.5 \times 0.10}{0.50} = \mathbf{10\%}\)（期望每题仅剩 1.6 条，且约有 \((1-0.1)^{16} \approx 18.5\%\) 的高难题连 1 条样本都留不下，直接从训练集中彻底抹除！）。</li>
+            </ul>
+          </li>
+          <li><strong>为何损害高难基准表现</strong>：过滤把原本均衡的难度谱系严重扭曲向简单/中等题，同时把强教师在顶级难题上那些“前 90% 拆解与探索完全精彩、仅末尾出现微小计算失误”的高价值过程监督信号一并丢弃，叠加自动判题器在复杂开放题上的假阴性误杀，最终得不偿失。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [综合决策 · 预算固定的数据工厂权衡] 你手头只有足够让 QwQ-32B 生成 <strong>60 万（600k）条</strong>轨迹的 GPU 预算。手上有两个候选策略：<br>
+      • <strong>方案 A</strong>：把社区收集到的全部 27 个开源题库混合在一起，去重后随机抽 600k 道互不相同的题，每题生成 1 条轨迹，再用正则判题器滤掉错题；<br>
+      • <strong>方案 B</strong>：先通过小规模消融挑出信噪比最高的 3–5 个精锐题源，用强过滤与去重浓缩出最顶尖的 37.5k 道高难清晰题，每题采样 16 条轨迹（\(37.5\text{k} \times 16 = 600\text{k}\)），且不做朴素答案过滤。<br>
+      请综合 OpenThoughts 全部四条反直觉发现，评估两种方案的优劣，并指出在方案 B 的落地执行中还有一个哪些关键细节（如领域配比、评测防污染）绝不能遗漏。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>方案对决</strong>：<strong>方案 B 全面胜出</strong>。方案 A 同时踩中了 OpenThoughts 揭示的三大雷区：① 盲目合并 27 源引入大量模糊/低质题干，诱发教师输出幻觉思维链；② \(K=1\) 单路采样导致每题前向 \(\KL\) 梯度方差极大、无法展示多路径搜索树；③ 朴素正则答案过滤不仅把总有效 token 砍去一大块，还通过贝叶斯偏移把最宝贵的难题洗出训练集。方案 B 则精准兑现了“精锐源（发现 ④）+ 高倍多路放大（发现 ①）+ 强可学教师（发现 ②）+ 保留高难过程监督（发现 ③）”的四维协同。</li>
+          <li><strong>方案 B 落地不可遗漏的三大护栏</strong>：
+            <ul>
+              <li><strong>上游精准去重与评测集防污染</strong>：必须在生成前先做问题级近似去重（参考 <code>OpenMath</code> 180k → 80k 的巨大算力节省），并对 AIME、GPQA、LiveCodeBench 等所有目标评测集做严格的 n-gram 与语义去污染；</li>
+              <li><strong>科学调优领域配比（联动模块 5–6）</strong>：37.5k 题在 Math / Code / Science 之间的占比（参考 OpenThoughts 的 70.7% : 21.3% : 8.0%）应视目标模型定位通过小规模消融微调；</li>
+              <li><strong>格式与明显退化清洗（区别于答案正确性过滤）</strong>：虽然不做朴素答案正确性过滤，但仍需剔除无限复读循环（Repetition Loops）、截断未完成的死轨迹或乱码输出，守住最底线的文本健康度。</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="steps-line">
+    本模块对应可执行 trace 步骤（<code>lecture_14.py</code> L409–L424）：
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=353">step 353 post_training_data()</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=354">step 354–357 三步配方</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=358">step 358–360 OpenThoughts 概览</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=361">step 361 openthoughts-sources.png</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=362">step 362 16× 多路采样</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=363">step 363 QwQ-32B vs R1</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=364">step 364 答案过滤无效</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=365">step 365 小精锐源胜大杂烩</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_14.json&step=366">step 366 openthoughts-pipeline.png</a>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_06.html"><span class="dir">← 上一模块</span>6 · 回归驱动配比与跨尺度迁移：RegMix 与 Simulated Epoching</a>
+    <a class="next" href="module_08.html"><span class="dir">下一模块 →</span>8 · 代码智能体轨迹规模化：SWE-smith / SWE-Zero / 12M 与全讲复盘</a>
+  </div>
+
+</div></main>
+</body>
+</html>

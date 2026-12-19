@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · ZeRO Stage 3（FSDP）与数据并行的极限 · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html" class="active">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 6 · 第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+  <h1>ZeRO Stage 3（FSDP）与数据并行的极限</h1>
+  <p class="lede">ZeRO Stage 1 与 Stage 2 几乎免费切掉了优化器状态和梯度，却仍然卡在“每张卡必须完整装下 \(2\Psi\) 权重”的死胡同里。<strong>ZeRO Stage 3</strong>——在 PyTorch 生态中更广为人知的名字是 <strong>FSDP（Fully Sharded Data Parallel）</strong>——迈出了数据并行能走的最远一步：把<strong>模型参数本身</strong>也切成 \(N_d\) 份，只在某层即将参与计算的前一毫秒按需 \(\AllGather\) 拼出来，算完立刻释放！代价仅仅是多了一次参数 \(\AllGather\)（总通信量从 \(2\Psi\) 涨到 \(3\Psi\)，即 \(1.5\times\)），却换来了静态显存严格的 \(1/N_d\) 线性扩展。然而，就在我们以为“数据并行已经通关”的时刻，幻灯片最后两页亮出了数据并行家族永远无法靠自己翻越的<strong>两座终极高墙</strong>：<strong>临界 Batch Size 天花板</strong>，以及 <strong>ZeRO-3 无法切分的激活显存与跨机通信坍塌</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-zero3-idea">ZeRO Stage 3 / FSDP：把最后一块堡垒（参数）也切碎</a></li>
+      <li><a href="#sec-baby-fsdp">“婴儿版” FSDP 走查与 \(3\Psi\)（\(1.5\times\)）通信总账</a></li>
+      <li><a href="#sec-actual-fsdp">真实世界的 FSDP：双流异步、预取与通信计算重叠</a></li>
+      <li><a href="#card-fsdp">论文深读：PyTorch FSDP（Zhao et al., VLDB 2023）</a></li>
+      <li><a href="#sec-practice">实战精算：Pure BF16 + Kahan 求和与 8×A100 80G 极限表</a></li>
+      <li><a href="#sec-dp-limits">数据并行的两大终极天花板：临界 Batch Size 与激活/通信墙</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-zero3-idea">1 · ZeRO Stage 3 / FSDP：把最后一块堡垒（参数）也切碎</h2>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_08.pdf#page=24">PDF p.24</a> 承接上一页的喜悦与野心：<strong>“We've gotten almost everything for free so far.. lets try to solve <em>all</em> our memory issues”</strong>（到目前为止几乎都是白捡的，现在让我们把所有静态显存问题一锅端！）。</p>
+
+  <p>在 ZeRO Stage 3（论文记为 \(P_{os+g+p}\)）中，每一张 GPU 在静态稳态下<strong>不再持有任何完整张量</strong>——参数（\(2\Psi\)）、梯度（\(2\Psi\)）与优化器状态（\(K\Psi = 12\Psi\)）全部按 \(N_d\) 路均匀切分：</p>
+
+  <div class="formula">
+    \[M_{\text{ZeRO-3}} = \frac{(2 + 2 + K)\cdot \Psi}{N_d} = \frac{16\Psi}{N_d} \qquad \text{（标准混合精度，} K = 12 \text{）}\]
+    <small>代入 ZeRO Figure 1 的经典算例（\(\Psi = 7.5\text{B},\, N_d = 64,\, K = 12\)）：单卡静态显存从 Baseline 的 <strong>120 GB</strong>、Stage 1 的 <strong>31.4 GB</strong>、Stage 2 的 <strong>16.6 GB</strong>，一举暴跌至 \(120 / 64 = 1.875 \approx \mathbf{1.9\text{ GB}}\)！</small>
+  </div>
+
+  <p>乍听起来像天方夜谭：每张卡上明明只有全模型 \(1/N_d\) 的参数，它怎么可能跑完整个神经网络的前向和反向传播？核心手法与 ZeRO Stage 2 如出一辙——<strong>按计算图的执行顺序“按需增量拉取、用完当场销毁”</strong>：</p>
+  <ul>
+    <li>把模型按层（或按单个 Transformer Block）包装成若干个 <strong>FSDP Unit</strong>（幻灯片 p.27 称之为 <em>“conceptually very simple – write a FSDP block wrapper”</em>）；</li>
+    <li>在计算第 \(\ell\) 层之前，所有 \(N_d\) 张卡执行一次跨卡 \(\AllGather\)，临时拼出第 \(\ell\) 层的完整权重 \(W_\ell\)；</li>
+    <li>每张卡用这份完整的 \(W_\ell\) 在自己的局部微批次数据上完成第 \(\ell\) 层的矩阵乘；</li>
+    <li>第 \(\ell\) 层一算完，立刻把不属于自己那 \((N_d-1)/N_d\) 份权重<strong>当场释放（Free）</strong>！显存瞬间回落到稳态的 \(1/N_d\)，再去拉第 \(\ell+1\) 层。</li>
+  </ul>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=24">PDF p.24</a>（ZeRO Stage 3 / FSDP 全量分片原理：\(P_{os+g+p} = \frac{(2+2+K)\Psi}{N_d} = 1.9\text{ GB}\)）</div>
+
+  <!-- ==================== 2 Baby FSDP & 3Ψ comm ==================== -->
+  <h2 id="sec-baby-fsdp">2 · “婴儿版” FSDP 走查与 \(3\Psi\)（\(1.5\times\)）通信总账</h2>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_08.pdf#page=25">PDF p.25</a> 引用了 PyTorch 官方 FSDP 教程的流程图，标题幽默地称其为 <strong>“how it works (baby version)”</strong>（婴儿版——暂不画通信与计算重叠，先把每一步发生的通信数清楚）。让我们沿着图中的两个 Rank、逐个蓝框走完一个 FSDP 单元（包含 \(N\) 层）的完整生命周期：</p>
+
+  <ol>
+    <li><strong>前向传播阶段（Forward）</strong>：
+      <ul>
+        <li><code>LOAD-MODEL SHARD</code>：确认本单元的 \(1/N_d\) 参数分片已在 GPU 上（如果开启了 CPU Offload，此时从主机内存搬入 GPU）；</li>
+        <li><code>ALL-GATHER</code>（<strong>第 1 次参数拉取，通信量 \(\Psi_\ell\)</strong>）：跨所有 DP Rank 收集本单元的完整 BF16 权重；</li>
+        <li><code>FORWARD (LOCAL)</code>：用各自不同的局部微批次 <code>Data</code> 跑本地前向计算，并将本层<strong>中间激活</strong>保存下来供反向使用（图中那条从 <code>FORWARD</code> 跨到 <code>BACKWARD</code> 的弧形箭头——注意：<strong>激活没有被切分！</strong>）；</li>
+        <li><code>FREE FULL WEIGHTS</code>：立即丢弃其他 Rank 的权重分片，只留自己那 \(1/N_d\) 份。</li>
+      </ul>
+    </li>
+    <li><strong>反向传播阶段（Backward）</strong>：
+      <ul>
+        <li><code>ALL-GATHER</code>（<strong>第 2 次参数拉取，通信量 \(\Psi_\ell\)</strong>）：反向传播算激活梯度 \(\frac{\partial \mathcal{L}}{\partial a_{\ell-1}} = W_\ell^\top \frac{\partial \mathcal{L}}{\partial a_\ell}\) 时必须再次用到完整权重 \(W_\ell\)！但前向算完时为了省显存已经把它释放了，所以这里<strong>必须再 \(\AllGather\) 一次</strong>！</li>
+        <li><code>BACKWARD (LOCAL)</code>：结合前向保存的激活与刚拼回的完整权重 \(W_\ell\)，算出激活梯度（传给前一层）与本单元的完整本地权重梯度 \(g_\ell^{(r)}\)；</li>
+        <li><code>REDUCE-SCATTER</code>（<strong>第 3 次通信，归约梯度，通信量 \(\Psi_\ell\)</strong>）：跨所有 Rank 对 \(g_\ell^{(r)}\) 执行 \(\ReduceScatter\)，每张卡只保留自己那 \(1/N_d\) 份精确全局梯度；</li>
+        <li><code>FREE FULL WEIGHTS</code>：再次立刻释放临时拼接的完整权重（以及非自己管辖的梯度；若开启 CPU Offload，把梯度分片卸载回 CPU）。</li>
+      </ul>
+    </li>
+    <li><strong>优化器更新阶段（Optimizer Step）</strong>：
+      <ul>
+        <li><code>UPDATE WEIGHTS (LOCAL)</code>：所有 FSDP 单元反向结束后，每张卡只用本地持有的 \(1/N_d\) 梯度分片与 \(1/N_d\) 优化器状态，直接原地更新自己那 \(1/N_d\) 参数分片！<strong>注意：更新完成后不再需要做第 3 次 \(\AllGather\)</strong>——因为下一步前向本身就会按层 \(\AllGather\)！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <h3>2.1 四级数据并行通信与显存总账（对照 p.25 与 p.27）</h3>
+  <p>把全模型所有 FSDP 单元加总起来（\(\sum_\ell \Psi_\ell = \Psi\)），我们立即得到幻灯片 <a class="chip" href="../../lecture_08.pdf#page=25">PDF p.25</a> 与 <a class="chip" href="../../lecture_08.pdf#page=27">PDF p.27</a> 的终极汇总表：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>数据并行等级</th>
+          <th>每步集合通信明细</th>
+          <th>总通信量（元素数）</th>
+          <th>相对 DDP 通信倍数</th>
+          <th>单卡静态显存（\(K=12\)）</th>
+          <th>幻灯片 p.27 评语</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>朴素 DDP</strong></td>
+          <td>1 × \(\AllReduce\)（梯度）</td>
+          <td>\(2\Psi\)</td>
+          <td>1.0×</td>
+          <td>\(16\Psi\)</td>
+          <td>基线（2× #params）</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO Stage 1</strong>（\(P_{os}\)）</td>
+          <td>1 × \(\ReduceScatter\)（梯度）+ 1 × \(\AllGather\)（参数）</td>
+          <td>\(2\Psi\)</td>
+          <td><strong>1.0×</strong></td>
+          <td>\(4\Psi + \dfrac{12\Psi}{N_d}\)</td>
+          <td><strong>“it's free! – you might as well always do it”</strong></td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO Stage 2</strong>（\(P_{os+g}\)）</td>
+          <td>逐层 \(\ReduceScatter\)（梯度）+ 1 × \(\AllGather\)（参数）</td>
+          <td>\(2\Psi\)</td>
+          <td><strong>1.0×</strong></td>
+          <td>\(2\Psi + \dfrac{14\Psi}{N_d}\)</td>
+          <td><strong>“it's (almost) free (ignoring overhead)”</strong></td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO Stage 3 / FSDP</strong>（\(P_{os+g+p}\)）</td>
+          <td>前向 \(\AllGather\)（参数）+ 反向 \(\AllGather\)（参数）+ 反向 \(\ReduceScatter\)（梯度）</td>
+          <td><strong>\(3\Psi\)</strong></td>
+          <td><strong>1.5×</strong></td>
+          <td><strong>\(\dfrac{16\Psi}{N_d}\)</strong></td>
+          <td><strong>“1.5x comm cost, but that's not bad! (ignoring latency..)”</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">工程补充：一个常被问到的微优化（与两种 PyTorch FSDP 策略）</span>
+    • <strong>最顶层（最后一个 FSDP Unit）其实省了一次 All-Gather</strong>：前向刚算完最后一层，紧接着反向第一步就从最后一层开始，所以最后一层不必“释放完 1 微秒后立刻再拉取”，直接留着复用即可（对 80 层大模型来说省了 \(1/80\)）。<br>
+    • <strong><code>SHARD_GRAD_OP</code> vs <code>FULL_SHARD</code> vs <code>HYBRID_SHARD</code>（HSDP）</strong>：在 PyTorch FSDP 中，<code>FULL_SHARD</code> 就是 ZeRO-3（前向算完即释放权重，\(3\Psi\) 通信）；<code>SHARD_GRAD_OP</code> 在前向后<strong>不释放</strong>完整权重（留到反向结束再释放），因此省掉了反向那次 \(\AllGather\)，退回 \(2\Psi\) 通信，实质就是 ZeRO-2；而 <strong>HSDP（Hybrid Sharded Data Parallel）</strong> 则是把 ZeRO-3 限制在<strong>单个 8 卡高速 NVLink 节点内部</strong>，节点之间只跑 \(2\Psi\) 的 DDP \(\AllReduce\)（或低频同步），巧妙避开了跨慢速 InfiniBand 做逐层高频 \(\AllGather\) 的延迟灾难！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=25">PDF p.25</a>（婴儿版 FSDP 执行图与 \(2\text{ AG}+1\text{ RS}=3\Psi\)）· <a class="chip" href="../../lecture_08.pdf#page=27">PDF p.27</a>（DDP / ZeRO-1/2/3 通信量总评）</div>
+
+  <!-- ==================== 3 Actual FSDP Overlap ==================== -->
+  <h2 id="sec-actual-fsdp">3 · 真实世界的 FSDP：双流异步、预取与通信计算重叠</h2>
+
+  <p>如果真像 p.25 “婴儿版”画的那样——先死等 <code>AG</code> 结束，再跑 <code>FWD</code>，再死等下一层 <code>AG</code>——那 \(3\Psi\) 的通信时间会直接串行加在总训练时间里，GPU 利用率会惨不忍睹。幻灯片 <a class="chip" href="../../lecture_08.pdf#page=26">PDF p.26</a> 随后亮出了 PyTorch FSDP 论文（Zhao et al., VLDB 2023, <a href="https://arxiv.org/pdf/2304.11277.pdf">arXiv:2304.11277</a>）的核心时序图，揭秘生产级 FSDP 如何靠<strong>双 CUDA 流异步预取</strong>把几乎所有通信藏进计算背后。</p>
+
+  <div class="warn">
+    <span class="tag">原幻灯片笔误核对</span>
+    幻灯片 <a class="chip" href="../../lecture_08.pdf#page=26">PDF p.26</a> 标题写作 <em>“Actual picture of how <code>FDSP</code> / ZeRO stage 3 works”</em>（在 p.35、p.63 也出现了同一拼写笔误），正确缩写为 <strong>FSDP</strong>（<strong>F</strong>ully <strong>S</strong>harded <strong>D</strong>ata <strong>P</strong>arallel）。正文中均按规范写作 FSDP，并在对应处标注原页对照。
+  </div>
+
+  <h3>3.1 逐帧拆解 p.26 经典算例：\((W_1 W_0 + W_2 W_0)x = y\)</h3>
+  <p>为什么论文特意挑了一个看似古怪的两分支公式 \(y = (W_1 W_0 + W_2 W_0)x\) 而不是简单的三层链条 \(W_2 W_1 W_0 x\)？正是为了同时展示 FSDP 的<strong>三大硬核调度机制</strong>（图中共有 3 个 FSDP 单元：Unit 0 管 \(W_0\)、Unit 1 管 \(W_1\)、Unit 2 管 \(W_2\)）：</p>
+
+  <ol>
+    <li><strong>CPU 异步派发 + GPU 双流并发（Comp Stream &amp; Comm Stream）</strong>：<br>
+      最顶行的 CPU 主线程只负责把内核按依赖顺序“一口气发射”进两个独立的 CUDA Stream——计算任务进 <code>GPU Comp. Stream</code>（蓝 <code>FWD</code> / 绿 <code>BWD</code>），集合通信进 <code>GPU Comm. Stream</code>（红 <code>AG</code> / 紫 <code>RS</code>），虚线箭头代表发射映射关系。只要 CPU 发射速度够快，GPU 就能同时让 Tensor Core 跑矩阵乘、让 NVLink/IB 跑 NCCL 通信！</li>
+    <li><strong>前向预取（Forward Prefetching）隐藏 \(\AllGather\)</strong>：<br>
+      看时间轴左半段：除了最开头 <code>AG0</code> 没法隐藏（冷启动）之外，就在 <code>GPU Comp. Stream</code> 正在执行 <code>FWD0</code> 的同一瞬间，<code>GPU Comm. Stream</code> 已经在后台提前发射了 <strong><code>AG1</code></strong>！紧接着执行 <code>FWD1</code>（以及共享权重 \(W_0\) 的第二条分支 <code>FWD0</code>）的同时，通信流已经在后台提前拉取 <strong><code>AG2</code></strong>！于是 <code>AG1</code> 与 <code>AG2</code> 的耗时被完美藏进了前向计算时间之下。</li>
+    <li><strong>反向预取 + \(\ReduceScatter\) 重叠 + 即时释放（Parameter Free）</strong>：<br>
+      看时间轴右半段：每当一个单元完成计算（如 <code>FWD1</code>、<code>FWD2</code>、<code>BWD2</code>、<code>BWD1</code>、最后一次 <code>BWD0</code>），紧跟一条细长的<strong>黄色 <code>Parameter Free</code> 条</strong>立刻释放该单元的完整权重（注意：\(W_0\) 在前向中会被两条分支共享复用，因此第一次 <code>FWD0</code> 完后不急于销毁，直到最后一次 <code>BWD0</code> 完成才标黄释放并触发 <code>RS0</code>！）。而在反向计算 <code>BWD0</code> 期间，通信流并行完成了上一单元的梯度归约 <strong><code>RS2</code></strong> 与下一单元的权重预取 <strong><code>AG1</code></strong>；随后在第二次 <code>BWD0</code> 期间并行隐藏了 <strong><code>RS1</code></strong>！</li>
+  </ol>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 385" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="PyTorch FSDP 双流异步预取与通信计算重叠时序图">
+  <defs>
+    <marker id="fs-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#78705d"/>
+    </marker>
+    <marker id="fs-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+    <marker id="fs-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="385" rx="8" fill="#faf8f3"/>
+  <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">真实 FSDP 双流异步执行图（复现 PDF p.26 · Zhao et al. 2023）：(W₁W₀ + W₂W₀)x = y</text>
+
+  <!-- Legend row -->
+  <g transform="translate(88, 38)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">
+    <rect x="0" y="0" width="13" height="13" rx="2" fill="#fbf0e5" stroke="#a1522c"/>
+    <text x="18" y="11">All-Gather (AG)</text>
+    <rect x="115" y="0" width="13" height="13" rx="2" fill="#f0edf8" stroke="#605690"/>
+    <text x="133" y="11">Reduce-Scatter (RS)</text>
+    <rect x="255" y="0" width="13" height="13" rx="2" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="273" y="11">Forward (FWD)</text>
+    <rect x="372" y="0" width="13" height="13" rx="2" fill="#d9ece3" stroke="#1f5a4c"/>
+    <text x="390" y="11">Backward (BWD)</text>
+    <rect x="498" y="0" width="13" height="13" rx="2" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="516" y="11">Parameter Free (释放)</text>
+  </g>
+
+  <!-- Forward / Backward Phase Labels above CPU row -->
+  <text x="230" y="75" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">Forward（前向派发）</text>
+  <line x1="333" y1="64" x2="333" y2="128" stroke="#78705d" stroke-width="1.3" stroke-dasharray="4,3"/>
+  <text x="455" y="75" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">Backward（反向派发）</text>
+
+  <!-- Row 1: CPU Thread Dispatch -->
+  <text x="118" y="107" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">CPU 发射线程</text>
+  <g transform="translate(128, 84)" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" text-anchor="middle">
+    <!-- Forward CPU ops: AG0(16), FWD0(24), AG1(16), FWD1(36), FWD0(26), AG2(16), FWD2(36) => sum=170? Let's make wider & readable -->
+    <rect x="0" y="0" width="22" height="34" rx="2" fill="#fbf0e5" stroke="#a1522c"/><text x="11" y="21" fill="#a1522c">0</text>
+    <rect x="22" y="0" width="28" height="34" rx="2" fill="#e9f2ee" stroke="#1f5a4c"/><text x="36" y="21" fill="#1f5a4c">0</text>
+    <rect x="50" y="0" width="22" height="34" rx="2" fill="#fbf0e5" stroke="#a1522c"/><text x="61" y="21" fill="#a1522c">1</text>
+    <rect x="72" y="0" width="38" height="34" rx="2" fill="#e9f2ee" stroke="#1f5a4c"/><text x="91" y="21" fill="#1f5a4c">1</text>
+    <rect x="110" y="0" width="30" height="34" rx="2" fill="#e9f2ee" stroke="#1f5a4c"/><text x="125" y="21" fill="#1f5a4c">0</text>
+    <rect x="140" y="0" width="22" height="34" rx="2" fill="#fbf0e5" stroke="#a1522c"/><text x="151" y="21" fill="#a1522c">2</text>
+    <rect x="162" y="0" width="40" height="34" rx="2" fill="#e9f2ee" stroke="#1f5a4c"/><text x="182" y="21" fill="#1f5a4c">2</text>
+    <!-- Backward CPU ops: AG2, BWD2, RS2, BWD0, AG1, BWD1, RS1, BWD0, RS0 -->
+    <rect x="208" y="0" width="22" height="34" rx="2" fill="#fbf0e5" stroke="#a1522c"/><text x="219" y="21" fill="#a1522c">2</text>
+    <rect x="230" y="0" width="46" height="34" rx="2" fill="#d9ece3" stroke="#1f5a4c"/><text x="253" y="21" fill="#1f5a4c">2</text>
+    <rect x="276" y="0" width="22" height="34" rx="2" fill="#f0edf8" stroke="#605690"/><text x="287" y="21" fill="#605690">2</text>
+    <rect x="298" y="0" width="28" height="34" rx="2" fill="#d9ece3" stroke="#1f5a4c"/><text x="312" y="21" fill="#1f5a4c">0</text>
+    <rect x="326" y="0" width="22" height="34" rx="2" fill="#fbf0e5" stroke="#a1522c"/><text x="337" y="21" fill="#a1522c">1</text>
+    <rect x="348" y="0" width="46" height="34" rx="2" fill="#d9ece3" stroke="#1f5a4c"/><text x="371" y="21" fill="#1f5a4c">1</text>
+    <rect x="394" y="0" width="22" height="34" rx="2" fill="#f0edf8" stroke="#605690"/><text x="405" y="21" fill="#605690">1</text>
+    <rect x="416" y="0" width="28" height="34" rx="2" fill="#d9ece3" stroke="#1f5a4c"/><text x="430" y="21" fill="#1f5a4c">0</text>
+    <rect x="444" y="0" width="22" height="34" rx="2" fill="#f0edf8" stroke="#605690"/><text x="455" y="21" fill="#605690">0</text>
+  </g>
+  <text x="615" y="105" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">数字 i = FSDP Unit i</text>
+
+  <!-- Row 2: GPU Compute Stream -->
+  <text x="118" y="217" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">GPU 计算流</text>
+  <text x="118" y="232" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">(Comp. Stream)</text>
+
+  <!-- Row 3: GPU Comm Stream -->
+  <text x="118" y="275" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">GPU 通信流</text>
+  <text x="118" y="290" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">(Comm. Stream)</text>
+
+  <!-- GPU Streams timeline starting at x=128 -->
+  <!-- Comm Stream: AG0(128..200), AG1(200..272), AG2_fwd(272..344), AG2_bwd(344..416), gap(416..482), RS2(482..552), AG1_bwd(552..622), RS1(622..692), gap(692..715), RS0(715..785) -->
+  <g font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" text-anchor="middle">
+    <!-- Comm blocks -->
+    <rect x="128" y="252" width="72" height="42" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+    <text x="164" y="277" fill="#a1522c">AG0</text>
+
+    <rect x="200" y="252" width="72" height="42" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+    <text x="236" y="277" fill="#a1522c">AG1</text>
+
+    <rect x="272" y="252" width="72" height="42" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+    <text x="308" y="277" fill="#a1522c">AG2</text>
+
+    <rect x="344" y="252" width="72" height="42" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+    <text x="380" y="277" fill="#a1522c">AG2</text>
+
+    <rect x="482" y="252" width="70" height="42" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+    <text x="517" y="277" fill="#605690">RS2</text>
+
+    <rect x="552" y="252" width="70" height="42" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+    <text x="587" y="277" fill="#a1522c">AG1</text>
+
+    <rect x="666" y="252" width="64" height="42" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+    <text x="698" y="277" fill="#605690">RS1</text>
+
+    <rect x="730" y="252" width="62" height="42" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+    <text x="761" y="277" fill="#605690">RS0</text>
+
+    <!-- Comp blocks + Free markers -->
+    <!-- FWD0 starts after AG0 finishes (x=200), overlaps AG1 -->
+    <rect x="200" y="196" width="38" height="42" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="219" y="221" fill="#1f5a4c" font-size="9.5">FWD0</text>
+
+    <!-- FWD1 starts after AG1 finishes (x=272), overlaps AG2 + Free 1 + FWD0 (2nd branch) -->
+    <rect x="272" y="196" width="46" height="42" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="295" y="221" fill="#1f5a4c" font-size="9.5">FWD1</text>
+    <rect x="318" y="196" width="12" height="42" rx="2" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+    <text x="324" y="221" fill="#5c4d22" font-size="8.5">1</text>
+
+    <rect x="330" y="196" width="36" height="42" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="348" y="221" fill="#1f5a4c" font-size="9">FWD0</text>
+
+    <!-- FWD2 starts after AG2_fwd finishes (x=366), + Free 2 -->
+    <rect x="366" y="196" width="44" height="42" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="388" y="221" fill="#1f5a4c" font-size="9.5">FWD2</text>
+    <rect x="410" y="196" width="12" height="42" rx="2" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+    <text x="416" y="221" fill="#5c4d22" font-size="8.5">2</text>
+
+    <!-- BWD2 starts after AG2_bwd finishes (x=424), + Free 2 -->
+    <rect x="424" y="196" width="48" height="42" rx="5" fill="#d9ece3" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="448" y="221" fill="#1f5a4c" font-size="9.5">BWD2</text>
+    <rect x="472" y="196" width="12" height="42" rx="2" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+    <text x="478" y="221" fill="#5c4d22" font-size="8.5">2</text>
+
+    <!-- BWD0 (1st branch) overlaps RS2 -->
+    <rect x="484" y="196" width="42" height="42" rx="5" fill="#d9ece3" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="505" y="221" fill="#1f5a4c" font-size="9.5">BWD0</text>
+
+    <!-- BWD1 after AG1_bwd (552..622), + Free 1 -->
+    <rect x="622" y="196" width="44" height="42" rx="5" fill="#d9ece3" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="644" y="221" fill="#1f5a4c" font-size="9.5">BWD1</text>
+    <rect x="666" y="196" width="11" height="42" rx="2" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+    <text x="671.5" y="221" fill="#5c4d22" font-size="8.5">1</text>
+
+    <!-- BWD0 (2nd branch) overlaps RS1, + Free 0 -->
+    <rect x="677" y="196" width="42" height="42" rx="5" fill="#d9ece3" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="698" y="221" fill="#1f5a4c" font-size="9.5">BWD0</text>
+    <rect x="719" y="196" width="11" height="42" rx="2" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+    <text x="724.5" y="221" fill="#5c4d22" font-size="8.5">0</text>
+  </g>
+
+  <!-- Key dashed dispatch arrows from CPU to GPU streams -->
+  <line x1="139" y1="118" x2="139" y2="250" stroke="#a1522c" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-red)"/>
+  <line x1="164" y1="118" x2="212" y2="194" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-teal)"/>
+  <line x1="189" y1="118" x2="225" y2="250" stroke="#a1522c" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-red)"/>
+  <line x1="219" y1="118" x2="290" y2="194" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-teal)"/>
+  <line x1="279" y1="118" x2="300" y2="250" stroke="#a1522c" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-red)"/>
+  <line x1="347" y1="118" x2="375" y2="250" stroke="#a1522c" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-red)"/>
+  <line x1="415" y1="118" x2="508" y2="250" stroke="#78705d" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-arr)"/>
+  <line x1="465" y1="118" x2="578" y2="250" stroke="#a1522c" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-red)"/>
+  <line x1="533" y1="118" x2="688" y2="250" stroke="#78705d" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-arr)"/>
+  <line x1="583" y1="118" x2="752" y2="250" stroke="#78705d" stroke-width="1" stroke-dasharray="3,2" marker-end="url(#fs-arr)"/>
+
+  <!-- Overlap highlight annotations below -->
+  <path d="M 200 302 L 200 310 L 344 310 L 344 302" fill="none" stroke="#1f5a4c" stroke-width="1.3"/>
+  <text x="272" y="325" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">前向预取重叠：AG1/AG2 藏于 FWD0/1 下</text>
+
+  <path d="M 484 302 L 484 310 L 552 310 L 552 302" fill="none" stroke="#605690" stroke-width="1.3"/>
+  <text x="518" y="325" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">RS2∥BWD0</text>
+
+  <path d="M 666 302 L 666 310 L 724 310 L 724 302" fill="none" stroke="#605690" stroke-width="1.3"/>
+  <text x="695" y="325" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">RS1∥BWD0</text>
+
+  <!-- Bottom takeaway -->
+  <rect x="28" y="339" width="764" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+  <text x="410" y="360" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">理想条件（计算时间 ≥ 单层通信时间）：3Ψ 通信几乎完全被双流重叠掩盖，峰值显存仅多出约 2 个未分片单元（当前 + 预取）</text>
+</svg>
+    <div class="diagram-cap">图 6-1：PyTorch FSDP（ZeRO Stage 3）针对 \((W_1 W_0 + W_2 W_0)x = y\) 的双流异步重叠与参数预取时序图（精准对照 <a class="chip" href="../../lecture_08.pdf#page=26">PDF p.26</a> 与 Zhao et al. 2023）。注意共享权重 \(W_0\) 的复用时机，以及每块用完即释的黄色 <code>Parameter Free</code> 标记。</div>
+  </div>
+
+  <!-- ==================== 4 Paper Card: PyTorch FSDP ==================== -->
+  <h2 id="card-fsdp">4 · 论文深读：PyTorch FSDP（Zhao et al., VLDB 2023）</h2>
+
+  <div class="paper-card" id="paper-fsdp">
+    <h3>PyTorch FSDP: Experiences on Scaling Fully Sharded Data Parallel</h3>
+    <div class="paper-meta"><span class="org">Meta AI</span> · Yanli Zhao, Andrew Gu, Rohan Varma, Liang Luo, Chien-Chin Huang, Min Xu, Less Wright, Hamid Shojanazeri, Myle Ott, Sam Shleifer, Alban Desmaison, Can Balioglu, Pritam Damania, Bernard Nguyen, Geeta Chauhan, Yuchen Hao, Ajit Mathews, Shen Li · PVLDB Vol. 16, No. 12 (2023) · <a href="https://arxiv.org/abs/2304.11277">arXiv:2304.11277</a></div>
+    <div class="tldr">一句话定位：将 ZeRO-3 的理论蓝图工程化为 PyTorch 原生一等公民，凭借 <code>FlatParameter</code> 扁平化、双流预取重叠、动态显存限速器（Rate Limiter）与混合分片（HSDP），把数据并行的可训规模从十亿级一路推进到 1 万亿参数。</div>
+
+    <h4>背景与核心工程挑战</h4>
+    <p>把论文里的 ZeRO-3 搬进生产级集群会撞上三个极难缠的底层坑：① <strong>小张量通信碎片化</strong>——逐个参数（weight、bias、norm）分别发 All-Gather 会把 NCCL 延迟打爆；② <strong>CPU 派发过快导致的“预取 OOM”</strong>——如果 CPU 线程一口气把未来 10 个 FSDP 单元的 <code>All-Gather</code> 全部压进通信队列，CUDA 缓存分配器会在前向还没跑到第 2 层时就提前申请出 10 层的未分片权重缓冲，反而触发虚假 OOM！③ <strong>动态显存碎片与跨机延迟</strong>。</p>
+
+    <h4>三大关键设计</h4>
+    <ul>
+      <li><strong><code>FlatParameter</code> 单元打包</strong>：每个 FSDP Unit（典型粒度为一个 Transformer Decoder Layer）把内部所有子参数首尾拼接成一块连续的一维 <code>FlatParameter</code>，确保每次 <code>All-Gather</code> 与 <code>Reduce-Scatter</code> 都是单次大块连续带宽饱和传输。</li>
+      <li><strong>通信计算重叠 + 显存限速器（Rate Limiter）</strong>：使用独立的通信 CUDA Stream 实现前向/反向 <code>All-Gather</code> 预取和 <code>Reduce-Scatter</code> 重叠；同时专门引入一个<strong>在途通信限流器</strong>，强制限制同一时刻最多只允许 1–2 个未完成的 <code>All-Gather</code> 在途，彻底根治 CPU 跑太快导致的预取 OOM 与显存抖动。</li>
+      <li><strong>延迟初始化（Deferred Initialization）与混合分片（HSDP）</strong>：借助 PyTorch <code>meta</code> 设备实现万亿参数模型的零单卡峰值初始化；在超大集群上支持 <code>HYBRID_SHARD</code>（机内 8 卡 FSDP + 机间 DDP），在内存够用时把跨机通信从 \(3\Psi\) 降回 \(2\Psi\) 并消除跨机同步抖动。</li>
+    </ul>
+
+    <h4>关键实测结果</h4>
+    <p>论文在最多 <strong>512 张 NVIDIA A100（80 GB）</strong> 集群上对 GPT 系列模型从 7B 一路扩展至 <strong>1T（1 万亿）参数</strong>：在 175B 规模下可稳定维持高吞吐（~150–160 TFLOP/s/GPU 区间，配合恰当的重计算与大微批），并在 Meta 内部直接支撑了后续包括 <strong>Llama 3</strong> 在内的大规模 4D 并行训练基础设施（FSDP 作为最外层 DP 维度的标准实现）。</p>
+  </div>
+
+  <!-- ==================== 5 Practice: 8x A100 80G ==================== -->
+  <h2 id="sec-practice">5 · 实战精算：Pure BF16 + Kahan 求和与 8×A100 80G 极限表</h2>
+
+  <p>纸上公式再漂亮，真到开卡跑实验的那天，最灵魂的一问永远是幻灯片 <a class="chip" href="../../lecture_08.pdf#page=28">PDF p.28</a> 的标题：<strong>“ZeRO in practice: will it fit?”</strong>（实战中到底装不装得下？）。这一页引入了一个非常前沿且实用的工程技巧——<strong>Pure BF16 训练配合 Kahan 补偿求和（Kahan Summation）</strong>——并给出了 <strong>8×A100 80 GB</strong> 单机节点上四级数据并行的精确最大模型容量表。</p>
+
+  <h3>5.1 什么是 Kahan 求和？为什么能把静态显存从 16 B 压到 12 B/param？</h3>
+  <p>回忆模块 4 第 4.1 节的痛点：直接用 BF16 累加微小权重更新 \(\theta \leftarrow \theta - \eta \Delta\) 会发生“大数吃小数”，所以传统混合精度必须花 4 字节存 FP32 主权重，外加 4B+4B 存 FP32 的 Adam 动量 \(m, v\)（总计 16 B/param）。</p>
+  <p>现代训练实践（如 Zammar et al. / PyTorch TorchTitan / DeepSeek-V3 等探索的纯 BF16 优化器方案）发现两条瘦身路径：</p>
+  <ol>
+    <li><strong>动量降为 BF16（less beefy optimizer states）</strong>：实验表明 Adam 的一阶动量 \(m\) 和二阶动量 \(v\) 在很多规模下可以安全降为 <strong>BF16（各 2 字节）</strong>，因为它们的动态范围有 8 位指数兜底，对 7 位尾数误差有一定容忍度；</li>
+    <li><strong>Kahan 补偿求和（Kahan Compensated Summation）替代/等价 FP32 主权重</strong>：不存 FP32 主权重，而是给每个 BF16 权重 \(w\) 配一个同等大小的 2 字节 BF16 <strong>截断误差补偿项 \(c\)</strong>。每步更新时先补偿上次被吞掉的残差，再把本次新的舍入残差记进 \(c\)：
+      <div class="formula">
+        \[u = \Delta w - c, \qquad w_{\text{new}} = \mathrm{bf16}(w + u), \qquad c_{\text{new}} = \mathrm{bf16}\!\left((w_{\text{new}} - w) - u\right)\]
+        <small>数学直觉：一对 BF16 \((w, c)\)（共 2+2 = 4 字节）就能在加法累加中等效出约 15–16 位有效尾数精度，几乎完全消除小更新量被舍入归零的现象，同时全程保持纯 BF16 计算！</small>
+      </div>
+    </li>
+  </ol>
+
+  <p>无论你采用“BF16 参数 (2B) + BF16 梯度 (2B) + FP32 主权重 (4B) + BF16 动量 \(m,v\) (2B+2B)”，还是幻灯片 p.28 所说的 <em>“Let's say BF16 for everything but the master weights – 12 bytes per param”</em>，每一参数的静态总账都从 16 字节瘦身到了 <strong>12 字节</strong>（其中未切分基准：参数 2B、梯度 2B、优化器状态 \(K = 8\text{ B}\)）！</p>
+
+  <h3>5.2 精确复算 p.28 表格：8×A100 80 GB 节点上的理论静态天花板</h3>
+  <p>假设单卡 HBM 容量为 \(80\text{ GB}\)，卡数 \(N_d = 8\)（单机满配 8×A100 80G），我们逐行核对幻灯片 p.28 的每一个公式与数字，并把标准 16 B/param 口径列在最右侧作对照：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>方案</th>
+          <th>p.28 每参数字节公式（12 B 口径）</th>
+          <th>每参数字节数</th>
+          <th>p.28 最大参数量（\(80 / \text{B}\)）</th>
+          <th>对照：标准 16 B 口径最大参数量</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Baseline（朴素 DDP）</strong></td>
+          <td>\(12\)</td>
+          <td>12.00 B</td>
+          <td>\(80 / 12 = \mathbf{6.66\ldots\text{ B}}\)</td>
+          <td>\(80 / 16 = 5.00\text{ B}\)</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO Stage 1</strong></td>
+          <td>\(2\text{ (param)} + 2\text{ (grad)} + \dfrac{8\text{ (state)}}{8} = \mathbf{5}\)</td>
+          <td>5.00 B</td>
+          <td>\(80 / 5 = \mathbf{16\text{ B}}\)</td>
+          <td>\(80 / (4 + 12/8) = 80 / 5.5 = 14.55\text{ B}\)</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO Stage 2</strong></td>
+          <td>\(2\text{ (param)} + \dfrac{10\text{ (grad + state)}}{8}\)</td>
+          <td>3.25 B</td>
+          <td>\(80 / 3.25 = \mathbf{24.62\text{ B}}\)</td>
+          <td>\(80 / (2 + 14/8) = 80 / 3.75 = 21.33\text{ B}\)</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO Stage 3（FSDP）</strong></td>
+          <td>\(\dfrac{12}{8}\)</td>
+          <td>1.50 B</td>
+          <td>\(80 / 1.5 = \mathbf{53.33\text{ B}}\)</td>
+          <td>\(80 / (16/8) = 80 / 2.0 = 40.00\text{ B}\)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="warn">
+    <span class="tag">导师泼冷水：理论 53.33 B 真的能在 8×A100 80G 上训起来吗？</span>
+    <strong>绝对不行！</strong> p.28 这张表是<strong>把 80 GB 显存 100% 全部押给静态模型状态</strong>算出来的理论绝对上界——里面为<strong>动态激活显存、FSDP 当前层+预取层的临时未分片权重缓冲、CUDA/NCCL 上下文（常占 2–4 GB）以及显存分配器碎片</strong>留下的空间是 <strong>0 GB</strong>！<br>
+    在真实的 8×A100 80G 工程训练中，即便开满激活重计算（Activation Checkpointing），通常也只能把静态状态控制在单卡 45–55 GB 以内，对应 ZeRO-3 实际舒适上限大约在 <strong>30B–35B 左右</strong>（53B 会因为一层完整权重 + 激活瞬间 OOM）。而当你试图继续把模型放大到 70B、175B、530B，或者把卡数扩展到几千张时，数据并行真正的两大死穴就彻底暴露出来了！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=28">PDF p.28</a>（Pure BF16 + Kahan 求和 12 B/param 与 8×A100 80G 四级上限表）</div>
+
+  <!-- ==================== 6 DP Fatal Limits ==================== -->
+  <h2 id="sec-dp-limits">6 · 数据并行的两大终极天花板：临界 Batch Size 与激活/通信墙</h2>
+
+  <p>写到这里，你可能会产生一种错觉：“既然 ZeRO-3 静态显存能按 \(1/N_d\) 无限切小，那我拿 1,024 张或 16,384 张 GPU 全跑 ZeRO-3 / FSDP，不就能把任意大小的模型全都装下、且线性提速吗？”</p>
+  <p>幻灯片 <a class="chip" href="../../lecture_08.pdf#page=29">PDF p.29</a> 与 <a class="chip" href="../../lecture_08.pdf#page=30">PDF p.30</a> 给出了斩钉截铁的否定答案——<strong>纯数据并行（包括 ZeRO-3）存在两道从数学和物理上都绕不过去的硬天花板。</strong></p>
+
+  <h3>6.1 天花板一（算力扩展极限）：<code>#machines &lt; batch size</code> 与临界 Batch Size（PDF p.29）</h3>
+  <p>数据并行靠把全局批次 \(B\) 切给 \(N_d\) 张卡来并行计算，这天然强加了一条铁律：</p>
+  <div class="formula">
+    \[N_d \;\le\; B \qquad \text{（且随着 } N_d \to B,\; \text{单卡微批 } b = B/N_d \to 1,\; \text{通信计算比急剧恶化！）}\]
+    <small>回顾模块 4 第 3 节推导的公式：通信时间与 \(B\) 无关，计算时间正比于 \(B/N_d\)。一旦单卡只剩 1 条序列，不仅 Tensor Core 算力吃不满，\(2\Psi\) 或 \(3\Psi\) 的跨卡通信也彻底盖不住了！</small>
+  </div>
+
+  <p>“那我把全局 Batch Size \(B\) 无限制调大，比如调到 1 亿条样本，不就能把 16,384 张卡全部喂饱了吗？”——<strong>不行！优化理论在这里立起了红牌。</strong></p>
+  <p>幻灯片 <a class="chip" href="../../lecture_08.pdf#page=29">PDF p.29</a> 引用了 OpenAI 经典论文 <strong>McCandlish et al. (2018)</strong>《<em>An Empirical Model of Large-Batch Training</em>》中的 <strong>Predicted Training Speed（预测训练速度）</strong> 曲线。论文发现，任意随机梯度优化问题都存在一个由梯度方差决定的内在特征量——<strong>梯度噪声尺度（Gradient Noise Scale, \(\mathcal{B}_{\text{noise}}\)）</strong>，即俗称的<strong>临界 Batch Size（Critical Batch Size, \(\mathcal{B}\)）</strong>。使用最优学习率时，单步有效优化进度（相对无穷大 Batch 的最大单步进度 \(\epsilon_{\max}\)）满足极其优美的饱和定律：</p>
+
+  <div class="formula">
+    \[\frac{\epsilon_{\text{opt}}(B)}{\epsilon_{\max}} = \frac{B / \mathcal{B}}{1 + B / \mathcal{B}} = \frac{1}{1 + \mathcal{B}/B}\]
+    <small>对照 p.29 对数-对数坐标图：以垂直虚线 \(B / \mathcal{B} = 10^0 = 1\) 为界，分成截然相反的两个区！</small>
+  </div>
+
+  <ul>
+    <li><strong>左侧 \(B \ll \mathcal{B}\)（Perfect scaling，完美扩展区）</strong>：\(\frac{\epsilon_{\text{opt}}(B)}{\epsilon_{\max}} \approx \frac{B}{\mathcal{B}}\)，呈斜率为 1 的直线！Batch Size 翻倍，达到同一目标 Loss 所需的步数就精确减半，总计算量（步数 × Batch Size）几乎不变，纯粹是白赚的墙钟时间加速；</li>
+    <li><strong>右侧 \(B \gg \mathcal{B}\)（Ineffective scaling，无效扩展区）</strong>：曲线迅速躺平趋近于 \(10^0 = 1\)！此时 Batch Size 已经大到把随机梯度的噪声洗得差不多了，再把 Batch Size 翻 10 倍，单步下降的 Loss 几乎毫无长进——你白白烧掉 10 倍的 GPU 算力和电费，墙钟训练速度却原地踏步！</li>
+  </ul>
+
+  <p>这直接给数据并行度 \(N_d\) 判了死刑上限：<strong>如果某大模型预训练阶段的临界 Batch Size 是 4M–16M tokens（约 1,000–2,000 条 4K–8K 序列），你就不可能把纯 DP 盲目铺到 16,384 张卡上！</strong></p>
+
+  <h3>6.2 天花板二（显存与跨机带宽极限）：不切激活 + 跨节点通信坍塌（PDF p.30）</h3>
+  <p>即便在临界 Batch Size 以内，幻灯片 <a class="chip" href="../../lecture_08.pdf#page=30">PDF p.30</a> 指出了数据并行的第二重绝境：</p>
+  <ol>
+    <li><strong>ZeRO Stage 1 &amp; 2 根本无法扩展参数显存</strong>：单卡下界死死卡在 \(4\Psi\) 与 \(2\Psi\)，遇到 175B（\(2\Psi = 350\text{ GB}\)）或 530B（\(2\Psi = 1.06\text{ TB}\)）直接出局；</li>
+    <li><strong>ZeRO Stage 3 依然不切分动态激活显存（does not reduce activation memory）</strong>：虽然每张卡只存 \(1/N_d\) 的参数，但在前向与反向传播中，<strong>每一张卡仍然必须独立走完模型全部 \(L\) 层、完整隐藏维 \(h\)、完整序列长度 \(s\) 的计算</strong>，因此单卡必须保存整条前向路径上的所有动态激活张量（模块 9 将精确推导出其高达 \(L \cdot sbh(34 + 5as/h)\) 字节！）。一旦序列变长或模型变深变宽，哪怕单卡静态参数只有 2 GB，动态激活照样把 80 GB 卡炸得粉身碎骨；</li>
+    <li><strong>大规模跨节点下 ZeRO-3 吞吐断崖式暴跌（p.30 实测曲线）</strong>：幻灯片 p.30 展示了 <strong>Narayanan et al. (2021)</strong>（Megatron-LM SC'21 论文）在 175B 与 530B 两大模型上的真实集群对比实验（纵轴：单卡实测算力 <code>Achieved teraFLOP/s per GPU</code>；横轴：GPU 总数从 ~672 到 ~2,100）：
+      <ul>
+        <li><strong>PTD-P（Pipeline + Tensor + Data 3D 混合并行，橙线）</strong>：530B 模型从 ~800 卡扩到 ~2,100 卡，单卡有效算力始终稳如磐石维持在 <strong>171 → 167 → 160 TFLOP/s</strong>（175B 也稳在 <strong>153 → 149 → 141 TFLOP/s</strong>）；</li>
+        <li><strong>ZeRO-3（蓝线）</strong>：随着卡数扩大，单卡有效算力一路雪崩——175B 从 <strong>144 跌至 88 再跌至 45 TFLOP/s</strong>，530B 从 <strong>138 跌至 98 再跌至 49 TFLOP/s</strong>，跌去整整三分之二！</li>
+      </ul>
+      为什么会雪崩？双重绞杀同时发作：① 全局 Batch Size 受限于临界值，卡数翻倍导致单卡微批次腰斩，单卡每层算力时间大幅缩水；② 与此同时，ZeRO-3 的 \(3\Psi\) 参数通信必须穿过缓慢的跨节点 InfiniBand 网络（带宽只有机内 NVLink 的 1/9～1/18），每层 <code>All-Gather</code> 与 <code>Reduce-Scatter</code> 根本藏不进微小的计算时间里，GPU 大量时间都在干等网络传权重！
+    </li>
+  </ol>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="数据并行两大天花板：临界 Batch Size 曲线与 ZeRO-3 vs PTD-P 吞吐坍塌对比图">
+  <rect width="820" height="350" rx="8" fill="#faf8f3"/>
+  <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">数据并行的两大终极天花板（复现 PDF p.29 与 p.30 核心实验图）</text>
+
+  <!-- LEFT PANEL: Critical Batch Size (PDF p.29) -->
+  <g transform="translate(24, 44)">
+    <rect width="376" height="286" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="188" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">① 算力极限：临界 Batch Size（PDF p.29）</text>
+    <text x="188" y="38" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">McCandlish et al. (2018) · ε_opt(B)/ε_max = (B/𝓑)/(1+B/𝓑)</text>
+
+    <!-- Plot box: x in [62, 350] (width 288 -> 72px per decade: 1e-2, 1e-1, 1e0, 1e1, 1e2) -->
+    <!-- y in [60, 232] (height 172 -> 86px per decade: 1e0=68, 1e-1=154, 1e-2=240? Let's use y: 10^0=68, 10^-1=146, 10^-2=224 => 78px/decade) -->
+    <rect x="62" y="56" width="288" height="172" fill="#faf8f3" stroke="#d5cbb6" stroke-width="1"/>
+    <!-- Gridlines -->
+    <line x1="134" y1="56" x2="134" y2="228" stroke="#ebe5d8" stroke-width="1"/>
+    <line x1="278" y1="56" x2="278" y2="228" stroke="#ebe5d8" stroke-width="1"/>
+    <line x1="62" y1="146" x2="350" y2="146" stroke="#ebe5d8" stroke-width="1"/>
+
+    <!-- Vertical dashed line at B/B_noise = 10^0 (x=206) -->
+    <line x1="206" y1="56" x2="206" y2="228" stroke="#9c7a2a" stroke-width="1.6" stroke-dasharray="5,3"/>
+    <text x="206" y="51" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">临界点 B = 𝓑</text>
+
+    <!-- Exact log-log curve of y = x/(1+x):
+      x=10^-2 (62): y=0.0099 -> log10=-2.004 -> py=68+78*2.004=224.3
+      x=10^-1.5 (98): y=0.0306 -> log10=-1.514 -> py=68+78*1.514=186.1
+      x=10^-1 (134): y=0.0909 -> log10=-1.041 -> py=68+78*1.041=149.2
+      x=10^-0.5 (170): y=0.2403 -> log10=-0.619 -> py=68+78*0.619=116.3
+      x=10^0 (206): y=0.5 -> log10=-0.301 -> py=68+78*0.301=91.5
+      x=10^0.5 (242): y=0.7597 -> log10=-0.119 -> py=68+78*0.119=77.3
+      x=10^1 (278): y=0.9091 -> log10=-0.041 -> py=68+78*0.041=71.2
+      x=10^1.5 (314): y=0.9694 -> log10=-0.013 -> py=68+78*0.013=69.0
+      x=10^2 (350): y=0.9901 -> log10=-0.004 -> py=68+78*0.004=68.3
+    -->
+    <polyline points="62,224.3 98,186.1 134,149.2 170,116.3 206,91.5 242,77.3 278,71.2 314,69.0 350,68.3" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+    <circle cx="206" cy="91.5" r="4" fill="#9c7a2a"/>
+
+    <!-- Region Labels -->
+    <text x="148" y="196" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">Perfect scaling</text>
+    <text x="148" y="211" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">（Batch 翻倍 → 加速翻倍）</text>
+
+    <text x="282" y="116" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">Ineffective scaling</text>
+    <text x="282" y="131" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">（收益彻底饱和，烧卡空转）</text>
+
+    <!-- Axes ticks -->
+    <g font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736" text-anchor="middle">
+      <text x="62" y="242">10⁻²</text>
+      <text x="134" y="242">10⁻¹</text>
+      <text x="206" y="242" font-weight="700" fill="#9c7a2a">10⁰</text>
+      <text x="278" y="242">10¹</text>
+      <text x="350" y="242">10²</text>
+    </g>
+    <g font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736" text-anchor="end">
+      <text x="56" y="72">10⁰</text>
+      <text x="56" y="150">10⁻¹</text>
+      <text x="56" y="227">10⁻²</text>
+    </g>
+    <text x="206" y="262" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">Batch Size / 噪声尺度 (B / 𝓑)</text>
+    <text x="18" y="144" text-anchor="middle" transform="rotate(-90 18 144)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">相对训练速度 ε_opt / ε_max</text>
+    <text x="188" y="278" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c" font-weight="600">推论：不能靠无限拉大 B 来支撑万卡纯 DP！</text>
+  </g>
+
+  <!-- RIGHT PANEL: ZeRO-3 vs PTD-P TFLOP/s collapse (PDF p.30) -->
+  <g transform="translate(420, 44)">
+    <rect width="376" height="286" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="188" y="22" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">② 显存/通信墙：ZeRO-3 vs 3D 并行（PDF p.30）</text>
+    <text x="188" y="38" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">Narayanan et al. (2021) · 175B 与 530B 集群实测</text>
+
+    <!-- Legend inside top -->
+    <g transform="translate(52, 47)" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">
+      <line x1="0" y1="6" x2="18" y2="6" stroke="#a1522c" stroke-width="2.2"/><rect x="6" y="3" width="6" height="6" fill="#a1522c"/>
+      <text x="23" y="10">PTD-P, 530B</text>
+      <line x1="94" y1="6" x2="112" y2="6" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="4,2"/>
+      <text x="117" y="10">PTD-P, 175B</text>
+      <line x1="186" y1="6" x2="204" y2="6" stroke="#1f5a4c" stroke-width="2.2"/>
+      <text x="209" y="10">ZeRO-3, 530B</text>
+      <line x1="278" y1="6" x2="296" y2="6" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="4,2"/>
+      <text x="301" y="10">Z3, 175B</text>
+    </g>
+
+    <!-- Plot box: x in [58, 352] (600 to 2200 GPUs => 294px / 1600 = 0.18375 px/GPU) -->
+    <!-- y in [66, 228] (200 to 0 TFLOP/s => 162px / 200 = 0.81 px/TF) -->
+    <rect x="58" y="66" width="294" height="162" fill="#faf8f3" stroke="#d5cbb6" stroke-width="1"/>
+    <!-- Horizontal gridlines: 150(106.5), 100(147), 50(187.5) -->
+    <line x1="58" y1="106.5" x2="352" y2="106.5" stroke="#ebe5d8" stroke-width="1"/>
+    <line x1="58" y1="147" x2="352" y2="147" stroke="#ebe5d8" stroke-width="1"/>
+    <line x1="58" y1="187.5" x2="352" y2="187.5" stroke="#ebe5d8" stroke-width="1"/>
+
+    <!-- PTD-P 530B: (816, 171)->(97.7, 89.5), (1248, 167)->(177.1, 92.7), (2100, 160)->(333.6, 98.4) -->
+    <polyline points="98,89.5 177,92.7 334,98.4" fill="none" stroke="#a1522c" stroke-width="2.4"/>
+    <rect x="95" y="86.5" width="6" height="6" fill="#a1522c"/>
+    <rect x="174" y="89.7" width="6" height="6" fill="#a1522c"/>
+    <rect x="331" y="95.4" width="6" height="6" fill="#a1522c"/>
+
+    <!-- PTD-P 175B: (672, 153)->(71.2, 104.1), (960, 149)->(124.2, 107.3), (1536, 141)->(230.0, 113.8) -->
+    <polyline points="71,104.1 124,107.3 230,113.8" fill="none" stroke="#a1522c" stroke-width="1.9" stroke-dasharray="5,3"/>
+    <polygon points="71,100 67,107 75,107" fill="#a1522c"/>
+    <polygon points="124,103 120,110 128,110" fill="#a1522c"/>
+    <polygon points="230,110 226,117 234,117" fill="#a1522c"/>
+
+    <!-- ZeRO-3 530B: (816, 138)->(98, 116.2), (1248, 98)->(177, 148.6), (2100, 49)->(334, 188.3) -->
+    <polyline points="98,116.2 177,148.6 334,188.3" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+    <polygon points="98,112 102,116 98,120 94,116" fill="#1f5a4c"/>
+    <polygon points="177,144 181,148 177,152 173,148" fill="#1f5a4c"/>
+    <polygon points="334,184 338,188 334,192 330,188" fill="#1f5a4c"/>
+
+    <!-- ZeRO-3 175B: (672, 144)->(71, 111.4), (960, 88)->(124, 156.7), (1536, 45)->(230, 191.6) -->
+    <polyline points="71,111.4 124,156.7 230,191.6" fill="none" stroke="#1f5a4c" stroke-width="1.9" stroke-dasharray="5,3"/>
+    <circle cx="71" cy="111.4" r="3.5" fill="#1f5a4c"/>
+    <circle cx="124" cy="156.7" r="3.5" fill="#1f5a4c"/>
+    <circle cx="230" cy="191.6" r="3.5" fill="#1f5a4c"/>
+
+    <!-- Callout annotations -->
+    <text x="270" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">3D 并行：横跨 2000 卡保持平直</text>
+    <text x="242" y="212" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">ZeRO-3：算力坍塌 &gt;3×（~45 TF/s）</text>
+
+    <!-- X axis ticks: 768(89), 1152(159), 1536(230), 1920(301) -->
+    <g font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736" text-anchor="middle">
+      <text x="89" y="242">768</text>
+      <text x="159" y="242">1152</text>
+      <text x="230" y="242">1536</text>
+      <text x="301" y="242">1920</text>
+    </g>
+    <!-- Y axis ticks -->
+    <g font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736" text-anchor="end">
+      <text x="52" y="70">200</text>
+      <text x="52" y="110">150</text>
+      <text x="52" y="151">100</text>
+      <text x="52" y="191">50</text>
+      <text x="52" y="231">0</text>
+    </g>
+    <text x="205" y="262" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">GPU 数量（Number of GPUs）</text>
+    <text x="17" y="147" text-anchor="middle" transform="rotate(-90 17 147)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">单卡实测算力 (TFLOP/s)</text>
+    <text x="188" y="278" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c" font-weight="600">推论：超大模型跨多节点必须引入模型并行！</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 6-2：左图复现 <a class="chip" href="../../lecture_08.pdf#page=29">PDF p.29</a> 的临界 Batch Size 曲线（超过 \(B/\mathcal{B}=1\) 进入收益递减区，锁死纯 DP 卡数上限）；右图复现 <a class="chip" href="../../lecture_08.pdf#page=30">PDF p.30</a> 的 Narayanan et al. (2021) 实测对比——在 175B/530B 跨节点大集群上，纯 ZeRO-3 吞吐坍塌逾 3 倍，而结合了 PP+TP+DP 的 3D 并行（PTD-P）几乎全程平直。</div>
+  </div>
+
+  <div class="insight">
+    <span class="tag">承上启下：告别第二部分，迈入模型并行（Part 3）</span>
+    站在第二部分的终点回望，我们走完了数据并行的完整进化树：<strong>朴素 DDP（\(16\Psi\)，\(2\Psi\) 通信）→ ZeRO-1（\(4\Psi + 12\Psi/N_d\)，免费）→ ZeRO-2（\(2\Psi + 14\Psi/N_d\)，几乎免费）→ ZeRO-3 / FSDP（\(16\Psi/N_d\)，\(3\Psi\) 通信）</strong>。<br>
+    它把数据并行做到了极致，却仍然无法回答两个问题：<strong>① 如何在不增大 Batch Size 的前提下把更多 GPU 投入同一个模型？② 如何在跨慢速网络时避免反复搬运千亿参数，并把动态激活也切碎？</strong><br>
+    答案正是幻灯片 p.30 最后那句话——<em>“Better ways to split up the model is needed...”</em>——欢迎进入第三部分：<strong>模型并行（PP / TP / EP）与激活并行（SP / CP）</strong>！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=29">PDF p.29</a>（临界 Batch Size 与收益递减）· <a class="chip" href="../../lecture_08.pdf#page=30">PDF p.30</a>（ZeRO-1/2 显存限制、ZeRO-3 激活与跨机坍塌）</div>
+
+  <!-- ==================== 7 Quiz ==================== -->
+  <h2 id="sec-quiz">7 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【通信精算】为什么 ZeRO Stage 3 / FSDP 的每步通信量是 \(3\Psi\)（DDP / ZeRO-1 / ZeRO-2 的 1.5 倍），而不是 \(4\Psi\)？请逐项列出每一步发生了哪几次集合通信、分别传输什么张量，并解释为什么优化器更新后不再需要额外的 \(\AllGather\)。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        ZeRO Stage 3 每一步训练共发生 <strong>3 次</strong>长度为 \(\Psi\) 的集合通信：<br>
+        1. <strong>前向 \(\AllGather\) 参数（\(\Psi\)）</strong>：逐个 FSDP 单元拉取完整 BF16 参数用于前向计算，算完立即释放；<br>
+        2. <strong>反向 \(\AllGather\) 参数（\(\Psi\)）</strong>：反向传播逐层计算激活梯度需要再次用到完整权重，因此重新拉取一遍，算完立即释放；<br>
+        3. <strong>反向 \(\ReduceScatter\) 梯度（\(\Psi\)）</strong>：反向逐层把本地算出的完整梯度归约并切分回各自的责任卡。<br>
+        合计 \(\Psi + \Psi + \Psi = \mathbf{3\Psi}\)。<br>
+        <strong>为什么不是 \(4\Psi\)</strong>：优化器在本地更新完自己的 \(1/N_d\) 参数分片后，<strong>直接保持分片状态即可</strong>，根本不需要像 ZeRO-1/2 那样立刻全网 \(\AllGather\) 拼回完整权重——因为下一步的前向传播本来就会逐层按需执行第 1 次 \(\AllGather\)！
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【实战复算】对照幻灯片 p.28，现把集群升级为 <strong>8×H200（单卡 141 GB HBM3e）</strong>，依然采用 p.28 的 12 bytes/param（Pure BF16 + 主权重/Kahan，其中参数 2B、梯度 2B、优化器状态 8B）。(a) 算出 Baseline、ZeRO-1、ZeRO-2、ZeRO-3 的理论静态最大参数量；(b) 若实际工程需预留 35% 显存给动态激活、FSDP 预取缓冲与 CUDA/NCCL 上下文，8×H200 跑 ZeRO-3 实际最稳妥能装下多大参数量的模型？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) 8 卡下四级每参数字节数与 p.28 完全一致（12 B、5 B、3.25 B、1.5 B），将分子从 80 GB 换为 141 GB：<br>
+        • <strong>Baseline</strong>：\(141 / 12 = \mathbf{11.75\text{ B}}\)；<br>
+        • <strong>ZeRO-1</strong>：\(141 / 5 = \mathbf{28.20\text{ B}}\)；<br>
+        • <strong>ZeRO-2</strong>：\(141 / 3.25 = \mathbf{43.38\text{ B}}\)；<br>
+        • <strong>ZeRO-3</strong>：\(141 / 1.5 = \mathbf{94.00\text{ B}}\)。<br>
+        (b) 预留 35% 显存后，单卡可用于静态模型状态的净空间为 \(141 \times 0.65 = 91.65\text{ GB}\)，对应 ZeRO-3 实际可容纳规模为 \(91.65 / 1.5 = \mathbf{61.1\text{ B}}\)（标准 16 B/param 口径下为 \(91.65 / 2.0 \approx 45.8\text{ B}\)）。可见即便单机 8×H200 拥有超过 1.1 TB 总显存，训练 70B 稠密模型依然非常紧凑，往往需要跨多节点或配合激活重计算与 HSDP/TP。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【重叠条件推导】在真实 FSDP（PDF p.26）中，设单个 FSDP 单元（一个 Transformer 层）含参数 \(\Psi_\ell\)，单卡有效 BF16 算力为 \(C\)，互联总线带宽为 \(W\)，参数字节数 \(b_p = 2\text{ B}\)。要让前向预取的 <code>All-Gather</code> 完全被上一层的 <code>FWD</code> 计算时间（约 \(2\Psi_\ell T_{\text{local}} / C\)）掩盖，单卡每步处理的本地 token 数 \(T_{\text{local}}\) 至少要多大？与模块 4 朴素 DDP 的反向掩盖门槛相比，为什么 FSDP 在慢速跨机网络上更容易暴露通信瓶颈？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        单层前向计算时间 \(t_{\text{fwd},\ell} \approx \frac{2\Psi_\ell T_{\text{local}}}{C}\)；单层前向 <code>All-Gather</code> 通信时间 \(t_{\text{AG},\ell} \approx \frac{\Psi_\ell \cdot b_p}{W}\)。<br>
+        要让 \(t_{\text{AG},\ell} \le t_{\text{fwd},\ell}\)，消去 \(\Psi_\ell\) 得：
+        \[T_{\text{local}} \ge \frac{b_p}{2} \cdot \frac{C}{W} = \frac{C}{W}\quad (\text{因 } b_p = 2\text{ B}).\]
+        （注意反向同样需在 \(4\Psi_\ell T_{\text{local}}/C\) 内隐藏 1 次 AG + 1 次 RS 共 \(2\Psi_\ell b_p / W\)，门槛同样是 \(T_{\text{local}} \ge \frac{b_p}{2}\frac{C}{W} = \frac{C}{W}\)！）<br>
+        <strong>为何慢速跨机网络下更致命</strong>：① 不仅门槛与 DDP 相当（例如 H100 500 TF/s 配 50 GB/s IB 需要 \(T_{\text{local}} \ge 10{,}000\text{ tokens/GPU}\)），而且 FSDP 的同步粒度从“整个反向末尾/大桶”变成了<strong>每一层前向和反向都有严格的数据依赖屏障</strong>——一旦网络出现轻微抖动（straggler）或小消息延迟 \(\alpha\)，就会立刻卡死下一层计算流；② 当大集群受临界 Batch Size 限制而使 \(T_{\text{local}}\) 跌破 \(C/W\) 时，FSDP 暴露的通信时间是 DDP 的 1.5 倍，导致图 6-2 右图那样的算力雪崩。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【数学与应用】根据幻灯片 p.29 的临界 Batch Size 公式 \(\frac{\epsilon_{\text{opt}}(B)}{\epsilon_{\max}} = \frac{B/\mathcal{B}}{1 + B/\mathcal{B}}\)，假设某大模型在训练初期的梯度噪声尺度为 \(\mathcal{B} = 2\text{M tokens}\)。计算当全局 Batch Size 分别取 \(B = 0.5\text{M}\)、\(B = 2\text{M}\)、\(B = 10\text{M}\) 时：(a) 单步有效进度（占 \(\epsilon_{\max}\) 的百分比）；(b) 从 \(2\text{M}\) 盲目扩大 5 倍到 \(10\text{M}\) 后，单步进度只提升了多少倍，而总算力消耗（正比于 \(B / \epsilon_{\text{opt}}(B)\)）反而暴涨了多少倍？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) 分别代入 \(r = B / \mathcal{B}\)：<br>
+        • \(B = 0.5\text{M}\)（\(r = 0.25\)）：\(\frac{0.25}{1.25} = \mathbf{20.0\%}\)；<br>
+        • \(B = 2\text{M}\)（\(r = 1\)）：\(\frac{1}{2} = \mathbf{50.0\%}\)；<br>
+        • \(B = 10\text{M}\)（\(r = 5\)）：\(\frac{5}{6} \approx \mathbf{83.3\%}\)。<br>
+        (b) 从 \(2\text{M}\) 扩 5 倍到 \(10\text{M}\)：<br>
+        • <strong>训练加速比（单步进度提升）</strong>：仅从 50% 提到 83.3%，只快了 \(83.3 / 50 = \mathbf{1.67\times}\)；<br>
+        • <strong>总计算量倍率</strong>：达到同等目标 Loss 所需步数降为 \(1/1.67 = 0.6\times\)，但每步计算量涨了 \(5\times\)，因此总 FLOPs 消耗反而暴涨了 \(5 \times 0.6 = \mathbf{3.0\times}\)（直接公式：总算力正比于 \(1 + B/\mathcal{B}\)，从 \(1+1=2\) 涨到 \(1+5=6\)，整整 3 倍）！<br>
+        这定量解释了为什么工程上几乎总把全局 Batch Size 选在 \(\mathcal{B}\) 附近（\(0.5\mathcal{B} \sim 2\mathcal{B}\)），绝不会为了喂饱纯 DP 而把 \(B\) 拉到 \(5\mathcal{B}\) 或 \(10\mathcal{B}\)。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【系统架构诊断】对照幻灯片 p.30 的实验图，在 1,536 张 GPU 上训练 GPT-3 175B 时，纯 ZeRO-3 的单卡算力跌到了 ~45 TFLOP/s，而 3D 混合并行（PTD-P）维持在 ~141 TFLOP/s。某同学建议：“把纯 ZeRO-3 改成 HSDP（机内 8 卡 ZeRO-3 + 机间 192 路 DDP）不就解决跨机通信了吗？”请诊断这个建议在 175B 模型上能否落地，为什么？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>绝对无法落地——会瞬间 OOM！</strong><br>
+        我们来算一笔 HSDP 的单卡静态显存账：HSDP 只在<strong>机内 8 张卡</strong>之间做 ZeRO-3 分片，192 个节点之间是完整复制的 DDP。对于 175B 模型，标准混合精度静态总状态为 \(175 \times 16 = 2{,}800\text{ GB}\)（哪怕用 p.28 的 12 B 口径也有 \(2{,}100\text{ GB}\)）。<br>
+        把 \(2{,}800\text{ GB}\) 分摊到 1 台机器的 8 张卡上，<strong>每张卡仍需 \(2{,}800 / 8 = 350\text{ GB}\)</strong>（12 B 口径下也需 \(262.5\text{ GB}\)），远远超过 80 GB A100 甚至 141 GB H200 的单卡显存！<br>
+        这就是为什么 HSDP 非常适合 <strong>7B–35B</strong> 这类“单机 8 卡总显存装得下静态态”的中等规模模型（比如 Dolma / OLMo 7B 等）；而对于 <strong>175B / 405B / 530B</strong> 这种单机 8 卡根本装不下的巨无霸，必须打破“机内才切分”的限制，同时又不能跨几百台机器跑全网 ZeRO-3——唯一出路就是下一模块开始的 <strong>机内张量并行（TP）+ 跨机流水线并行（PP）+ 最外层数据并行（DP / ZeRO-1）</strong> 的 3D 混合并行！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_05.html"><span class="dir">← 上一模块</span>模块 5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>模块 7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+  </div>
+</div></main>
+</body>
+</html>

@@ -1,0 +1,712 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 9 · 动态激活显存与序列并行（SP） · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html" class="active">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 9 · 第三部分 · 模型并行、激活显存与专家并行</div>
+  <h1>动态激活显存与序列并行（SP）</h1>
+  <p class="lede">在模块 4–8 中，我们先后用 \(\ZeRO/\FSDP\)、流水线并行（\(\PP\)）与张量并行（\(\TP\)）把模型的<strong>静态参数、梯度和优化器状态</strong>拆了个干干净净。然而，当你真把 175B、530B 乃至 1T 参数的模型搬上 80 GB A100/H100 集群时，显存却依然红字爆表——因为训练显存的另一半巨兽是<strong>随前向传播动态暴涨的中间激活值（Activations）</strong>！本模块紧扣 Korthikanti et al. (2022) 的里程碑论文与幻灯片 p.44–49，逐字节推演 Transformer 每层激活显存的黄金公式 \(sbh\!\left(34 + 5\frac{as}{h}\right)\)，揪出纯 \(\TP\) 下顽固残留的 <code>10sbh</code> 瓶颈，并揭示<strong>序列并行（Sequence Parallelism, \(\SP\)）</strong>如何妙用模块 2 的 \(\AllReduce = \ReduceScatter + \AllGather\) 恒等式，以<strong>零额外通信量</strong>彻底打通激活显存的完全线性缩放！</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-dynamic-memory">显存是动态的：从 PyTorch 显存快照到 22B–1T 激活海啸</a></li>
+      <li><a href="#sec-activation-formula">逐字节显存会计学：严格推导 \(sbh\left(34 + 5\frac{as}{h}\right)\)</a></li>
+      <li><a href="#sec-tp-bottleneck">纯 TP 的隐形天花板：为什么 <code>10sbh</code> 纹丝不动？</a></li>
+      <li><a href="#sec-sequence-parallel">序列并行（SP）：把 <code>10sbh</code> 沿序列维切碎，且零额外通信！</a></li>
+      <li><a href="#sec-selective-recomp">选择性激活重计算与五种配置全景总表（PDF p.49）</a></li>
+      <li><a href="#sec-sp-vs-cp">关键概念辨析：Megatron SP vs. 上下文并行（CP / Ring Attention）</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-dynamic-memory">1 · 显存是动态的：从 PyTorch 显存快照到 22B–1T 激活海啸</h2>
+
+  <p>打开幻灯片 p.44 的 PyTorch 显存时间轴快照（<code>Max memory allocated: 0.53 GB</code>，<code>Max memory reserved: 0.59 GB</code>），你会看到四层截然不同的颜色波形随训练步数起伏：</p>
+  <ul>
+    <li><strong>底部绿色平块（<code>PARAMETER</code>）与黄色平块（<code>OPTIMIZER_STATE</code>）</strong>：它们是<strong>静态显存</strong>（注意黄色 Optimizer State 在第 1 步反向更新后才惰性分配，此后保持水平直线），大小只取决于模型参数量 \(\Psi\)，与微批大小 \(b\) 和序列长度 \(s\) 无关。</li>
+    <li><strong>上方红色拱峰（<code>ACTIVATION</code>）与蓝色尖峰（<code>GRADIENT</code>）</strong>：它们是<strong>动态显存</strong>！每一步前向传播时，红色激活显存像涨潮一样逐层堆高，因为反向传播算矩阵梯度 \(\nabla_W\mathcal{L} = \nabla_z\mathcal{L}\cdot x^\top\) 必须保留前向的输入激活 \(x\)；进入反向传播后，激活被逐层消费释放、同时蓝色梯度被逐层生成，到 <code>optimizer.step()</code> 后瞬间清零。</li>
+  </ul>
+
+  <p>在小模型上，红色激活拱峰看起来不过和静态参数平分秋色；但当你把模型拉大到百亿、千亿级，并把序列长度拉长时，幻灯片 p.45 展示的 Korthikanti et al. (2022) 柱状图揭示了一个令人毛骨悚然的真相——<strong>在大规模 3D 并行训练中，静态参数已被 \(\TP/\PP\) 压到了安全线以下，真正把 80 GB GPU 撑到 OOM 的元凶是绿色巨柱般的激活显存！</strong></p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>模型规模（PDF p.45）</th><th>静态参数 + 优化器（蓝柱）</th><th>Baseline 激活显存（仅 TP，绿柱）</th><th>Baseline 总显存 vs. 80 GB 墙</th><th>启用 SP + 选择性重计算后（present work）</th></tr></thead>
+    <tbody>
+      <tr><td><strong>22B</strong></td><td>~46 GB</td><td>~60 GB</td><td><strong>~106 GB（OOM!）</strong></td><td>~56 GB（激活缩至 ~10 GB，<strong>安全装下</strong>）</td></tr>
+      <tr><td><strong>175B</strong>（GPT-3 级）</td><td>~46 GB</td><td>~67 GB</td><td><strong>~113 GB（OOM!）</strong></td><td>~58 GB（激活缩至 ~12 GB，<strong>安全装下</strong>）</td></tr>
+      <tr><td><strong>530B</strong>（MT-NLG 级）</td><td>~32 GB</td><td><strong>~114 GB</strong>（参数的 3.5×！）</td><td><strong>~146 GB（严重 OOM!）</strong></td><td>~55 GB（激活缩至 ~23 GB，<strong>安全装下</strong>）</td></tr>
+      <tr><td><strong>1T</strong>（万亿参数级）</td><td>~33 GB</td><td><strong>~131 GB</strong>（参数的 4.0×！）</td><td><strong>~164 GB（2 倍爆显存!）</strong></td><td>~59 GB（激活缩至 ~26 GB，<strong>安全装下</strong>）</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="paper-card" id="card-korthikanti">
+    <h3>Reducing Activation Recomputation in Large Transformer Models</h3>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · Vijay Korthikanti, Jared Casper, Sangkug Lym, Lawrence McAfee, Michael Andersch, Mohammad Shoeybi, Bryan Catanzaro · MLSys 2023 (arXiv May 2022) · <a href="https://arxiv.org/abs/2205.05198">arXiv:2205.05198</a></div>
+    <div class="tldr">一句话定位：Megatron-LM 第三篇传世巨作（Megatron-v3）——首次给出 Transformer 每层激活显存的精确字节级公式，提出“序列并行（SP）+ 选择性激活重计算（Selective Activation Recomputation）”双剑合璧，在不增加通信量、仅付出极低重计算 FLOPs 的前提下，将激活显存削减约 5× 并把千亿至万亿模型训练吞吐提升高达 29%–32%。</div>
+
+    <h4>背景与核心痛点</h4>
+    <p>在 2022 年之前，面对动辄突破 100 GB 的激活显存，工程师唯一的救命稻草是<strong>全量激活重计算（Full Activation Checkpointing）</strong>——把每层 Transformer 的全部中间激活扔掉，只存层入口张量，反向时把整层再重新算一遍。但这带来了高达 <strong>30%–33% 的额外计算量</strong>（白白烧掉三分之一的 GPU 算力！）。NVIDIA 团队决定拿解剖刀对每一字节的激活显存做精确盘点，发现真正吃显存的并不是全部算子，而是两个极易治本的靶点。</p>
+
+    <h4>两大突破性贡献</h4>
+    <ol>
+      <li><strong>序列并行（Sequence Parallelism, \(\SP\)）</strong>：精准切碎纯 \(\TP\) 下完全无法分片的 <code>10sbh</code> 逐点操作区域（LayerNorm、Dropout 与输入缓冲），用 \(\AllGather + \ReduceScatter\) 替换 \(\AllReduce\)，<strong>通信量丝毫不增</strong>。</li>
+      <li><strong>选择性激活重计算（Selective Activation Recomputation）</strong>：只丢弃并重算<strong>显存极大、FLOPs 极小</strong>的注意力分数/Softmax/Dropout 部分（\(5as^2b\) 项），而保留昂贵的线性投影激活（\(34sbh/t\) 项）。仅需 ~2%–4% 的额外 FLOPs，就能砍掉绝大多数激活显存（在今天更是与 FlashAttention 天然合体）。</li>
+    </ol>
+
+    <h4>深远影响</h4>
+    <p>今天你在任何主流训练框架（Megatron-Core、Llama 3、Gemma 2、Qwen 3）里看到的 <code>--sequence-parallel</code> 开关，几乎无一例外指的就是这篇论文定义的 Megatron SP——只要开启了 \(\TP &gt; 1\)，默认永远应当同步打开 \(\SP\)，因为它几乎是“免费午餐”！</p>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=44">PDF p.44</a> <a class="chip" href="../../lecture_08.pdf#page=45">PDF p.45</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-activation-formula">2 · 逐字节显存会计学：严格推导 \(sbh\left(34 + 5\frac{as}{h}\right)\)</h2>
+
+  <p>幻灯片 p.46 居中框出了整门课最硬核、面试出现频率最高的一条显存公式，并在右下角给出了完整的标准符号定义表：</p>
+
+  <div class="formula">\[\text{Activations memory per layer} = sbh \left(34 + 5 \frac{as}{h}\right) = 34 sbh + 5 a s^2 b \;\text{（字节 / 层）}\]<small>标准符号表（PDF p.46–47）：\(a\) = 注意力头数（number of attention heads），\(b\) = 微批大小（microbatch size），\(h\) = 隐藏层维度（hidden dimension size），\(L\) = Transformer 层数，\(p\) = 流水线并行度，\(s\) = 序列长度（sequence length），\(t\) = 张量并行度，\(v\) = 词表大小。默认激活以 <strong>16-bit（BF16/FP16，2 字节/元素）</strong>存储，而 <strong>Dropout 掩码（bool/uint8）占 1 字节/元素</strong>。</small></div>
+
+  <p><strong>绝对不要死背数字 34 和 5！</strong>下面我们严格遵循 Korthikanti et al. (2022) Section 4.1，对一个标准 Transformer 层（Pre-LN、标准 4h 宽度 GeLU MLP、带残差 Dropout 与 Attention Dropout）的<strong>每一个算子反向传播必须缓存的张量</strong>做逐字节盘点。盘点完后，你不仅会彻底理解 34 和 5 从哪儿来，还会瞬间看清下一节的 <strong>10 + 24</strong> 究竟怎么拆！</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>所属模块</th>
+        <th>前向缓存的激活张量（反向计算所需）</th>
+        <th>张量形状</th>
+        <th>精度（字节）</th>
+        <th>显存字节数</th>
+        <th>纯 TP 下是否被 \(1/t\) 切分？</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td rowspan="2"><strong>LayerNorm (×2)</strong></td>
+        <td>Attention 前 LayerNorm 的输入</td>
+        <td>\([s, b, h]\)</td>
+        <td>2 B (BF16)</td>
+        <td>\(2 sbh\)</td>
+        <td><strong>否！</strong>（归入 <code>10sbh</code>）</td>
+      </tr>
+      <tr>
+        <td>MLP 前 LayerNorm 的输入</td>
+        <td>\([s, b, h]\)</td>
+        <td>2 B (BF16)</td>
+        <td>\(2 sbh\)</td>
+        <td><strong>否！</strong>（归入 <code>10sbh</code>）</td>
+      </tr>
+      <tr>
+        <td rowspan="7"><strong>Self-Attention</strong></td>
+        <td>QKV 线性投影共享输入 \(X\)</td>
+        <td>\([s, b, h]\)</td>
+        <td>2 B (BF16)</td>
+        <td>\(2 sbh\)</td>
+        <td><strong>否！</strong>（归入 <code>10sbh</code>）</td>
+      </tr>
+      <tr>
+        <td>\(QK^\top\) 矩阵乘的输入 \(Q\) 与 \(K\)</td>
+        <td>\(2 \times [s, b, h]\)</td>
+        <td>2 B (BF16)</td>
+        <td>\(4 sbh\)</td>
+        <td><strong>是</strong>（\(\to 4sbh/t\)）</td>
+      </tr>
+      <tr>
+        <td>\(\softmax\) 输入（注意力分数矩阵 \(QK^\top/\sqrt{d_k}\)）</td>
+        <td>\([b, a, s, s]\)</td>
+        <td>2 B (BF16)</td>
+        <td><strong>\(2 a s^2 b\)</strong></td>
+        <td><strong>是</strong>（\(\to 2as^2b/t\)）</td>
+      </tr>
+      <tr>
+        <td>Attention Dropout 输出（用于 \(PV\) 矩阵乘）</td>
+        <td>\([b, a, s, s]\)</td>
+        <td>2 B (BF16)</td>
+        <td><strong>\(2 a s^2 b\)</strong></td>
+        <td><strong>是</strong>（\(\to 2as^2b/t\)）</td>
+      </tr>
+      <tr>
+        <td>Attention Dropout 掩码（mask）</td>
+        <td>\([b, a, s, s]\)</td>
+        <td><strong>1 B (uint8)</strong></td>
+        <td><strong>\(1 a s^2 b\)</strong></td>
+        <td><strong>是</strong>（\(\to 1as^2b/t\)）</td>
+      </tr>
+      <tr>
+        <td>\(PV\) 矩阵乘的输入 \(V\) + 输出投影 \(W_O\) 输入</td>
+        <td>\(2 \times [s, b, h]\)</td>
+        <td>2 B (BF16)</td>
+        <td>\(4 sbh\)</td>
+        <td><strong>是</strong>（\(\to 4sbh/t\)）</td>
+      </tr>
+      <tr>
+        <td>Attention 末尾残差 Dropout 掩码</td>
+        <td>\([s, b, h]\)</td>
+        <td><strong>1 B (uint8)</strong></td>
+        <td>\(1 sbh\)</td>
+        <td><strong>否！</strong>（归入 <code>10sbh</code>）</td>
+      </tr>
+      <tr>
+        <td rowspan="4"><strong>MLP (4h 宽)</strong></td>
+        <td>第一层线性（Up-proj, \(h\to 4h\)）输入</td>
+        <td>\([s, b, h]\)</td>
+        <td>2 B (BF16)</td>
+        <td>\(2 sbh\)</td>
+        <td><strong>否！</strong>（归入 <code>10sbh</code>）</td>
+      </tr>
+      <tr>
+        <td>\(\GELU\) 非线性层输入（宽度 \(4h\)）</td>
+        <td>\([s, b, 4h]\)</td>
+        <td>2 B (BF16)</td>
+        <td>\(8 sbh\)</td>
+        <td><strong>是</strong>（\(\to 8sbh/t\)）</td>
+      </tr>
+      <tr>
+        <td>第二层线性（Down-proj, \(4h\to h\)）输入（宽度 \(4h\)）</td>
+        <td>\([s, b, 4h]\)</td>
+        <td>2 B (BF16)</td>
+        <td>\(8 sbh\)</td>
+        <td><strong>是</strong>（\(\to 8sbh/t\)）</td>
+      </tr>
+      <tr>
+        <td>MLP 末尾残差 Dropout 掩码</td>
+        <td>\([s, b, h]\)</td>
+        <td><strong>1 B (uint8)</strong></td>
+        <td>\(1 sbh\)</td>
+        <td><strong>否！</strong>（归入 <code>10sbh</code>）</td>
+      </tr>
+      <tr>
+        <td colspan="4"><strong>全层总计（逐项严格加总）</strong></td>
+        <td><strong>\(34 sbh + 5 a s^2 b\)</strong></td>
+        <td><strong>未切分 \(10 sbh\) + 已切分 \(\frac{24sbh + 5as^2b}{t}\)</strong></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>把表中各部分加起来验算一遍，严丝合缝到令人起鸡皮疙瘩：</p>
+  <ul>
+    <li><strong>两个 LayerNorm</strong>：\(2 + 2 = \mathbf{4 sbh}\)；</li>
+    <li><strong>Self-Attention</strong>：线性项 \(2 + 4 + 4 + 1 = \mathbf{11 sbh}\)，二次项 \(2 + 2 + 1 = \mathbf{5 a s^2 b}\)；</li>
+    <li><strong>MLP（\(4h\) 宽）</strong>：\(2 + 8 + 8 + 1 = \mathbf{19 sbh}\)；</li>
+    <li><strong>三项合体</strong>：\((4 + 11 + 19) sbh + 5 a s^2 b = \mathbf{34 sbh + 5 a s^2 b} = sbh\!\left(34 + 5\frac{as}{h}\right)\)！</li>
+  </ul>
+
+  <div class="note"><span class="tag">现代架构小注 · 若是 SwiGLU / 无 Dropout / FlashAttention？</span>
+  这份经典账本以 GPT-3 / Megatron 标准 Transformer（4h GeLU MLP + Dropout）为基准。在现代无 Dropout、采用 SwiGLU + RMSNorm + FlashAttention 的架构（如 Llama 3 / Qwen 3）里，系数会有细微调整：① FlashAttention 直接消除了整个 \(5as^2b\) 二次项（等价于 p.46 底部所说“drop this term via recomputation”）；② 去掉残差 Dropout 省掉 \(2sbh\) 掩码；③ SwiGLU 中间有 gate 和 up 两条支路（宽度通常为 \(\frac{8}{3}h\)），其缓存系数略异于 \(16sbh\)。但<strong>“TP 内部线性项按 \(1/t\) 缩放，而 TP 外部的 Norm/输入/残差项拒不缩放”这一核心物理规律 100% 恒定不变</strong>！</div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=46">PDF p.46</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-tp-bottleneck">3 · 纯 TP 的隐形天花板：为什么 <code>10sbh</code> 纹丝不动？</h2>
+
+  <p>现在把上表最后一列里打上“<strong>否！</strong>”和“<strong>是</strong>”的字节分别归类汇总，立刻就推导出幻灯片 p.47 的纯张量并行激活显存公式：</p>
+
+  <div class="formula">\[\text{Activations memory per layer (TP only)} = sbh \left(\mathbf{10} + \frac{24}{t} + 5 \frac{as}{h t}\right)\]<small>其中顽固残留、<strong>完全不除以 \(t\)</strong> 的 <strong>\(10 sbh\)</strong> 精准对应幻灯片 p.47 的三笔明细：<br>① 两个 <strong>LayerNorm</strong> 输入：\(2 \times 2sbh = \mathbf{4 sbh}\)；② 两个残差 <strong>Dropout</strong> 掩码：\(2 \times 1sbh = \mathbf{2 sbh}\)；③ 两个列并行线性层（<strong>Attention QKV 与 MLP Up-proj</strong>）的完整输入张量：\(2 \times 2sbh = \mathbf{4 sbh}\)。合计 \(4 + 2 + 4 = \mathbf{10 sbh}\)！</small></div>
+
+  <p>请算一笔惊人的帐：假设你用 FlashAttention 或选择性重计算已经砍掉了二次项 \(5\frac{as}{ht}\)，只剩 \(sbh\!\left(10 + \frac{24}{t}\right)\)。当你把单节点 8 张 H100 全部投入张量并行（\(t = 8\)）时：</p>
+  <ul>
+    <li>TP 切分掉的矩阵乘激活已经缩小了 8 倍，降到仅仅 \(\frac{24}{8} sbh = \mathbf{3 sbh}\)；</li>
+    <li>但没被切分的 <strong>\(10 sbh\)</strong> 纹丝不动！结果每层总激活仍高达 \(10 + 3 = \mathbf{13 sbh}\)——其中足足 <strong>\(10/13 = 76.9\%\) 的激活显存是 8 张卡一字不差地重复存了 8 份的垃圾副本！</strong></li>
+  </ul>
+  <p>更糟的是，哪怕你把 \(t\) 拉到无穷大，激活显存也永远撞死在 <strong>\(10 sbh\)</strong> 这块铁板上（而且随着模型放大，\(h\) 和层数 \(L\) 都在涨，\(10 L sbh\) 会越胀越大，直接把 80 GB HBM 撞穿！）。</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 375" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="激活显存逐项分解瀑布图与22B到1T显存墙对比">
+      <rect x="0" y="0" width="840" height="375" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 9-1：左 · 每层激活显存五阶段瀑布（t=8, 设 5as/h=20）  |  右 · 22B–1T 实测显存墙（PDF p.45）</text>
+
+      <!-- Left Panel: Per-layer waterfall (units of sbh; max=54 -> height 220px, 1 sbh = 4px) -->
+      <rect x="16" y="42" width="430" height="318" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="231" y="63" text-anchor="middle" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">单层激活显存演进（系数单位：sbh，取 t=8, 5as/h=20）</text>
+
+      <!-- Y-axis grid (0, 10, 20, 30, 40, 50 -> y=296, 256, 216, 176, 136, 96) -->
+      <g stroke="#e5dfd0" stroke-width="0.8">
+        <line x1="56" y1="296" x2="430" y2="296"/>
+        <line x1="56" y1="256" x2="430" y2="256"/>
+        <line x1="56" y1="216" x2="430" y2="216"/>
+        <line x1="56" y1="176" x2="430" y2="176"/>
+        <line x1="56" y1="136" x2="430" y2="136"/>
+        <line x1="56" y1="96" x2="430" y2="96"/>
+      </g>
+      <g font-family="sans-serif" font-size="9.5" fill="#78705d" text-anchor="end">
+        <text x="50" y="299">0</text><text x="50" y="259">10</text><text x="50" y="219">20</text>
+        <text x="50" y="179">30</text><text x="50" y="139">40</text><text x="50" y="99">50</text>
+      </g>
+
+      <!-- 5 stacked bars: x centers = 96, 168, 240, 312, 384 (width=48) -->
+      <!-- Bar 1: No parallel: 10 (warn) + 24 (accent) + 20 (gold) = 54 (216px -> y=80) -->
+      <rect x="72" y="256" width="48" height="40" fill="#c96b3b"/>
+      <rect x="72" y="160" width="48" height="96" fill="#1f5a4c"/>
+      <rect x="72" y="80" width="48" height="80" fill="#d9a648"/>
+      <text x="96" y="75" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#2a251d">54</text>
+      <text x="96" y="280" text-anchor="middle" font-family="monospace" font-size="9" font-weight="700" fill="#fff">10</text>
+      <text x="96" y="212" text-anchor="middle" font-family="monospace" font-size="9" font-weight="700" fill="#fff">24</text>
+      <text x="96" y="124" text-anchor="middle" font-family="monospace" font-size="9" font-weight="700" fill="#2a251d">20</text>
+      <text x="96" y="312" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#4d4736">无并行</text>
+
+      <!-- Bar 2: TP only (t=8): 10 (40px) + 3 (12px) + 2.5 (10px) = 15.5 (62px -> y=234) -->
+      <rect x="144" y="256" width="48" height="40" fill="#c96b3b"/>
+      <rect x="144" y="244" width="48" height="12" fill="#1f5a4c"/>
+      <rect x="144" y="234" width="48" height="10" fill="#d9a648"/>
+      <text x="168" y="228" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#a1522c">15.5</text>
+      <text x="168" y="280" text-anchor="middle" font-family="monospace" font-size="9" font-weight="700" fill="#fff">10 瓶颈!</text>
+      <text x="168" y="312" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#4d4736">仅 TP</text>
+
+      <!-- Bar 3: TP + Recomp: 10 (40px) + 3 (12px) = 13 (52px -> y=244) -->
+      <rect x="216" y="256" width="48" height="40" fill="#c96b3b"/>
+      <rect x="216" y="244" width="48" height="12" fill="#1f5a4c"/>
+      <text x="240" y="238" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#a1522c">13.0</text>
+      <text x="240" y="280" text-anchor="middle" font-family="monospace" font-size="9" font-weight="700" fill="#fff">10 (77%)</text>
+      <text x="240" y="312" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#4d4736">TP+重计算</text>
+
+      <!-- Bar 4: TP + SP: 1.25 (5px) + 3 (12px) + 2.5 (10px) = 6.75 (27px -> y=269) -->
+      <rect x="288" y="291" width="48" height="5" fill="#c96b3b"/>
+      <rect x="288" y="279" width="48" height="12" fill="#1f5a4c"/>
+      <rect x="288" y="269" width="48" height="10" fill="#d9a648"/>
+      <text x="312" y="263" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#1f5a4c">6.75</text>
+      <text x="312" y="312" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#1f5a4c" font-weight="700">TP+SP</text>
+
+      <!-- Bar 5: TP + SP + Selective Recomp: 1.25 (5px) + 3 (12px) = 4.25 (17px -> y=279) -->
+      <rect x="360" y="291" width="48" height="5" fill="#c96b3b"/>
+      <rect x="360" y="279" width="48" height="12" fill="#1f5a4c"/>
+      <text x="384" y="272" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">4.25!</text>
+      <text x="384" y="312" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#1f5a4c" font-weight="700">TP+SP+重计</text>
+
+      <!-- Left Legend -->
+      <g font-family="sans-serif" font-size="9.5" fill="#4d4736">
+        <rect x="44" y="332" width="11" height="11" fill="#c96b3b"/><text x="60" y="341">LN/Drp/输入 (10sbh)</text>
+        <rect x="176" y="332" width="11" height="11" fill="#1f5a4c"/><text x="192" y="341">矩阵乘激活 (24sbh)</text>
+        <rect x="304" y="332" width="11" height="11" fill="#d9a648"/><text x="320" y="341">注意力二次项 (5as²b)</text>
+      </g>
+
+      <!-- Right Panel: Korthikanti 2022 22B..1T HBM Wall (p.45; y: 0..170GB -> 296..88, 1GB = 1.22px) -->
+      <rect x="460" y="42" width="364" height="318" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="642" y="63" text-anchor="middle" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">22B → 1T 单卡显存对比（PDF p.45 复现）</text>
+
+      <g stroke="#e5dfd0" stroke-width="0.8">
+        <line x1="498" y1="296" x2="808" y2="296"/>
+        <line x1="498" y1="247" x2="808" y2="247"/>
+        <line x1="498" y1="198" x2="808" y2="198"/>
+        <line x1="498" y1="149" x2="808" y2="149"/>
+        <line x1="498" y1="100" x2="808" y2="100"/>
+      </g>
+      <g font-family="sans-serif" font-size="9" fill="#78705d" text-anchor="end">
+        <text x="492" y="299">0</text><text x="492" y="250">40</text><text x="492" y="201">80</text>
+        <text x="492" y="152">120</text><text x="492" y="103">160 GB</text>
+      </g>
+
+      <!-- 4 pairs of bars (base / ours): x starts 512, 588, 664, 740 -->
+      <!-- 22B: base 46+60=106 (56+73=129px), ours 46+10=56 (56+12=68px) -->
+      <rect x="510" y="240" width="24" height="56" fill="#4c78a8"/><rect x="510" y="167" width="24" height="73" fill="#2e8b57"/>
+      <rect x="538" y="240" width="24" height="56" fill="#4c78a8"/><rect x="538" y="228" width="24" height="12" fill="#2e8b57"/>
+      <text x="536" y="313" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#2a251d">22B</text>
+
+      <!-- 175B: base 46+67=113 (56+82=138px), ours 46+12=58 (56+15=71px) -->
+      <rect x="586" y="240" width="24" height="56" fill="#4c78a8"/><rect x="586" y="158" width="24" height="82" fill="#2e8b57"/>
+      <rect x="614" y="240" width="24" height="56" fill="#4c78a8"/><rect x="614" y="225" width="24" height="15" fill="#2e8b57"/>
+      <text x="612" y="313" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#2a251d">175B</text>
+
+      <!-- 530B: base 32+114=146 (39+139=178px), ours 32+23=55 (39+28=67px) -->
+      <rect x="662" y="257" width="24" height="39" fill="#4c78a8"/><rect x="662" y="118" width="24" height="139" fill="#2e8b57"/>
+      <rect x="690" y="257" width="24" height="39" fill="#4c78a8"/><rect x="690" y="229" width="24" height="28" fill="#2e8b57"/>
+      <text x="688" y="313" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#2a251d">530B</text>
+
+      <!-- 1T: base 33+131=164 (40+160=200px), ours 33+26=59 (40+32=72px) -->
+      <rect x="738" y="256" width="24" height="40" fill="#4c78a8"/><rect x="738" y="96" width="24" height="160" fill="#2e8b57"/>
+      <rect x="766" y="256" width="24" height="40" fill="#4c78a8"/><rect x="766" y="224" width="24" height="32" fill="#2e8b57"/>
+      <text x="764" y="313" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#2a251d">1T</text>
+
+      <!-- 80 GB Red Dashed Line -->
+      <line x1="498" y1="198" x2="808" y2="198" stroke="#c93b2b" stroke-width="2" stroke-dasharray="6 4"/>
+      <text x="772" y="191" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#c93b2b">80 GB HBM 红线</text>
+
+      <!-- Right Legend -->
+      <g font-family="sans-serif" font-size="9.5" fill="#4d4736">
+        <rect x="492" y="332" width="11" height="11" fill="#4c78a8"/><text x="508" y="341">参数+优化器</text>
+        <rect x="592" y="332" width="11" height="11" fill="#2e8b57"/><text x="608" y="341">激活显存（左=基线 / 右=SP+选择性重计）</text>
+      </g>
+    </svg>
+    <div class="diagram-cap">图 9-1：左图直观展示每层激活显存从无并行（\(54sbh\)）到纯 TP（卡死在 \(10sbh\) 红砖墙），再到结合 SP 与选择性重计算后骤降至 \(4.25sbh\)（<strong>12.7× 削减！</strong>）；右图复现幻灯片 p.45（Korthikanti et al. 2022），可见 22B 至 1T 四个量级全线因激活显存冲破 80 GB 红线，经 SP + 选择性重计算后全线压回 60 GB 安全线以内。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=47">PDF p.47</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-sequence-parallel">4 · 序列并行（SP）：把 <code>10sbh</code> 沿序列维切碎，且零额外通信！</h2>
+
+  <p>既然 <code>10sbh</code>（LayerNorm、Dropout、残差加法）不能沿隐藏维 \(h\) 切分（因为 LayerNorm 必须在完整的隐藏维 \(h\) 上求均值与方差！），那我们还能沿哪个维度切它？</p>
+
+  <p>幻灯片 p.48 写出了那句点石成金的洞察：<strong>“Observation: all the 10sbh terms are pointwise ops over the sequence … so split up the layer norm/dropout layers along the sequence axis.”</strong>（所有 <code>10sbh</code> 涉及的算子——LayerNorm、Dropout、残差加法——在<strong>序列维度 \(s\) 上全部是逐 token 独立的！</strong>第 5 个 token 做 LayerNorm 和第 1000 个 token 毫无关系！）</p>
+
+  <p>于是，<strong>序列并行（Sequence Parallelism, \(\SP\)）</strong>复用同一组 \(t\) 张 TP 卡，把一个 Transformer 层划分成交替衔接的两种区域：</p>
+  <ol>
+    <li><strong>序列并行区（SP Region：LayerNorm、Dropout、Residual Add）</strong>：每个 token 的完整隐藏向量 \(h\) 保持不切，而是把长度为 \(s\) 的序列均匀切成 \(t\) 段——每张卡只存、只算形状为 <strong>\([s/t,\; b,\; h]\)</strong> 的激活张量！于是 LayerNorm 的 <code>4sbh</code> 和 Dropout 的 <code>2sbh</code> 瞬间全部缩小为 \(1/t\)，连计算量也缩小了 \(t\) 倍（不再 8 张卡重复做同一份 LayerNorm）！</li>
+    <li><strong>张量并行区（TP Region：Self-Attention 与 MLP）</strong>：矩阵乘法和注意力仍按模块 8 的列-行张量并行执行（需要完整序列 \(s\)、沿隐藏维/头数切分 \(h/t\)）。</li>
+  </ol>
+
+  <h3>4.1 边界算子 \(g\) 与 \(\bar{g}\)：用模块 2 的拆解定理实现“零额外通信”！</h3>
+
+  <p>要在 SP 区（形状 \([s/t, b, h]\)）和 TP 区（需要完整 \([s, b, h]\)）之间丝滑切换，我们把纯 TP 里的 \(f\)（Identity / All-Reduce）和 \(g\)（All-Reduce / Identity）替换成一对全新的共轭算子 <strong>\(g\)</strong> 和 <strong>\(\bar{g}\)</strong>（PDF p.48）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>边界位置</th>
+        <th>纯 TP 算子（模块 8）</th>
+        <th>TP + SP 算子（PDF p.48）</th>
+        <th>前向传播（Forward）</th>
+        <th>反向传播（Backward）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>SP → TP 入口</strong><br>（LN 后，进 QKV / MLP Up 前）</td>
+        <td>\(f\)：<br>前 Identity / 反 \(\AllReduce\)</td>
+        <td><strong>\(g\)</strong></td>
+        <td><strong>\(\AllGather\)</strong>（沿 \(s\) 拼回 \([s,b,h]\)）<br>流量：\(\frac{t-1}{t} bsh\)</td>
+        <td><strong>\(\ReduceScatter\)</strong>（求和各路 \(dX_i\) 并按 \(s\) 切分回 \([s/t,b,h]\)）<br>流量：\(\frac{t-1}{t} bsh\)</td>
+      </tr>
+      <tr>
+        <td><strong>TP → SP 出口</strong><br>（\(W_O\) / MLP Down 后，进 Dropout 前）</td>
+        <td>\(g_{\text{TP}}\)：<br>前 \(\AllReduce\) / 反 Identity</td>
+        <td><strong>\(\bar{g}\)</strong></td>
+        <td><strong>\(\ReduceScatter\)</strong>（求和部分和 \(Z_i\) 并按 \(s\) 切分回 \([s/t,b,h]\)）<br>流量：\(\frac{t-1}{t} bsh\)</td>
+        <td><strong>\(\AllGather\)</strong>（将 \([s/t,b,h]\) 梯度拼回完整 \([s,b,h]\) 喂给行并行反向）<br>流量：\(\frac{t-1}{t} bsh\)</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p><strong>现在拿出模块 2 那条神圣的恒等式 \(\AllReduce = \ReduceScatter + \AllGather\) 来对账！</strong></p>
+  <ul>
+    <li><strong>纯 TP 每个子层（例如 MLP）的通信总量</strong>：前向 1 次 \(\AllReduce\)（\(2\frac{t-1}{t}bsh\)）+ 反向 1 次 \(\AllReduce\)（\(2\frac{t-1}{t}bsh\)）= <strong>\(4\frac{t-1}{t}bsh\)</strong>（整层两个子层合计 \(8\frac{t-1}{t}bsh\)）。</li>
+    <li><strong>TP + SP 每个子层的通信总量</strong>：前向 1 次 \(\AllGather\)（\(1\frac{t-1}{t}bsh\)）+ 1 次 \(\ReduceScatter\)（\(1\frac{t-1}{t}bsh\)）= <strong>\(2\frac{t-1}{t}bsh\)</strong>；反向 1 次 \(\AllGather\)（\(1\frac{t-1}{t}bsh\)）+ 1 次 \(\ReduceScatter\)（\(1\frac{t-1}{t}bsh\)）= <strong>\(2\frac{t-1}{t}bsh\)</strong>；前反向合计 = <strong>\(4\frac{t-1}{t}bsh\)</strong>（整层两个子层合计 <strong>\(8\frac{t-1}{t}bsh\)</strong>）！</li>
+  </ul>
+
+  <div class="insight"><span class="tag">导师拍案 · 模块 2 与模块 9 的完美闭环！</span>
+  还记得模块 2 Tatsu 为什么花整整一页强调“Ring All-Reduce 内部就是一次 Reduce-Scatter 加一次 All-Gather”吗？在第二部分，我们把 All-Reduce 劈成两半插进 Optimizer Step，诞生了“免费”的 <strong>ZeRO-1 / ZeRO-2</strong>；在第三部分，我们把 TP 里的 All-Reduce 劈成两半，中间夹进 LayerNorm 和 Dropout，诞生了同样“<strong>零额外通信量</strong>”的 <strong>Sequence Parallelism</strong>！整个分布式训练体系的半壁江山，竟然全都建立在同一条集合通信分解定律之上！</div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="TP加SP融合Transformer层数据流与通信替换原理图">
+      <rect x="0" y="0" width="840" height="330" rx="8" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 9-2：TP + SP 联合 Transformer 层架构（PDF p.48）—— All-Reduce 拆分为 g(AG) 与 ḡ(RS)</text>
+
+      <defs>
+        <marker id="sp-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d4736"/>
+        </marker>
+      </defs>
+
+      <!-- Residual skip arcs (both stay in [s/t, b, h] SP space!) -->
+      <path d="M 70 144 L 70 60 L 424 60 L 424 134" fill="none" stroke="#1f5a4c" stroke-width="1.6" stroke-dasharray="5 2" marker-end="url(#sp-arr)"/>
+      <text x="247" y="53" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">残差流全程保持 SP 切片 [s/t, b, h]！</text>
+      <path d="M 450 144 L 450 60 L 762 60 L 762 134" fill="none" stroke="#1f5a4c" stroke-width="1.6" stroke-dasharray="5 2" marker-end="url(#sp-arr)"/>
+      <text x="606" y="53" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">残差流全程保持 SP 切片 [s/t, b, h]！</text>
+
+      <!-- Input [s/t, b, h] -->
+      <rect x="14" y="106" width="38" height="84" rx="4" fill="#d9ebe4" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="33" y="142" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">层输入</text>
+      <text x="33" y="158" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#1f5a4c">[s/t,b,h]</text>
+      <line x1="52" y1="148" x2="78" y2="148" stroke="#4d4736" stroke-width="1.5" marker-end="url(#sp-arr)"/>
+
+      <!-- SP Region 1: LN1 -->
+      <rect x="64" y="76" width="68" height="148" rx="9" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="4 2"/>
+      <text x="98" y="216" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">SP 区</text>
+      <rect x="82" y="106" width="34" height="84" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="99" y="152" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#9c7a2a">LN</text>
+
+      <!-- Operator g1 (AG / RS) -->
+      <line x1="116" y1="148" x2="140" y2="148" stroke="#4d4736" stroke-width="1.5" marker-end="url(#sp-arr)"/>
+      <rect x="142" y="96" width="30" height="104" rx="4" fill="#1f5a4c"/>
+      <text x="157" y="140" text-anchor="middle" font-family="serif" font-size="15" font-style="italic" font-weight="700" fill="#fff">g</text>
+      <text x="157" y="158" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#d9ebe4">前:AG</text>
+      <text x="157" y="171" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#ffd9a8">反:RS</text>
+
+      <!-- TP Region 1: Self-Attention + Linear -->
+      <line x1="172" y1="148" x2="188" y2="148" stroke="#4d4736" stroke-width="1.5" marker-end="url(#sp-arr)"/>
+      <rect x="182" y="76" width="144" height="148" rx="9" fill="#f3efe5" stroke="#78705d" stroke-width="1.3" stroke-dasharray="4 2"/>
+      <text x="254" y="93" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#78705d">完整 [s, b, h] 进</text>
+      <text x="254" y="216" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">TP 区 (按头/列行切)</text>
+      <rect x="192" y="106" width="64" height="84" rx="4" fill="#ffffff" stroke="#605690" stroke-width="1.3"/>
+      <text x="224" y="144" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#605690">Self-</text>
+      <text x="224" y="159" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#605690">Attention</text>
+      <line x1="256" y1="148" x2="268" y2="148" stroke="#4d4736" stroke-width="1.3" marker-end="url(#sp-arr)"/>
+      <rect x="270" y="106" width="46" height="84" rx="4" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="293" y="144" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">Linear</text>
+      <text x="293" y="159" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#78705d">W_O</text>
+
+      <!-- Operator g-bar 1 (RS / AG) -->
+      <line x1="316" y1="148" x2="334" y2="148" stroke="#4d4736" stroke-width="1.5" marker-end="url(#sp-arr)"/>
+      <rect x="336" y="96" width="30" height="104" rx="4" fill="#9c7a2a"/>
+      <text x="351" y="140" text-anchor="middle" font-family="serif" font-size="15" font-style="italic" font-weight="700" fill="#fff">ḡ</text>
+      <text x="351" y="158" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#faf4e1">前:RS</text>
+      <text x="351" y="171" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#d9ebe4">反:AG</text>
+
+      <!-- SP Region 2: Dropout + Add + LN2 -->
+      <line x1="366" y1="148" x2="380" y2="148" stroke="#4d4736" stroke-width="1.5" marker-end="url(#sp-arr)"/>
+      <rect x="376" y="76" width="128" height="148" rx="9" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="4 2"/>
+      <text x="440" y="216" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">SP 区 [s/t, b, h]</text>
+      <rect x="383" y="114" width="26" height="68" rx="3" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="396" y="152" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#a1522c">Drp</text>
+      <circle cx="424" cy="148" r="10" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="424" y="152" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="700" fill="#1f5a4c">+</text>
+      <line x1="434" y1="148" x2="460" y2="148" stroke="#4d4736" stroke-width="1.3" marker-end="url(#sp-arr)"/>
+      <rect x="462" y="106" width="34" height="84" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="479" y="152" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#9c7a2a">LN</text>
+
+      <!-- Operator g2 -->
+      <line x1="496" y1="148" x2="512" y2="148" stroke="#4d4736" stroke-width="1.5" marker-end="url(#sp-arr)"/>
+      <rect x="514" y="96" width="30" height="104" rx="4" fill="#1f5a4c"/>
+      <text x="529" y="140" text-anchor="middle" font-family="serif" font-size="15" font-style="italic" font-weight="700" fill="#fff">g</text>
+      <text x="529" y="158" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#d9ebe4">前:AG</text>
+      <text x="529" y="171" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#ffd9a8">反:RS</text>
+
+      <!-- TP Region 2: MLP -->
+      <line x1="544" y1="148" x2="558" y2="148" stroke="#4d4736" stroke-width="1.5" marker-end="url(#sp-arr)"/>
+      <rect x="554" y="76" width="128" height="148" rx="9" fill="#f3efe5" stroke="#78705d" stroke-width="1.3" stroke-dasharray="4 2"/>
+      <text x="618" y="93" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#78705d">完整 [s, b, h] 进</text>
+      <text x="618" y="216" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">TP 区 (列→行切)</text>
+      <rect x="562" y="106" width="34" height="84" rx="3" fill="#ffffff" stroke="#1f5a4c"/><text x="579" y="152" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#1f5a4c">Up</text>
+      <rect x="601" y="106" width="34" height="84" rx="3" fill="#f0edf8" stroke="#605690"/><text x="618" y="152" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#605690">GeLU</text>
+      <rect x="640" y="106" width="34" height="84" rx="3" fill="#ffffff" stroke="#9c7a2a"/><text x="657" y="152" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#9c7a2a">Dn</text>
+
+      <!-- Operator g-bar 2 -->
+      <line x1="682" y1="148" x2="692" y2="148" stroke="#4d4736" stroke-width="1.5" marker-end="url(#sp-arr)"/>
+      <rect x="694" y="96" width="28" height="104" rx="4" fill="#9c7a2a"/>
+      <text x="708" y="140" text-anchor="middle" font-family="serif" font-size="15" font-style="italic" font-weight="700" fill="#fff">ḡ</text>
+      <text x="708" y="158" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#faf4e1">前:RS</text>
+      <text x="708" y="171" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#d9ebe4">反:AG</text>
+
+      <!-- SP Region 3: Dropout + Add + Out -->
+      <rect x="728" y="76" width="52" height="148" rx="9" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="4 2"/>
+      <text x="754" y="216" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">SP 区</text>
+      <rect x="732" y="114" width="18" height="68" rx="3" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="741" y="152" text-anchor="middle" font-family="sans-serif" font-size="7.5" font-weight="700" fill="#a1522c">Drp</text>
+      <circle cx="762" cy="148" r="9" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="762" y="152" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">+</text>
+
+      <line x1="771" y1="148" x2="786" y2="148" stroke="#4d4736" stroke-width="1.5" marker-end="url(#sp-arr)"/>
+      <rect x="788" y="106" width="38" height="84" rx="4" fill="#d9ebe4" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="807" y="142" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">层输出</text>
+      <text x="807" y="158" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#1f5a4c">[s/t,b,h]</text>
+
+      <!-- Bottom Zero-Extra-Comm Equation Box -->
+      <rect x="16" y="242" width="808" height="72" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="420" y="264" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">零额外通信量证明：2×All-Gather + 2×Reduce-Scatter ≡ 2×All-Reduce</text>
+      <text x="420" y="285" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#4d4736">• 纯 TP 每层：前向 2×AR + 反向 2×AR = <tspan font-weight="700">8 bsh (t-1)/t</tspan>   |   • TP + SP 每层：前向 (2×AG + 2×RS) + 反向 (2×AG + 2×RS) = <tspan font-weight="700" fill="#1f5a4c">8 bsh (t-1)/t（完全相等！）</tspan></text>
+      <text x="420" y="303" text-anchor="middle" font-family="sans-serif" font-size="9.8" fill="#78705d">结果：原本卡死的 10sbh（LN 4 + Dropout 2 + 线性输入 4）全线除以 t，实现每层激活显存严格 1/t 线性缩减！</text>
+    </svg>
+    <div class="diagram-cap">图 9-2：精确复现幻灯片 p.48（Korthikanti et al. 2022 Figure 3）的 TP + SP 联合 Transformer 层。LayerNorm、Dropout 与残差加法全部在 \([s/t, b, h]\) 的 SP 切片空间内执行；边界算子 \(g\)（前 AG / 反 RS）与 \(\bar{g}\)（前 RS / 反 AG）的通信量之和与纯 TP 的 \(\AllReduce\) 严格相等。</div>
+  </div>
+
+  <div class="warn">
+    <span class="tag">进阶工程深挖 · 那 4sbh 的列并行输入怎么也缩成了 4sbh/t？</span>
+    细心的同学一定会盯着图 9-2 追问两个绝佳问题：<br>
+    1. <strong>列并行层（QKV 与 MLP Up）前向时，经过 \(g\) 的 \(\AllGather\) 后不是拼出了完整的 \([s, b, h]\) 吗？那这 <code>4sbh</code> 的输入张量为什么也能缩小 \(t\) 倍？</strong><br>
+    答案是<strong>“用完即焚 + 反向异步重聚”</strong>：前向算完 QKV / MLP Up 的矩阵乘后，框架<strong>立刻释放</strong>刚刚 \(\AllGather\) 出来的临时完整张量 \([s, b, h]\)，在显存里只保留 SP 区域原本就存着的那份 \([s/t, b, h]\) 切片（因此长期驻留的激活显存只有 \(4sbh/t\)！）。等到反向传播要计算权重梯度 \(\nabla_W\mathcal{L} = X^\top \nabla_U\mathcal{L}\) 时，再异步发起一次 \(\AllGather\) 把 \(X\) 重新聚回 \([s, b, h]\)，并与计算 \(\nabla_X\mathcal{L}\) 的 GEMM 完全重叠（Overlap），几乎零墙钟延迟！<br>
+    2. <strong>LayerNorm 参数梯度别忘了跨 TP 归约！</strong><br>
+    在 SP 模式下，每张 TP 卡上的 LayerNorm 只看到了 \(1/t\) 的 token（\([s/t, b, h]\)），因此算出的 LayerNorm 权重梯度 \(\nabla_\gamma, \nabla_\beta\) 只是局部梯度。在优化器更新前，必须对这些微小的 SP 参数（仅占总参数 &lt; 0.01%）额外做一次极轻量的跨 TP \(\AllReduce\)，才能确保各卡上的 LayerNorm 参数严格一致！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=48">PDF p.48</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-selective-recomp">5 · 选择性激活重计算与五种配置全景总表（PDF p.49）</h2>
+
+  <p>把 <strong>张量并行（\(\TP\)）</strong>、<strong>序列并行（\(\SP\)）</strong> 和 <strong>选择性激活重计算（Selective Activation Recomputation，或现代默认开启的 FlashAttention）</strong> 自由组合，我们就得到了幻灯片 p.49 最经典的五档激活显存总表：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>并行与重计算配置（对照 PDF p.49）</th>
+        <th>每层激活显存公式（字节/层）</th>
+        <th>代入实例：175B 级单层<br>（\(b=1, s=2048, h=12288, a=96, t=8\)）</th>
+        <th>相对于无并行的压缩倍数</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. 无并行（no parallelism）</strong></td>
+        <td>\(sbh\left(34 + 5\dfrac{as}{h}\right)\)</td>
+        <td>\(2048\cdot 12288 \cdot (34 + 80) = \mathbf{2.87\text{ GB/层}}\)</td>
+        <td>\(1.0\times\)（96 层需 275 GB！）</td>
+      </tr>
+      <tr>
+        <td><strong>2. 仅张量并行（TP baseline）</strong></td>
+        <td>\(sbh\left(10 + \dfrac{24}{t} + 5\dfrac{as}{ht}\right)\)</td>
+        <td>\(2048\cdot 12288 \cdot (10 + 3 + 10) = \mathbf{579\text{ MB/层}}\)</td>
+        <td>\(5.0\times\)（远低于理想 8×！）</td>
+      </tr>
+      <tr>
+        <td><strong>3. 张量并行 + 序列并行（TP + SP）</strong></td>
+        <td>\(sbh\left(\dfrac{34}{t} + 5\dfrac{as}{ht}\right)\)</td>
+        <td>\(2048\cdot 12288 \cdot (4.25 + 10) = \mathbf{359\text{ MB/层}}\)</td>
+        <td><strong>\(8.0\times\)（完美线性！）</strong></td>
+      </tr>
+      <tr>
+        <td><strong>4. TP + 选择性激活重计算</strong></td>
+        <td>\(sbh\left(10 + \dfrac{24}{t}\right)\)</td>
+        <td>\(2048\cdot 12288 \cdot (10 + 3) = \mathbf{327\text{ MB/层}}\)</td>
+        <td>\(8.8\times\)（但 77% 卡在 10sbh）</td>
+      </tr>
+      <tr>
+        <td><strong>5. TP + SP + 选择性激活重计算（终极形态）</strong></td>
+        <td>\(\mathbf{sbh\left(\dfrac{34}{t}\right)}\)</td>
+        <td>\(2048\cdot 12288 \cdot 4.25 = \mathbf{107\text{ MB/层}}\)</td>
+        <td><strong>\(26.8\times\)！（96 层仅 10.3 GB！）</strong></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>盯住表格里那一列令人震撼的实算数字（GPT-3 175B 参数规模，\(s=2048, h=12288, a=96, t=8\)，其中 \(5\frac{as}{h} = 5\times \frac{96\times 2048}{12288} = \mathbf{80}\)！）：</p>
+  <ul>
+    <li><strong>为什么“选择性重计算”性价比高得离谱？</strong>在 175B 上，\(5\frac{as}{h} = 80\) 竟然比 \(34\) 还要大出两倍多（占了全部激活显存的 <strong>70.2%</strong>！），可计算 \(QK^\top\)、Softmax 和 Attention Dropout 消耗的 FLOPs 却只占整层 Transformer 计算量的区区 <strong>~3%</strong>！丢掉这个“体积占 70%、算力只占 3%”的大肥羊，把省下的显存全部留给昂贵的线性层，相比全量重计算（33% 额外算力）直接白赚近 30% 的实测训练速度！</li>
+    <li><strong>如果序列长度再涨到 \(s = 8192\) 甚至 \(s = 32768\) 呢？</strong>二次项 \(5\frac{as}{h}\) 会暴涨到 <strong>320</strong> 甚至 <strong>1280</strong>！此时 FlashAttention / 选择性重计算不再是“锦上添花”，而是训练能否启动的生死开关。</li>
+    <li><strong>最后一块拼图：PP 对激活显存的影响</strong>。如果同时配合 \(p\) 级 1F1B 流水线并行，Stage 0 需要同时在途缓存 \(p\) 个微批、但每张卡只负责 \(L/p\) 层，于是整卡总激活显存为 \((L/p) \times p \times sbh(34/t) = L \cdot sbh(34/t)\)（与 \(p\) 恰好抵消！Stage \(p-1\) 则只有 \(1/p\)）——因此<strong>只有 \(\TP + \SP\) 能真正把 Stage 0 的峰值激活显存线性往下压！</strong></li>
+  </ul>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=49">PDF p.49</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-sp-vs-cp">6 · 关键概念辨析：Megatron SP vs. 上下文并行（CP / Ring Attention）</h2>
+
+  <p>在论文和工程面试中，最容易让人张冠李戴的一组缩写莫过于 <strong>SP（Megatron Sequence Parallelism）</strong> 与下一章要讲的 <strong>CP（Context Parallelism / Ring Attention / DeepSpeed-Ulysses）</strong>——两者名字里都带“切分序列”，但它们的管辖领地与适用场景截然不同：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>对比维度</th><th>Megatron 序列并行（SP，本模块）</th><th>上下文并行（CP / Ring Attention，模块 10）</th></tr></thead>
+    <tbody>
+      <tr><td><strong>切分哪些算子？</strong></td><td><strong>只切分 TP 之外的逐点区</strong>（LayerNorm、Dropout、残差）；Self-Attention 与 MLP 仍按 TP 切宽度，不按序列切！</td><td><strong>切分包括 Self-Attention 在内的整条序列</strong>！每卡只算 \(s/\text{CP}\) 段 Query，并在卡间接力传递 KV 块</td></tr>
+      <tr><td><strong>是否必须绑定 TP？</strong></td><td><strong>必须！</strong>SP 复用 TP 的 \(t\) 张卡（\(\text{SP 度} \equiv \text{TP 度}\)），本质是 TP 的免费伴侣</td><td><strong>独立正交维度！</strong>可以与 TP=8 叠加（如 Llama 3 405B 长文本阶段同时开 TP=8 + CP=16）</td></tr>
+      <tr><td><strong>核心解决什么问题？</strong></td><td>消除纯 TP 下残留的 <code>10sbh</code> 瓶颈（常用于 \(s = 2\text{K} \sim 8\text{K}\) 常规预训练）</td><td>突破单卡/单节点无法塞下超长上下文（\(s = 128\text{K} \sim 1\text{M}\)）激活与 KV 显存的极限</td></tr>
+      <tr><td><strong>通信开销</strong></td><td><strong>零额外通信</strong>（把 TP 的 AR 拆为 AG + RS）</td><td>需在 CP 环上点对点轮转 KV（或 \(\AllToAll\) 换头），可与 FlashAttention 计算重叠</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="insight"><span class="tag">导师承上启下</span>至此，针对稠密（Dense）Transformer 模型的三维静态+动态显存难题已全部攻克：\(\DP/\ZeRO\) 扩吞吐，\(\PP\) 跨节点扩深度，\(\TP + \SP\) 节点内扩宽度并线性压缩动态激活。下一章（模块 10）将补齐现代前沿模型最关键的两块新维度——针对混合专家架构的<strong>专家并行（\(\EP\)）</strong>与针对百万级长上下文的<strong>上下文并行（\(\CP\)）</strong>，并汇总 Lecture 8 全六大并行范式的总览神表！</div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-quiz">7 · 分层自测题</h2>
+  <p>先独立完成以下 5 道分层自测题（涵盖推导、手算与系统辨析），再展开核对解析。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [概念辨析] 为什么纯张量并行（TP）可以把每层矩阵乘法的激活从 \(24sbh\) 缩小到 \(24sbh/t\)，却拿 LayerNorm（\(4sbh\)）和残差 Dropout（\(2sbh\)）毫无办法？序列并行（SP）抓住了这些算子的什么共同性质才得以破局？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        • <strong>为什么纯 TP 切不动它们</strong>：LayerNorm 必须对单个 token 的<strong>完整隐藏维 \(h\)</strong> 计算均值 \(\mu = \frac{1}{h}\sum_{j=1}^h x_j\) 和方差 \(\sigma^2\)，无法在隐藏维被切碎的情况下本地完成；Dropout 和残差加法紧接在行并行 \(\AllReduce\) 之后，面对的已是完整复制在各卡上的 \([s, b, h]\) 张量，因此所有 \(t\) 张卡只能各自重复计算并完整缓存这批张量（加上送入 QKV 与 MLP Up 投影的完整输入 \(4sbh\)，共形成顽固的 \(10sbh\) 瓶颈）。<br>
+        • <strong>SP 的破局性质</strong>：虽然 LayerNorm 在隐藏维 \(h\) 上是全局耦合的，但它在<strong>序列维度 \(s\) 上是 100% 逐点（Pointwise）独立的</strong>（Dropout 与残差加法同理）！因此只需把张量沿序列维度切成 \([s/t, b, h]\) 分配给同一组 \(t\) 张 TP 卡，每张卡既保有了完整的 \(h\) 维可直接算 LayerNorm，又把显存和计算量精准缩小为 \(1/t\)。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [逐项推导] 在每层激活显存公式 \(34sbh + 5as^2b\) 中，请不看正文独立写出：(a) 系数 \(5\) 是由哪三个张量相加得到的？为什么其中一项的系数是 \(1\) 而不是 \(2\)？(b) 如果你的模型去掉了所有 Dropout 层（像 Llama 3 / Qwen 3 那样），且依然不做 FlashAttention 重计算，公式 \(34sbh + 5as^2b\) 会变成什么？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 系数 5 的三项明细（均为形状 \([b, a, s, s]\)）</strong>：<br>
+        ① Softmax 的输入（注意力分数 \(QK^\top / \sqrt{d_k}\)），BF16 占 <strong>2 字节</strong>/元素 \(\to 2 a s^2 b\)；<br>
+        ② Attention Dropout 的输出（即送入 \(PV\) 矩阵乘的注意力概率权重），BF16 占 <strong>2 字节</strong>/元素 \(\to 2 a s^2 b\)；<br>
+        ③ Attention Dropout 的随机丢弃掩码（mask），每个元素只需布尔值（<code>bool</code> / <code>uint8</code>），占 <strong>1 字节</strong>/元素 \(\to 1 a s^2 b\)。<br>
+        三项相加：\(2 + 2 + 1 = \mathbf{5 a s^2 b}\)！其中掩码只占 1 字节而非 2 字节，这就是奇数 5 的由来！<br><br>
+        <strong>(b) 彻底去掉所有 Dropout 后的新公式</strong>：<br>
+        • 线性项 \(34sbh\) 中：去掉 2 个残差 Dropout 掩码（各 \(1sbh\)，共省 \(2sbh\)），变为 <strong>\(32 sbh\)</strong>（且未切分项从 \(10sbh\) 降为 \(8sbh\)）；<br>
+        • 二次项 \(5as^2b\) 中：去掉 Attention Dropout 掩码（省 \(1as^2b\)），同时 Softmax 输出直接送入 \(PV\) 矩阵乘（只需存 Softmax 输入 \(2as^2b\) + Softmax 输出 \(2as^2b\)，共 \(4as^2b\)），变为 <strong>\(4 a s^2 b\)</strong>；<br>
+        • 合计：\(32 sbh + 4 a s^2 b = sbh\!\left(32 + 4\frac{as}{h}\right)\)（若再开启 FlashAttention，则 \(4as^2b\) 彻底清零，仅剩 \(32sbh\)！）。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [手算实战] 某千亿参数稠密模型规格如下：层数 \(L = 80\)，隐藏维 \(h = 12288\)，注意力头数 \(a = 96\)，序列长度 \(s = 4096\)，微批大小 \(b = 1\)。现采用 \(t = 8\) 的张量并行（单节点 8 卡），暂不开启流水线并行（\(p = 1\)）。请分别计算全部 80 层的总激活显存（单位 GB，取 \(1\text{ GB} = 10^9\text{ B}\) 或 \(2^{30}\text{ B}\) 皆可，请标明口径）：(a) 仅 TP + FlashAttention（无 SP）；(b) TP + SP + FlashAttention。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        先计算基础单位 \(sbh\)：\(s \cdot b \cdot h = 4096 \times 1 \times 12288 = 50{,}331{,}648\)（恰好等于 \(48 \times 2^{20} = 48\text{ Mi}\)！按二进制 \(1\text{ GiB} = 2^{30}\text{ B}\) 算极为整洁，即 \(sbh = \frac{48}{1024}\text{ GiB} = 0.046875\text{ GiB}\)）。<br>
+        开启 FlashAttention 等价于消除二次项 \(5\frac{as}{ht}\)：<br><br>
+        <strong>(a) 仅 TP + FlashAttention（无 SP）</strong>：<br>
+        • 每层公式：\(sbh\left(10 + \dfrac{24}{8}\right) = 13 sbh\)；<br>
+        • 80 层总量：\(80 \times 13 \times 0.046875\text{ GiB} = 1040 \times 0.046875 = \mathbf{48.75\text{ GiB}}\)（约 <strong>52.34 GB</strong> 十进制）！注意：光是激活显存就吃掉了 80 GB HBM 的 60% 以上，几乎没空间放微批 \(b=2\) 或优化器状态！<br><br>
+        <strong>(b) TP + SP + FlashAttention</strong>：<br>
+        • 每层公式：\(sbh\left(\dfrac{34}{8}\right) = 4.25 sbh\)；<br>
+        • 80 层总量：\(80 \times 4.25 \times 0.046875\text{ GiB} = 340 \times 0.046875 = \mathbf{15.94\text{ GiB}}\)（约 <strong>17.11 GB</strong> 十进制）！<br>
+        仅仅打开零额外通信成本的 SP 开关，单卡就凭空释放了足足 <strong>32.8 GiB（降幅 67.3%！）</strong>的宝贵 HBM 空间！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [通信等价证明] 某工程师担心：“开启 Megatron SP 后，Transformer 每层里多了 4 个通信算子（两个 \(g\) 和两个 \(\bar{g}\)），以前纯 TP 每层前向只有 2 个通信算子（两个 All-Reduce），通信量是不是翻倍了？”请用集合通信数据量公式给出严谨反驳，并顺便提醒他在开启 SP 后哪一处微小开销（延迟/同步）值得关注。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>通信带宽总量完全不变（一字节都没多！）</strong>：<br>
+        回顾 Ring 算法下各原语对大小 \(M = bsh\) 的张量在 \(t\) 张卡上的单卡通信量：<br>
+        • \(\AllGather(M) = \dfrac{t-1}{t} M\)；<br>
+        • \(\ReduceScatter(M) = \dfrac{t-1}{t} M\)；<br>
+        • \(\AllReduce(M) = \ReduceScatter(M) + \AllGather(M) = 2\dfrac{t-1}{t} M\)。<br>
+        因此，在前向传播中，纯 TP 的 2 次 \(\AllReduce\) 通信量为 \(2 \times 2\frac{t-1}{t}bsh = 4\frac{t-1}{t}bsh\)；而 TP + SP 的 2 次 \(\AllGather\)（\(g\)）+ 2 次 \(\ReduceScatter\)（\(\bar{g}\)）通信量为 \((2 + 2)\frac{t-1}{t}bsh = 4\frac{t-1}{t}bsh\)，<strong>严格相等！</strong>反向传播对称同理（同样各为 \(4\frac{t-1}{t}bsh\)）。<br><br>
+        <strong>值得关注的微小工程代价</strong>：<br>
+        ① <strong>核函数启动次数（Latency / Kernel Launch）翻倍</strong>：原来 2 次 All-Reduce 内核拆成了 4 次独立的 AG/RS 调用，在极小批大小或小消息场景下会增加一点点固定延迟 \(\alpha\)；<br>
+        ② <strong>反向释放输入的异步重聚</strong>：为省下 `4sbh` 线性层输入显存，反向传播需要额外异步 \(\AllGather\) 输入激活以算 \(dW\)（但可与 \(dX\) 计算完美重叠），且步尾需对微小的 LayerNorm 参数梯度做一次跨 TP 的 \(\AllReduce\)。在大模型上这些开销微乎其微，收益远超代价。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [系统联合诊断] 你在 64 张 80 GB H100 上训练一个长文本模型（序列长度突然从 \(s = 4\text{K}\) 扩到 \(s = 128\text{K}\)），已经开启了单节点最优配置 <code>TP=8 + SP + FlashAttention</code>，并且跨节点用了 <code>PP=8</code>（1F1B），但一启动训练 Stage 0 立刻 OOM！请定量诊断为什么“TP=8 + SP + FlashAttention + PP=8”在 \(s=128\text{K}\) 下依然会爆显存，并指明应该引入哪一种新的并行维度来彻底解决它。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>定量诊断（三大推手叠加）</strong>：<br>
+        1. <strong>SP 只能把激活除以 \(t = 8\)（受限于单节点 NVLink 边界）</strong>：即便启用了 SP + FlashAttention，单层单微批激活仍为 \(sbh(34/8) = 4.25 sbh\)。当 \(s\) 从 4K 暴涨 <strong>32 倍</strong>到 128K 时（取 \(b=1, h=8192\)），单层激活就高达 \(4.25 \times 131072 \times 8192 \approx \mathbf{4.56\text{ GB/层}}\)！<br>
+        2. <strong>1F1B 流水线的 Stage 0 峰值放大效应</strong>：虽然 PP=8 让每张卡只负责 \(L/8\) 层（假设 80 层 \(\to\) 10 层），但 1F1B 的 Stage 0 必须同时在途缓存 \(p = 8\) 个微批的激活！两相抵消后，Stage 0 峰值激活相当于要存满整整 <strong>\(8 \times 10 = 80\) 层</strong>的激活：\(80 \times 4.56\text{ GB} \approx \mathbf{365\text{ GB}}\)，远远冲破 80 GB HBM！<br>
+        3. <strong>无法继续加大 TP/SP</strong>：因为 TP 超过 8 就会跨出节点撞上 IB 带宽悬崖（模块 8 图 8-3）。<br><br>
+        <strong>终极解法</strong>：<br>
+        引入模块 10 即将展开的<strong>上下文并行（Context Parallelism, \(\CP\) / Ring Attention）</strong>！例如把跨节点的一组卡设为 \(\CP = 8\) 或 \(\CP = 16\)，沿序列长度 \(s\) 对包括 Self-Attention 在内的<strong>全层激活与 KV Cache</strong> 做跨节点切分（再配合局部重计算），直接把 128K 序列压回每卡 8K–16K 的舒适区（这正是 Llama 3 405B 在 128K 长上下文阶段采用 <code>TP=8, CP=16, PP=16</code> 的真实配方！）。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_08.html"><span class="dir">← 上一模块</span>8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a class="next" href="module_10.html"><span class="dir">下一模块 →</span>10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+  </div>
+
+</div></main>
+</body>
+</html>

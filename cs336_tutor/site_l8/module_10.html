@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 10 · 专家并行（EP）、上下文并行（CP）与全景总表 · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html" class="active">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">MODULE 10 · 第三部分 · 模型并行、激活显存与专家并行</div>
+<h1>专家并行（EP）、上下文并行（CP）与全景总表</h1>
+<p class="lede">在模块 7–9 里，我们已经用 <strong>PP（按层切分）+ TP（按宽度切分矩阵乘）+ SP（按序列切分逐点算子）</strong>，为稠密（Dense）Transformer 搭建起了参数与激活双线性的完整并行底座。然而，2024–2026 年的绝大多数前沿大模型（DeepSeek-V3、Mixtral、Qwen 3、Nemotron 3）同时迈入了两大新边疆：<strong>稀疏混合专家架构（MoE）</strong> 与 <strong>128K–1M 超长上下文</strong>。本模块彻底补齐这两块最后的拼图——用 <strong>专家并行（Expert Parallelism, EP）</strong> 取代对 MoE 权重低效的矩阵切分，用 <strong>Megatron Parallel Folding</strong> 解耦 Attention 与 MoE 的并行拓扑，用 <strong>上下文并行（Context Parallelism / Ring Attention, CP）</strong> 击穿百万 token 的序列显存墙；最后完整复刻并深度批注幻灯片 p.55 的<strong>六大并行范式全景总表</strong>，为第四部分的 3D/4D 混合并行实战做好总装。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-ep-basics">专家并行（EP）核心机制：切分专家而非切分矩阵乘</a></li>
+    <li><a href="#sec-why-ep">为什么 MoE 的 MLP 首选 EP 而非 TP？（Megatron Guideline 4 深度定量剖析）</a></li>
+    <li><a href="#sec-ep-compose">组合复杂度与解耦革命：EP+DP/TP 的耦合陷阱与 Parallel Folding</a></li>
+    <li><a href="#sec-cp-ring">上下文并行（CP）与 Ring Attention：跨卡流式征服百万 Token</a></li>
+    <li><a href="#sec-recap-table">六大并行范式全景总表复刻与导师级深度批注</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-ep-basics">1 · 专家并行（EP）核心机制：切分专家而非切分矩阵乘</h2>
+
+<p>回忆 Lecture 4 中的稀疏混合专家模型（Mixture of Experts, MoE）：在 MoE Transformer 中，原本硕大无朋的稠密 \(\FFN\) 层被替换成了一组由 \(E\) 个独立小前馈网络组成的专家池 \(\{\FFN_1, \FFN_2, \dots, \FFN_E\}\)（例如 Mixtral 8×22B 有 \(E=8\) 个专家，DeepSeek-V3 更是高达 \(E=256\) 个细粒度路由专家）。每个 token 经过轻量的门控网络（Gating / Router）打分后，只会被路由给排名前 \(k\) 个专家（如 Top-2 或 Top-8）做计算。</p>
+
+<p>面对这 \(E\) 个体量惊人的专家权重，系统工程师眼前摆着两条截然不同的切分路线：</p>
+<ul>
+  <li><strong>老路（纯 \(\TP\) 思维）</strong>：把每一个专家内部的矩阵乘都沿隐藏维度切成 \(N\) 份，所有卡一起算同一个专家。</li>
+  <li><strong>新路（专家并行 \(\EP\)）</strong>：<strong>“Instead of splitting up the matmul, split up the experts and route activations.”</strong>（幻灯片 p.50 一语道破天机！）把 \(E\) 个专家完整地均分放到 \(\EP\) 张 GPU 上——每张卡只存 \(E / \EP\) 个完整专家；计算时，让 token 激活值通过一次 <strong>\(\AllToAll\) 集合通信</strong>“奔赴”自己被选中的专家所在的 GPU，算完后再通过第二次 <strong>\(\AllToAll\)</strong> 回到原来的 GPU！</li>
+</ul>
+
+<h3>1.1 逐层数据流走查（对照幻灯片 p.50 原图）</h3>
+
+<p>仔细观察幻灯片 p.50 取自 GShard / Switch Transformer 体系的 MoE 设备排布图（左图是逻辑架构，右图是跨设备 \(1 \dots E\) 展开图，注意图中采用偶数层 Dense FFN + 奇数层 MoE FFN 交替的 \((N/2)\times\) 结构）：</p>
+<ol>
+  <li><strong>Attention 与门控前段（本地独立并行）</strong>：设备 \(1 \dots E\) 各自持有一份独立的输入分片（Input embeddings shard \(1 \dots E\)，本质上是数据并行维度的不同微批次样本），各自完整跑完 <code>Multi-Head Attention → Add &amp; Norm → Gating</code>。此时每张卡上的每个 token 都已经拿到了自己的 Top-\(k\) 目标专家编号和路由权重 \(g_{i,e}\)。</li>
+  <li><strong>All-to-All Dispatch（激活分发）</strong>：本地重排（Token Permutation）将发往同一个目标设备的 token 打包进连续发送缓冲区，随即发起一次全员个性化交换 <strong>\(\AllToAll\text{ Dispatch}\)</strong>——设备 \(r\) 把“打算去设备 \(r'\) 上的专家做计算的 token 隐状态”精准发给设备 \(r'\)，同时接收来自其他所有卡发往本地专家的 token。</li>
+  <li><strong>本地完整专家前向计算（Grouped GEMM）</strong>：每张卡拿到汇聚而来的全部目标 token 后，在本地调用完整的专家权重 \(\FFN_e\) 执行高算术强度的矩阵乘（若单卡托管多个专家，则用 <code>Grouped GEMM</code> 一次性批处理）。<strong>整个专家前向内部零跨卡通信！</strong></li>
+  <li><strong>All-to-All Combine（结果回传与加权汇总）</strong>：算完专家输出后，立刻发起对称的 <strong>\(\AllToAll\text{ Combine}\)</strong>，将每个 token 的专家计算结果原路送回它出发时的源设备，乘以对应门控权重 \(g_{i,e}\) 并对 Top-\(k\) 结果求和，再接 <code>Add &amp; Norm</code> 进入下一层。</li>
+  <li><strong>反向传播的完美镜像</strong>：在反向传播中，Combine 的伴随算子恰好是一次反向 <strong>\(\AllToAll\)</strong>（把源卡上的输出梯度发给各专家所在卡），各卡算完本地专家的权重梯度与输入梯度后，再经由 Dispatch 的伴随算子——又一次 <strong>\(\AllToAll\)</strong>——将激活梯度送回源卡继续向 Attention 反传。</li>
+</ol>
+
+<!-- 原创高清 SVG 10-1：MoE Expert Parallelism (EP=4) All-to-All Dispatch & Combine 数据流图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 385" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="专家并行 EP=4 的 All-to-All Dispatch、本地完整专家 GEMM 与 All-to-All Combine 数据流图">
+    <defs>
+      <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+      </marker>
+      <marker id="arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+      </marker>
+      <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+      </marker>
+      <marker id="arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="820" height="385" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">专家并行（EP = 4）：不切矩阵乘，切分专家并通过双 All-to-All 路由 Token</text>
+
+    <!-- 4 个 GPU 列背景 -->
+    <rect x="24" y="42" width="176" height="324" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <rect x="220" y="42" width="176" height="324" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <rect x="424" y="42" width="176" height="324" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <rect x="620" y="42" width="176" height="324" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+
+    <!-- GPU 标题条 -->
+    <rect x="24" y="42" width="176" height="24" rx="8" fill="#f3efe5"/>
+    <text x="112" y="58" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#2a251d">GPU 0 (Batch Shard 0)</text>
+    <rect x="220" y="42" width="176" height="24" rx="8" fill="#f3efe5"/>
+    <text x="308" y="58" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#2a251d">GPU 1 (Batch Shard 1)</text>
+    <rect x="424" y="42" width="176" height="24" rx="8" fill="#f3efe5"/>
+    <text x="512" y="58" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#2a251d">GPU 2 (Batch Shard 2)</text>
+    <rect x="620" y="42" width="176" height="24" rx="8" fill="#f3efe5"/>
+    <text x="708" y="58" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#2a251d">GPU 3 (Batch Shard 3)</text>
+
+    <!-- 阶段 1：Attention + Router -->
+    <rect x="38" y="76" width="148" height="34" rx="5" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="112" y="91" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">Attention + Gating</text>
+    <text x="112" y="104" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#4c4636">Tokens → {E0, E2, E3}</text>
+
+    <rect x="234" y="76" width="148" height="34" rx="5" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="308" y="91" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">Attention + Gating</text>
+    <text x="308" y="104" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#4c4636">Tokens → {E0, E1, E2}</text>
+
+    <rect x="438" y="76" width="148" height="34" rx="5" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="512" y="91" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">Attention + Gating</text>
+    <text x="512" y="104" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#4c4636">Tokens → {E1, E2, E3}</text>
+
+    <rect x="634" y="76" width="148" height="34" rx="5" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="708" y="91" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">Attention + Gating</text>
+    <text x="708" y="104" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#4c4636">Tokens → {E0, E1, E3}</text>
+
+    <!-- 阶段 2：All-to-All Dispatch 横条 -->
+    <rect x="30" y="128" width="760" height="44" rx="7" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="5,3"/>
+    <text x="410" y="146" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">All-to-All Dispatch（跨卡精准投递 Token 激活值）</text>
+    <text x="410" y="163" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#78705d">单卡外发量 ≈ ((EP-1)/EP) · k · bsh · 2B  ｜  NVLink / 树形 Fat-Tree 拓扑最优</text>
+
+    <!-- 交叉路由箭头 (Dispatch) -->
+    <line x1="112" y1="110" x2="112" y2="127" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr-warn)"/>
+    <line x1="308" y1="110" x2="308" y2="127" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr-warn)"/>
+    <line x1="512" y1="110" x2="512" y2="127" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr-warn)"/>
+    <line x1="708" y1="110" x2="708" y2="127" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr-warn)"/>
+
+    <line x1="112" y1="172" x2="112" y2="192" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+    <line x1="308" y1="172" x2="308" y2="192" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+    <line x1="512" y1="172" x2="512" y2="192" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+    <line x1="708" y1="172" x2="708" y2="192" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+
+    <!-- 阶段 3：完整本地专家 GEMM（无切分！） -->
+    <rect x="38" y="194" width="148" height="62" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="112" y="213" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">Expert 0 (完整)</text>
+    <text x="112" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#2a251d">大矩阵乘 (完整 d_ff)</text>
+    <text x="112" y="246" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#1f5a4c">高 Tensor Core 利用率</text>
+
+    <rect x="234" y="194" width="148" height="62" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="308" y="213" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">Expert 1 (完整)</text>
+    <text x="308" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#2a251d">大矩阵乘 (完整 d_ff)</text>
+    <text x="308" y="246" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#1f5a4c">内部零跨卡通信</text>
+
+    <rect x="438" y="194" width="148" height="62" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="512" y="213" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">Expert 2 (完整)</text>
+    <text x="512" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#2a251d">大矩阵乘 (完整 d_ff)</text>
+    <text x="512" y="246" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#1f5a4c">若 EP=E 省去本地重排</text>
+
+    <rect x="634" y="194" width="148" height="62" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="708" y="213" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">Expert 3 (完整)</text>
+    <text x="708" y="230" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#2a251d">大矩阵乘 (完整 d_ff)</text>
+    <text x="708" y="246" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#1f5a4c">权重显存严格 1/EP</text>
+
+    <!-- 阶段 4：All-to-All Combine 横条 -->
+    <line x1="112" y1="256" x2="112" y2="274" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-violet)"/>
+    <line x1="308" y1="256" x2="308" y2="274" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-violet)"/>
+    <line x1="512" y1="256" x2="512" y2="274" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-violet)"/>
+    <line x1="708" y1="256" x2="708" y2="274" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-violet)"/>
+
+    <rect x="30" y="276" width="760" height="38" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.3" stroke-dasharray="5,3"/>
+    <text x="410" y="294" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#605690">All-to-All Combine（原路送回源 GPU 并按门控权重 gᵢ,ₑ 加权求和）</text>
+    <text x="410" y="308" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">反向传播对称：再做 2 次 All-to-All 传回激活梯度；可与 1F1B 流水线或微批次计算做双流重叠</text>
+
+    <!-- 阶段 5：Add & Norm 输出 -->
+    <line x1="112" y1="314" x2="112" y2="328" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+    <line x1="308" y1="314" x2="308" y2="328" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+    <line x1="512" y1="314" x2="512" y2="328" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+    <line x1="708" y1="314" x2="708" y2="328" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+
+    <rect x="38" y="330" width="148" height="26" rx="5" fill="#f3efe5" stroke="#78705d"/>
+    <text x="112" y="347" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="600" fill="#2a251d">Add &amp; Norm → 下一层</text>
+    <rect x="234" y="330" width="148" height="26" rx="5" fill="#f3efe5" stroke="#78705d"/>
+    <text x="308" y="347" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="600" fill="#2a251d">Add &amp; Norm → 下一层</text>
+    <rect x="438" y="330" width="148" height="26" rx="5" fill="#f3efe5" stroke="#78705d"/>
+    <text x="512" y="347" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="600" fill="#2a251d">Add &amp; Norm → 下一层</text>
+    <rect x="634" y="330" width="148" height="26" rx="5" fill="#f3efe5" stroke="#78705d"/>
+    <text x="708" y="347" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="600" fill="#2a251d">Add &amp; Norm → 下一层</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 10-1</strong> · 专家并行（\(\EP=4\)，设 \(E=4\)）单层 MoE 前向传播完整数据流。与张量并行（TP）把同一个矩阵乘切成碎块并做同步 All-Reduce 不同，EP 保留每个专家完整的 GEMM 形状，仅在进入和离开 MoE 块时各执行一次 \(\AllToAll\) 路由通信。</div>
+</div>
+
+<h3>1.2 定量账本：EP 的通信量公式与硬件拓扑亲和性</h3>
+
+<p>我们来精确算一笔单层 MoE 在专家并行度为 \(\EP\)、每个 token 激活 Top-\(k\) 个专家、单卡输入局部微批次含 \(T = b \cdot s\) 个 token、隐层维度为 \(h\)（采用 2 字节 BF16 激活）时的跨卡通信量。假设路由大体负载均衡，那么本地 \(T\) 个 token 产生的 \(k T\) 份路由请求中，有 \(\frac{1}{\EP}\) 恰好落在本地卡无需走网络，其余 \(\frac{\EP - 1}{\EP}\) 必须通过 \(\AllToAll\) 发往远端卡：</p>
+
+<div class="formula">\[
+  V_{\text{Dispatch}}^{\text{per-rank}} = \frac{\EP - 1}{\EP} \cdot k \cdot b s h \cdot 2\text{ bytes},
+  \qquad
+  V_{\text{Fwd+Bwd}}^{\text{per-rank}} = 4 \cdot \frac{\EP - 1}{\EP} \cdot k \cdot b s h \cdot 2\text{ bytes} = 8 \cdot \frac{\EP - 1}{\EP}\, k b s h \text{ bytes}
+\]<small>前向包含 1 次 Dispatch + 1 次 Combine，反向对称包含 1 次反向 Combine + 1 次反向 Dispatch，合计每层 4 次 \(\AllToAll\)。注意：这还只是路由完全均衡时的下界！如果出现“热门专家（Hot Expert）”负载倾斜，某张卡可能收到远超均值 \(kT\) 的 token，立刻制造出全群等待的木桶短板（Straggler），这也是 Lecture 4 强调 MoE 负载均衡辅助损失 / 无辅助损失动态偏置的直接系统动机。</small></div>
+
+<div class="note"><span class="tag">回扣模块 3 · 为什么 MoE 逼着硬件转向 Tree / Fat-Tree / 全交换架构？</span>回忆模块 3（<a class="chip" href="../../lecture_08.pdf#page=10">PDF p.10</a>–<a class="chip" href="../../lecture_08.pdf#page=11">p.11</a>）：稠密模型的 \(\TP\) 与 \(\DP\) 只需要规整的环形或树形 \(\AllReduce\)，在 TPU 2D/3D 环形网格（Toroidal Mesh）上就能跑得飞快；但 MoE 的 <strong>\(\AllToAll\) 是全对全动态随机点对点流量</strong>！在纯 Mesh 拓扑里，相距甚远的两张卡互发 token 必须穿过大量中间节点，极易在网格中心造成严重的对分带宽（Bisection Bandwidth）拥塞。这正是 GPU 的 NVSwitch 全互联与 InfiniBand Fat-Tree、以及 Google 最新 TPU8i/t（“Virgo”）引入交换式全互联网络来适配超大规模 MoE 的根本物理原因。</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=50">PDF p.50</a></div>
+
+<h2 id="sec-why-ep">2 · 为什么 MoE 的 MLP 首选 EP 而非 TP？（Megatron Guideline 4 深度定量剖析）</h2>
+
+<p>既然 \(\EP\) 和 \(\TP\) 都能把 MoE 层庞大的参数量和计算分摊到多张卡上，而且二者都依赖高带宽互联（通常优先放在节点内 NVLink 域），为什么工业界几乎一边倒地推崇<strong>“对 MoE 专家层优先用 EP 而不是 TP”</strong>？幻灯片 p.51 直接引用了 NVIDIA Megatron-Core 官方指南的 <strong>Guideline 4: Prefer EP over TP for Expert Layers</strong>，给出了四条直击硅片物理本质的硬核理由：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>EP 相对 TP 的核心优势（PDF p.51 原表）</th><th>底层系统原理与硬件深度解读</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><strong>1. 更高的 GEMM 计算效率</strong><br>（Better GEMM efficiency）</td>
+      <td>MoE 架构（尤其是细粒度 MoE 如 DeepSeek-V3 / Qwen 3）的单个专家中间维度 \(d_{\text{ff}}\) 本就比稠密模型窄得多（例如 DeepSeek-V3 单专家 \(d_{\text{ff}} = 2048\)，而稠密 405B 模型高达 \(53248\)）。如果再强行施加 \(\TP=8\)，每个专家的矩阵宽度会被腰斩成仅 \(256\) 的细长“面条矩阵”——回忆 Lecture 5 模块 4 &amp; 10，细长矩阵的算术强度（Arithmetic Intensity）骤降、Tile / Wave Quantization 浪费暴增，Tensor Core 算力直接腰斩！<strong>而 \(\EP\) 丝毫不切割专家矩阵宽度</strong>，反而把 \(\EP\) 张卡发往该专家的 token 汇聚到一起做大批量 GEMM，算术强度与 MFU 完胜 \(\TP\)！</td>
+    </tr>
+    <tr>
+      <td><strong>2. 更低的通信开销</strong><br>（Lower communication）</td>
+      <td>在 MoE 层，若采用 \(\TP\)，每张卡为了把所有 \(E\) 个本地切分过的专家输出汇总，必须对<strong>完整隐藏维激活</strong>做同步阻塞式 \(\AllReduce\)（或在 SP 下做 \(\AllGather + \ReduceScatter\)），其通信量按 \(\frac{2(\TP-1)}{\TP} \cdot b s h\) 随每一层刚性触发且强同步阻塞；而 \(\EP\) 的 \(\AllToAll\) 只发送被路由的 token 切片，当 \(k=1\) 或 \(k=2\) 且采用 NVLink/DeepEP 优化时，单位专家计算对应的有效字节搬运显著优于高 \(\TP\) 切分（详见下方定量对比）。</td>
+    </tr>
+    <tr>
+      <td><strong>3. 更简洁的计算图，极易实现通信计算重叠</strong><br>（Simpler computation graph）</td>
+      <td>\(\TP\) 的同步 \(\AllReduce\) 死死卡在两层矩阵乘的临界路径中间（不收齐所有分片的局部和，下一层就没法算完整的 LayerNorm / 残差连接），极难彻底掩盖；而 \(\EP\) 把路由通信集中收束在 MoE 块两端的 Dispatch / Combine，只要把微批次劈成两半（Micro-batch splitting / 1F1B A2A Overlap，如 DeepSeek-V3 的 DualPipe），就能用微批次 A 的 Attention/MLP 计算时间<strong>完全掩盖</strong>微批次 B 的跨卡 \(\AllToAll\) 通信！</td>
+    </tr>
+    <tr>
+      <td><strong>4. 消除本地 Token 重排开销</strong><br>（Token permutation）</td>
+      <td>当一张 GPU 上托管多个专家（\(E / \EP &gt; 1\)）时，收到 token 后必须在显存里按目标专家 ID 做一次昂贵的 <code>permute</code>（分散重排）并在算完后做 <code>unpermute</code>（复原写回），带来大量非矩阵乘 HBM 读写；<strong>当设置 \(\EP = \text{num\_experts}\)（每卡恰好 1 个专家）时，本地 Token 重排被彻底消除！</strong></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>2.1 真实案例定量核算：为什么 Mixtral 8×7B 上 <code>EP8×TP1</code> 完胜 <code>EP4×TP2</code>？</h3>
+
+<p>幻灯片 p.51 底部给出了一个极其经典的实测结论：<strong>对于 Mixtral 8×7B（共 \(E=8\) 个专家，\(h=4096\)，单专家 SwiGLU 中间维 \(d_{\text{ff}}=14336\)，Top-\(k=2\)），在单机 8 卡上，<code>EP8×TP1</code> 的训练吞吐明确击败 <code>EP4×TP2</code>！</strong> 我们把两套方案的底层账本摊开一算便知：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>对比维度（单机 8 卡，总微批次 \(8T\) tokens）</th><th>方案 A：<code>EP8 × TP1</code>（每卡 1 个完整专家）</th><th>方案 B：<code>EP4 × TP2</code>（每卡 2 个半宽专家）</th></tr></thead>
+  <tbody>
+    <tr><td>单卡专家权重形状（SwiGLU 三矩阵）</td><td>完整 \((4096, 14336)\) × 1 专家</td><td>半宽 \((4096, 7168)\) × 2 专家</td></tr>
+    <tr><td>每个本地专家分到的 token 数（均衡态）</td><td>\(2T\) tokens（来自全部 8 卡的路由汇聚）</td><td>\(2T\) tokens（每对 TP 组服务 4 个 DP 副本）</td></tr>
+    <tr><td>本地 Token 重排（<code>permute / unpermute</code>）</td><td><strong>完全消除（0 开销）</strong>，收到的全给唯一专家</td><td><strong>必须执行</strong>，需拆分成 2 组喂给两个局部专家</td></tr>
+    <tr><td>MoE 块跨卡通信形态</td><td>仅 2 次 EP=8 的 \(\AllToAll\)（无 TP 通信）</td><td>EP=4 的 \(\AllToAll\) + TP=2 的 \(\AllReduce\)/\(\ReduceScatter\)</td></tr>
+    <tr><td>单次 GEMM 矩阵规模与 Tensor Core 饱和度</td><td>大块 \((2T \times 4096) \times (4096 \times 14336)\)，波量化极小</td><td>切碎为 2 个小块 \((2T \times 4096) \times (4096 \times 7168)\)，核启动与调度开销翻倍</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="insight"><span class="tag">深入追问：那什么时候反而需要一点点 TP（比如 ETP=2）？</span>记住工程界没有绝对教条：如果单个专家本身非常宽、或者每层激活显存太大导致 <code>TP=1</code> 时单卡 Attention 激活直接 OOM（例如 Mixtral 8×22B 的 \(h=6144, d_{\text{ff}}=16384\)，或者超长上下文），又或者需要把专家和 Attention 协同切分以控制显存峰值时，才会谨慎开启小规模 \(\TP=2\) 或 \(\TP=4\)。这也是下一节“解耦 Attention 与 MoE 并行”登场的真正原因！</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=51">PDF p.51</a></div>
+
+<h2 id="sec-ep-compose">3 · 组合复杂度与解耦革命：EP+DP/TP 的耦合陷阱与 Parallel Folding</h2>
+
+<p>如果说单一维度的并行像下象棋的单子走法，那么把 \(\EP\) 放进已有的 \(\DP + \TP + \PP + \CP\) 大棋盘里，就会瞬间涌现出极其精妙的<strong>多维耦合问题</strong>。幻灯片 p.52 与 p.53 专门用两整页揭开了这个让无数工程团队踩坑的暗礁。</p>
+
+<h3>3.1 朴素组合的四大形态与两条致命陷阱（PDF p.52）</h3>
+
+<p>对照幻灯片 p.52 下方引用的论文图 Fig. 8（四种 MoE 混合并行拓扑示意）：</p>
+<ul>
+  <li><strong>(a) Data + Expert Parallelism（DP + EP）</strong>：最自然、最干净的组合。GPU 1 和 GPU 2 在 Self-Attention 层充当 2 路数据并行（各自处理 \(X_1, X_2\)，持有相同的 Attention 权重副本），进入 MoE 层后摇身一变成为 2 路专家并行（GPU 1 放 \(\FFN_1\)，GPU 2 放 \(\FFN_2\)），通过 <code>Encode → All-to-All Dispatch → FFN → All-to-All Combine → Decode</code> 协同工作。</li>
+  <li><strong>(b) Data + Expert + Tensor Parallelism（DP + EP + TP）</strong>：4 张卡分为两组——(GPU1, GPU2) 共享样本 \(X_1\) 并在内部对 Self-Attention 和 \(\FFN_1, \FFN_2\) 做 2 路 TP；(GPU3, GPU4) 共享样本 \(X_2\) 并在内部对 Self-Attention 和 \(\FFN_3, \FFN_4\) 做 2 路 TP；两组之间再做 2 路 EP 路由。</li>
+  <li><strong>(c) Data + Expert + Pipeline Parallelism（DP + EP + PP）</strong>：把不同 Transformer 层切到不同流水级——(GPU1, GPU2) 负责第 1 层（<code>SA1 + FFN11/12</code>），(GPU3, GPU4) 负责第 2 层（<code>SA2 + FFN21/22</code>），每级内部再做 DP+EP。</li>
+  <li><strong>(d) Expert + Tensor Parallelism（EP + TP）</strong>：单一样本 \(X_1\) 在 GPU1/2 间做 TP 切分 Self-Attention，到了 MoE 层各自独享不同的专家集合（GPU1 放 \(\FFN_1, \FFN_2\)，GPU2 放 \(\FFN_3, \FFN_4\)）。</li>
+</ul>
+
+<p>表面看似乎可以随意排列组合，但幻灯片 p.52 用粗体敲响了两记警钟：</p>
+<ol>
+  <li><strong>警钟一：\(\DP\) 通常与 \(\EP\) 共享设备池（因此有约束 \(\EP \le \DP\)，更严格说是 \(\EP\) 借用/折分 \(\DP\) 组）</strong>。
+    <p>为什么不能独立再乘一个 \(\EP\) 维度？思考一下：在图 (a) 中，一共有 2 张卡处理 2 份不同的数据批次（\(\DP=2\)），同时把 2 个专家分放在这 2 张卡上（\(\EP=2\)）。此时总卡数是 \(2\)，而<strong>不是</strong> \(2 \times 2 = 4\)！结果导致了一个极其关键的<strong>梯度同步不对称</strong>：Attention 层的权重在全部 \(\DP\) 张卡上都有副本，反向时要在大小为 \(\DP\) 的进程组里做梯度 \(\AllReduce\)；但每一个专家权重在 \(\DP\) 张卡里其实只重复了 \(\EDP = \DP / \EP\) 份（当 \(\EP = \DP\) 时每份专家全网唯一，\(\EDP=1\)，甚至根本不需要跨卡同步专家梯度！），因此专家参数的梯度同步只能在大小为 \(\EDP = \DP / \EP\) 的<strong>专家数据并行组（Expert Data Parallel Group）</strong>内进行！</p>
+  </li>
+  <li><strong>警钟二：\(\DP\) 与 \(\TP\) 的机械耦合会反噬 MoE 利用率</strong>。
+    <p>回忆一个根本事实：<strong>MoE 只替换了 MLP（FFN）层，并没有替换 Attention 层</strong>（除了极少数实验性的 MoE-Attention 变体）。这就制造出了 Attention 与 MLP 之间尖锐的结构性矛盾：</p>
+    <ul>
+      <li><strong>Attention 层渴望高 \(\TP\)（High TP）</strong>：Attention 不能用 \(\EP\) 来切分，面对超宽多头和长序列激活，往往希望开较大的 \(\TP\)（如 \(\TP=4\) 或 \(8\)）来降显存、提并行；</li>
+      <li><strong>MoE MLP 层渴望低 \(\TP\)、高 \(\EP\)（Low TP, High EP）</strong>：正如第 2 节证明的，给 MoE 强行加高 \(\TP\) 会把本就很窄的专家矩阵切得支离破碎、利用率暴跌，我们宁愿把同样的 GPU 预算全押在 \(\EP\) 上！</li>
+    </ul>
+  </li>
+</ol>
+
+<h3>3.2 破局之道：Megatron-Core 的「MoE Parallel Folding」并行解耦架构（PDF p.53）</h3>
+
+<p>为了彻底终结“Attention 要高 TP、MoE 要低 TP 高 EP”的左右互搏，NVIDIA Megatron-Core 引入了极具优雅美感的 <strong>MoE Parallel Folding（MoE 并行折叠）</strong>机制：直接把同一批 GPU 在 <strong>Attention 层</strong> 和 <strong>MoE 层</strong> 逻辑上重新映射成<strong>两套完全独立、各自最优的并行网格</strong>！</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>并行进程组（Parallelism Group）</th><th>Attention 层视角（Attention Layers）</th><th>MoE 专家层视角（MoE Layers）</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><strong>并行维度分解（PDF p.53 原表）</strong></td>
+      <td>\(\TP \times \CP \times \DP \times \PP\)</td>
+      <td>\(\ETP \times \EP \times \EDP \times \PP\)</td>
+    </tr>
+    <tr>
+      <td><strong>设计目标</strong></td>
+      <td>按需给足 \(\TP\)（切 QKV/O 投影与多头）和 \(\CP\)（切长序列 KV），其余全部做 \(\DP\)</td>
+      <td>尽量压低专家张量并行 \(\ETP\)（常设为 \(1\)），把释出的卡位全部折叠给高 \(\EP\)，剩余做专家数据并行 \(\EDP\)</td>
+    </tr>
+    <tr>
+      <td><strong>梯度同步范围</strong></td>
+      <td>Dense/Attention 权重在 \(\DP\) 组内做梯度 \(\AllReduce\) / ZeRO</td>
+      <td>专家权重仅在 \(\EDP\) 组内做梯度 \(\AllReduce\) / ZeRO</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>由于两套并行网格物理上运行在<strong>同一批 GPU</strong> 且共享流水线级数 \(\PP\)，它们之间只需满足一条简洁的<strong>总卡数守恒不变量</strong>：</p>
+
+<div class="formula">\[
+  \underbrace{\TP \times \CP \times \DP}_{\text{单 PP 级内的 Attention 网格}} \;=\; \underbrace{\ETP \times \EP \times \EDP}_{\text{同一批 GPU 上的 MoE 网格}} \;=\; \frac{N_{\text{GPU}}}{\PP}
+\]<small>实战演练（提前剧透模块 12 的 Nemotron 3 Super 120B-A12B 长上下文配置！）：假设一个无流水线（\(\PP=1\)）的 128 卡集群，Attention 层面对 1M 超长序列需要 \(\TP=2, \CP=64, \DP=1\)（乘积 \(= 128\)）；进入 MoE 层后，每个 token 的 FFN 计算是逐 token 独立的、完全不需要跨序列通信，于是把 \(\CP=64\) 这 64 路卡位瞬间“折叠”为 \(\EP=64\)，让 MoE 层以 \(\ETP=2, \EP=64, \EDP=1\)（乘积同样 \(= 128\)！）无缝运行！如果不用 Parallel Folding，强行让 \(\TP \times \CP \times \EP\) 连乘，你需要 \(2 \times 64 \times 64 = 8192\) 张卡才能跑起来——Parallel Folding 直接把最低硬件门槛砍低了 <strong>64 倍</strong>！</small></div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=52">PDF p.52</a> <a class="chip" href="../../lecture_08.pdf#page=53">PDF p.53</a></div>
+
+<h2 id="sec-cp-ring">4 · 上下文并行（CP）与 Ring Attention：跨卡流式征服百万 Token</h2>
+
+<p>现在来看本讲第三部分的最后一块核心拼图：当上下文长度 \(s\) 从早期的 2K/4K 一路狂飙到 Llama 3 的 <strong>128K</strong>、乃至 Nemotron 3 的 <strong>1M（1,048,576）tokens</strong> 时，会发生什么？</p>
+
+<p>回忆模块 9 的激活显存公式 \(s b h \cdot 34\)（即使已经用 FlashAttention 消掉了 \(5 a s^2 b\) 的注意力矩阵物化！）：当 \(s = 1{,}048{,}576\) 时，即便 micro-batch \(b = 1\)，单卡上的中间激活与 KV 依然高达数百 GB！你可能想问：“模块 9 的序列并行（SP）不是已经沿序列切分了吗？”——请务必分清 <strong>SP 与 CP 的根本边界</strong>：</p>
+<ul>
+  <li><strong>序列并行（SP，模块 9）是 \(\TP\) 的附属品</strong>：它只切分 <code>LayerNorm / Dropout</code> 等非矩阵乘逐点算子，一进 Attention 和 MLP 之前就必须 \(\AllGather\) 还原出<strong>整条完整序列</strong>，所以 SP 的并行度严格被锁死在 \(\SP = \TP \le 8\)（单节点 NVLink 上限）！面对 128K–1M 序列，8 张卡根本装不下整条序列的激活与注意力计算！</li>
+  <li><strong>上下文并行（CP / Ring Attention）是彻底独立的全层序列切分</strong>：它直接把长达 \(s\) 的序列切成 \(\CP\) 段（每卡只存长度 \(s/\CP\) 的 token 碎片，且 \(\CP\) 可以跨节点扩展到 16、64 甚至更高！）。对于 <code>LayerNorm</code>、<code>MLP</code>、<code>RoPE</code>、<code>Embedding</code> 这些逐 token 算子，每张卡关起门来本地算即可、<strong>零通信</strong>；唯一需要跨序列交互的算子，就是 <strong>Self-Attention</strong>（每个 Query 必须看到整条序列所有的 Key 和 Value）！</li>
+</ul>
+
+<div class="paper-card" id="paper-ring-attention">
+  <h3>论文深读卡片：Ring Attention with Blockwise Transformers for Near-Infinite Context</h3>
+  <div class="paper-meta"><span class="org">UC Berkeley</span> · Hao Liu, Matei Zaharia, Pieter Abbeel（ICLR 2024）· <a href="https://arxiv.org/abs/2310.01889">arXiv:2310.01889</a></div>
+  <div class="tldr">一句话定位：把 FlashAttention 的「片上 SRAM 分块 + Online Softmax」思想向上提升一个物理层级——搬到「多卡集群环形互连」上！每张 GPU 牢牢握住本地的 Query 块，将 Key/Value 块像传送带一样沿着逻辑环在卡间点对点传递，并用当前 KV 块的 FlashAttention 计算时间完美掩盖下一块 KV 的跨卡通信延迟。</div>
+
+  <h4>核心算法：把 Online Softmax 变成跨卡环形流水线</h4>
+  <p>设集群将长度为 \(s\) 的序列均分给 \(\CP\) 张 GPU（编号 \(0, 1, \dots, \CP-1\)），每张 GPU \(r\) 持有本地片段 \((Q_r, K_r, V_r)\)，长度为 \(s_c = s / \CP\)。执行 \(\CP\) 轮环形迭代（\(t = 0, 1, \dots, \CP-1\)）：</p>
+  <ol>
+    <li><strong>Stationary Query，Flowing KV</strong>：GPU \(r\) 全程不动自己的 \(Q_r\) 以及 FP32 累加状态 \((m_r, \ell_r, \tilde{O}_r)\)；第 \(t\) 轮时，它手中握着一个来自远端的块 \((K_{\text{cur}}, V_{\text{cur}})\)。</li>
+    <li><strong>异步双轨并行（Overlap）</strong>：在调用本地 FlashAttention 内核计算局部块输出 \((m_{\text{loc}}, \ell_{\text{loc}}, \tilde{O}_{\text{loc}}) = \text{BlockAttn}(Q_r, K_{\text{cur}}, V_{\text{cur}})\) 的<strong>同一瞬间</strong>，GPU \(r\) 在独立通信流（NCCL P2P <code>isend / irecv</code>）上：
+      <ul>
+        <li>把当前的 \((K_{\text{cur}}, V_{\text{cur}})\) 发送给环上的下一跳 GPU \((r+1) \bmod \CP\)；</li>
+        <li>同时从上一跳 GPU \((r-1) \bmod \CP\) 异步接收下一轮要算的 \((K_{\text{next}}, V_{\text{next}})\)。</li>
+      </ul>
+    </li>
+    <li><strong>Online Softmax 望远镜归约（回扣 Lecture 5 模块 11–12！）</strong>：局部块算完后，利用 Online Softmax 的结合律将新块的统计量无缝合并进全局累加器：
+      <div class="formula">\[
+        m_r^{\text{new}} = \max(m_r, m_{\text{loc}}), \quad
+        \tilde{O}_r \leftarrow e^{m_r - m_r^{\text{new}}} \tilde{O}_r + e^{m_{\text{loc}} - m_r^{\text{new}}} \tilde{O}_{\text{loc}}, \quad
+        \ell_r \leftarrow e^{m_r - m_r^{\text{new}}} \ell_r + e^{m_{\text{loc}} - m_r^{\text{new}}} \ell_{\text{loc}}
+      \]<small>绕环整整 \(\CP\) 圈后，每个 \(Q_r\) 恰好见过了整条序列的全部 \(\CP\) 个 KV 块，最后执行唯一一次归一化 \(O_r = \tilde{O}_r / \ell_r\)，得到与单卡全序列精确 Attention <strong>逐位数学等价</strong>的输出！</small></div>
+    </li>
+  </ol>
+
+  <h4>何时通信能被 100% 隐藏？精确的 Roofline 阈值推导</h4>
+  <p>Ring Attention 最迷人的性质在于：<strong>序列越长，通信隐藏反而越容易！</strong>原因极其优雅——局部块 Attention 的计算量随块长 \(s_c = s/\CP\) 呈<strong>二次方</strong>增长（\(O(s_c^2 h)\)），而传递一块 KV 的通信量仅随 \(s_c\) 呈<strong>一次方</strong>增长（\(O(s_c h_{\text{kv}})\)）！具体地（考虑标准 MHA，前向单层单头组，2 字节 BF16）：</p>
+  <div class="formula">\[
+    T_{\text{comp}} \approx \frac{4 b s_c^2 h}{F_{\text{peak}}}, \qquad
+    T_{\text{comm}} = \frac{2 \times 2 b s_c h_{\text{kv}}}{B_{\text{link}}} = \frac{4 b s_c h_{\text{kv}}}{B_{\text{link}}}
+    \quad \Longrightarrow \quad
+    \frac{T_{\text{comp}}}{T_{\text{comm}}} \ge 1 \iff s_c = \frac{s}{\CP} \ge \frac{F_{\text{peak}}}{B_{\text{link}}} \cdot \frac{h_{\text{kv}}}{h}
+  \]<small>代入 H100 + GQA 实战数字感受震撼：设 H100 实际有效算力 \(F_{\text{peak}} \approx 600\text{ TFLOP/s}\)，跨节点 IB 单向有效带宽 \(B_{\text{link}} \approx 50\text{ GB/s}\)，GQA 压缩比 \(h_{\text{kv}}/h = 1/8\)（Llama 3 405B 恰好是 128 Q heads / 8 KV heads！），则只需 \(s_c \ge \frac{6\times 10^{14}}{5\times 10^{10}} \times \frac{1}{8} = \mathbf{1500}\text{ tokens}\)！哪怕跨节点走 InfiniBand，只要每卡分到的序列段 \(\ge 2\text{K}\)–\(4\text{K}\) tokens（例如 128K 序列配 \(\CP=16\) 得 \(s_c = 8\text{K}\)），KV 环形通信就能被 FlashAttention 算力藏得严严实实！这也解释了为什么 Megatron Guideline 5（<a class="chip" href="../../lecture_08.pdf#page=58">PDF p.58</a>）建议在序列长度 \(\ge 8\text{K}\) 时开启 CP。</small></div>
+
+  <h4>生产级必杀补丁：Zig-Zag / Striped Ring Attention 破解因果掩码负载倾斜</h4>
+  <p>如果天真地把自回归（Causal Mask）序列按连续块 \([0..s_c-1], [s_c..2s_c-1], \dots\) 切给 GPU \(0 \dots \CP-1\)，会立刻撞上一场灾难性的<strong>下三角负载失衡</strong>：GPU 0 拿到序列最开头，只需和自己算一个极小的下三角，后面 \(\CP-1\) 轮传来的全都是“未来 token”，被 Causal Mask 全部跳过，GPU 0 整整空转 \((\CP-1)/\CP\) 的时间；而排在最后的 GPU \(\CP-1\) 必须把全部 \(\CP\) 块老老实实算满！</p>
+  <p>工业界（Megatron-Core CP 与 Llama 3 405B）采用极为巧妙的 <strong>Zig-Zag（头尾配对折叠）切分</strong>：把序列切成 \(2\CP\) 份（编号 \(0, 1, \dots, 2\CP-1\)），然后让 GPU \(r\) 同时拿<strong>开头第 \(r\) 块 + 末尾第 \((2\CP - 1 - r)\) 块</strong>！例如 \(\CP=4\) 时，序列切成 8 份：</p>
+  <ul>
+    <li>GPU 0 拿 <code>(Chunk 0, Chunk 7)</code> → 下三角计算面积 \(1 + 8 = \mathbf{9}\) 份；</li>
+    <li>GPU 1 拿 <code>(Chunk 1, Chunk 6)</code> → 下三角计算面积 \(2 + 7 = \mathbf{9}\) 份；</li>
+    <li>GPU 2 拿 <code>(Chunk 2, Chunk 5)</code> → 下三角计算面积 \(3 + 6 = \mathbf{9}\) 份；</li>
+    <li>GPU 3 拿 <code>(Chunk 3, Chunk 4)</code> → 下三角计算面积 \(4 + 5 = \mathbf{9}\) 份！</li>
+  </ul>
+  <p>每张卡的有效 FLOPs <strong>精确完全相等</strong>，且相邻 token 仍大片保持局部连续（维持 FlashAttention 块内高跳过率），零额外通信代价就把负载不均衡彻底消灭！</p>
+</div>
+
+<!-- 原创高清 SVG 10-2：Ring Attention 4-GPU 环形 KV 流转 + Zig-Zag 因果负载均衡图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 335" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Ring Attention 4 卡环形 KV 传输重叠示意图与因果掩码 Zig-Zag 头尾均衡切分图">
+    <defs>
+      <marker id="arr-cp-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+      </marker>
+      <marker id="arr-cp-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="820" height="335" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">上下文并行（CP = 4）：左图 Ring Attention 环形 KV 流水 ｜ 右图 Zig-Zag 因果负载均衡</text>
+
+    <!-- 左面板：Ring Attention -->
+    <rect x="18" y="38" width="464" height="282" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="250" y="58" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">Ring Attention（Q 原地驻留，KV 块沿环异步传递）</text>
+
+    <!-- 4 个环形 GPU 节点 -->
+    <rect x="44" y="76" width="166" height="74" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="127" y="95" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#1f5a4c">GPU 0 (常驻 Q₀)</text>
+    <text x="127" y="113" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#2a251d">Blockwise FlashAttn</text>
+    <text x="127" y="129" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.3" fill="#605690">Online Softmax (m₀,l₀,Õ₀)</text>
+    <text x="127" y="143" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#a1522c">当前持有: KV_t</text>
+
+    <rect x="290" y="76" width="166" height="74" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="373" y="95" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#1f5a4c">GPU 1 (常驻 Q₁)</text>
+    <text x="373" y="113" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#2a251d">Blockwise FlashAttn</text>
+    <text x="373" y="129" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.3" fill="#605690">Online Softmax (m₁,l₁,Õ₁)</text>
+    <text x="373" y="143" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#a1522c">当前持有: KV_(t+1)</text>
+
+    <rect x="290" y="204" width="166" height="74" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="373" y="223" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#1f5a4c">GPU 2 (常驻 Q₂)</text>
+    <text x="373" y="241" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#2a251d">Blockwise FlashAttn</text>
+    <text x="373" y="257" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.3" fill="#605690">Online Softmax (m₂,l₂,Õ₂)</text>
+    <text x="373" y="271" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#a1522c">当前持有: KV_(t+2)</text>
+
+    <rect x="44" y="204" width="166" height="74" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="127" y="223" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#1f5a4c">GPU 3 (常驻 Q₃)</text>
+    <text x="127" y="241" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#2a251d">Blockwise FlashAttn</text>
+    <text x="127" y="257" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.3" fill="#605690">Online Softmax (m₃,l₃,Õ₃)</text>
+    <text x="127" y="271" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#a1522c">当前持有: KV_(t+3)</text>
+
+    <!-- 环形 P2P 传输箭头 -->
+    <line x1="212" y1="113" x2="286" y2="113" stroke="#a1522c" stroke-width="2" marker-end="url(#arr-cp-warn)"/>
+    <text x="250" y="106" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#a1522c">P2P KV →</text>
+
+    <line x1="373" y1="152" x2="373" y2="200" stroke="#a1522c" stroke-width="2" marker-end="url(#arr-cp-warn)"/>
+    <text x="415" y="180" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#a1522c">P2P KV ↓</text>
+
+    <line x1="288" y1="241" x2="214" y2="241" stroke="#a1522c" stroke-width="2" marker-end="url(#arr-cp-warn)"/>
+    <text x="250" y="234" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#a1522c">← P2P KV</text>
+
+    <line x1="127" y1="202" x2="127" y2="154" stroke="#a1522c" stroke-width="2" marker-end="url(#arr-cp-warn)"/>
+    <text x="86" y="180" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#a1522c">↑ P2P KV</text>
+
+    <!-- 中央重叠提示 -->
+    <rect x="176" y="162" width="148" height="32" rx="5" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="250" y="176" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">计算 O(s_c²) 掩盖</text>
+    <text x="250" y="189" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">异步通信 O(s_c)</text>
+
+    <text x="250" y="305" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#78705d">绕环 CP=4 轮后，每卡均精确聚合整条序列的 KV，单卡激活与 KV 显存降为 1/CP</text>
+
+    <!-- 右面板：Zig-Zag 因果负载均衡 -->
+    <rect x="498" y="38" width="304" height="282" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="650" y="58" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#605690">Zig-Zag 切分破解 Causal Mask 倾斜</text>
+
+    <!-- 序列切成 8 份 -->
+    <text x="650" y="79" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">将序列均分为 2·CP = 8 块（头尾配对给每张卡）</text>
+    <rect x="518" y="88" width="33" height="22" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="534.5" y="103" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#1f5a4c">C0</text>
+    <rect x="551" y="88" width="33" height="22" rx="3" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="567.5" y="103" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#9c7a2a">C1</text>
+    <rect x="584" y="88" width="33" height="22" rx="3" fill="#f0edf8" stroke="#605690"/>
+    <text x="600.5" y="103" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#605690">C2</text>
+    <rect x="617" y="88" width="33" height="22" rx="3" fill="#fbf0e5" stroke="#a1522c"/>
+    <text x="633.5" y="103" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#a1522c">C3</text>
+    <rect x="650" y="88" width="33" height="22" rx="3" fill="#fbf0e5" stroke="#a1522c"/>
+    <text x="666.5" y="103" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#a1522c">C4</text>
+    <rect x="683" y="88" width="33" height="22" rx="3" fill="#f0edf8" stroke="#605690"/>
+    <text x="699.5" y="103" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#605690">C5</text>
+    <rect x="716" y="88" width="33" height="22" rx="3" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="732.5" y="103" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#9c7a2a">C6</text>
+    <rect x="749" y="88" width="33" height="22" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="765.5" y="103" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#1f5a4c">C7</text>
+
+    <!-- 四张卡的下三角计算量条形图 -->
+    <text x="518" y="135" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#1f5a4c">GPU 0 (C0+C7)</text>
+    <rect x="615" y="124" width="18" height="16" rx="2" fill="#1f5a4c"/>
+    <rect x="635" y="124" width="144" height="16" rx="2" fill="#1f5a4c" fill-opacity="0.7"/>
+    <text x="708" y="136" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#ffffff">1 + 8 = 9</text>
+
+    <text x="518" y="167" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#9c7a2a">GPU 1 (C1+C6)</text>
+    <rect x="615" y="156" width="36" height="16" rx="2" fill="#9c7a2a"/>
+    <rect x="653" y="156" width="126" height="16" rx="2" fill="#9c7a2a" fill-opacity="0.7"/>
+    <text x="708" y="168" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#ffffff">2 + 7 = 9</text>
+
+    <text x="518" y="199" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#605690">GPU 2 (C2+C5)</text>
+    <rect x="615" y="188" width="54" height="16" rx="2" fill="#605690"/>
+    <rect x="671" y="188" width="108" height="16" rx="2" fill="#605690" fill-opacity="0.7"/>
+    <text x="708" y="200" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#ffffff">3 + 6 = 9</text>
+
+    <text x="518" y="231" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#a1522c">GPU 3 (C3+C4)</text>
+    <rect x="615" y="220" width="72" height="16" rx="2" fill="#a1522c"/>
+    <rect x="689" y="220" width="90" height="16" rx="2" fill="#a1522c" fill-opacity="0.7"/>
+    <text x="708" y="232" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#ffffff">4 + 5 = 9</text>
+
+    <!-- 对比说明框 -->
+    <rect x="514" y="252" width="272" height="56" rx="6" fill="#f3efe5" stroke="#e5dfd0"/>
+    <text x="650" y="270" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#2a251d">对比朴素连续切分（C0+C1 vs C6+C7）：</text>
+    <text x="650" y="286" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#a1522c">连续切分最忙卡 15 份、最闲卡仅 3 份（5× 倾斜）</text>
+    <text x="650" y="301" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#1f5a4c">Zig-Zag 切分 4 卡全等 9 份，FLOPs 100% 均衡！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 10-2</strong> · 左：Context Parallelism / Ring Attention（对应 PDF p.54）的 4 卡环形流水线；右：针对自回归因果掩码（Causal Mask）的 Zig-Zag 头尾折叠切分，彻底消除下三角矩阵造成的跨卡计算倾斜。</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=54">PDF p.54</a></div>
+
+<h2 id="sec-recap-table">5 · 六大并行范式全景总表复刻与导师级深度批注</h2>
+
+<p>翻到幻灯片 p.55（“Recap: LLM parallelism table”），Tatsu Hashimoto 将前面整整 54 页学过的所有并行原语浓缩成了一张七列六行的<strong>全讲武林秘籍总表</strong>。下面我们严格忠实地完整复刻该表（并保留原幻灯片中用<strong>红色警示字</strong>着重圈出的痛点与核心特征），随后附上系统导师级的逐条批注，帮你把几处极易误读的口径隐患一次排清。</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>并行方法<br>(Method)</th>
+      <th>通信与同步模式<br>(Comm/Sync)</th>
+      <th>单卡参数显存<br>(Param memory / rank)</th>
+      <th>单卡激活 / KV 显存<br>(Activation / KV / rank)</th>
+      <th>主要带宽开销<br>(Main bandwidth cost)</th>
+      <th>是否扩展全局 Batch？<br>(Scales global batch?)</th>
+      <th>易用性<br>(Easy to use?)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>DDP / ZeRO-1</strong></td>
+      <td>每步梯度 All-Reduce（ZeRO-1 等价拆解为 RS + AG）</td>
+      <td><strong style="color:#a1522c;">无参数显存缩放</strong>（ZeRO-1 仅切分优化器状态）</td>
+      <td><strong style="color:#a1522c;">无缩减（None）</strong></td>
+      <td>梯度通信量 \(\sim O(\text{params})\)（精确 \(2\Psi\)）</td>
+      <td><strong style="color:#a1522c;">是，随 DP 线性扩展</strong></td>
+      <td>非常容易（Very）</td>
+    </tr>
+    <tr>
+      <td><strong>FSDP / ZeRO-3</strong></td>
+      <td>梯度归约与权重拉取——可与计算重叠<sup>[注1]</sup></td>
+      <td>参数 / 梯度 / 优化器状态全按 \(\sim 1/\DP\) 切分</td>
+      <td><strong style="color:#a1522c;">无缩减（None）</strong></td>
+      <td>参数通信量 \(\sim O(\text{params})\)，高于 DDP（精确 \(3\Psi\)），可重叠</td>
+      <td><strong style="color:#a1522c;">是，随 DP 线性扩展</strong></td>
+      <td>中等（Moderate）</td>
+    </tr>
+    <tr>
+      <td><strong>Pipeline Parallel (PP)</strong></td>
+      <td>层间点对点激活传输，<strong style="color:#a1522c;">存在流水线气泡（pipeline bubbles）</strong></td>
+      <td>\(\sim 1/\PP\)</td>
+      <td>取决于流水线缓冲（1F1B 需缓存最多 \(\PP\) 个在途微批次）</td>
+      <td>级间激活点对点流量（每级边界 \(bsh\)，极省带宽）</td>
+      <td><strong>否</strong>，但需要足够多微批次 \(m \gg \PP\) 压气泡</td>
+      <td><strong style="color:#a1522c;">困难（Hard）</strong></td>
+    </tr>
+    <tr>
+      <td><strong>Tensor Parallel (TP)</strong></td>
+      <td><strong style="color:#a1522c;">阻塞式激活通信</strong>（层内临界路径同步）</td>
+      <td>TP 切分权重按 \(\sim 1/\TP\) 缩放</td>
+      <td>配合 SP 时相关矩阵乘与逐点激活按 \(\sim 1/\TP\) 缩放</td>
+      <td><strong style="color:#a1522c;">每个块都要做激活量级集合通信</strong>（每层 \(8bsh\frac{n-1}{n}\)）</td>
+      <td><strong>否</strong></td>
+      <td>困难（Hard）</td>
+    </tr>
+    <tr>
+      <td><strong>Sequence / Context Parallel (SP / CP)</strong></td>
+      <td>每层序列分片交换（SP：AG/RS；CP：环形 KV 传递）</td>
+      <td><strong style="color:#a1522c;">无缩减（None）</strong></td>
+      <td>序列维激活 / KV 显存按 \(\sim 1/\SP\) 或 \(1/\CP\) 缩放</td>
+      <td>激活 / KV 通信</td>
+      <td><strong>否</strong></td>
+      <td>困难（Hard）</td>
+    </tr>
+    <tr>
+      <td><strong>Expert Parallel (MoE, EP)</strong></td>
+      <td><strong style="color:#a1522c;">每个 MoE 层做 Token 分发 All-to-All</strong></td>
+      <td>仅专家权重按 \(\sim 1/\EP\) 缩放（Attention 权重不缩）</td>
+      <td><strong style="color:#a1522c;">无缩减（None）</strong><sup>[注2]</sup></td>
+      <td><strong style="color:#a1522c;">Token 路由 All-to-All</strong></td>
+      <td><strong>否</strong>，但每个专家需要足够多 Token 才吃得饱</td>
+      <td>困难（Hard）</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="warn"><span class="tag">导师级精度勘误与口径辨析（读懂 p.55 表格背后的三个微妙细节）</span>
+  <ul>
+    <li><strong>[注1] FSDP / ZeRO-3 的精确通信原语</strong>：原幻灯片 p.55 在 FSDP 一行的 Comm/Sync 列简写成了 “Gradient all reduce – can be overlapped”。回扣我们在模块 6（<a class="chip" href="../../lecture_08.pdf#page=25">PDF p.25</a>–<a class="chip" href="../../lecture_08.pdf#page=27">p.27</a>）的严格推导：ZeRO-3 并不是做梯度 All-Reduce，而是<strong>前向 All-Gather 权重（\(\Psi\)）+ 反向 All-Gather 权重（\(\Psi\)）+ 反向 Reduce-Scatter 梯度（\(\Psi\)）= 总计 \(3\Psi\)</strong>（比 DDP/ZeRO-1/2 的 \(2\Psi\) 多 50% 流量，但借助模块 6 p.26 的异步预取流水可以很好地重叠隐藏）。</li>
+    <li><strong>[注2] 统一 p.51 与 p.55 关于 EP「激活显存」的表面矛盾</strong>：细心的读者会发现，幻灯片 p.51 开头写了一句 “EP is roughly like TP in behavior for MLPs – high bandwidth, reduces activation”，但 p.55 总表在 EP 的 Activation 列却红字写着 “None”！这并不是自相矛盾，而是<strong>参照系不同</strong>：
+      <ol>
+        <li>如果你站在<strong>单卡处理固定微批次 \(b\)、总序列长度 \(s\)</strong> 的角度（p.55 口径），EP <strong>丝毫不会缩减</strong> Attention 激活、LayerNorm 激活或 KV Cache；而在 MoE 层内，假设负载均衡，每张卡本地发出 \(\frac{\EP-1}{\EP}kT\) 个 token、同时也会收到等量的远端 token，所以每张卡在 MoE 层需要保存的中间激活总量仍然是 \(O(k T d_{\text{ff}})\)（并没有像 TP 那样按 \(1/\TP\) 下降）——从整模型视角看激活显存确实不随 \(\EP\) 缩减！</li>
+        <li>而 p.51 说它“reduces activation”是在对比“单卡不切分或把多份专家中间态堆在一起”的局部视图，或者指把 DP 维度复用为 EP 时单卡不需要为所有 \(E\) 个专家同时分配完整密集激活缓冲区。<strong>记忆准则以 p.55 总表为准：靠 EP 切专家参数，靠 TP+SP/CP 切动态激活！</strong></li>
+      </ol>
+    </li>
+    <li><strong>[注3] 为什么只有前两行（DP 家族）标红 “Scales global batch: Yes, linear in DP”？</strong>因为模型并行家族（PP / TP / SP / CP / EP）本质上是把<strong>同一个训练样本（或同一组微批次）</strong>拆给多张卡合作算完——加倍卡数是为了<strong>装下更大的模型或更长的序列</strong>，并不会自动增加总样本数；只有数据并行家族（DDP / ZeRO / FSDP）是把<strong>更多互不相同的训练样本</strong>并行喂给集群，直接成倍放大 Global Batch Size。一旦 Global Batch Size 撞上模块 6 的临界批大小（Critical Batch Size）天花板，纯 DP 就会收益递减，必须交给模型并行接棒！</li>
+  </ul>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=55">PDF p.55</a></div>
+
+<h2 id="sec-quiz">6 · 分层自测题</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [概念辨析] 在 MoE 模型中，同样是把庞大的专家前馈层分摊到 8 张同机 NVLink GPU 上，为什么 Megatron Guideline 4 强烈建议优先采用 <code>EP=8, TP=1</code> 而不是 <code>EP=1, TP=8</code>（或 <code>EP=4, TP=2</code>）？请从矩阵形状、通信模式、计算图重叠和 Token 重排四个维度回答。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>更高的 GEMM 计算效率</strong>：MoE 单专家的中间隐藏维度 \(d_{\text{ff}}\) 通常已经较小；若再用 \(\TP\) 切分，矩阵会变窄变碎，算术强度降低且容易触发 Tile/Wave Quantization 损失；而 \(\EP\) 保持每个专家完整的矩阵维度，并把跨卡路由来的 token 聚合做大块 GEMM，充分吃满 Tensor Core。</li>
+        <li><strong>更低的有效通信开销</strong>：\(\TP\) 在每层前向/反向都要对全部 token 的全宽激活执行同步 \(\AllReduce\)，而 \(\EP\) 仅对被选中的 Top-\(k\) 专家路径做 \(\AllToAll\) 路由。</li>
+        <li><strong>更简洁的计算图与通信重叠</strong>：\(\TP\) 的同步归约卡在算子临界路径内部难以掩盖；\(\EP\) 的 Dispatch/Combine 位于 MoE 块两头，可以配合双微批次（如 1F1B A2A Overlap）用计算完全隐藏通信。</li>
+        <li><strong>消除本地 Token 重排</strong>：当 \(\EP = E\)（每卡恰好 1 个专家，如 Mixtral 8×7B 的 <code>EP=8</code>）时，收到的全部 token 都归唯一专家处理，彻底免除本地 <code>permute / unpermute</code> 的额外 HBM 搬运。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [定量计算] 某细粒度 MoE 层配置为：隐层维度 \(h = 7168\)，Top-\(k = 8\)，BF16 精度（2 字节/元素），单卡单微批次含 \(b s = 4096\) 个 token，部署在 \(\EP = 64\)（8 个节点 × 8 卡）上。假设路由完全均衡，请计算单张 GPU 在该 MoE 层执行一次完整的前向 + 反向传播所需的 \(\AllToAll\) 跨卡外发总字节数（MB）。如果单节点 8 卡间有 NVLink，而跨节点 IB 带宽仅有单卡 \(50\text{ GB/s}\)，该 MoE 层通信会遇到什么核心瓶颈？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>单次 Dispatch 中，每张卡的 \(k \cdot b s = 8 \times 4096 = 32{,}768\) 份 token 路由请求里，有 \(\frac{\EP - 1}{\EP} = \frac{63}{64}\) 需要发往其他卡（其余 \(1/64\) 留在本地）：</p>
+      <div class="formula">\[
+        V_{\text{Dispatch}} = \frac{63}{64} \times 8 \times 4096 \times 7168 \times 2\text{ B} \approx 4.624 \times 10^8\text{ B} \approx \mathbf{441.0\text{ MB}}
+      \]</div>
+      <p>一次完整的前向（Dispatch + Combine）加反向（反向 Combine + 反向 Dispatch）共执行 <strong>4 次</strong> \(\AllToAll\)，因此单层每卡总外发字节数为：</p>
+      <div class="formula">\[
+        V_{\text{Fwd+Bwd}} = 4 \times 441.0\text{ MB} \approx \mathbf{1764\text{ MB} \approx 1.72\text{ GB}}
+      \]</div>
+      <p><strong>核心瓶颈</strong>：在 8 个节点共 64 卡的拓扑中，有 \(56/63 \approx 88.9\%\) 的外发流量必须跨越慢速的节点间 IB 网络（约 \(1.53\text{ GB}\)）。即便单卡 IB 满载 \(50\text{ GB/s}\)，仅这一层的跨节点通信就需要约 \(30.6\text{ ms}\)——远超节点内计算时间！因此，超大规模跨节点 EP（如 DeepSeek-V3 的 \(\EP=64\)）<strong>绝不能裸跑同步 All-to-All</strong>，必须采用受限节点路由（限制每个 token 最多路由到 \(M=4\) 个节点）、FP8 压缩 Dispatch 流量，以及 1F1B / DualPipe 计算通信完全重叠技术。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [架构设计 · Parallel Folding] 你正在用 Megatron-Core 在 256 张 H100 上训练一个 128 专家的 MoE 模型，且已经决定流水线并行度 \(\PP = 4\)（因此每个流水线级拥有 64 张卡）。在 Attention 层，为了支撑 64K 长上下文并控制多头投影显存，你需要设置 \(\TP = 4, \CP = 4\)；但在 MoE 层，你希望完全关闭专家张量并行（\(\ETP = 1\)），并尽量把专家并行度拉到 \(\EP = 32\)。请问：(1) Attention 层的 \(\DP\) 和 MoE 层的 \(\EDP\) 分别是多少？(2) Attention 权重和专家权重分别在多大尺寸的进程组里做梯度同步？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>套用 Parallel Folding 守恒方程</strong>（单 PP 级共 \(256 / 4 = 64\) 张卡）：
+          <ul>
+            <li>Attention 网格：\(\TP \times \CP \times \DP = 4 \times 4 \times \DP = 64 \implies \mathbf{\DP = 4}\)；</li>
+            <li>MoE 网格：\(\ETP \times \EP \times \EDP = 1 \times 32 \times \EDP = 64 \implies \mathbf{\EDP = 2}\)。</li>
+          </ul>
+          （由于总共有 128 个专家，\(\EP=32\) 意味着每张卡负责 \(128 / 32 = 4\) 个完整专家，且整个 PP 级内每个专家恰好拥有 \(\EDP = 2\) 份副本。）
+        </li>
+        <li><strong>梯度同步进程组</strong>：
+          <ul>
+            <li>Attention 与 LayerNorm 等稠密参数在每级内复制了 4 份，因此在大小为 \(\mathbf{\DP = 4}\) 的数据并行组内做梯度 \(\AllReduce\)（或分布式优化器 \(\ReduceScatter\)）；</li>
+            <li>每个 MoE 专家参数在每级内仅复制了 2 份，因此只能在大小为 \(\mathbf{\EDP = 2}\) 的专家数据并行组内做梯度同步！如果不区分这两个组而误在大小为 4 的 DP 组里同步，就会把完全不同专家的梯度错误加到一起！</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [系统推导 · Ring Attention] 为什么说 Ring Attention（Context Parallelism）在<strong>超长序列</strong>下反而比短序列更容易掩盖跨卡通信延迟？如果某模型使用 GQA（\(h = 8192, h_{\text{kv}} = 1024\)），在有效算力 \(500\text{ TFLOP/s}\)、单向互联带宽 \(250\text{ GB/s}\) 的 NVLink 环上跑 BF16 训练，为了使前向计算时间 \(T_{\text{comp}}\) 完全盖住 KV 块传输时间 \(T_{\text{comm}}\)，每张卡至少要分配多长的序列块 \(s_c = s / \CP\)？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>物理直觉</strong>：在一个块长为 \(s_c\) 的局部块 Attention 中，计算量（\(QK^\top\) 与 \(PV\) 两次矩阵乘）按块长的<strong>平方</strong>增长，为 \(4 b s_c^2 h\) FLOPs；而沿着环向下一跳发送本地 \(K, V\) 两个块的数据量仅按块长的<strong>一次方</strong>增长，为 \(4 b s_c h_{\text{kv}}\) 字节（BF16 下每元素 2 字节）。两者之比正比于 \(s_c\)，因此序列越长、单卡块 \(s_c\) 越大，算术通信比越高，越容易完全隐藏通信！</p>
+      <p><strong>代入定量计算</strong>：要求 \(T_{\text{comp}} \ge T_{\text{comm}}\)：</p>
+      <div class="formula">\[
+        \frac{4 b s_c^2 h}{F_{\text{peak}}} \ge \frac{4 b s_c h_{\text{kv}}}{B_{\text{link}}}
+        \implies s_c \ge \frac{F_{\text{peak}}}{B_{\text{link}}} \cdot \frac{h_{\text{kv}}}{h}
+        = \frac{500 \times 10^{12}}{250 \times 10^{9}} \times \frac{1024}{8192}
+        = 2000 \times \frac{1}{8} = \mathbf{250\text{ tokens}}
+      \]</div>
+      <p>（注：若考虑因果掩码下有效计算量减半，临界块长翻倍至 \(\mathbf{500\text{ tokens}}\)；在 128K 序列配 \(\CP=16\) 时，每卡拥有 \(s_c = 8192\) tokens，远高于临界值，因此通信隐藏极为充分！）</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [综合诊断 · 全景总表应用] 某团队训练一个稠密 70B 模型，在序列长度从 4K 突然拉长到 128K 时遭遇严重 OOM。工程师小王提议：“既然单卡显存爆了，我们把 FSDP（ZeRO-3）的 DP 路数从 64 翻倍到 128，或者开一下 ZeRO-2，是不是就能省出一半显存装下 128K 上下文？”请结合 p.55 全景总表尖锐指出小王方案的致命错误，并给出正确处方。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>致命错误诊断</strong>：查表 p.55 立刻可见——无论是 DDP/ZeRO-1、ZeRO-2 还是 FSDP/ZeRO-3，在「单卡激活 / KV 显存（Activation / KV memory per rank）」一列全都是醒目的红字 <strong>None（无缩减）</strong>！</p>
+      <ul>
+        <li>70B 模型在 64 卡 FSDP 下，单卡静态参数+梯度+优化器显存其实已经被压到极小（\(16\text{ B} \times 70\text{B} / 64 \approx 17.5\text{ GB}\)）；此时把序列长度拉长 \(32\times\)（4K → 128K），真正撑爆 80 GB 显存的罪魁祸首是随序列长度线性暴涨的<strong>动态激活显存</strong>（即便用了 FlashAttention，每层仍需约 \(34 s b h\) 字节）！</li>
+        <li>盲目把 DP/FSDP 翻倍到 128 卡，只能把原本 17.5 GB 的静态参数显存再省出区区 8.75 GB，而每张卡依然要独自扛下整条 128K 序列的全部动态激活，照样瞬间 OOM！</li>
+      </ul>
+      <p><strong>正确系统处方</strong>：</p>
+      <ol>
+        <li>优先开启 <strong>Context Parallelism（CP / Ring Attention）</strong>（如 \(\CP=8\) 或 \(16\)），直接将单卡激活与 KV 显存按 \(1/\CP\) 砍掉一个数量级（配合 Zig-Zag 因果负载均衡）；</li>
+        <li>机内配合 <strong>\(\TP=8 + \SP\)</strong> 进一步将单卡非注意力逐点激活和线性层激活均压至 \(1/8\)；</li>
+        <li>辅以<strong>选择性/全量激活重计算（Activation Recomputation）</strong>与 <strong>FlashAttention-2/3</strong>，彻底扫清长上下文显存障碍。</li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_09.html"><span class="dir">← 上一模块</span>模块 9 · 动态激活显存与序列并行（SP）</a>
+  <a class="next" href="module_11.html"><span class="dir">下一模块 →</span>模块 11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+</div>
+
+</div></main>
+</body>
+</html>

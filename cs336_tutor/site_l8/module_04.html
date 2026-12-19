@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · 朴素数据并行与训练显存灾难 · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html" class="active">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 4 · 第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+  <h1>朴素数据并行与训练显存灾难</h1>
+  <p class="lede">第一部分我们把数据中心当作一台巨型计算机，配齐了集合通信原语与互连拓扑。现在进入第二部分——<strong>真正把大语言模型拆到成百上千张卡上去训</strong>。所有并行策略里最直观、最古老、也至今是集群外层骨架的，就是<strong>数据并行（Data Parallelism, DP）</strong>：把一个大 Batch 切成 \(M\) 份，每张卡各自算前向和反向，再同步梯度。它写起来只要几行代码，算力扩展干净利落，却藏着一场足以让 7B 模型在 80 GB 旗舰卡上当场 OOM 的<strong>显存灾难</strong>。这一模块我们要把朴素 DDP 的数学等价性、通信算术强度，以及那笔令人倒吸一口凉气的 <strong>“5 份副本、16 bytes/param”</strong> 静态显存账本，彻底翻个底朝天。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-taxonomy">LLM 并行化三大家族全景：数据、模型与激活</a></li>
+      <li><a href="#sec-naive-dp">朴素数据并行（Naive DP）与梯度同步的数学等价性</a></li>
+      <li><a href="#sec-3d-checkup">朴素 DP 三维体检：算力、\(2\Psi\) 通信与零显存扩展</a></li>
+      <li><a href="#sec-memory-disaster">训练显存灾难大解剖：5 份副本与 16 Bytes/Param 账本</a></li>
+      <li><a href="#sec-scale-table">从 7B 到 405B：为什么单卡 80 GB 根本装不下一个 7B 模型？</a></li>
+      <li><a href="#card-ddp">论文深读：PyTorch Distributed（Li et al., VLDB 2020）</a></li>
+      <li><a href="#sec-misconceptions">三个高频误区与工程辨析</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-taxonomy">1 · LLM 并行化三大家族全景：数据、模型与激活</h2>
+
+  <p>进入 Part 2 的第一页（<a class="chip" href="../../lecture_08.pdf#page=14">PDF p.14</a>），Tatsu Hashimoto 没有立刻扎进代码细节，而是先立了一张高空地图：<strong>“How do we parallelize LLMs? 3 important ideas”</strong>（如何并行化大语言模型？三大核心思想）。理解这三大思想最好的方式，是盯住一次 Transformer 训练步中真正占据算力与显存的<strong>三个正交维度</strong>：样本批次（Batch）、模型状态（Parameters / Gradients / Optimizer States）与中间激活（Activations）。</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>并行家族（p.14 原分类）</th>
+          <th>包含的核心方法</th>
+          <th>切分的对象</th>
+          <th>通信的核心对象</th>
+          <th>对应本讲后续模块</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. 数据并行（Data Parallelism, \(\DP\)）</strong></td>
+          <td>朴素数据并行（Naive DP / \(\DDP\)）、\(\ZeRO\) Stage 1–3（\(\FSDP\)）</td>
+          <td>训练样本 Batch \(B\)（ZeRO 进一步沿 DP 维度切分模型状态）</td>
+          <td>梯度与参数（集合通信 \(\AllReduce\) / \(\ReduceScatter\) / \(\AllGather\)）</td>
+          <td>模块 4、5、6</td>
+        </tr>
+        <tr>
+          <td><strong>2. 模型并行（Model Parallelism, MP）</strong></td>
+          <td>流水线并行（\(\PP\)）、张量并行（\(\TP\)）；在 Part 3b 进一步扩展出 MoE 专家并行（\(\EP\)）</td>
+          <td>模型权重本身（按层切分、按矩阵行列切分或按专家切分）</td>
+          <td>层间/算子间的<strong>激活张量与激活梯度</strong>（P2P 或 \(\AllReduce\) / \(\AllToAll\)）</td>
+          <td>模块 7、8、10</td>
+        </tr>
+        <tr>
+          <td><strong>3. 激活并行（Activation Parallelism）</strong></td>
+          <td>序列并行（\(\SP\)）；在超长上下文场景进一步扩展出上下文并行（\(\CP\) / Ring Attention）</td>
+          <td>沿着序列长度 \(s\) 维度切分中间激活（以及注意力 KV 缓存）</td>
+          <td>LayerNorm / Dropout 边界的激活（\(\AllGather\) / \(\ReduceScatter\)）或环形 KV</td>
+          <td>模块 9、10</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师心智框架：先看“切什么、传什么”</span>
+    初学分布式训练的人最容易迷失在 DP / ZeRO / FSDP / PP / TP / SP / EP / CP 一连串缩写里。其实整套体系只有一条总纲：<strong>训练时显存里住着两大家族——静态模型状态（参数、梯度、优化器状态）和动态激活；网络里跑的通信也只有两种——传参数/梯度，或者传激活。</strong><br>
+    • 朴素 \(\DP\) 只切样本不切状态，结果每张卡都背一份完整静态状态；<br>
+    • \(\ZeRO\) 1–3 依然属于数据并行家族，它在不改写前向/反向算子图的前提下，靠精巧的集合通信调度把静态状态一点点切碎，但始终传的是参数与梯度；<br>
+    • 一旦静态状态切到尽头、或者激活本身撑爆显存、或者 Batch Size 撞到临界上限，就必须切入模型并行（\(\PP/\TP/\EP\)）与激活并行（\(\SP/\CP\)）。
+  </div>
+
+  <p>牢记第一部分结尾（<a class="chip" href="../../lecture_08.pdf#page=13">PDF p.13</a>）立下的两条金标准——任何并行策略都要接受它们的审判：</p>
+  <ol>
+    <li><strong>线性显存扩展（Linear memory scaling）</strong>：集群能装下的最大模型规模应随 GPU 数量 \(M\) 线性增长（单卡显存占用按 \(1/M\) 下降）；</li>
+    <li><strong>线性算力扩展（Linear compute scaling）</strong>：集群有效训练 FLOP/s 应随 GPU 数量 \(M\) 线性增长（每张卡的 \(\MFU\) 不随卡数坍塌）。</li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=14">PDF p.14</a>（Part 2 总览：Data / Model / Activation Parallelism 三大家族）</div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-naive-dp">2 · 朴素数据并行（Naive DP）与梯度同步的数学等价性</h2>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_08.pdf#page=15">PDF p.15</a> 从最朴素的起点出发——假设我们在做标准的小批量随机梯度下降（Mini-batch SGD）。幻灯片上写下的单步更新方程是：</p>
+
+  <div class="formula">
+    \[\theta_{t+1} = \theta_t - \eta \sum_{i=1}^{B} \nabla f(x_i)\]
+    <small>幻灯片 p.15 原式（将损失记为 \(f(x_i) = \ell(x_i; \theta_t)\)，并把常用的 \(1/B\) 均值系数吸收进了学习率 \(\eta\) 中）。</small>
+  </div>
+
+  <p>在工程实现（如 PyTorch 的交叉熵默认 <code>reduction='mean'</code>）里，我们通常显式写出样本均值形式：</p>
+
+  <div class="formula">
+    \[\theta_{t+1} = \theta_t - \eta \cdot \frac{1}{B} \sum_{i=1}^{B} \nabla \ell(x_i;\,\theta_t)\]
+    <small>标准均值口径：只要满足 \(\eta_{\text{sum}} = \eta_{\text{mean}} / B\)，两式每一步产生的参数轨迹逐比特等价。</small>
+  </div>
+
+  <p>为什么数据并行在数学上<strong>天然完全精确、没有任何近似误差</strong>？秘密就在微分的<strong>线性性（Linearity of Differentiation）</strong>与加法的结合律上。把大小为 \(B\) 的全局批次（Global Batch）均匀拆成 \(M\) 个互不相交的局部微批次 \(\mathcal{B}_0, \mathcal{B}_1, \dots, \mathcal{B}_{M-1}\)，每张 GPU 拿到 \(b = B/M\) 条样本（假设 \(M \mid B\)），并且所有 GPU 在第 \(t\) 步起点持有<strong>完全相同的权重副本 \(\theta_t\)</strong>：</p>
+
+  <div class="formula">
+    \[g_{\text{global}} = \frac{1}{B}\sum_{i=1}^{B} \nabla \ell(x_i;\,\theta_t) = \frac{1}{M}\sum_{r=0}^{M-1} \underbrace{\left(\frac{1}{B/M}\sum_{x \in \mathcal{B}_r} \nabla \ell(x;\,\theta_t)\right)}_{g^{(r)}:\;\text{Rank } r \text{ 的本地局部梯度}}\]
+    <small>全集群先并行独立算出各自的局部梯度 \(g^{(r)}\)，再执行一次跨 \(M\) 张卡的 \(\AllReduce\)（求和再除以 \(M\)），每张卡都拿到完全相同的精确全局梯度 \(g_{\text{global}}\)。</small>
+  </div>
+
+  <p>紧接着，每张卡各自用完全相同的 \(g_{\text{global}}\)、完全相同的优化器状态（\(m_{t-1}, v_{t-1}\)）和完全相同的超参数（\(\eta, \beta_1, \beta_2, \lambda\)）跑一遍本地 AdamW 更新，于是第 \(t+1\) 步结束时，所有 \(M\) 张卡上的权重 \(\theta_{t+1}\) <strong>再次完全一致</strong>！归纳下去，无论跑多少万步，\(M\) 卡同步数据并行在数学上（忽略浮点加法结合律造成的末位舍入差异）与单张“超级大卡”跑 Batch Size \(B\) <strong>严格等价</strong>。</p>
+
+  <div class="note">
+    <span class="tag">细节追问：为什么不用广播权重，而是同步梯度？</span>
+    你可能会想：为什么不是所有卡把梯度发给 Rank 0，由 Rank 0 更新完再 \(\Broadcast\) 权重？这正是早期 Parameter Server（参数服务器）的做法！缺点立刻暴露：Rank 0 成为单点带宽瓶颈（入度与出度都是 \(M-1\) 倍），而用带宽最优的 Ring/Tree \(\AllReduce\) 直接同步梯度，每张卡的发送和接收流量都是均匀的 \(2\frac{M-1}{M}\Psi\)，没有任何中心瓶颈——而且每张卡拿到全局梯度后自己更新，省去了权重再同步。至于“每张卡都重复算一遍一模一样的优化器更新”看起来有点浪费——别急，这正是下一模块 \(\ZeRO\) Stage 1 要顺手干掉的冗余！
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="朴素数据并行 DDP 执行流与模型完整复制示意图">
+  <defs>
+    <marker id="arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+    <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="390" rx="8" fill="#faf8f3"/>
+  <text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">朴素数据并行（Naive DDP）单步执行流：样本切 M 份，模型完整复制 M 份</text>
+
+  <!-- Global Batch Box -->
+  <rect x="275" y="42" width="270" height="38" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+  <text x="410" y="59" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#5c4d22">全局批次 Global Batch（大小 B）</text>
+  <text x="410" y="74" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#78705d">均匀切分为 B/4 × 4 份子批次</text>
+
+  <!-- Fan-out arrows to 4 GPUs -->
+  <line x1="320" y1="80" x2="115" y2="114" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#arr-ink)"/>
+  <line x1="380" y1="80" x2="310" y2="114" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#arr-ink)"/>
+  <line x1="440" y1="80" x2="510" y2="114" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#arr-ink)"/>
+  <line x1="500" y1="80" x2="705" y2="114" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#arr-ink)"/>
+
+  <!-- 4 GPU Cards -->
+  <!-- GPU 0 -->
+  <g transform="translate(28, 118)">
+    <rect width="174" height="156" rx="7" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.3"/>
+    <rect width="174" height="24" rx="7" fill="#f3efe5"/>
+    <text x="87" y="16" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">GPU 0（子批 B₀）</text>
+    <!-- 5-copy memory stack -->
+    <rect x="12" y="32" width="150" height="16" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+    <text x="87" y="44" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">BF16 参数 θ（2Ψ）</text>
+    <rect x="12" y="51" width="150" height="16" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+    <text x="87" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">BF16 局部梯度 g⁽⁰⁾（2Ψ）</text>
+    <rect x="12" y="70" width="150" height="54" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+    <text x="87" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">完整优化器状态（12Ψ）</text>
+    <text x="87" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">FP32 主权重（4Ψ）</text>
+    <text x="87" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">Adam m（4Ψ）+ v（4Ψ）</text>
+    <text x="87" y="143" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#a1522c">静态占用 = 16Ψ</text>
+  </g>
+
+  <!-- GPU 1 -->
+  <g transform="translate(223, 118)">
+    <rect width="174" height="156" rx="7" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.3"/>
+    <rect width="174" height="24" rx="7" fill="#f3efe5"/>
+    <text x="87" y="16" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">GPU 1（子批 B₁）</text>
+    <rect x="12" y="32" width="150" height="16" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+    <text x="87" y="44" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">BF16 参数 θ（2Ψ）</text>
+    <rect x="12" y="51" width="150" height="16" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+    <text x="87" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">BF16 局部梯度 g⁽¹⁾（2Ψ）</text>
+    <rect x="12" y="70" width="150" height="54" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+    <text x="87" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">完整优化器状态（12Ψ）</text>
+    <text x="87" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">FP32 主权重（4Ψ）</text>
+    <text x="87" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">Adam m（4Ψ）+ v（4Ψ）</text>
+    <text x="87" y="143" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#a1522c">静态占用 = 16Ψ</text>
+  </g>
+
+  <!-- GPU 2 -->
+  <g transform="translate(418, 118)">
+    <rect width="174" height="156" rx="7" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.3"/>
+    <rect width="174" height="24" rx="7" fill="#f3efe5"/>
+    <text x="87" y="16" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">GPU 2（子批 B₂）</text>
+    <rect x="12" y="32" width="150" height="16" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+    <text x="87" y="44" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">BF16 参数 θ（2Ψ）</text>
+    <rect x="12" y="51" width="150" height="16" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+    <text x="87" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">BF16 局部梯度 g⁽²⁾（2Ψ）</text>
+    <rect x="12" y="70" width="150" height="54" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+    <text x="87" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">完整优化器状态（12Ψ）</text>
+    <text x="87" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">FP32 主权重（4Ψ）</text>
+    <text x="87" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">Adam m（4Ψ）+ v（4Ψ）</text>
+    <text x="87" y="143" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#a1522c">静态占用 = 16Ψ</text>
+  </g>
+
+  <!-- GPU 3 -->
+  <g transform="translate(613, 118)">
+    <rect width="174" height="156" rx="7" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.3"/>
+    <rect width="174" height="24" rx="7" fill="#f3efe5"/>
+    <text x="87" y="16" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">GPU 3（子批 B₃）</text>
+    <rect x="12" y="32" width="150" height="16" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+    <text x="87" y="44" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">BF16 参数 θ（2Ψ）</text>
+    <rect x="12" y="51" width="150" height="16" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+    <text x="87" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#a1522c">BF16 局部梯度 g⁽³⁾（2Ψ）</text>
+    <rect x="12" y="70" width="150" height="54" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+    <text x="87" y="85" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">完整优化器状态（12Ψ）</text>
+    <text x="87" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">FP32 主权重（4Ψ）</text>
+    <text x="87" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">Adam m（4Ψ）+ v（4Ψ）</text>
+    <text x="87" y="143" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#a1522c">静态占用 = 16Ψ</text>
+  </g>
+
+  <!-- All-Reduce bar at bottom -->
+  <line x1="115" y1="274" x2="115" y2="300" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+  <line x1="310" y1="274" x2="310" y2="300" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+  <line x1="510" y1="274" x2="510" y2="300" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+  <line x1="705" y1="274" x2="705" y2="300" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+
+  <rect x="28" y="302" width="759" height="44" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+  <text x="407" y="321" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">反向完成后执行 All-Reduce(g)：g_global = (g⁽⁰⁾ + g⁽¹⁾ + g⁽²⁾ + g⁽³⁾) / 4</text>
+  <text x="407" y="338" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">单卡通信量 = 2·(M−1)/M · Ψ ≈ 2Ψ 个梯度元素；随后 4 张卡各自独立执行完全相同的 AdamW 更新（100% 冗余计算与冗余存储）</text>
+
+  <text x="410" y="372" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#a1522c" font-weight="600">核心症结：4 张卡拥有 4 倍总显存，却丝毫没有用来装更大的模型——每张卡都完整背负 16Ψ 静态状态！</text>
+</svg>
+    <div class="diagram-cap">图 4-1：朴素数据并行（Naive DDP）架构对照 <a class="chip" href="../../lecture_08.pdf#page=15">PDF p.15</a> 与 <a class="chip" href="../../lecture_08.pdf#page=16">PDF p.16</a>。样本按 \(B/M\) 均匀分摊，算力得以扩展，但每张卡都完整复制 5 份权重级别张量（共 \(16\Psi\) 字节），并做着一模一样的优化器更新。</div>
+  </div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-3d-checkup">3 · 朴素 DP 三维体检：算力、\(2\Psi\) 通信与零显存扩展</h2>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_08.pdf#page=15">PDF p.15</a> 下方的蓝框给朴素数据并行做了一份极其精炼的“三维体检报告”（<strong>How does this do?</strong>），每一句背后都有定量的系统原理：</p>
+
+  <ol>
+    <li><strong>算力扩展（Compute scaling）：<code>each GPU gets B/M examples</code></strong>。<br>
+      总计算量固定为处理 \(B\) 条样本的前向+反向；切成 \(M\) 份后，每张卡的算力负担精确降为 \(1/M\)。只要单卡本地微批次 \(b = B/M\) 依然足够大、能让 GEMM 矩阵乘保持在 Roofline 的 compute-bound 屋顶（回忆 Lecture 5 模块 4 与模块 10），算力扩展就几乎是完美的线性加速。</li>
+    <li><strong>通信开销（Communication overhead）：<code>transmits 2x # params every batch. OK if batches are big</code></strong>。<br>
+      回忆模块 2 推导的带宽最优 Ring \(\AllReduce\)：跨 \(M\) 张卡对长度为 \(\Psi\)（参数个数）的梯度向量做 \(\AllReduce\)，每张卡总共需要发送并接收（或等价计单向带宽负载）：
+      <div class="formula">
+        \[V_{\AllReduce} = 2 \cdot \frac{M - 1}{M} \cdot \Psi \;\xrightarrow{\;M \gg 1\;}\; 2\Psi \text{ 个元素} \quad\Longleftrightarrow\quad 2\Psi \cdot b_{\text{grad}} \text{ 字节}\]
+        <small>在 BF16 梯度（\(b_{\text{grad}} = 2\) 字节）下，单卡双向总搬运量约 \(4\Psi\) 字节；在 FP32 梯度（\(b_{\text{grad}} = 4\) 字节）下约 \(8\Psi\) 字节。注意幻灯片口径统一用<strong>元素数（`# params`）</strong>衡量通信量：\(\AllReduce = 2\Psi\)，\(\ReduceScatter = \Psi\)，\(\AllGather = \Psi\)。</small>
+      </div>
+      那为什么幻灯片特意补了一句 <strong>“OK if batches are big”</strong>？我们来算一笔精确的<strong>计算-通信时间比</strong>！回忆 Transformer 训练的经典 6-FLOPs 经验律（前向 \(2\Psi\)、反向 \(4\Psi\)，合计每 token 约 \(6\Psi\) FLOPs）：设全局每步处理 \(T_{\text{global}} = B \cdot s\) 个 token，每张卡分到 \(T_{\text{local}} = T_{\text{global}} / M\) 个 token，单卡有效算力为 \(C\)（FLOP/s），跨卡互联有效总线带宽为 \(W\)（Bytes/s）：
+      <div class="formula">
+        \[\frac{t_{\text{comp}}}{t_{\text{comm}}} = \frac{\dfrac{6\,\Psi\, T_{\text{local}}}{C}}{\dfrac{2\,\Psi\, b_{\text{grad}}}{W}} = \frac{3\, T_{\text{local}}}{b_{\text{grad}}} \cdot \frac{W}{C} \quad\Longrightarrow\quad T_{\text{local}} \gtrsim \frac{b_{\text{grad}}}{3}\cdot \frac{C}{W}\]
+        <small>奇妙的消去发生了：<strong>参数量 \(\Psi\) 从分子和分母同时消掉了！</strong>决定数据并行能不能藏住通信的，根本不是模型大小，而是<strong>单卡每次同步前处理的本地 token 数 \(T_{\text{local}}\)</strong> 与硬件的“算力/带宽比 \(C/W\)”！</small>
+      </div>
+      代入真实硬件数字感受一下（导师补充算例）：取 H100 SXM 单卡有效 BF16 算力 \(C \approx 500\text{ TFLOP/s}\)（50% MFU），\(b_{\text{grad}} = 2\text{ B}\)：
+      <ul>
+        <li><strong>节点内 NVLink</strong>（\(W \approx 450\text{ GB/s}\) 单向）：\(C/W \approx 1111\)，只需 \(T_{\text{local}} \gtrsim \frac{2}{3}\times 1111 \approx 741\text{ tokens}\)——连一条 2048 长度的序列都不到，通信就能被反向计算轻松完全掩盖！</li>
+        <li><strong>跨节点 InfiniBand 400 Gbps（50 GB/s）</strong>：\(C/W \approx 10000\)，则需要 \(T_{\text{local}} \gtrsim 6667\text{ tokens}\)（约 3–4 条 2K 序列或 1 条 8K 序列）才能把通信藏进反向计算里。</li>
+        <li><strong>老式 100 Gbps（12.5 GB/s）以太网</strong>：\(T_{\text{local}}\) 门槛飙升到约 \(26{,}700\text{ tokens}\)/卡！如果你强行把 1024 张卡铺开，单卡拿不到这么多 token，通信墙就会瞬间拉垮吞吐。</li>
+      </ul>
+    </li>
+    <li><strong>显存扩展（Memory scaling）：<code>none. Every GPU needs # params at least</code></strong>。<br>
+      这是朴素数据并行最致命的短板。你可以买 1000 张 80 GB 的 H100，总显存 80 TB，但朴素 DDP 连一个单卡放不下的模型都训不了——它把同一份模型原封不动地拷贝了 1000 遍（<a class="chip" href="../../lecture_08.pdf#page=16">PDF p.16</a>）。</li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=15">PDF p.15</a>（Naive DP 方程与三维评估）· <a class="chip" href="../../lecture_08.pdf#page=16">PDF p.16</a>（4 卡 Model Copy 复制图）</div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-memory-disaster">4 · 训练显存灾难大解剖：5 份副本与 16 Bytes/Param 账本</h2>
+
+  <p>很多人第一次估算大模型训练显存时，会天真地想：“7B 参数，用 BF16 存每个参数 2 字节，那就是 14 GB 嘛！我一张 24 GB 的 RTX 4090 或 80 GB 的 A100 岂不是绰绰有余？”</p>
+  <p>幻灯片 <a class="chip" href="../../lecture_08.pdf#page=17">PDF p.17</a> 直接泼下一盆冷水：<strong>“Our memory situation is actually <em>terrible</em>. We need 5 copies of weights and 16 bytes per param!”</strong>——训练一个模型所需的静态显存，不是参数本身大小的 1 倍，而是 <strong>5 份与权重同等维度的张量，合计每参数 16 字节（BF16 参数体积的整整 8 倍）！</strong></p>
+
+  <p>让我们严格按 p.17 的逐行拆解，把这 5 份张量逐一摊在桌面上，并标明右侧大括号圈出的 <strong>“Optimizer state”</strong>（优化器状态）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>张量名称（对照 p.17 原文）</th>
+          <th>精度格式</th>
+          <th>每参数字节数</th>
+          <th>占比（16 B 口径）</th>
+          <th>归属类别</th>
+          <th>为什么必须存在？</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>1</td>
+          <td>Model parameters（前向/反向工作权重）</td>
+          <td>FP16 / BF16</td>
+          <td><strong>2 B</strong></td>
+          <td>12.5%</td>
+          <td>Parameters</td>
+          <td>送入 Tensor Core 做高吞吐 16 位矩阵乘（回顾 L5 模块 5）</td>
+        </tr>
+        <tr>
+          <td>2</td>
+          <td>Gradients（权重梯度 \(\nabla_\theta \mathcal{L}\)）</td>
+          <td>FP16 / BF16</td>
+          <td><strong>2 B</strong></td>
+          <td>12.5%</td>
+          <td>Gradients</td>
+          <td>反向传播逐层算出，并在 \(\AllReduce\) 中跨卡归约</td>
+        </tr>
+        <tr>
+          <td>3</td>
+          <td>Master weights（FP32 主权重副本）</td>
+          <td>FP32</td>
+          <td><strong>4 B</strong></td>
+          <td>25.0%</td>
+          <td rowspan="3" style="vertical-align:middle; background:#f0edf8; color:#605690; font-weight:700;">Optimizer state<br>\(K = 12\) B/param<br>（占总静态显存 <strong>75%</strong>！）</td>
+          <td>优化器真正累加更新 \(\theta \leftarrow \theta - \eta \Delta\) 的高精度载体，防止小步长更新被 BF16 舍入吃掉</td>
+        </tr>
+        <tr>
+          <td>4</td>
+          <td>Adam first moment estimates（一阶动量 \(m_t\)）</td>
+          <td>FP32（或 BF16）</td>
+          <td><strong>4 B</strong>（或 2 B）</td>
+          <td>25.0%</td>
+          <td>指数滑动平均梯度 \(m_t = \beta_1 m_{t-1} + (1-\beta_1) g_t\)</td>
+        </tr>
+        <tr>
+          <td>5</td>
+          <td>Adam second moment estimates（二阶动量 \(v_t\)）</td>
+          <td>FP32（或 BF16）</td>
+          <td><strong>4 B</strong>（或 2 B）</td>
+          <td>25.0%</td>
+          <td>指数滑动平均梯度平方 \(v_t = \beta_2 v_{t-1} + (1-\beta_2) g_t^2\)（\(g^2\) 量级极小，对范围和精度都敏感）</td>
+        </tr>
+        <tr style="background:#faf4e1; font-weight:700;">
+          <td colspan="2">标准混合精度 AdamW 静态显存总计</td>
+          <td>5 份权重级张量</td>
+          <td><strong>16 B / param</strong></td>
+          <td><strong>100%</strong></td>
+          <td colspan="2">\((2 + 2 + K)\Psi = (4 + 12)\Psi = 16\Psi\)，即 BF16 权重体积的 <strong>8×</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>4.1 为什么混合精度训练非得留一份 4 字节的 FP32 Master Weights？</h3>
+  <p>这是很多同学在学完 Lecture 5 和 Lecture 8 后最值得彻底弄懂的数值细节。BF16 只有 <strong>7 位显式尾数</strong>，这意味着在任意量级 \(|\theta|\) 附近，相邻两个可表示 BF16 数值的最小间隔（ULP）大约是 \(2^{-7}|\theta| \approx 7.8 \times 10^{-3} |\theta|\)。</p>
+  <p>而在 LLM 预训练中，典型的 AdamW 单步更新幅度为 \(|\Delta \theta| = \eta \cdot \left|\frac{\hat{m}_t}{\sqrt{\hat{v}_t}+\epsilon}\right| \approx \eta\)（因为归一化后的步长方向量级约为 1）。当学习率 \(\eta = 3 \times 10^{-4}\) 而权重典型幅值 \(|\theta| \approx 0.05 \sim 0.5\) 时，比值 \(|\Delta \theta| / |\theta|\) 常常只有 \(10^{-4} \sim 10^{-3}\)——<strong>远小于 BF16 最小步长 \(7.8 \times 10^{-3}\) 的一半！</strong></p>
+  <p>结果就是经典的<strong>“大数吃小数（Swamping）”</strong>：如果你直接把更新量加到 BF16 权重上，\(\mathrm{bf16}(\theta - \eta \Delta) = \theta\)，更新量被舍入归零，模型训练直接停滞或崩溃！因此标准混合精度（Micikevicius et al., ICLR 2018）必须在优化器里保留一份 <strong>FP32 主权重（23 位尾数，ULP 约 \(1.2 \times 10^{-7}|\theta|\)）</strong>，先在 FP32 上精确累加更新，再把更新后的主权重向下转换成 BF16 供下一步前向/反向使用。（到模块 6 的 <a class="chip" href="../../lecture_08.pdf#page=28">PDF p.28</a>，我们会看到一种巧招——<strong>Kahan 补偿求和</strong>——如何用纯 BF16 模拟高精度累加，把静态显存从 16 B 压到 12 B。）</p>
+
+  <h3>4.2 全精度谱系对比：从 8 B 到 18 B/param</h3>
+  <p>幻灯片 p.17 开头特意写了 <strong>“Depending on our precision..”</strong>（取决于精度方案）。为了让你在阅读不同论文（DeepSpeed、Megatron-LM、PyTorch FSDP、Olmo、Llama 3）时绝不混淆口径，下表把工业界全部 5 种常见静态显存口径并列核对：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>训练精度与优化器配方</th>
+          <th>参数</th>
+          <th>梯度</th>
+          <th>主权重</th>
+          <th>优化器动量</th>
+          <th>合计 (B/param)</th>
+          <th>相对 BF16 参数倍数</th>
+          <th>工程说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>纯 FP32 + AdamW</strong></td>
+          <td>4 B</td>
+          <td>4 B</td>
+          <td>0（复用参数）</td>
+          <td>4 B + 4 B</td>
+          <td><strong>16 B</strong></td>
+          <td>4×（相对 FP32 参数）</td>
+          <td>共 4 份张量；算力比 BF16 慢 8–16×，大模型不再使用</td>
+        </tr>
+        <tr>
+          <td><strong>标准混合精度（p.17 默认）</strong></td>
+          <td>2 B</td>
+          <td>2 B</td>
+          <td>4 B</td>
+          <td>4 B + 4 B</td>
+          <td><strong>16 B</strong></td>
+          <td><strong>8×</strong></td>
+          <td>共 5 份张量；ZeRO 论文与本讲默认基准（\(K=12\)）</td>
+        </tr>
+        <tr>
+          <td><strong>保守混合精度（FP32 梯度累加）</strong></td>
+          <td>2 B</td>
+          <td>4 B</td>
+          <td>4 B</td>
+          <td>4 B + 4 B</td>
+          <td><strong>18 B</strong></td>
+          <td><strong>9×</strong></td>
+          <td>Megatron-LM / DeepSpeed 常用选项：梯度跨 micro-batch 用 FP32 累积与 All-Reduce 防精度漂移</td>
+        </tr>
+        <tr>
+          <td><strong>轻量 BF16 优化器（p.28 口径）</strong></td>
+          <td>2 B</td>
+          <td>2 B</td>
+          <td>4 B（或 Kahan）</td>
+          <td>2 B + 2 B</td>
+          <td><strong>12 B</strong></td>
+          <td><strong>6×</strong></td>
+          <td>p.28 算例采用：除主权重（或 Kahan 补偿）外全 BF16，\(K=8\)</td>
+        </tr>
+        <tr>
+          <td><strong>无动量 SGD（对比基线）</strong></td>
+          <td>2 B</td>
+          <td>2 B</td>
+          <td>4 B</td>
+          <td>0</td>
+          <td><strong>8 B</strong></td>
+          <td>4×</td>
+          <td>仅做参照；LLM 预训练几乎无法用无动量 SGD 追平 AdamW</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">为什么大家常说训练显存是权重体积的“5–10 倍”？</span>
+    对照上表就豁然开朗：仅算静态模型状态，标准混合精度（16 B）就已经是 2 字节 BF16 权重的 <strong>8 倍</strong>，加上 FP32 梯度缓冲（18 B）就是 <strong>9 倍</strong>；如果再计入轻量优化器（12 B = 6×）以及训练时的<strong>动态激活显存、临时工作区与 CUDA 分配器碎片</strong>，实际单卡总显存需求轻松落在模型参数文件体积的 <strong>5–10 倍甚至更高</strong>！这也就是为什么“能拿 14 GB 显存跑 7B 推理，却根本训不动 7B”的根本原因。
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 385" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="16 Bytes per param 静态显存构成与 7B/70B/175B/405B 模型对比 80GB GPU 柱状图">
+  <rect width="820" height="385" rx="8" fill="#faf8f3"/>
+  <text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">训练静态显存解剖：每参数 16 字节（75% 是优化器状态）与主流大模型显存墙</text>
+
+  <!-- TOP PART: 16 Bytes stacked bar -->
+  <text x="42" y="58" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">① 单参数 16 Bytes 构成（PDF p.17 标准混合精度 AdamW）</text>
+
+  <!-- Stacked bar width = 736px => 46px per byte -->
+  <!-- 2B Params = 92px -->
+  <rect x="42" y="68" width="92" height="44" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+  <text x="88" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">BF16 参数</text>
+  <text x="88" y="103" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#1f5a4c">2 B (12.5%)</text>
+
+  <!-- 2B Grads = 92px -->
+  <rect x="134" y="68" width="92" height="44" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+  <text x="180" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">BF16 梯度</text>
+  <text x="180" y="103" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#a1522c">2 B (12.5%)</text>
+
+  <!-- 4B FP32 Master = 184px -->
+  <rect x="226" y="68" width="184" height="44" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+  <text x="318" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">FP32 主权重 Master</text>
+  <text x="318" y="103" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#605690">4 B (25%)</text>
+
+  <!-- 4B Adam m = 184px -->
+  <rect x="410" y="68" width="184" height="44" rx="3" fill="#e5dff2" stroke="#605690" stroke-width="1.3"/>
+  <text x="502" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">FP32 Adam 一阶动量 m</text>
+  <text x="502" y="103" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#605690">4 B (25%)</text>
+
+  <!-- 4B Adam v = 184px -->
+  <rect x="594" y="68" width="184" height="44" rx="3" fill="#dcd3ec" stroke="#605690" stroke-width="1.3"/>
+  <text x="686" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">FP32 Adam 二阶动量 v</text>
+  <text x="686" y="103" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#605690">4 B (25%)</text>
+
+  <!-- Bracket for Optimizer State (12B = 75%) -->
+  <path d="M 228 118 L 228 126 L 776 126 L 776 118" fill="none" stroke="#605690" stroke-width="1.4"/>
+  <line x1="502" y1="126" x2="502" y2="133" stroke="#605690" stroke-width="1.4"/>
+  <text x="502" y="147" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">Optimizer State 优化器状态（K = 12 B/param，独占 75% 静态显存 → ZeRO Stage 1 的第一刀！）</text>
+
+  <!-- Divider -->
+  <line x1="42" y1="164" x2="778" y2="164" stroke="#e5dfd0" stroke-width="1"/>
+
+  <!-- BOTTOM PART: 7B, 70B, 175B, 405B vs 80GB log-scale horizontal bars -->
+  <text x="42" y="186" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">② 不同规模模型的静态训练显存（16 B/param，对数刻度）vs 单张 80 GB A100/H100 显存红线</text>
+
+  <!-- Log10 scale from 10 GB (x=155) to 10,000 GB (x=755) => 200px per decade -->
+  <!-- Gridlines: 10 GB=155, 80 GB=335.6, 100 GB=355, 1000 GB=555, 10000 GB=755 -->
+  <line x1="155" y1="200" x2="155" y2="338" stroke="#e5dfd0" stroke-width="1"/>
+  <line x1="355" y1="200" x2="355" y2="338" stroke="#e5dfd0" stroke-width="1"/>
+  <line x1="555" y1="200" x2="555" y2="338" stroke="#e5dfd0" stroke-width="1"/>
+  <line x1="755" y1="200" x2="755" y2="338" stroke="#e5dfd0" stroke-width="1"/>
+
+  <!-- 80 GB Red Line: log10(80) - 1 = 0.9031 => 155 + 180.6 = 335.6 -->
+  <line x1="335.6" y1="196" x2="335.6" y2="342" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="5,3"/>
+  <rect x="275" y="346" width="122" height="22" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+  <text x="336" y="361" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">单卡 80 GB 红线</text>
+
+  <!-- X axis labels -->
+  <text x="155" y="352" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">10 GB</text>
+  <text x="555" y="352" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">1,000 GB (1 TB)</text>
+  <text x="755" y="352" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">10 TB</text>
+
+  <!-- Row 1: 7B -> BF16=14GB (log10(14)-1=0.146 -> 29px), Total=112GB (log10(112)-1=1.049 -> 210px) -->
+  <text x="145" y="218" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">7B（Llama 7B）</text>
+  <rect x="155" y="205" width="210" height="20" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+  <rect x="155" y="205" width="29" height="20" rx="3" fill="#1f5a4c"/>
+  <text x="373" y="219" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">权重 14 GB ｜ 总计 <tspan font-weight="700" fill="#a1522c">112 GB</tspan>（已超单卡 80 GB！）</text>
+
+  <!-- Row 2: 70B -> BF16=140GB (229px), Total=1120GB (410px) -->
+  <text x="145" y="252" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">70B（Llama 3 70B）</text>
+  <rect x="155" y="239" width="410" height="20" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+  <rect x="155" y="239" width="229" height="20" rx="3" fill="#1f5a4c"/>
+  <text x="573" y="253" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">权重 140 GB ｜ 总计 <tspan font-weight="700" fill="#a1522c">1.12 TB</tspan>（≈14 卡）</text>
+
+  <!-- Row 3: 175B -> BF16=350GB (309px), Total=2800GB (489px) -->
+  <text x="145" y="286" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">175B（GPT-3）</text>
+  <rect x="155" y="273" width="489" height="20" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+  <rect x="155" y="273" width="309" height="20" rx="3" fill="#1f5a4c"/>
+  <text x="652" y="287" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d"><tspan font-weight="700" fill="#a1522c">2.80 TB</tspan>（≈35 卡）</text>
+
+  <!-- Row 4: 405B -> BF16=810GB (382px), Total=6480GB (562px) -->
+  <text x="145" y="320" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">405B（Llama 3）</text>
+  <rect x="155" y="307" width="562" height="20" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+  <rect x="155" y="307" width="382" height="20" rx="3" fill="#1f5a4c"/>
+  <text x="725" y="321" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d"><tspan font-weight="700" fill="#a1522c">6.48 TB</tspan></text>
+
+  <!-- Legend for bottom chart -->
+  <rect x="440" y="352" width="12" height="12" rx="2" fill="#1f5a4c"/>
+  <text x="457" y="362" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">仅 BF16 权重（2Ψ）</text>
+  <rect x="575" y="352" width="12" height="12" rx="2" fill="#f0edf8" stroke="#605690"/>
+  <text x="592" y="362" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">完整静态训练态（16Ψ，不含激活）</text>
+</svg>
+    <div class="diagram-cap">图 4-2：上图拆解 <a class="chip" href="../../lecture_08.pdf#page=17">PDF p.17</a> 的 16 Bytes/param 静态显存结构，优化器状态一家独大占去 75%；下图以对数坐标标出 7B / 70B / 175B / 405B 模型静态显存与 80 GB 旗舰卡的距离——连 7B 模型在标准混合精度朴素 DDP 下都塞不进一张 80 GB 卡。</div>
+  </div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-scale-table">5 · 从 7B 到 405B：为什么单卡 80 GB 根本装不下一个 7B 模型？</h2>
+
+  <p>把公式落成具体数字，才能真正体会为什么 Tatsu 在 <a class="chip" href="../../lecture_08.pdf#page=17">PDF p.17</a> 用斜体强调 <em>“terrible”</em>。下表采用公制十进制换算（\(1\text{ GB} = 10^9\text{ B}\)，与 ZeRO 论文及幻灯片 p.18 / p.28 口径完全一致；若按二进制 \(\text{GiB} = 2^{30}\text{ B}\)，数值约小 6.9%，但单卡标称 80 GB HBM 实际也包含约 79.2 GiB 物理容量，两者比率几乎相同）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>代表模型（参数量 \(\Psi\)）</th>
+          <th>BF16 权重（\(2\Psi\)）</th>
+          <th>BF16 梯度（\(2\Psi\)）</th>
+          <th>优化器状态（\(12\Psi\)）</th>
+          <th>静态总显存（\(16\Psi\)）</th>
+          <th>朴素 DDP 能否装进 80 GB 卡？</th>
+          <th>理论最少 80 GB 卡数（仅静态态）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>7B</strong>（Llama / OLMo 7B）</td>
+          <td>14 GB</td>
+          <td>14 GB</td>
+          <td>84 GB</td>
+          <td><strong>112 GB</strong></td>
+          <td style="color:#a1522c; font-weight:700;">不能！（差 32 GB，还不算激活）</td>
+          <td>2 张（需切分优化器状态）</td>
+        </tr>
+        <tr>
+          <td><strong>70B</strong>（Llama 3 70B）</td>
+          <td>140 GB</td>
+          <td>140 GB</td>
+          <td>840 GB</td>
+          <td><strong>1,120 GB</strong></td>
+          <td style="color:#a1522c; font-weight:700;">不能（超单卡 14×）</td>
+          <td>14 张（连权重本身都超单卡）</td>
+        </tr>
+        <tr>
+          <td><strong>175B</strong>（GPT-3 175B）</td>
+          <td>350 GB</td>
+          <td>350 GB</td>
+          <td>2,100 GB</td>
+          <td><strong>2,800 GB</strong></td>
+          <td style="color:#a1522c; font-weight:700;">不能（超单卡 35×）</td>
+          <td>35 张（仅静态状态，不含激活）</td>
+        </tr>
+        <tr>
+          <td><strong>405B</strong>（Llama 3 405B）</td>
+          <td>810 GB</td>
+          <td>810 GB</td>
+          <td>4,860 GB</td>
+          <td><strong>6,480 GB</strong></td>
+          <td style="color:#a1522c; font-weight:700;">不能（超单卡 81×）</td>
+          <td>81 张（仅静态状态，不含激活）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">一眼看穿破局点：先动那块 75% 的大蛋糕！</span>
+    盯紧 7B 这一行：权重 14 GB + 梯度 14 GB 加起来才 <strong>28 GB</strong>，一张 80 GB A100/H100 原本绰绰有余！真正把 7B 顶破 80 GB 红线的，是那块高达 <strong>84 GB（占比 75%）的优化器状态</strong>！<br>
+    更荒谬的是：如果你用 8 卡节点跑朴素 DDP 训 7B，每张卡都在同时保存一模一样的 84 GB 优化器状态，全节点白白重复存了 \(8 \times 84 = 672\text{ GB}\) 冗余数据——明明只要每张卡只负责更新自己那 \(1/8\)（10.5 GB）的优化器状态，7B 静态显存立刻就从 112 GB 暴降到 \(28 + 10.5 = 38.5\text{ GB}\)，轻松塞进单机 8 卡！这，就是下一模块 <strong>ZeRO Stage 1</strong> 诞生的直接动机。
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=17">PDF p.17</a>（5 份副本、16 bytes/param 完整拆解与 Optimizer state 归类）</div>
+
+  <!-- ==================== 6 Paper Card ==================== -->
+  <h2 id="card-ddp">6 · 论文深读：PyTorch Distributed（Li et al., VLDB 2020）</h2>
+
+  <div class="paper-card" id="paper-pytorch-ddp">
+    <h3>PyTorch Distributed: Experiences on Accelerating Data Parallel Training</h3>
+    <div class="paper-meta"><span class="org">Facebook AI (Meta)</span> · Shen Li, Yanli Zhao, Rohan Varma, Omkar Salpekar, Pieter Noordhuis, Teng Li, Adam Paszke, Jeff Smith, Brian Vaughan, Pritam Damania, Soumith Chintala · PVLDB Vol. 13, No. 12 (2020) · <a href="https://arxiv.org/abs/2006.15704">arXiv:2006.15704</a></div>
+    <div class="tldr">一句话定位：系统揭秘生产级 <code>DistributedDataParallel</code>（DDP）如何通过“反向钩子 + 梯度分桶（Gradient Bucketing）+ 通信计算重叠”把朴素 DP 的 \(2\Psi\) 通信近乎藏进反向传播里，同时划清了 DDP 无法突破显存复制墙的边界。</div>
+
+    <h4>背景与动机</h4>
+    <p>如果严格按教科书实现朴素 DP——“等整个反向传播彻底结束，再一次性对全部参数发起 \(\AllReduce\)”——会遭遇双重性能惩罚：① 反向计算期间互联链路全程闲置，通信期间 Tensor Core 全程发呆，两者串行叠加；② 如果改为每算完一个小参数（例如几千个元素的 LayerNorm bias）就立刻发起一次独立 \(\AllReduce\)，成百上千次小包通信会被 NCCL 启动延迟与网络固定开销 \(\alpha\) 淹没。</p>
+
+    <h4>核心机制</h4>
+    <ul>
+      <li><strong>反向传播顺序分桶（Gradient Bucketing）</strong>：DDP 按模型反向遍历的大致逆序，将参数梯度打包进大小固定（默认 <code>bucket_cap_mb = 25 MB</code>）的连续内存桶。桶太大则等太久才能开始通信，桶太小则通信启动开销占比过高；25 MB 恰好落在跨卡互联的带宽饱和区。</li>
+      <li><strong>Autograd Hook 触发异步重叠</strong>：每当一个桶内所有参数的梯度在反向传播中计算完毕，C++ 层的 autograd hook 立刻把该桶的异步 \(\AllReduce\) 扔进独立的 NCCL CUDA Stream，与后续浅层网络的计算并行执行。于是绝大部分 \(2\Psi\) 通信都被藏在了反向传播时间之下。</li>
+      <li><strong><code>no_sync()</code> 配合梯度累积</strong>：当显存受限需要把大 Batch 拆成 \(K_{\text{acc}}\) 个微批次累加时，前 \(K_{\text{acc}}-1\) 步关闭跨卡同步，仅在最后一个微批次触发桶化 \(\AllReduce\)，将通信频率直接降低 \(K_{\text{acc}}\) 倍。</li>
+    </ul>
+
+    <h4>关键工程意义与局限</h4>
+    <p>在 256 张 GPU 上训练 BERT / ResNet 等单卡可容纳的模型时，DDP 的桶化重叠能够实现接近线性的弱扩展效率。但正如本模块所揭示的：<strong>DDP 的一切优化都在“藏通信”，对显存复制零改善</strong>。只要模型超过约 5–6B（标准 16 B/param 口径下 80 GB 显存上限），DDP 就会直接 OOM——Meta 同一批核心作者（Yanli Zhao、Shen Li、Rohan Varma 等）随后在 2023 年推出 <strong>PyTorch FSDP</strong>（模块 6 精讲），正是为了接过 DDP 的接力棒。</p>
+  </div>
+
+  <!-- ==================== 7 Misconceptions ==================== -->
+  <h2 id="sec-misconceptions">7 · 三个高频误区与工程辨析</h2>
+
+  <div class="warn">
+    <span class="tag">误区一：“开了 BF16 混合精度，训练显存就比 FP32 省一半？”</span>
+    <strong>大错特错！</strong> 核对第 4.2 节的对照表你会惊奇地发现：纯 FP32 AdamW 是 4 份 4 字节张量（参数 4B + 梯度 4B + \(m\) 4B + \(v\) 4B = <strong>16 B/param</strong>）；而标准 BF16 混合精度 AdamW 是 5 份张量（BF16 参数 2B + BF16 梯度 2B + FP32 主权重 4B + FP32 \(m\) 4B + FP32 \(v\) 4B = <strong>16 B/param</strong>）——<strong>静态显存竟然一字节都没省！</strong><br>
+    混合精度真正省掉的显存来自<strong>动态激活张量</strong>（从 FP32 变成 BF16 直接减半），而最大的红利则是 Tensor Core 峰值算力暴涨（8–16×）和 HBM 权重/激活读写带宽减半。要削减静态显存，必须靠下一模块的 ZeRO 切分，或 p.28 的低精度优化器状态。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“我有 8 张 80 GB GPU（共 640 GB 显存），用朴素 DDP 肯定能训 30B 模型？”</span>
+    <strong>不能！</strong> 朴素 DDP 的显存扩展因子是 <strong>1（完全不扩展）</strong>。30B 模型仅静态状态就需要 \(30 \times 16 = 480\text{ GB}\)，在朴素 DDP 下<strong>每一张卡</strong>都要尝试分配 480 GB，在 80 GB 卡上瞬间报错 OOM。只有引入 ZeRO / FSDP 或模型并行，集群总显存才会真正“池化”为你服务。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“全局 Batch Size 翻倍，DDP 每步的通信量也会翻倍？”</span>
+    <strong>恰恰相反，通信量纹丝不动，相对通信占比反而减半！</strong> DDP 同步的是<strong>梯度向量</strong>，其长度永远等于参数量 \(\Psi\)，与 Batch Size \(B\) 完全无关。全局 Batch Size 翻倍时，每张卡的本地微批次 \(B/M\) 翻倍，计算时间翻倍，而 \(\AllReduce\) 字节数保持 \(2\Psi \cdot b_{\text{grad}}\) 不变——通信开销占比因此减半。这就是幻灯片 p.15 所写 <em>“transmits 2x # params every batch. OK if batches are big”</em> 的数学实质。
+  </div>
+
+  <!-- ==================== 8 Quiz ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】幻灯片 p.15 的 SGD 更新公式写为 \(\theta_{t+1} = \theta_t - \eta \sum_{i=1}^B \nabla f(x_i)\)，而 PyTorch 默认交叉熵损失按 batch 取均值。在 \(M\) 卡 DDP 中，如果每张卡算出本地微批次（大小 \(B/M\)）的平均梯度 \(g^{(r)}\)，对 \(g^{(r)}\) 做 <code>AllReduce(SUM)</code> 而不除以 \(M\)，会对训练造成什么后果？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        若每张卡本地已除以 \(B/M\)，则 \(M\) 张卡直接求和得到 \(\sum_{r=0}^{M-1} g^{(r)} = \frac{M}{B}\sum_{i=1}^B \nabla \ell(x_i) = M \cdot g_{\text{global}}\)，即有效梯度被放大了 \(M\) 倍。<br>
+        • 对普通 SGD，这等价于把学习率静默放大了 \(M\) 倍，卡数一多极易梯度爆炸或发散。<br>
+        • 对 Adam/AdamW，一阶矩与二阶矩根号之比 \(m_t / (\sqrt{v_t} + \epsilon)\) 在 \(\epsilon\) 可忽略时近似尺度不变，但权重衰减解耦项不变、梯度裁剪阈值（<code>max_grad_norm</code>）会被提前 \(M\) 倍触发、且 \(\epsilon\) 的有效相对大小缩小 \(M\) 倍，仍会严重破坏与单卡大 Batch 的数学等价性。因此 PyTorch DDP 默认执行 <code>ReduceOp.AVG</code>（即求和后再除以 \(M\)）。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【手算核算】假设你要训练一个 13B 参数的稠密 Transformer，采用保守混合精度配置：BF16 权重、FP32 梯度累加缓冲、FP32 主权重、FP32 AdamW 一阶与二阶动量。请问：(a) 每参数占多少字节？(b) 静态模型状态总计多少 GB（按 \(10^9\) 换算）？(c) 其中优化器状态占比多少？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) 逐项相加：BF16 权重 2 B + FP32 梯度 4 B + FP32 主权重 4 B + FP32 \(m\) 4 B + FP32 \(v\) 4 B = <strong>18 bytes/param</strong>。<br>
+        (b) 静态显存总计：\(13 \times 10^9 \times 18\text{ B} = 234 \times 10^9\text{ B} = \mathbf{234\text{ GB}}\)（按二进制 GiB 换算为 \(234 / 1.07374 \approx 217.9\text{ GiB}\)）。即使单卡 80 GB 显存也远远装不下。<br>
+        (c) 优化器状态（FP32 主权重 + \(m\) + \(v\)）占 \(12\text{ B/param}\)，即 \(13 \times 12 = 156\text{ GB}\)，占比 \(12 / 18 = \mathbf{66.7\%}\)（若梯度也用 BF16 即 16 B 口径，则占 \(12/16 = 75\%\)）。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【数值分析】设某层权重 \(w = 0.25\)，用 BF16（1 符号 + 8 指数 + 7 尾数）直接存储并原地更新，不使用 FP32 主权重。若某步 AdamW 算出的更新量 \(\Delta w = \eta \cdot \hat{m}/\sqrt{\hat{v}} = 3 \times 10^{-4}\)，求：(a) BF16 在 \(0.25\) 附近的相邻可表示数间距（ULP）；(b) 执行 \(\mathrm{bf16}(w - \Delta w)\) 后的结果是什么？说明为什么必须保留 FP32 主权重。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) \(0.25 = 2^{-2}\)，处于区间 \([2^{-2}, 2^{-1})\)（向下取时在 \([2^{-3}, 2^{-2})\)）。在 \([2^{-3}, 2^{-2})\) 内，指数为 \(2^{-3} = 0.125\)，BF16 有 7 位尾数，故相邻可表示数的间距 \(\text{ULP} = 2^{-3} \times 2^{-7} = 2^{-10} = \frac{1}{1024} \approx 9.766 \times 10^{-4}\)（半个 ULP 约为 \(4.88 \times 10^{-4}\)）。<br>
+        (b) 目标值 \(w - \Delta w = 0.25 - 0.0003 = 0.2497\)。它离 \(0.25\) 的距离（\(3 \times 10^{-4}\)）小于半个 ULP（\(4.88 \times 10^{-4}\)），因此最近偶数舍入（RTNE）结果仍是 <strong>\(0.25\)</strong>——这一步的更新完全消失了！<br>
+        若使用 FP32 主权重（23 位尾数），该区间 ULP 为 \(2^{-3} \times 2^{-23} = 2^{-26} \approx 1.49 \times 10^{-8}\)，比 \(3 \times 10^{-4}\) 小四个数量级，能够精确累积每一次微小更新，直到累积变化超过 BF16 阈值后再反映到工作权重上。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【通信 Roofline 推演】在一个 64 卡集群上用朴素 DDP 训练 3B 模型（假设能装下单卡），BF16 梯度（\(b_{\text{grad}} = 2\text{ B}\)），序列长度 \(s = 4096\)。单卡有效算力 \(C = 400\text{ TFLOP/s}\)，跨节点有效 All-Reduce 总线带宽 \(W = 40\text{ GB/s}\)。若希望 DDP 梯度同步时间不超过反向传播计算时间（约 \(4\Psi T_{\text{local}} / C\)）的 100%（即理论上能被反向完全掩盖），每张卡至少需要多大的本地微批次 \(b\)（序列数）？对应的全局 Batch Size（tokens）是多少？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        反向传播计算时间 \(t_{\text{bwd}} \approx \frac{4\Psi T_{\text{local}}}{C}\)；Ring All-Reduce 通信时间 \(t_{\text{comm}} = \frac{2 \frac{63}{64} \Psi \cdot b_{\text{grad}}}{W} \approx \frac{4\Psi}{W}\)（因 \(b_{\text{grad}} = 2\) B）。<br>
+        要求 \(t_{\text{comm}} \le t_{\text{bwd}}\)，即（\(\Psi\) 消去！）：
+        \[T_{\text{local}} \ge \frac{b_{\text{grad}}}{2} \cdot \frac{C}{W} = 1 \cdot \frac{400 \times 10^{12}}{40 \times 10^9} = 10{,}000\text{ tokens/GPU}.\]
+        （注：若按精确因子 \(63/64\)，为 \(9{,}844\) tokens/GPU。）<br>
+        序列长度 \(s = 4096\)，故单卡至少需要 \(b = \lceil 10{,}000 / 4096 \rceil = \mathbf{3}\) 条序列（\(12{,}288\) tokens/GPU），对应的最小全局 Batch Size 为 \(64 \times 12{,}288 = \mathbf{786{,}432\text{ tokens}}\)（约 0.79M tokens）。可以看到：卡数越多、网络越慢，为了藏住 DDP 通信所需的全局 Batch Size 就越大，这将在模块 6 的 p.29 直接撞上临界 Batch Size 天花板！
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【系统权衡】为什么说“把 16 B/param 中的 12 B 优化器状态切分到 \(M\) 张卡上”不仅解决了 75% 的静态显存瓶颈，还顺带带来了计算收益？但反过来，如果某个模型只有 100M 参数、跑在 64 张卡上，开启分片优化器一定比朴素 DDP 更快吗？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>计算收益</strong>：在朴素 DDP 中，所有 \(M\) 张卡都在执行完全一样的 \(\Psi\) 参数 AdamW 逐元素更新（高度 memory-bound 的读写算子，需读取参数、梯度、主权重、\(m, v\) 并写回）。把优化器状态分片后，每张卡只更新 \(\Psi/M\) 个参数，优化器步的 HBM 读写流量和耗时直接缩减为 \(1/M\)。<br>
+        <strong>小模型（100M）的反转</strong>：不一定更快，甚至可能略慢。100M 参数的 BF16 梯度总计仅 200 MB，拆成 64 份后每份仅 3.1 MB；且 ZeRO-1 把原先单次 \(\AllReduce\) 拆成 \(\ReduceScatter\) 与 \(\AllGather\) 两次独立集合通信（中间隔着优化器步骤），在消息偏小的延迟敏感区（latency-bound regime），额外的内核启动与同步延迟可能超过省下的微秒级优化器时间。这正是幻灯片 p.21 严谨地写上括号限定 <em>“ZeRO stage 1 is free (in the bandwidth limited regime)”</em> 的原因！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_03.html"><span class="dir">← 上一模块</span>模块 3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>模块 5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+  </div>
+</div></main>
+</body>
+</html>

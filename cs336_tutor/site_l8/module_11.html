@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证 · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html" class="active">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">MODULE 11 · 第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+<h1>3D/4D 并行法则与 Narayanan 2021 扩展实证</h1>
+<p class="lede">现在我们的工具箱里已经集齐了六件神兵利器：<strong>DDP/ZeRO-1、FSDP/ZeRO-3、PP、TP+SP、EP、CP</strong>。但真正的系统工程师从不问“哪种并行最好”，而只问<strong>“给定模型参数量、序列长度、全局 Batch Size 与集群硬件拓扑，怎样组合这几个维度才能让 MFU 逼近极限且绝不 OOM？”</strong>本模块正式进入 Lecture 8 第四部分——首先从 Google <em>JAX/TPU Scaling Book</em> 推导出决定 FSDP 与模型并行相变的核心无量纲数 \(B/N\)；接着把工业界千锤百炼的<strong>3D/4D 并行两步铁律</strong>与 <strong>NVIDIA Megatron-Core 官方五条军规</strong>装进一张可直接落地的决策树；最后用里程碑论文 <strong>Narayanan et al. (2021)</strong> 在 3,072 张 A100 上训练万亿参数模型的四组硬核实证曲线，把每一条经验法则验证到小数点。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-tpu-book">相变第一性原理：JAX/TPU Scaling Book 的 \(B/N\) 临界法则</a></li>
+    <li><a href="#sec-3d-rules">3D/4D 并行两步经验铁律与硬件层级映射</a></li>
+    <li><a href="#sec-megatron-guidelines">NVIDIA Megatron-Core 当代官方五条军规全解</a></li>
+    <li><a href="#sec-narayanan-2021">论文深读与四大实证解剖：Narayanan et al. (2021) 3,072 卡万亿扩展</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-tpu-book">1 · 相变第一性原理：JAX/TPU Scaling Book 的 \(B/N\) 临界法则</h2>
+
+<p>在背诵任何工程经验规则之前，我们先看幻灯片 p.56 引自 Google DeepMind 经典在线专著 <em>How to Scale Your Model</em>（Austin et al., JAX/TPU Scaling Book）的一页绝美分析。它只用一个极其干净的代数模型，就把“什么时候纯 FSDP 就够了、什么时候必须加模型并行（MP/TP）、什么时候神仙都救不了”彻底算成了白纸黑字的相变曲线！</p>
+
+<h3>1.1 精确算术与通信账本（FSDP 轴 \(X\) vs 模型并行轴 \(Y\)）</h3>
+
+<p>考虑 Transformer 里最吃算力的前馈层（FFN）：输入隐层维 \(D\)，中间隐藏维 \(F\)（通常 \(F \approx 4D\)），全局批大小（以 token 计）为 \(B\)，集群总芯片数为 \(N\)。设沿着数据/FSDP 轴切分 \(X\) 路，沿着模型并行（张量并行 MP）轴切分 \(Y\) 路（总芯片数 \(N = X \cdot Y\)），全部使用 2 字节 BF16 通信。幻灯片 p.56 左下角原表精确列出了单层（忽略门控 einsum）的<strong>计算 FLOPs</strong> 与<strong>前向+反向通信字节数</strong>：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>并行策略（Strategy）</th>
+      <th>单卡单层计算量（FLOPs，前向 + 反向）</th>
+      <th>单卡单层通信量（Bytes，前向 + 反向）</th>
+      <th>计算 / 通信比（正比于）</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>纯 DP（DDP）</strong></td>
+      <td>\(\dfrac{4BDF}{X} + \dfrac{8BDF}{X} = \dfrac{12BDF}{X}\)</td>
+      <td>\(0 + 8DF = 8DF\)（反向一次梯度 AllReduce）</td>
+      <td>\(\propto \dfrac{B}{X} = \dfrac{B}{N}\)</td>
+    </tr>
+    <tr>
+      <td><strong>纯 FSDP（ZeRO-3）</strong></td>
+      <td>\(\dfrac{4BDF}{X} + \dfrac{8BDF}{X} = \dfrac{12BDF}{X}\)</td>
+      <td>\(4DF + 8DF = 12DF\)（前向 AG 权重 + 反向 AG/RS）</td>
+      <td>\(\propto \dfrac{B}{X} = \dfrac{B}{N}\)</td>
+    </tr>
+    <tr>
+      <td><strong>纯 MP（TP）</strong></td>
+      <td>\(\dfrac{4BDF}{Y} + \dfrac{8BDF}{Y} = \dfrac{12BDF}{Y}\)</td>
+      <td>\(4BD + 4BD = 8BD\)（前向 + 反向激活 AllReduce）</td>
+      <td>\(\propto \dfrac{F}{Y}\)（<strong>与 \(B\) 完全无关！</strong>）</td>
+    </tr>
+    <tr>
+      <td><strong>混合 FSDP + MP</strong></td>
+      <td>\(\dfrac{4BDF}{XY} + \dfrac{8BDF}{XY} = \dfrac{12BDF}{XY}\)</td>
+      <td>\(\left(\dfrac{4BD}{X} + \dfrac{4DF}{Y}\right) + \left(\dfrac{8BD}{X} + \dfrac{8DF}{Y}\right)\)</td>
+      <td>两条通信轴并行分摊，阈值骤降！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="note"><span class="tag">为什么 \(B/N\)（全局 Batch Size 除以总卡数）是全图最关键的物理量？</span>
+  看上面最后一列，你会瞬间顿悟幻灯片 p.56 左侧醒目加粗的 <strong>Key quantity: Global batch size (divided by GPU)</strong>：
+  <ul>
+    <li><strong>纯 FSDP（蓝线）</strong>：计算量与 \(B/X\) 成正比，通信量只取决于权重大小 \(12DF\)、与 \(B\) 无关！因此 \(\text{FLOPs time} / \text{Comms time}\) 严格随单卡平均 token 数 \(B/N\) <strong>线性爬升</strong>。只要每张卡喂进足够多的 token，纯 FSDP 终究能冲破 \(1.0\) 线进入算力受限区（Compute-bound）！</li>
+    <li><strong>纯 MP / TP（橙线）</strong>：分子（计算量 \(12BDF/Y\)）和分母（激活通信量 \(8BD\)）里都带着 \(B\)——<strong>批大小 \(B\) 竟然在比值里彻底约掉了！</strong>因此无论你把 Batch Size 调多大，纯 MP 在图上都是一条死寂的<strong>水平直线</strong>（在 \(4\times 4\times 4\) TPU 网格上约为 \(0.55\)，永远卡在通信受限区下方！）。原因很直白：增加 batch size 的同时，你需要通过 TP 通信的激活张量也等比例变大了！</li>
+    <li><strong>混合 FSDP + MP（绿线）</strong>：把总芯片数拆成 \(N = X \times Y\) 后，原本压在单一轴上的通信被一分为二——FSDP 权重通信按 \(1/Y\) 缩减（因为每张卡只存 \(1/Y\) 宽的权重！），MP 激活通信按 \(1/X\) 缩减（因为每张卡只处理 \(1/X\) 份数据！），而且在 3D Mesh 上 \(X\) 轴与 \(Y\) 轴走不同的物理链路可以同时发包！结果直接把进入 Compute-bound 的门槛砍低了一半以上！</li>
+  </ul>
+</div>
+
+<h3>1.2 读透 p.56 右图的三段相变区（4×4×4 TPU 网格实测）</h3>
+
+<p>幻灯片 p.56 右侧绘制了在 64 芯片（\(4 \times 4 \times 4\) 环形网格）上，纵轴 <code>FLOPs time / Comms time</code>（对数坐标，水平虚线 \(10^0 = 1\) 以上为 <strong>Computation bound</strong> 理想区，以下为 <strong>Communication bound</strong> 带宽瓶颈区）随横轴 \(B/N\)（每芯片批大小）演化的三条曲线，清晰切分出三个战略区间：</p>
+<ol>
+  <li><strong>\(B/N &lt; 400\)（绝对通信受限区 — “No scheme works when \(B &lt; 400\)”）</strong>：三条曲线全部趴在 \(1.0\) 虚线以下！此时单卡分到的 token 实在太少，算力瞬间算完，芯片大部分时间都在干等网络通信。无论怎么换并行算法都救不回来——唯一的解药是<strong>加大全局 Batch Size（或减少芯片数 \(N\)）</strong>。（注：原图文字标注里的 “\(B &lt; 400\)” 实指横轴的每卡批大小 \(B/N &lt; 400\)。）</li>
+  <li><strong>\(400 &lt; B/N &lt; 850\)（混合并行独占区 — “Only mixed FSDP + MP works when \(B &lt; 850\)”）</strong>：绿色曲线（<code>FSDP + MP</code>）在 \(B/N \approx 400\) 处率先昂首跨过 \(1.0\) 线进入算力受限的黄金区，而蓝色曲线（<code>FSDP Only</code>）此时仍在 \(0.45\text{–}0.99\) 之间挣扎。<strong>这就是为什么超大规模集群在批大小受限于收敛上限（Critical Batch Size）时，必须放弃纯 FSDP、引入混合模型并行！</strong></li>
+  <li><strong>\(B/N &gt; 850\)（纯 FSDP 追平区 — “Both mixed FSDP + MP and pure FSDP work when \(B &gt; 850\)”）</strong>：蓝色曲线在 \(B/N \approx 850\) 处成功越过 \(1.0\) 线，并在 \(B/N \approx 1850\) 附近追上甚至略微反超绿色曲线。当模型不是超大、且集群允许单卡吃到足够大 micro-batch 时，更简单、无侵入性的纯 FSDP 反而成为性价比之王（这直接解释了模块 12 中 OLMo/Dolma 7B 为什么只用 FSDP 就轻松搞定！）。</li>
+</ol>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=56">PDF p.56</a></div>
+
+<h2 id="sec-3d-rules">2 · 3D/4D 并行两步经验铁律与硬件层级映射</h2>
+
+<p>看懂了 \(B/N\) 的数学本质后，幻灯片 p.57 把学术界与工业界过去五年血汗总结出的 <strong>3D / 4D 并行（TP + PP + DP + CP/EP）</strong> 装配法则浓缩成了极其好记、百试百灵的<strong>「两步经验铁律」</strong>：</p>
+
+<div class="paper-card" id="card-3d-rules">
+  <h3>黄金两步法：从“装得下”到“跑得满”（PDF p.57 核心口诀）</h3>
+  <div class="tldr">第一步解决<strong>显存可行性（Fit in Memory）</strong>，由内向外顺着互联带宽从高到低依次启用模型并行；第二步解决<strong>算力扩展性（Scale out GPUs）</strong>，把剩下的所有卡全部交给数据并行吃干榨净！</div>
+  <ol>
+    <li><strong>第一步：直到模型与激活稳稳装进单卡显存（Until your model fits in memory...）</strong>
+      <ul>
+        <li><strong>节点内（Intra-node，最高带宽 NVLink）</strong>：优先开启 <strong>Tensor Parallel（\(\TP\)）</strong>（稠密模型，配 SP）或 <strong>Expert Parallel（\(\EP\)）</strong>（MoE 模型），上限严格控制在单机卡数以内（典型值为 8 卡 NVLink 域；若采用 GB200 NVL72，单域可扩展至 72 卡）。</li>
+        <li><strong>跨节点（Inter-node，较低带宽 IB/RoCE）</strong>：若单机 8 卡依然装不下，跨机优先启用 <strong>Pipeline Parallel（\(\PP\)）</strong>（只传极轻量的点对点边界激活 \(bsh\)），或者根据网络带宽与批大小决定改用 <strong>ZeRO-3 / FSDP</strong>。若遇超长上下文（\(\ge 8\text{K}\)），在节点内或临近节点启用 <strong>Context Parallel（\(\CP\)）</strong>。</li>
+      </ul>
+    </li>
+    <li><strong>第二步：装下之后，直到把集群里所有 GPU 用光（Then until you run out of GPUs...）</strong>
+      <ul>
+        <li>把剩余的全部卡位扩展为 <strong>Data Parallel（\(\DP\) + ZeRO-1 分布式优化器）</strong>，既享有接近线性的算力扩展，又自动通过 ZeRO-1 把剩余的优化器显存再砍成 \(1/\DP\)！</li>
+      </ul>
+    </li>
+    <li><strong>兜底调节阀：梯度累积（Gradient Accumulation）</strong>
+      <ul>
+        <li>幻灯片 p.57 底部专门强调：<em>“If your batch size is small... gradient accumulate to trade higher batch sizes for better communication efficiency.”</em> 当显存只允许很小的单步 micro-batch 时，在同步 DP 梯度前连续累加 \(m\) 个微批次的梯度，一石二鸟：① 将 DP 梯度通信频率降低 \(m\) 倍（摊薄外层跨机通信）；② 为流水线并行提供充足的微批次 \(m \gg \PP\)，把流水线气泡 \(\frac{\PP-1}{m+\PP-1}\) 压到 10% 以下！</li>
+      </ul>
+    </li>
+  </ol>
+</div>
+
+<!-- 原创高清 SVG 11-1：3D/4D 并行硬件带宽层级映射 + 工程决策树 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="3D/4D 并行硬件带宽层级同心映射与两步决策流程图">
+    <defs>
+      <marker id="arr-m11-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+      </marker>
+      <marker id="arr-m11-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+      </marker>
+      <marker id="arr-m11-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="820" height="390" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">3D / 4D 混合并行全景装配图：硬件带宽同心映射（左）与工程决策流水线（右）</text>
+
+    <!-- 左侧：硬件带宽同心层级（对齐 Llama 3 [TP, CP, PP, DP] 顺序） -->
+    <rect x="18" y="40" width="388" height="334" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="212" y="61" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">网络感知嵌套序：[TP / EP → CP → PP → DP]</text>
+
+    <!-- 最外层：DP / ZeRO / FSDP -->
+    <rect x="34" y="74" width="356" height="284" rx="10" fill="#f3efe5" stroke="#78705d" stroke-width="1.3"/>
+    <text x="212" y="94" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">第 4 层（最外层 · 跨机架 Fat-Tree / 多跳网络）</text>
+    <text x="212" y="110" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#78705d">DP / ZeRO-1 / FSDP  ·  最耐延迟（每步/异步预取重叠）</text>
+
+    <!-- 第 3 层：PP -->
+    <rect x="52" y="122" width="320" height="222" rx="9" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+    <text x="212" y="142" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#9c7a2a">第 3 层（跨节点短跳 · InfiniBand / RoCE）</text>
+    <text x="212" y="158" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636">Pipeline Parallel (PP + VPP)  ·  极轻量 P2P (bsh)</text>
+
+    <!-- 第 2 层：CP -->
+    <rect x="70" y="170" width="284" height="158" rx="8" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+    <text x="212" y="190" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#605690">第 2 层（长上下文 ≥8K · 临近节点环网）</text>
+    <text x="212" y="206" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#4c4636">Context Parallel (CP)  ·  Ring KV P2P 重叠</text>
+
+    <!-- 第 1 层（最核心）：TP / SP / EP -->
+    <rect x="90" y="218" width="244" height="94" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.8"/>
+    <text x="212" y="239" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">第 1 层（最内层 · 机内 NVLink 域）</text>
+    <text x="212" y="258" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#a1522c">TP ≤ 8 (+ SP) ｜ MoE 首选 EP</text>
+    <text x="212" y="276" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#2a251d">900 GB/s NVLink（GB200 NVL72 扩至 72 卡）</text>
+    <text x="212" y="293" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#1f5a4c">阻塞同步通信最密，绝不轻易跨 IB 边界！</text>
+
+    <!-- 右侧：工程决策树 -->
+    <rect x="420" y="40" width="382" height="334" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="611" y="61" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#2a251d">给定模型 + 集群的 5 步快速选型决策树</text>
+
+    <!-- Step 1 -->
+    <rect x="440" y="74" width="342" height="44" rx="6" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="454" y="92" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">Step 1 · 先查单卡/单机显存 + 开 ZeRO-1</text>
+    <text x="454" y="109" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#4c4636">能纯 DP/FSDP 装下且 B/N &gt; 850？→ 直接纯 FSDP（如 OLMo 7B）</text>
+
+    <line x1="611" y1="118" x2="611" y2="132" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-m11-teal)"/>
+
+    <!-- Step 2 -->
+    <rect x="440" y="134" width="342" height="48" rx="6" fill="#fbf0e5" stroke="#a1522c"/>
+    <text x="454" y="152" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#a1522c">Step 2 · 单卡 OOM？先在机内 NVLink 切模型</text>
+    <text x="454" y="168" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#4c4636">稠密：增 TP+SP 至 2→4→8（严守 ≤8）；MoE：优先 EP（EP×TP ≤ 8）</text>
+
+    <line x1="611" y1="182" x2="611" y2="196" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr-m11-warn)"/>
+
+    <!-- Step 3 -->
+    <rect x="440" y="198" width="342" height="48" rx="6" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="454" y="216" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#9c7a2a">Step 3 · 仍装不下（&gt;70B）？跨机增 PP + VPP</text>
+    <text x="454" y="232" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#4c4636">PP≥2 必开虚拟流水线 VPP 压气泡；超大 MoE 跨机 EP 需 1F1B A2A 重叠</text>
+
+    <line x1="611" y1="246" x2="611" y2="260" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#arr-m11-gold)"/>
+
+    <!-- Step 4 -->
+    <rect x="440" y="262" width="342" height="44" rx="6" fill="#f0edf8" stroke="#605690"/>
+    <text x="454" y="280" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#605690">Step 4 · 序列长度 ≥ 8K？加开 CP（+ 重计算）</text>
+    <text x="454" y="296" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#4c4636">用 Ring Attention 切 KV/激活，开启选择性/全量激活重计算换更大 Batch</text>
+
+    <line x1="611" y1="306" x2="611" y2="320" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-m11-teal)"/>
+
+    <!-- Step 5 -->
+    <rect x="440" y="322" width="342" height="42" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="454" y="340" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">Step 5 · 剩余全卡给 DP + 梯度累积压气泡</text>
+    <text x="454" y="355" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#4c4636">DP = N_GPU / (TP×CP×PP)，确保微批数 m ≥ 4·PP 且 B/N 跨过算力线</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 11-1</strong> · 左：将 3D/4D 并行维度按通信频次与带宽敏感度由内向外精准映射到物理互联层级（正是 Llama 3 论文强调的 <code>[TP, CP, PP, DP]</code> 网络感知顺序）；右：工业界标准的五步并行配置决策树。</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=57">PDF p.57</a></div>
+
+<h2 id="sec-megatron-guidelines">3 · NVIDIA Megatron-Core 当代官方五条军规全解</h2>
+
+<p>幻灯片 p.58（注：原幻灯片标题存在轻微拼写笔误 <code>Metagron</code>，实为 <strong>NVIDIA Megatron-Core</strong> 官方开发者文档 <code>user-guide/features/moe.html</code>）给出了当代大模型训练框架最权威的五条实操推荐，分为<strong>基础三律（The "basics"）</strong>与<strong>进阶二律（Plus more advanced "extras"）</strong>。请把这五条军规连同其命令行参数一并收入囊中：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>军规编号与名称</th><th>核心要求与参数（PDF p.58 原表精确还原）</th><th>背后的系统权衡与前沿例外</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><strong>Guideline 1（基础）</strong><br>最小化模型并行，最大化数据并行</td>
+      <td><strong>目标</strong>：在避免 OOM 的前提下，让 \(\TP/\EP/\PP\) 尽可能小。<br><strong>方法</strong>：开启分布式优化器（<code>--use-distributed-optimizer</code>，即 ZeRO-1），把优化器状态跨 DP 切分，腾出显存给更大的 DP。</td>
+      <td>模型并行（TP/EP/PP）都会在单步前向/反向内部引入同步通信或气泡开销，伤害单卡效率；而 DP 只在微批次累积完毕后异步归约梯度，扩展损耗最小。</td>
+    </tr>
+    <tr>
+      <td><strong>Guideline 2（基础）</strong><br>把 EP 与 TP 死死锁在 NVLink 域内</td>
+      <td><strong>目标</strong>：确保 \(\EP \times \TP\) 落在单节点以内（传统 8 卡机即 \(\EP \times \TP \le 8\)）。<br><strong>扩展</strong>：单机装不下时，优先跨机加 \(\PP\)，不要把 TP/EP 拉跨慢速网卡！</td>
+      <td><strong>幻灯片 p.58 特别标注的 DeepSeek-V3 例外</strong>：对于像 DeepSeek-V3 这样拥有 256 个专家的超巨型 MoE，单靠 8 卡 NVLink 装不下全部专家，被迫跨机开到 \(\EP=64\) 时，All-to-All 流量会击穿跨机带宽——此时<strong>必须启用 <code>1F1B A2A Overlap</code></strong>（用双向流水计算完全重叠跨机 All-to-All），或者升级至 GB200 NVL72 的 72 卡巨型 NVLink 域！</td>
+    </tr>
+    <tr>
+      <td><strong>Guideline 3（基础）</strong><br>用流水线并行（PP）跨节点扩展</td>
+      <td><strong>目标</strong>：用 \(\PP\) 把层分散到多个节点，保持机内 \(\EP \times \TP\) 不出 NVLink。<br><strong>VPP 必开</strong>：只要 \(\PP \ge 2\)，立即启用<strong>虚拟流水线并行（VPP / Interleaved 1F1B）</strong>，通过 <code>--num-layers-per-virtual-pipeline-stage</code> 压缩气泡。</td>
+      <td>回扣模块 7（<a class="chip" href="../../lecture_08.pdf#page=37">PDF p.37</a>）：VPP 把每张卡负责的连续大块拆成 \(v\) 个交错小块，把气泡率从 \(\frac{p-1}{m+p-1}\) 狠砍为原来的 \(1/v\)，代价是点对点通信量增为 \(v\) 倍（但 \(bsh\) 极小，完全划算！）。</td>
+    </tr>
+    <tr>
+      <td><strong>Guideline 4（进阶）</strong><br>MoE 专家层首选 EP 而非 TP</td>
+      <td>四大优势：更大本地 GEMM 形状（高利用率）、更低 MoE 通信、更易重叠的计算图、\(\EP = E\) 时消除本地 Token 重排。<br>实测：Mixtral 8×7B 上 <code>EP8×TP1</code> 胜过 <code>EP4×TP2</code>。</td>
+      <td>详见模块 10 §2 完整定量推导，并配合 Parallel Folding（<a class="chip" href="../../lecture_08.pdf#page=53">PDF p.53</a>）让 Attention 与 MoE 各取所需。</td>
+    </tr>
+    <tr>
+      <td><strong>Guideline 5（进阶）</strong><br>长序列开启上下文并行（CP）</td>
+      <td><strong>启用阈值</strong>：序列长度 <strong>\(\ge 8\text{K}\) tokens</strong>。<br><strong>关键因子</strong>：CP 效率取决于通信与计算的重叠质量。<br><strong>参数</strong>：<code>--context-parallel-size</code>。</td>
+      <td>回扣模块 10 §4：一旦单卡序列块 \(s/\CP\) 跨过 Roofline 临界长度，Ring Attention 的 KV 传输就能被 \(O(s_c^2)\) FlashAttention 计算完美隐藏。</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=58">PDF p.58</a></div>
+
+<h2 id="sec-narayanan-2021">4 · 论文深读与四大实证解剖：Narayanan et al. (2021) 3,072 卡万亿扩展</h2>
+
+<p>幻灯片 p.59–62 连续用整整四页篇幅，精讲了分布式大模型训练史上最具奠基意义的里程碑实验论文——NVIDIA、Stanford 与 Microsoft Research 联合发表于 SC '21 的 Megatron-LM 3D 并行（PTD-P）论文。它用真金白银的 <strong>3,072 张 NVIDIA A100（80 GB，FP16 理论峰值 312 TFLOP/s）</strong> 集群实测，把前文所有的理论预言钉死在了铁一般的实验曲线上！</p>
+
+<div class="paper-card" id="paper-narayanan-2021">
+  <h3>论文深读卡片：Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</h3>
+  <div class="paper-meta"><span class="org">NVIDIA / Stanford University / Microsoft Research</span> · Deepak Narayanan, Mohammad Shoeybi, Jared Casper, Patrick LeGresley, Mostofa Patwary, Vijay Korthikanti, Dmitri Vainbrand, Prethvi Kashinkunti, Julie Bernauer, Bryan Catanzaro, Amar Phanishayee, Matei Zaharia（SC '21）· <a href="https://arxiv.org/abs/2104.04473">arXiv:2104.04473</a></div>
+  <div class="tldr">一句话定位：系统性提出并验证了 <strong>PTD-P（Pipeline + Tensor + Data Parallelism）</strong> 三维混合并行与交错式 1F1B 流水线调度，首次在 3,072 张 A100 GPU 上将 1 万亿参数（1008B）GPT 模型跑到 <strong>502.0 PFLOP/s</strong> 聚合吞吐（单卡 163 TFLOP/s，达理论峰值的 <strong>52%</strong>），确立了此后五年几乎所有超大模型的并行标尺。</div>
+
+  <h4>核心贡献与四项跨越时代的方法论发现</h4>
+  <ol>
+    <li><strong>发现一（弱扩展 Table 1，PDF p.59）</strong>：严格遵循「\(\TP\) 机内拉满至 8 封顶 → \(\PP\) 跨机增长装模型 → \(\DP\) 按总卡数与批大小动态调整」，模型参数量放大 <strong>593 倍</strong>（1.7B → 1008B）、集群放大 <strong>96 倍</strong>（32 → 3,072 GPUs），单卡有效算力不仅没掉，反而因为大矩阵算术强度更高，从 <strong>44% 一路稳升至 52%</strong>！</li>
+    <li><strong>发现二（PTD-P vs 纯 ZeRO-3 强扩展对比，PDF p.60）</strong>：在固定全局 Batch Size 下加卡，PTD-P 保持几乎笔直水平的单卡算力（近似理想线性加速），而无模型并行的纯 ZeRO-3 单卡吞吐暴跌超 65%！</li>
+    <li><strong>发现三（64 卡 \((p, t)\) 黄金交点，PDF p.61）</strong>：在 8 卡 NVLink 节点构成的 64 卡集群上，<code>(PP=8, TP=8)</code> 严格是所有切分组合的唯一全局最优点！</li>
+    <li><strong>发现四（激活重计算“自负盈亏”反超定律，PDF p.62）</strong>：多花 ~30% 算力做激活重计算，换来省出的显存可把 Batch Size 从 8 一口气推升至 256，反而让端到端墙钟吞吐<strong>净翻近 2 倍</strong>！</li>
+  </ol>
+</div>
+
+<h3>4.1 实证一：从 1.7B 到 1 万亿参数的 10 档扩展全表（PDF p.59）</h3>
+
+<p>下面是幻灯片 p.59 完整展示的 Narayanan 2021 Table 1 全部十行精确数据（含讲师手工标注在最右侧的 <strong>DP size</strong> 列——顺带提示，原幻灯片底部 Notes 第 3 条把 <code>Data parallel</code> 误拼为 <code>Dara parallel</code>，已在此勘误）：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>参数量<br>(Billion)</th>
+      <th>头数<br>(Heads)</th>
+      <th>隐层维<br>(\(h\))</th>
+      <th>层数<br>(\(L\))</th>
+      <th>\(\TP\)</th>
+      <th>\(\PP\)</th>
+      <th>\(\DP\)<br>(右列标注)</th>
+      <th>总 GPU 数<br>(\(\TP\cdot\PP\cdot\DP\))</th>
+      <th>Batch<br>Size</th>
+      <th>单卡实测<br>(TFLOP/s)</th>
+      <th>峰值利用率<br>(% of 312)</th>
+      <th>集群聚合<br>(PFLOP/s)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>1.7</td><td>24</td><td>2304</td><td>24</td><td>1</td><td>1</td><td>32</td><td>32</td><td>512</td><td>137</td><td>44%</td><td>4.4</td></tr>
+    <tr><td>3.6</td><td>32</td><td>3072</td><td>30</td><td>2</td><td>1</td><td>32</td><td>64</td><td>512</td><td>138</td><td>44%</td><td>8.8</td></tr>
+    <tr><td>7.5</td><td>32</td><td>4096</td><td>36</td><td>4</td><td>1</td><td>32</td><td>128</td><td>512</td><td>142</td><td>46%</td><td>18.2</td></tr>
+    <tr><td>18.4</td><td>48</td><td>6144</td><td>40</td><td><strong>8</strong></td><td>1</td><td>32</td><td>256</td><td>1024</td><td>135</td><td>43%</td><td>34.6</td></tr>
+    <tr><td>39.1</td><td>64</td><td>8192</td><td>48</td><td><strong>8</strong></td><td>2</td><td>32</td><td>512</td><td>1536</td><td>138</td><td>44%</td><td>70.8</td></tr>
+    <tr><td>76.1</td><td>80</td><td>10240</td><td>60</td><td><strong>8</strong></td><td>4</td><td>32</td><td>1024</td><td>1792</td><td>140</td><td>45%</td><td>143.8</td></tr>
+    <tr><td>145.6</td><td>96</td><td>12288</td><td>80</td><td><strong>8</strong></td><td>8</td><td><strong>24</strong></td><td>1536</td><td>2304</td><td>148</td><td>47%</td><td>227.1</td></tr>
+    <tr><td>310.1</td><td>128</td><td>16384</td><td>96</td><td><strong>8</strong></td><td>16</td><td><strong>15</strong></td><td>1920</td><td>2160</td><td>155</td><td>50%</td><td>297.4</td></tr>
+    <tr><td>529.6</td><td>128</td><td>20480</td><td>105</td><td><strong>8</strong></td><td>35</td><td><strong>9</strong></td><td>2520</td><td>2520</td><td>163</td><td>52%</td><td>410.2</td></tr>
+    <tr><td><strong>1008.0</strong></td><td>160</td><td>25600</td><td>128</td><td><strong>8</strong></td><td><strong>64</strong></td><td><strong>6</strong></td><td><strong>3072</strong></td><td>3072</td><td><strong>163</strong></td><td><strong>52%</strong></td><td><strong>502.0</strong></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>请像侦探一样盯住表格里的<strong>三个关键转折点</strong>：</p>
+<ol>
+  <li><strong>1.7B → 18.4B（前四行）</strong>：\(\PP\) 始终按兵不动（\(\PP=1\)），仅靠把机内 \(\TP\) 依次翻倍（\(1 \to 2 \to 4 \to 8\)）就能完美吃下模型；在 18.4B 处 \(\TP\) 抵达单机 8 卡 NVLink 硬件天花板，<strong>从此永不超过 8！</strong></li>
+  <li><strong>39.1B → 1008.0B（后六行）</strong>：模型继续变大，\(\TP\) 纹丝不动锁死在 8，改由跨节点的 \(\PP\) 接棒一路飙升（\(2 \to 4 \to 8 \to 16 \to 35 \to 64\)，注意 1008B 时共 128 层、\(\PP=64\) 恰好每级放 2 层，用 512 张卡构成 1 个完整模型副本！）。</li>
+  <li><strong>为什么 145.6B 之后 \(\DP\) 反倒从 32 一路降到 6？</strong>有两个硬约束同时在起作用：① 集群总卡数上限与预算限制（3,072 卡 ÷ 512 卡/副本 = 6 份副本）；② 更深层的是<strong>优化收敛的临界 Batch Size 约束</strong>！在 1008B 模型上，全局 Batch Size 设为 3072（每份 DP 副本分到 \(3072 / 6 = 512\) 条序列作为流水线微批次，刚好满足 \(m = 512 = 8 \times \PP\)，把 \(\PP=64\) 的气泡压到极低！）。如果强行保持 \(\DP = 32\)，要么总卡数暴增到 16,384 张且每份 DP 只剩 96 条序列导致 64 级流水线气泡炸裂，要么全局 Batch Size 飙到 16,384 踩爆收敛收益递减墙！</li>
+</ol>
+
+<h3>4.2 实证二：PTD-P（3D 并行）vs 纯 ZeRO-3 的强扩展分水岭（PDF p.60）</h3>
+
+<p>翻到幻灯片 p.60（Figure 10）：在<strong>固定全局 Batch Size</strong> 的强扩展测试中，对比 <strong>PTD-P（3D 混合并行，橙线）</strong> 与 <strong>纯 ZeRO-3（无模型并行，蓝线）</strong> 在 175B（虚线，GPT-3 规格）与 530B（实线）两个模型上的单卡算力随 GPU 数（768 → 1536 / ~2100 卡）的变化：</p>
+<ul>
+  <li><strong>PTD-P 奇迹般的平坦曲线（“More GPUs, same, flat utilization!”）</strong>：530B 模型从 ~800 卡一路扩到 ~2,100 卡，单卡实测算力几乎纹丝不动地稳在 <strong>170 → 160 TFLOP/s</strong>；175B 模型从 ~700 卡扩到 1,536 卡，同样稳在 <strong>153 → 142 TFLOP/s</strong>！</li>
+  <li><strong>纯 ZeRO-3 的雪崩式坍塌</strong>：同一批模型在相同卡数下，纯 ZeRO-3 的 175B 从 ~145 TFLOP/s 断崖式暴跌到 <strong>~45 TFLOP/s</strong>（跌掉近 70%！），530B 同样从 ~140 TFLOP/s 跌穿 <strong>~48 TFLOP/s</strong>！</li>
+  <li><strong>用 §1 的 \(B/N\) 定律一秒看穿死因</strong>：全局 Batch Size \(B\) 固定不变，每翻倍一次 GPU 数 \(N\)，每卡分到的样本数 \(B/N\) 就腰斩一次！对于纯 ZeRO-3，每一步前向/反向仍要把全部 175B/530B 权重通过慢速跨节点网络 <code>AllGather / ReduceScatter</code> 搬运整整 \(3\Psi\) 字节，计算时间减半而通信量不减，\(B/N\) 迅速跌穿相变阈值，彻底沦为网络带宽奴隶；而 PTD-P 借机内 \(\TP=8\) 与低通信量 \(\PP\) 极大削减了跨机总通信量，即使加到 2,100 卡依然稳稳站在 Compute-bound 平台上！</li>
+</ul>
+
+<h3>4.3 实证三与实证四：64 卡 <code>8×8</code> 黄金交点（p.61）与激活重计算 2× 反超（p.62）</h3>
+
+<!-- 原创高清 SVG 11-2：Narayanan 2021 Fig 13 (p.61) + 激活重计算吞吐反超 (p.62) 双联实证图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Narayanan 2021 双联实证图：左图 162.2B 64 卡 (PP,TP) 消融曲线在 (8,8) 登顶，右图 t=8 p=16 激活重计算突破 B=8 OOM 悬崖实现 2 倍吞吐反超">
+    <rect x="0" y="0" width="820" height="330" rx="10" fill="#faf8f3"/>
+    <text x="410" y="23" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">Narayanan et al. (2021) 两大关键消融实证（精准还原 PDF p.61 与 p.62 实验曲线）</text>
+
+    <!-- 左图：PDF p.61 Figure 13 (162.2B, 64 A100 GPUs) -->
+    <rect x="18" y="36" width="386" height="278" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="211" y="56" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">左：162.2B · 64×A100 上 (PP, TP) 消融（PDF p.61）</text>
+
+    <!-- 左图坐标轴 (x: 68..376, y: 248..84 -> TFLOP/s 0..200) -->
+    <line x1="68" y1="248" x2="378" y2="248" stroke="#78705d" stroke-width="1.2"/>
+    <line x1="68" y1="248" x2="68" y2="82" stroke="#78705d" stroke-width="1.2"/>
+    <!-- 水平辅助网格 (50, 100, 150, 200 -> y=207, 166, 125, 84) -->
+    <line x1="68" y1="207" x2="378" y2="207" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+    <line x1="68" y1="166" x2="378" y2="166" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+    <line x1="68" y1="125" x2="378" y2="125" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+    <line x1="68" y1="84" x2="378" y2="84" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+
+    <text x="62" y="251" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">0</text>
+    <text x="62" y="210" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">50</text>
+    <text x="62" y="169" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">100</text>
+    <text x="62" y="128" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">150</text>
+    <text x="62" y="87" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">200</text>
+    <text x="32" y="166" text-anchor="middle" transform="rotate(-90 32 166)" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">单卡 TFLOP/s</text>
+
+    <!-- (8,8) 黄金竖线高亮 -->
+    <rect x="206" y="82" width="34" height="166" fill="#e9f2ee" fill-opacity="0.7"/>
+    <line x1="223" y1="82" x2="223" y2="248" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="4,2"/>
+
+    <!-- X轴标签: (2,32)=95, (4,16)=159, (8,8)=223, (16,4)=287, (32,2)=351 -->
+    <text x="95" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#4c4636">(2,32)</text>
+    <text x="159" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#4c4636">(4,16)</text>
+    <text x="223" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#1f5a4c">(8,8)★</text>
+    <text x="287" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#4c4636">(16,4)</text>
+    <text x="351" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#4c4636">(32,2)</text>
+    <text x="223" y="280" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">(Pipeline-parallel size, Tensor-parallel size)</text>
+
+    <!-- Batch=128 橙线: (2,32)=108(y=159), (4,16)=147(y=127), (8,8)=165(y=113), (16,4)=162(y=115), (32,2)=149(y=126) -->
+    <polyline points="95,159 159,127 223,113 287,115 351,126" fill="none" stroke="#a1522c" stroke-width="2.2"/>
+    <circle cx="95" cy="159" r="4" fill="#a1522c"/>
+    <circle cx="159" cy="127" r="4" fill="#a1522c"/>
+    <circle cx="223" cy="113" r="5" fill="#a1522c"/>
+    <circle cx="287" cy="115" r="4" fill="#a1522c"/>
+    <circle cx="351" cy="126" r="4" fill="#a1522c"/>
+
+    <!-- Batch=32 墨绿/蓝线: (2,32)=104(y=163), (4,16)=134(y=138), (8,8)=140(y=133), (16,4)=111(y=157), (32,2)=92(y=173) -->
+    <polyline points="95,163 159,138 223,133 287,157 351,173" fill="none" stroke="#1f5a4c" stroke-width="2.2"/>
+    <circle cx="95" cy="163" r="4" fill="#1f5a4c"/>
+    <circle cx="159" cy="138" r="4" fill="#1f5a4c"/>
+    <circle cx="223" cy="133" r="5" fill="#1f5a4c"/>
+    <circle cx="287" cy="157" r="4" fill="#1f5a4c"/>
+    <circle cx="351" cy="173" r="4" fill="#1f5a4c"/>
+
+    <!-- 标注物理原因 -->
+    <text x="122" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#a1522c">← TP&gt;8 跨机撞 IB 墙</text>
+    <text x="320" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#605690">PP 过大撞气泡墙 →</text>
+    <text x="223" y="102" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#a1522c">~165 (B=128)</text>
+
+    <!-- 左图图例 -->
+    <line x1="82" y1="298" x2="104" y2="298" stroke="#a1522c" stroke-width="2.2"/>
+    <text x="110" y="302" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">Batch size = 128</text>
+    <line x1="224" y1="298" x2="246" y2="298" stroke="#1f5a4c" stroke-width="2.2"/>
+    <text x="252" y="302" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">Batch size = 32</text>
+
+    <!-- 右图：PDF p.62 激活重计算 (t=8, p=16) -->
+    <rect x="416" y="36" width="386" height="278" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="609" y="56" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#605690">右：激活重计算解锁大 Batch 反超（t=8, p=16 · p.62）</text>
+
+    <!-- 右图坐标轴 (x: 468..780, y: 248..84 -> seq/s 0..10.0) -->
+    <line x1="468" y1="248" x2="782" y2="248" stroke="#78705d" stroke-width="1.2"/>
+    <line x1="468" y1="248" x2="468" y2="82" stroke="#78705d" stroke-width="1.2"/>
+    <!-- 网格 2.5, 5.0, 7.5, 10.0 -> y=207, 166, 125, 84 -->
+    <line x1="468" y1="207" x2="782" y2="207" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+    <line x1="468" y1="166" x2="782" y2="166" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+    <line x1="468" y1="125" x2="782" y2="125" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+    <line x1="468" y1="84" x2="782" y2="84" stroke="#e5dfd0" stroke-dasharray="3,3"/>
+
+    <text x="462" y="251" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">0.0</text>
+    <text x="462" y="210" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">2.5</text>
+    <text x="462" y="169" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">5.0</text>
+    <text x="462" y="128" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">7.5</text>
+    <text x="462" y="87" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#78705d">10.0</text>
+    <text x="431" y="166" text-anchor="middle" transform="rotate(-90 431 166)" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">吞吐量 (seq/s)</text>
+
+    <!-- X轴: 1,2,4,8,16,32,64,128,256 -> step=36 from 484 -->
+    <text x="484" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#4c4636">1</text>
+    <text x="520" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#4c4636">2</text>
+    <text x="556" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#4c4636">4</text>
+    <text x="592" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#a1522c">8</text>
+    <text x="628" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#4c4636">16</text>
+    <text x="664" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#4c4636">32</text>
+    <text x="700" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#4c4636">64</text>
+    <text x="736" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#4c4636">128</text>
+    <text x="772" y="264" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">256</text>
+    <text x="628" y="280" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">Batch size（对数刻度）</text>
+
+    <!-- OOM 悬崖红虚线 (B=8 之后) -->
+    <line x1="604" y1="84" x2="604" y2="248" stroke="#a1522c" stroke-width="1.2" stroke-dasharray="4,3"/>
+    <text x="608" y="102" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">← 无重计算 OOM 悬崖!</text>
+
+    <!-- W/o act. recomputation 橙线: B=1(0.7, y=236), B=2(1.3, y=227), B=4(2.3, y=210), B=8(3.9, y=184) -->
+    <polyline points="484,236 520,227 556,210 592,184" fill="none" stroke="#a1522c" stroke-width="2.2"/>
+    <circle cx="484" cy="236" r="3.8" fill="#a1522c"/>
+    <circle cx="520" cy="227" r="3.8" fill="#a1522c"/>
+    <circle cx="556" cy="210" r="3.8" fill="#a1522c"/>
+    <circle cx="592" cy="184" r="4.5" fill="#a1522c"/>
+    <text x="585" y="176" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9" font-weight="700" fill="#a1522c">3.9</text>
+
+    <!-- Act. recomputation 墨绿线: 1(0.6,238), 2(1.0,232), 4(1.8,218), 8(3.0,199), 16(4.3,177), 32(5.7,154), 64(6.8,136), 128(7.4,127), 256(7.8,120) -->
+    <polyline points="484,238 520,232 556,218 592,199 628,177 664,154 700,136 736,127 772,120" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+    <circle cx="484" cy="238" r="3.5" fill="#1f5a4c"/>
+    <circle cx="520" cy="232" r="3.5" fill="#1f5a4c"/>
+    <circle cx="556" cy="218" r="3.5" fill="#1f5a4c"/>
+    <circle cx="592" cy="199" r="3.5" fill="#1f5a4c"/>
+    <circle cx="628" cy="177" r="3.5" fill="#1f5a4c"/>
+    <circle cx="664" cy="154" r="3.5" fill="#1f5a4c"/>
+    <circle cx="700" cy="136" r="3.5" fill="#1f5a4c"/>
+    <circle cx="736" cy="127" r="3.5" fill="#1f5a4c"/>
+    <circle cx="772" cy="120" r="5" fill="#1f5a4c"/>
+    <text x="768" y="111" text-anchor="end" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">7.8 (~2× 反超!)</text>
+
+    <!-- 右图图例 -->
+    <line x1="478" y1="298" x2="500" y2="298" stroke="#1f5a4c" stroke-width="2.4"/>
+    <text x="506" y="302" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">开启激活重计算</text>
+    <line x1="616" y1="298" x2="638" y2="298" stroke="#a1522c" stroke-width="2.2"/>
+    <text x="644" y="302" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">关闭重计算（B&gt;8 OOM）</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 11-2</strong> · 左（对应 PDF p.61 Figure 13）：64 卡集群切分 162.2B 模型时，<code>(PP=8, TP=8)</code> 恰好把 TP 严丝合缝卡在单机 8 卡 NVLink 边界内、同时把 PP 气泡压到最小，成为唯一峰顶；右（对应 PDF p.62）：在 \(t=8, p=16\) 上，开启激活重计算虽然在同等 Batch 下付出 ~30% 重算代价，但借省出的显存将 Batch 推升 32 倍至 256，把 16 级流水线气泡压扁，净收获近 <strong>2×</strong> 实际吞吐！</div>
+</div>
+
+<p>请把右图（PDF p.62）背后那笔极其震撼的<strong>流水线气泡算术题</strong>亲手算一遍：在 \(p = 16\) 级流水线、micro-batch size \(= 1\) 时：</p>
+<ul>
+  <li><strong>关闭重计算时（最大不 OOM 批大小 \(B = 8 \implies m = 8\)）</strong>：流水线气泡占比高达 \(\frac{p-1}{m+p-1} = \frac{15}{8+15} = \mathbf{65.2\%}\)！也就是说，全集群三分之二的算力全在傻等气泡，有效利用率仅 \(34.8\%\)！</li>
+  <li><strong>开启重计算时（解锁 \(B = 256 \implies m = 256\)）</strong>：虽然每条样本因为重跑一遍前向多花了 \(1/3\) 计算量（前向+反向+重算 = \(4\times\) 前向，相对无重算的 \(3\times\) 前向效率折损系数为 \(3/4 = 0.75\)），但流水线气泡瞬间暴跌至 \(\frac{15}{256+15} = \mathbf{5.5\%}\)（有效非气泡率飙升至 \(94.5\%\)）！两项一乘：
+    <div class="formula">\[
+      \frac{\text{重计算 @ } B=256}{\text{无重计算 @ } B=8} \;\approx\; \frac{0.75 \times 94.5\%}{1.00 \times 34.8\%} \;=\; \frac{70.9\%}{34.8\%} \;\approx\; \mathbf{2.04\times}
+    \]<small>实测图 p.62 上 \(7.8 / 3.9 = \mathbf{2.00\times}\)！纸面公式与 128 卡真机实测竟然精确吻合到小数点后两位！这就是系统物理规律的终极魅力。</small></div>
+  </li>
+</ul>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=59">PDF p.59</a> <a class="chip" href="../../lecture_08.pdf#page=60">PDF p.60</a> <a class="chip" href="../../lecture_08.pdf#page=61">PDF p.61</a> <a class="chip" href="../../lecture_08.pdf#page=62">PDF p.62</a></div>
+
+<h2 id="sec-quiz">5 · 分层自测题</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [物理机制 · p.56 曲线] 在 JAX/TPU Scaling Book 的 4×4×4 网格分析图（PDF p.56）中，为什么「纯 FSDP（蓝线）」随每卡批大小 \(B/N\) 增大能一路爬升跨过 Compute-bound 线，而「纯 MP / TP（橙线）」却始终是一条永远跨不过去的水平直线？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>直接比较两者的「单卡计算量 / 单卡通信量」比值（见正文 §1.1 精确账本）：</p>
+      <ul>
+        <li><strong>纯 FSDP（\(N = X\)）</strong>：单层计算量为 \(12BDF / X\)（正比于 \(B\)），通信量为 \(12DF\)（仅与参数尺寸有关，<strong>与 \(B\) 无关</strong>）。两者相除得 \(\text{Compute}/\text{Comms} \propto B/X = B/N\)，因此只要增大 \(B/N\)，计算时间占比就会单调线性上升，必然能跨过 \(1.0\) 进入算力受限区。</li>
+        <li><strong>纯 MP / TP（\(N = Y\)）</strong>：单层计算量为 \(12BDF / Y\)（正比于 \(B\)），但每层需要 \(\AllReduce\) 的是激活张量，通信量为 \(8BD\)（<strong>同样正比于 \(B\)</strong>）！两者相除，批大小 \(B\) 在分子分母中彻底约去，只剩常数 \(\propto F / Y\)！因此加大 Batch Size 丝毫不能改善纯 MP 的计算通信比，曲线是一条死水平线。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [并行选型实战] 你手头有一个 64 节点 × 8 卡 H100（共 512 卡，机内 NVLink、跨机 IB）的集群，需要训练一个稠密 70B 参数、上下文长度 16K 的模型。请严格按照 p.57 两步铁律与 p.58 Megatron 五条军规，设计一套合理的 <code>(TP, CP, PP, DP)</code> 4D 并行方案（同时说明是否需要 SP、VPP 和分布式优化器），并验证四者乘积等于 512。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>逐条套用五步决策树：</p>
+      <ol>
+        <li><strong>机内 \(\TP\) + \(\SP\)</strong>：70B 模型单卡远装不下，先在单机 NVLink 域内开满 \(\mathbf{\TP = 8}\)（同时开启 \(\SP\) 切分 LayerNorm/Dropout 激活，严守 Guideline 2 不跨节点）。此时单卡静态模型权重为 \(70\text{B} \times 2\text{B} / 8 = 17.5\text{ GB}\)。</li>
+        <li><strong>长序列 \(\CP\)</strong>：序列长度为 \(16\text{K} \ge 8\text{K}\)（触发 Guideline 5），开启 \(\mathbf{\CP = 2}\)（每卡分到 \(8\text{K}\) 序列块，既压半动态激活/KV 显存，又能 100% 隐藏 Ring KV 通信）。</li>
+        <li><strong>跨机 \(\PP\) + VPP</strong>：70B 在 \(\TP=8\) 下配合分布式优化器（ZeRO-1，Guideline 1），若 DP 足够大，静态显存（权重 17.5 GB + 梯度 17.5 GB + 切分后优化器极小）其实已能轻松装进 80 GB H100！因此优先遵循 Guideline 1「最小化模型并行」取 \(\mathbf{\PP = 1}\)（若为了给 16K 留更大微批或关闭全量重计算，也可设 \(\PP = 2\) 并开启 VPP）。</li>
+        <li><strong>其余全给 \(\DP\)</strong>：
+          <ul>
+            <li>方案 A（极致吞吐推荐）：<code>TP=8, CP=2, PP=1, DP=32</code>（\(8 \times 2 \times 1 \times 32 = 512\)），配合 <code>--use-distributed-optimizer</code>（ZeRO-1 把 12 B/param 优化器按 \(8 \times 32 = 256\) 份切分，每卡仅占 ~3.3 GB！）。</li>
+            <li>方案 B（显存更宽裕）：<code>TP=8, CP=2, PP=2, DP=16</code>（\(8 \times 2 \times 2 \times 16 = 512\)），并按 Guideline 3 为 \(\PP=2\) 开启 VPP 压缩气泡。</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [实证解读 · p.61 Figure 13] 在 Narayanan 2021 的 64 卡 162.2B 消融实验中，为什么当 <code>Batch size = 32</code> 时，从 <code>(8, 8)</code> 往右切到 <code>(32, 2)</code> 会让单卡算力惨跌 ~34%（140 → 92 TFLOP/s）；而当 <code>Batch size = 128</code> 时，同样切到 <code>(32, 2)</code> 却只跌了 ~10%（165 → 149 TFLOP/s）？反过来，为什么往左切到 <code>(2, 32)</code> 时，无论 Batch size 是 32 还是 128 都跌得几乎一样惨（~104–108 TFLOP/s）？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>这恰恰体现了 <strong>PP 气泡瓶颈</strong> 与 <strong>跨机 TP 带宽瓶颈</strong> 对 Batch Size 截然相反的敏感性：</p>
+      <ul>
+        <li><strong>向右移动（高 PP = 32，低 TP = 2）撞的是「流水线气泡墙」</strong>：气泡率为 \(\frac{p-1}{m+p-1}\)。当 <code>Batch size = 32</code> 时（设微批大小=1，\(m=32\)），\(\PP=32\) 的气泡率高达 \(\frac{31}{32+31} = \mathbf{49.2\%}\)（几乎一半时间在空转！）；而把 <code>Batch size</code> 提到 128 后，\(m=128\)，气泡率骤降至 \(\frac{31}{128+31} = \mathbf{19.5\%}\)，因此大 Batch 极大地缓冲了高 PP 带来的损失。</li>
+        <li><strong>向左移动（高 TP = 32，低 PP = 2）撞的是「跨机 IB 带宽墙」</strong>：当 \(\TP = 32\) 跨越 4 个 8 卡节点时，每一层同步阻塞的 \(\AllReduce\) 都必须走比 NVLink 慢一个数量级的 InfiniBand；而正如 §1 证明的，<strong>TP 的计算/通信比与 Batch Size \(B\) 完全无关</strong>！所以把 Batch Size 从 32 放大 4 倍到 128，对跨机 TP 的带宽阻塞几乎毫无帮助，两条曲线在 <code>(2, 32)</code> 处几乎重合在 ~105 TFLOP/s 的谷底！</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [定量核算 · p.59 Table 1] 观察 Narayanan 2021 Table 1 最后一行（1008.0B 万亿参数模型，\(L=128, h=25600, \TP=8, \PP=64, \DP=6\)，总计 3,072 张 A100，Global Batch Size \(= 3072\)）：(1) 每张 GPU 存放多少层、每层权重被切成了几份？(2) 若 micro-batch size \(= 1\)，单份 DP 副本的流水线微批次数量 \(m\) 是多少？对应标准 1F1B 流水线的气泡占比是多少？如果再开 2 路虚拟流水线（\(v = 2\)，每卡 2 个不连续单层块），气泡占比会降到多少？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>每卡层数与切分</strong>：\(L = 128\) 层均分给 \(\PP = 64\) 个流水级，因此每级（每张 GPU）仅负责 \(128 / 64 = \mathbf{2\text{ 层}}\)；每一层的矩阵乘权重再被机内 \(\TP = 8\) 切成 \(\mathbf{1/8}\)。也就是说，单张 GPU 只存放了整个万亿模型权重的 \(1 / (8 \times 64) = \mathbf{1/512}\)（约 \(1.97\text{B}\) 参数，BF16 仅占 ~3.94 GB！）。</li>
+        <li><strong>微批数与气泡率</strong>：Global Batch Size \(= 3072\) 均分给 \(\DP = 6\) 份数据并行副本，每份副本每个优化步处理 \(m = 3072 / 6 = \mathbf{512}\) 个微批次。
+          <ul>
+            <li>标准 1F1B 气泡率：\(\dfrac{p - 1}{m + p - 1} = \dfrac{63}{512 + 63} = \dfrac{63}{575} \approx \mathbf{10.96\%}\)；</li>
+            <li>开启 2 路 VPP（\(v = 2\)，每卡拆成 2 个单层虚拟级）后，气泡率压缩近半：\(\dfrac{(p - 1)/v}{m + (p - 1)/v} = \dfrac{31.5}{512 + 31.5} \approx \mathbf{5.80\%}\)！这也正是该万亿模型能在 3,072 卡上飙出 52% MFU 的核心原因之一。</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [反直觉辨析 · p.62 激活重计算] 既然开启全量激活重计算会让每条样本的浮点计算量硬生生增加约 33%，为什么在 <code>t=8, p=16</code> 的流水线训练中反而能拿到 2 倍的端到端墙钟吞吐？那么反过来，如果某个任务在<strong>关闭重计算时</strong>显存就已经足够大（比如 \(\PP=1\) 且已经能轻松跑满大 Batch Size），此时再开启全量激活重计算还会赚吗？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>第一问（为什么赚了 2×）</strong>：重计算本身确实是纯算力税（把单步计算从 \(3\times\) 前向变成 \(4\times\) 前向，速度乘以 \(0.75\)）；但在显存紧张且带有深流水线（\(p=16\)）的环境下，它用 25% 的算力税<strong>换掉了 65% 的流水线空闲气泡</strong>（通过把最大不 OOM 批大小从 \(B=8\) 解放到 \(B=256\)，气泡率从 65.2% 骤降至 5.5%，同时放大了 GEMM 的 Batch 维度提升了 Tensor Core 利用率），综合净收益高达 \(0.75 \times (94.5\% / 34.8\%) \approx 2.04\times\)！</p>
+      <p><strong>第二问（已经不缺显存时绝不该盲目全量重算）</strong>：如果系统在关闭重计算时显存已经绰绰有余、足以跑满最优 Batch Size 与极低气泡（例如模块 12 即将看到的 Yi 团队特意靠精准 3D 并行“避免激活重计算”），此时再强行打开全量激活重计算就没有任何气泡可压缩、也没有大 Batch 红利可赚，只会白白多交 ~33% 的纯算力税，导致吞吐<strong>直接掉 25%</strong>！因此工程最佳实践永远是：<strong>先用最小代价的「选择性重计算」（仅重算 Attention Softmax / Dropout 等低 FLOPs 高显存项），只有在真的撞上显存墙且能换来更大有效批大小时，才开启全量层重计算！</strong></p>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_10.html"><span class="dir">← 上一模块</span>模块 10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+  <a class="next" href="module_12.html"><span class="dir">下一模块 →</span>模块 12 · 前沿开源大模型配方全景与全讲总复盘</a>
+</div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度 · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html" class="active">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 5 · 第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+  <h1>ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</h1>
+  <p class="lede">上一模块留下的画面触目惊心：在朴素 DDP 里，64 张 GPU 各自完整存着 16 bytes/param 的静态状态，其中 <strong>75% 是每张卡一模一样的优化器状态</strong>，随后 64 张卡又同时算着一模一样的 AdamW 更新。2020 年微软 DeepSpeed 团队提出 <strong>ZeRO（Zero Redundancy Optimizer）</strong>，用第一部分铺垫好的那条黄金恒等式——<strong>\(\AllReduce = \ReduceScatter + \AllGather\)</strong>——在带宽受限区以<strong>零额外通信代价</strong>，先后把优化器状态（Stage 1）和梯度（Stage 2）切得干干净净，让 7.5B 模型在 64 卡上的单卡静态显存从 120 GB 暴降到 31.4 GB、再降到 16.6 GB。理解“为什么它是免费的”，是迈入现代分布式训练门槛的真正成人礼。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-zero-insight">ZeRO 的核心洞见：把“冗余状态”按 Reduce-Scatter 切开</a></li>
+      <li><a href="#card-zero">论文深读：ZeRO（Rajbhandari et al., SC 2020）</a></li>
+      <li><a href="#sec-zero1">ZeRO Stage 1（\(P_{os}\)）：优化器状态分片与四步走查</a></li>
+      <li><a href="#sec-free-lunch">“免费午餐”严格证明：ZeRO-1 vs 朴素 DDP 逐项对照</a></li>
+      <li><a href="#sec-zero2">ZeRO Stage 2（\(P_{os+g}\)）：反向逐层即时归约与梯度分片</a></li>
+      <li><a href="#sec-engineering">工程细粒度核对：Reduce vs Reduce-Scatter、分桶与梯度累积</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-zero-insight">1 · ZeRO 的核心洞见：把“冗余状态”按 Reduce-Scatter 切开</h2>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_08.pdf#page=18">PDF p.18</a> 一句话道破了 ZeRO 的全部灵魂：<strong>“Core idea: split up the expensive parts (state) and use the reduce-scatter equivalence.”</strong>（核心思想：把昂贵的状态切分到各卡，并利用 Reduce-Scatter 等价拆解。）</p>
+
+  <p>先回想朴素 DDP 的一步到底干了什么：</p>
+  <ol>
+    <li>每张卡算完局部梯度后，执行 \(\AllReduce(\text{grads})\)；</li>
+    <li>回忆模块 2（<a class="chip" href="../../lecture_08.pdf#page=8">PDF p.8</a>）：带宽最优的 Ring \(\AllReduce\) 底层本来就是<strong>两步串行</strong>——先做一次 \(\ReduceScatter\)（每张卡拿到全局梯度的 \(1/N_d\) 分片），再做一次 \(\AllGather\)（把这 \(N_d\) 块分片拼回完整的全局梯度）；</li>
+    <li>紧接着，每张卡拿着完整全局梯度，对<strong>全部 \(\Psi\) 个参数</strong>运行完全相同的 AdamW 更新。</li>
+  </ol>
+
+  <p>现在请你把目光停在第 2 步的中间——<strong>就在 \(\ReduceScatter\) 刚刚结束、\(\AllGather\) 还没开始的那一瞬间！</strong> 此时 GPU \(r\) 手里恰好已经拥有了第 \(r\) 块参数的<strong>完整、精确、全局归约完毕的梯度分片 \(g_r\)</strong>！既然如此，为什么非要先花 \(\Psi\) 通信量把别的卡负责的梯度也收回来，再自己重复算一遍别的卡负责的 AdamW 更新呢？</p>
+
+  <p>直接<strong>把优化器更新夹在 \(\ReduceScatter\) 和 \(\AllGather\) 中间</strong>：每张卡只存自己那 \(1/N_d\) 份优化器状态，在本地更新完自己负责的那 \(1/N_d\) 块参数，然后再用原本就要花的那一次 \(\AllGather\)，把<strong>更新后的参数分片</strong>收集到所有卡上！<strong>总通信量丝毫未增，75% 的静态显存瞬间蒸发！</strong></p>
+
+  <p>幻灯片 p.18 引用了 ZeRO 原论文最著名的 <strong>Figure 1 显存全景对比表</strong>（以 \(K = 12\)、参数量 \(\Psi = 7.5\text{B}\)、数据并行度 \(N_d = 64\) 为例）。我们逐行核对每一个数字：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>方案（论文记号）</th>
+          <th>切分对象</th>
+          <th>单卡静态显存公式（标准混合精度，\(K=12\)）</th>
+          <th>\(\Psi=7.5\text{B}, N_d=64\) 精算结果</th>
+          <th>相对 Baseline 压缩比</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Baseline（朴素 DDP）</strong></td>
+          <td>无（全部复制）</td>
+          <td>\((2 + 2 + K)\Psi = 16\Psi\)</td>
+          <td>\(16 \times 7.5 = \mathbf{120.0\text{ GB}}\)</td>
+          <td>1.0×</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO Stage 1（\(P_{os}\)）</strong></td>
+          <td>优化器状态（Optimizer States）</td>
+          <td>\(2\Psi + 2\Psi + \dfrac{K\Psi}{N_d} = 4\Psi + \dfrac{12\Psi}{N_d}\)</td>
+          <td>\(30 + \dfrac{90}{64} = 31.406 \approx \mathbf{31.4\text{ GB}}\)</td>
+          <td><strong>3.82×</strong>（极限 4×）</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO Stage 2（\(P_{os+g}\)）</strong></td>
+          <td>优化器状态 + 梯度（Gradients）</td>
+          <td>\(2\Psi + \dfrac{(2 + K)\Psi}{N_d} = 2\Psi + \dfrac{14\Psi}{N_d}\)</td>
+          <td>\(15 + \dfrac{105}{64} = 16.641 \approx \mathbf{16.6\text{ GB}}\)</td>
+          <td><strong>7.21×</strong>（极限 8×）</td>
+        </tr>
+        <tr>
+          <td><strong>ZeRO Stage 3（\(P_{os+g+p}\)）</strong></td>
+          <td>优化器状态 + 梯度 + 参数（Parameters）</td>
+          <td>\(\dfrac{(2 + 2 + K)\Psi}{N_d} = \dfrac{16\Psi}{N_d}\)</td>
+          <td>\(\dfrac{120}{64} = 1.875 \approx \mathbf{1.9\text{ GB}}\)</td>
+          <td><strong>64.0×</strong>（严格线性 \(N_d\times\)！）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>本模块聚焦于几乎零额外通信开销的 <strong>Stage 1（\(P_{os}\)）</strong> 与 <strong>Stage 2（\(P_{os+g}\)）</strong>；下一模块（模块 6）将彻底剖析全量分片的 <strong>Stage 3（\(P_{os+g+p}\) / FSDP）</strong>。</p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=18">PDF p.18</a>（ZeRO 核心思想与 Figure 1 四级显存总表：120 GB → 31.4 GB → 16.6 GB → 1.9 GB）</div>
+
+  <!-- ==================== 2 Paper Card ==================== -->
+  <h2 id="card-zero">2 · 论文深读：ZeRO（Rajbhandari et al., SC 2020）</h2>
+
+  <div class="paper-card" id="paper-zero">
+    <h3>ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</h3>
+    <div class="paper-meta"><span class="org">Microsoft (DeepSpeed)</span> · Samyam Rajbhandari, Jeff Rasley, Olatunji Ruwase, Yuxiong He · SC '20 (Supercomputing 2020) · <a href="https://arxiv.org/abs/1910.02054">arXiv:1910.02054</a></div>
+    <div class="tldr">一句话定位：彻底打破“数据并行无法扩展模型显存”的十年铁律，通过按 \(N_d\) 路分片消除状态冗余，在不改变模型数学语义的前提下将单卡可训参数量推升一个数量级以上，成为 DeepSpeed 与 PyTorch FSDP 的共同理论基石。</div>
+
+    <h4>背景与动机</h4>
+    <p>2019–2020 年间，模型参数量正从 BERT（340M）、GPT-2（1.5B）冲向 Turing-NLG（17B）与 GPT-3（175B）。当时工业界普遍认为：数据并行（DP）只扩算力不扩显存，想训超大模型只能写极其侵入式的模型并行（Megatron-LM / GPipe），不仅改写模型代码困难，还受限于机内通信带宽。Rajbhandari 等人敏锐地指出：<strong>DP 显存不够用，并不是数据并行本身的原罪，而是“每张卡都冗余保存全部状态”这个实现惯性的错。</strong></p>
+
+    <h4>核心架构：ZeRO-DP 与 ZeRO-R 双轨并行</h4>
+    <ul>
+      <li><strong>ZeRO-DP（消除模型状态冗余）</strong>：分三级渐进切分——\(P_{os}\)（Stage 1 切分优化器状态，4× 压缩上限，零额外通信）、\(P_{os+g}\)（Stage 2 切分优化器状态与梯度，8× 压缩上限，零额外通信）、\(P_{os+g+p}\)（Stage 3 全量切分含参数，\(N_d\times\) 线性压缩，1.5× 通信）。</li>
+      <li><strong>ZeRO-R（消除剩余显存冗余）</strong>：除静态模型状态外，论文还系统治理了三类剩余显存（Residual Memory）：① 结合模型并行分片激活检查点（Partitioned Activation Checkpointing），必要时卸载到 CPU；② 固定大小的临时通信缓冲区（Constant-Size Buffers），防止随模型变大缓冲区跟着暴涨；③ 显存碎片整理（Memory Defragmentation），把生命周期长短不一的张量分池管理，避免“总空闲显存够却分配不出连续大块”的伪 OOM。</li>
+    </ul>
+
+    <h4>关键数字与结果</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead><tr><th>维度</th><th>论文报告的关键数据</th></tr></thead>
+        <tbody>
+          <tr><td>单集群验证规模</td><td>在 400 张 NVIDIA V100（32 GB）上训练 <strong>100B 参数模型</strong>（此前同类硬件仅靠 MP 远难以触及），实测达到 38 TFLOP/s/GPU、总算力 15 PFLOP/s</td></tr>
+          <tr><td>吞吐提升</td><td>相比当时 SOTA 模型并行（Megatron-LM），在 60B–100B 规模上最高带来约 <strong>10×</strong> 的端到端训练吞吐提升</td></tr>
+          <tr><td>万亿参数推演</td><td>理论上 ZeRO-3 仅凭 1024 张 32 GB GPU 即可容纳 <strong>1 Trillion（1T）</strong> 参数模型的静态状态（\(16\text{ TB} / 1024 \approx 15.6\text{ GB}\)/卡）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>影响与传承</h4>
+    <p>ZeRO 是过去十年最具工程影响力的分布式系统论文之一：它的 Stage 1 成为了 Megatron-LM 的 <em>Distributed Optimizer</em>（如今几乎所有超大规模训练的默认标配，包括 DeepSeek-V3）；它的 Stage 2 成为中小集群高性价比主力；它的 Stage 3 演化为 Meta 的 <strong>PyTorch FSDP</strong>、Google JAX/XLA 的 FSDP Sharding 以及 DeepSpeed ZeRO-3。直到今天，<strong>“能用 ZeRO-1 就绝不用朴素 DDP”</strong>依然是业界共识。</p>
+  </div>
+
+  <!-- ==================== 3 ZeRO Stage 1 ==================== -->
+  <h2 id="sec-zero1">3 · ZeRO Stage 1（\(P_{os}\)）：优化器状态分片与四步走查</h2>
+
+  <p>来到幻灯片 <a class="chip" href="../../lecture_08.pdf#page=19">PDF p.19</a> 与 <a class="chip" href="../../lecture_08.pdf#page=20">PDF p.20</a>，我们把 ZeRO Stage 1 的内存布局与每一步操作拆到像素级。</p>
+
+  <h3>3.1 状态怎么切：什么是“Optimizer State”？</h3>
+  <p>把模型的全部 \(\Psi\) 个参数逻辑上拉直成一条一维向量，均匀切成 \(N_d\) 段（第 \(r\) 段归 GPU \(r\) 管辖，长度 \(\Psi / N_d\)）。在 ZeRO Stage 1 中：</p>
+  <ul>
+    <li><strong>全量保留（每张卡都有完整一份）</strong>：BF16 工作权重 \(\theta\)（\(2\Psi\)）与 BF16 梯度缓冲 \(g\)（\(2\Psi\)）；</li>
+    <li><strong>按 \(N_d\) 路切分（每张卡只存自己那 \(1/N_d\)）</strong>：优化器状态——包括 <strong>FP32 主权重</strong>（\(4\Psi / N_d\)）、<strong>Adam 一阶动量 \(m\)</strong>（\(4\Psi / N_d\)）和 <strong>Adam 二阶动量 \(v\)</strong>（\(4\Psi / N_d\)），三者合称 \(K = 12\text{ B/param}\)（共 \(12\Psi / N_d\)）。</li>
+  </ul>
+
+  <div class="note">
+    <span class="tag">细读幻灯片口径（p.17 vs p.19）</span>
+    细心的读者会发现：幻灯片 <a class="chip" href="../../lecture_08.pdf#page=19">PDF p.19</a> 的第一条文字简写为 <em>“Split up the optimizer state (first + second moments) across GPUs”</em>，口头上只念了动量 \(m, v\)；但同页上方 Figure 1 公式写的是 \(2\Psi + 2\Psi + \frac{K\Psi}{N_d}\) 且 \(K = 12\)——与 <a class="chip" href="../../lecture_08.pdf#page=17">PDF p.17</a> 右侧大括号严格一致，<strong>FP32 主权重（4 B）也属于被切分的 Optimizer State！</strong>否则 \(K\) 只会是 8 而不是 12，7.5B 在 64 卡上也算不出 31.4 GB（若主权重不切分，单卡将是 \(8 \times 7.5 + 8 \times 7.5 / 64 = 60.9\text{ GB}\)，直接翻倍）。请务必记住：<strong>在混合精度 ZeRO-1 中，FP32 Master Weights 与 \(m, v\) 一起被切分。</strong>
+  </div>
+
+  <h3>3.2 ZeRO Stage 1 四步精确走查（严格对照 p.20）</h3>
+  <p>假设有 4 张 GPU（Rank 0–3），把完整参数切为 4 个互不相交的分片 \([P_0, P_1, P_2, P_3]\)，Rank \(r\) 是分片 \(P_r\) 的“责任人（owner）”：</p>
+
+  <ol>
+    <li><strong>Step 1 — 本地计算完整梯度（Compute full gradient）</strong>：<br>
+      每张卡都持有完整的 BF16 参数 \(\theta = [\theta_0, \theta_1, \theta_2, \theta_3]\)。Rank \(r\) 在自己分到的子批次 \(\mathcal{B}_r\)（大小 \(B / N_d\)）上跑完完整的前向与反向传播，得到一张完整的本地梯度向量 \(g^{(r)} = [g^{(r)}_0, g^{(r)}_1, g^{(r)}_2, g^{(r)}_3]\)。</li>
+    <li><strong>Step 2 — 对梯度做 \(\ReduceScatter\)（通信量 \(\Psi\)）</strong>：<br>
+      4 张卡一起对本地梯度执行一次 \(\ReduceScatter\)（求和取均值），如 p.20 中图所示：
+      \[g^{\text{global}}_Y[i] = \frac{1}{N_d}\sum_{X=0}^{N_d - 1} g^{(X)}[Y \cdot \text{count} + i]\]
+      结果：Rank 0 拿到完整归约后的第 0 段梯度 \(g^{\text{global}}_0\)，Rank 1 拿到 \(g^{\text{global}}_1\)，Rank 2 拿到 \(g^{\text{global}}_2\)，Rank 3 拿到 \(g^{\text{global}}_3\)。其他非自己负责的梯度分片立刻成为“废纸”（不再需要）。每张卡的通信量为 \(\frac{N_d - 1}{N_d}\Psi \approx \Psi\) 个元素。</li>
+    <li><strong>Step 3 — 本地分片优化器更新（Local AdamW step）</strong>：<br>
+      Rank \(r\) 只拿自己刚刚收到的精确梯度分片 \(g^{\text{global}}_r\)，结合本地保存的 \(1/N_d\) 份 FP32 主权重与动量 \((m_r, v_r)\)，执行 AdamW 更新，并把更新后的 FP32 主权重分片向下转型为新的 BF16 参数分片 \(\theta'_r\)。每张卡只更新 \(\Psi / N_d\) 个参数，优化器计算耗时也顺带加速 \(N_d\) 倍！</li>
+    <li><strong>Step 4 — 对更新后的参数做 \(\AllGather\)（通信量 \(\Psi\)）</strong>：<br>
+      4 张卡一起对各自刚刚算出的最新 BF16 参数分片 \(\theta'_0, \theta'_1, \theta'_2, \theta'_3\) 执行一次 \(\AllGather\)，如 p.20 下图所示：
+      \[\theta'[Y \cdot \text{count} + i] = \theta'_Y[i]\]
+      结果：所有 4 张卡都无缝拼回了完整且一致的新一代 BF16 参数 \(\theta' = [\theta'_0, \theta'_1, \theta'_2, \theta'_3]\)，准备进入下一轮训练步！通信量同样为 \(\frac{N_d - 1}{N_d}\Psi \approx \Psi\) 个元素。</li>
+  </ol>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 450" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ZeRO Stage 1 四步执行流程图">
+  <defs>
+    <marker id="z1-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+    </marker>
+    <marker id="z1-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="450" rx="8" fill="#faf8f3"/>
+  <text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">ZeRO Stage 1（P_os）四步走查（4 卡示例）：把 AdamW 更新夹在 Reduce-Scatter 与 All-Gather 中间</text>
+
+  <!-- Step headers -->
+  <g font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">
+    <rect x="20" y="42" width="175" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="107.5" y="59" text-anchor="middle">Step 1 · 计算完整本地梯度</text>
+
+    <rect x="218" y="42" width="175" height="26" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+    <text x="305.5" y="59" text-anchor="middle" fill="#a1522c">Step 2 · Reduce-Scatter (Ψ)</text>
+
+    <rect x="416" y="42" width="182" height="26" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+    <text x="507" y="59" text-anchor="middle" fill="#605690">Step 3 · 本地 1/4 分片 AdamW</text>
+
+    <rect x="621" y="42" width="179" height="26" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+    <text x="710.5" y="59" text-anchor="middle" fill="#5c4d22">Step 4 · All-Gather 参数 (Ψ)</text>
+  </g>
+
+  <!-- Arrows between step columns -->
+  <line x1="196" y1="205" x2="215" y2="205" stroke="#2a251d" stroke-width="1.6" marker-end="url(#z1-arr)"/>
+  <line x1="394" y1="205" x2="413" y2="205" stroke="#2a251d" stroke-width="1.6" marker-end="url(#z1-arr)"/>
+  <line x1="599" y1="205" x2="618" y2="205" stroke="#2a251d" stroke-width="1.6" marker-end="url(#z1-arr)"/>
+
+  <!-- 4 GPU row labels on far left? No, put Rank labels inside each column cleanly -->
+  <!-- Column 1: Step 1 (4 ranks side by side, each full 4-chunk grad) -->
+  <g transform="translate(20, 80)">
+    <rect width="175" height="260" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.1"/>
+    <text x="87.5" y="18" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">每卡持有完整 θ 与本地梯度 g⁽ʳ⁾</text>
+    <!-- 4 vertical bars -->
+    <g font-family="ui-monospace, Menlo, monospace" font-size="9.5" text-anchor="middle">
+      <text x="29" y="38" fill="#2a251d" font-weight="700">R0</text>
+      <text x="68" y="38" fill="#2a251d" font-weight="700">R1</text>
+      <text x="107" y="38" fill="#2a251d" font-weight="700">R2</text>
+      <text x="146" y="38" fill="#2a251d" font-weight="700">R3</text>
+
+      <!-- R0 chunks -->
+      <rect x="15" y="45" width="28" height="36" fill="#d9ebe5" stroke="#1f5a4c"/><text x="29" y="67" fill="#1f5a4c">g0⁽⁰⁾</text>
+      <rect x="15" y="81" width="28" height="36" fill="#f7e4d4" stroke="#a1522c"/><text x="29" y="103" fill="#a1522c">g1⁽⁰⁾</text>
+      <rect x="15" y="117" width="28" height="36" fill="#e6e0f3" stroke="#605690"/><text x="29" y="139" fill="#605690">g2⁽⁰⁾</text>
+      <rect x="15" y="153" width="28" height="36" fill="#f6eccb" stroke="#9c7a2a"/><text x="29" y="175" fill="#5c4d22">g3⁽⁰⁾</text>
+
+      <!-- R1 chunks -->
+      <rect x="54" y="45" width="28" height="36" fill="#d9ebe5" stroke="#1f5a4c"/><text x="68" y="67" fill="#1f5a4c">g0⁽¹⁾</text>
+      <rect x="54" y="81" width="28" height="36" fill="#f7e4d4" stroke="#a1522c"/><text x="68" y="103" fill="#a1522c">g1⁽¹⁾</text>
+      <rect x="54" y="117" width="28" height="36" fill="#e6e0f3" stroke="#605690"/><text x="68" y="139" fill="#605690">g2⁽¹⁾</text>
+      <rect x="54" y="153" width="28" height="36" fill="#f6eccb" stroke="#9c7a2a"/><text x="68" y="175" fill="#5c4d22">g3⁽¹⁾</text>
+
+      <!-- R2 chunks -->
+      <rect x="93" y="45" width="28" height="36" fill="#d9ebe5" stroke="#1f5a4c"/><text x="107" y="67" fill="#1f5a4c">g0⁽²⁾</text>
+      <rect x="93" y="81" width="28" height="36" fill="#f7e4d4" stroke="#a1522c"/><text x="107" y="103" fill="#a1522c">g1⁽²⁾</text>
+      <rect x="93" y="117" width="28" height="36" fill="#e6e0f3" stroke="#605690"/><text x="107" y="139" fill="#605690">g2⁽²⁾</text>
+      <rect x="93" y="153" width="28" height="36" fill="#f6eccb" stroke="#9c7a2a"/><text x="107" y="175" fill="#5c4d22">g3⁽²⁾</text>
+
+      <!-- R3 chunks -->
+      <rect x="132" y="45" width="28" height="36" fill="#d9ebe5" stroke="#1f5a4c"/><text x="146" y="67" fill="#1f5a4c">g0⁽³⁾</text>
+      <rect x="132" y="81" width="28" height="36" fill="#f7e4d4" stroke="#a1522c"/><text x="146" y="103" fill="#a1522c">g1⁽³⁾</text>
+      <rect x="132" y="117" width="28" height="36" fill="#e6e0f3" stroke="#605690"/><text x="146" y="139" fill="#605690">g2⁽³⁾</text>
+      <rect x="132" y="153" width="28" height="36" fill="#f6eccb" stroke="#9c7a2a"/><text x="146" y="175" fill="#5c4d22">g3⁽³⁾</text>
+    </g>
+    <text x="87.5" y="212" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#4d4736">前向 + 反向各卡独立完成</text>
+    <text x="87.5" y="230" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#4d4736">但此时各卡仍持有完整</text>
+    <text x="87.5" y="246" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">BF16 参数(2Ψ) + 梯度(2Ψ)</text>
+  </g>
+
+  <!-- Column 2: Step 2 (ReduceScatter diagonal!) -->
+  <g transform="translate(218, 80)">
+    <rect width="175" height="260" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.1"/>
+    <text x="87.5" y="18" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">对角线分片接收全局求和梯度</text>
+    <g font-family="ui-monospace, Menlo, monospace" font-size="9.5" text-anchor="middle">
+      <text x="29" y="38" fill="#2a251d" font-weight="700">R0</text>
+      <text x="68" y="38" fill="#2a251d" font-weight="700">R1</text>
+      <text x="107" y="38" fill="#2a251d" font-weight="700">R2</text>
+      <text x="146" y="38" fill="#2a251d" font-weight="700">R3</text>
+
+      <!-- Dashed empty boxes + diagonal filled -->
+      <rect x="15" y="45" width="28" height="36" fill="#1f5a4c" stroke="#1f5a4c"/><text x="29" y="67" fill="#fff" font-weight="700">Σg0</text>
+      <rect x="54" y="45" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+      <rect x="93" y="45" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+      <rect x="132" y="45" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+
+      <rect x="15" y="81" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+      <rect x="54" y="81" width="28" height="36" fill="#a1522c" stroke="#a1522c"/><text x="68" y="103" fill="#fff" font-weight="700">Σg1</text>
+      <rect x="93" y="81" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+      <rect x="132" y="81" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+
+      <rect x="15" y="117" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+      <rect x="54" y="117" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+      <rect x="93" y="117" width="28" height="36" fill="#605690" stroke="#605690"/><text x="107" y="139" fill="#fff" font-weight="700">Σg2</text>
+      <rect x="132" y="117" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+
+      <rect x="15" y="153" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+      <rect x="54" y="153" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+      <rect x="93" y="153" width="28" height="36" fill="#faf8f3" stroke="#d5cbb6" stroke-dasharray="3,2"/>
+      <rect x="132" y="153" width="28" height="36" fill="#9c7a2a" stroke="#9c7a2a"/><text x="146" y="175" fill="#fff" font-weight="700">Σg3</text>
+    </g>
+    <text x="87.5" y="212" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#4d4736">只做 All-Reduce 的前半段！</text>
+    <text x="87.5" y="230" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#a1522c">outY = sum_X(inX[Y])</text>
+    <text x="87.5" y="246" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">单卡通信 = (3/4)Ψ ≈ Ψ</text>
+  </g>
+
+  <!-- Column 3: Step 3 (Local Optimizer Update on 1/4 Shard) -->
+  <g transform="translate(416, 80)">
+    <rect width="182" height="260" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.1"/>
+    <text x="91" y="18" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">每卡仅存 1/4 优化器状态（3Ψ）</text>
+    <!-- 4 horizontal mini-cards for R0..R3 -->
+    <g font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5">
+      <rect x="10" y="34" width="162" height="36" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="91" y="49" text-anchor="middle" font-weight="700" fill="#1f5a4c">R0: Σg0 + (W0, m0, v0)</text>
+      <text x="91" y="64" text-anchor="middle" fill="#2a251d">→ 更新分片 θ0'（仅 1/4）</text>
+
+      <rect x="10" y="76" width="162" height="36" rx="4" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="91" y="91" text-anchor="middle" font-weight="700" fill="#a1522c">R1: Σg1 + (W1, m1, v1)</text>
+      <text x="91" y="106" text-anchor="middle" fill="#2a251d">→ 更新分片 θ1'（仅 1/4）</text>
+
+      <rect x="10" y="118" width="162" height="36" rx="4" fill="#f0edf8" stroke="#605690"/>
+      <text x="91" y="133" text-anchor="middle" font-weight="700" fill="#605690">R2: Σg2 + (W2, m2, v2)</text>
+      <text x="91" y="148" text-anchor="middle" fill="#2a251d">→ 更新分片 θ2'（仅 1/4）</text>
+
+      <rect x="10" y="160" width="162" height="36" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="91" y="175" text-anchor="middle" font-weight="700" fill="#5c4d22">R3: Σg3 + (W3, m3, v3)</text>
+      <text x="91" y="190" text-anchor="middle" fill="#2a251d">→ 更新分片 θ3'（仅 1/4）</text>
+    </g>
+    <text x="91" y="216" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#4d4736">无跨卡通信！</text>
+    <text x="91" y="232" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#605690" font-weight="700">优化器显存降为 12Ψ / N_d</text>
+    <text x="91" y="247" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#605690">优化器算力顺带提速 N_d 倍</text>
+  </g>
+
+  <!-- Column 4: Step 4 (AllGather updated params) -->
+  <g transform="translate(621, 80)">
+    <rect width="179" height="260" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.1"/>
+    <text x="89.5" y="18" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">各卡拼回完整新参数 θ'</text>
+    <g font-family="ui-monospace, Menlo, monospace" font-size="9.5" text-anchor="middle">
+      <text x="30" y="38" fill="#2a251d" font-weight="700">R0</text>
+      <text x="70" y="38" fill="#2a251d" font-weight="700">R1</text>
+      <text x="110" y="38" fill="#2a251d" font-weight="700">R2</text>
+      <text x="150" y="38" fill="#2a251d" font-weight="700">R3</text>
+
+      <!-- All 4 ranks get full [θ0', θ1', θ2', θ3'] -->
+      <rect x="16" y="45" width="28" height="36" fill="#1f5a4c" stroke="#1f5a4c"/><text x="30" y="67" fill="#fff">θ0'</text>
+      <rect x="16" y="81" width="28" height="36" fill="#a1522c" stroke="#a1522c"/><text x="30" y="103" fill="#fff">θ1'</text>
+      <rect x="16" y="117" width="28" height="36" fill="#605690" stroke="#605690"/><text x="30" y="139" fill="#fff">θ2'</text>
+      <rect x="16" y="153" width="28" height="36" fill="#9c7a2a" stroke="#9c7a2a"/><text x="30" y="175" fill="#fff">θ3'</text>
+
+      <rect x="56" y="45" width="28" height="36" fill="#1f5a4c" stroke="#1f5a4c"/><text x="70" y="67" fill="#fff">θ0'</text>
+      <rect x="56" y="81" width="28" height="36" fill="#a1522c" stroke="#a1522c"/><text x="70" y="103" fill="#fff">θ1'</text>
+      <rect x="56" y="117" width="28" height="36" fill="#605690" stroke="#605690"/><text x="70" y="139" fill="#fff">θ2'</text>
+      <rect x="56" y="153" width="28" height="36" fill="#9c7a2a" stroke="#9c7a2a"/><text x="70" y="175" fill="#fff">θ3'</text>
+
+      <rect x="96" y="45" width="28" height="36" fill="#1f5a4c" stroke="#1f5a4c"/><text x="110" y="67" fill="#fff">θ0'</text>
+      <rect x="96" y="81" width="28" height="36" fill="#a1522c" stroke="#a1522c"/><text x="110" y="103" fill="#fff">θ1'</text>
+      <rect x="96" y="117" width="28" height="36" fill="#605690" stroke="#605690"/><text x="110" y="139" fill="#fff">θ2'</text>
+      <rect x="96" y="153" width="28" height="36" fill="#9c7a2a" stroke="#9c7a2a"/><text x="110" y="175" fill="#fff">θ3'</text>
+
+      <rect x="136" y="45" width="28" height="36" fill="#1f5a4c" stroke="#1f5a4c"/><text x="150" y="67" fill="#fff">θ0'</text>
+      <rect x="136" y="81" width="28" height="36" fill="#a1522c" stroke="#a1522c"/><text x="150" y="103" fill="#fff">θ1'</text>
+      <rect x="136" y="117" width="28" height="36" fill="#605690" stroke="#605690"/><text x="150" y="139" fill="#fff">θ2'</text>
+      <rect x="136" y="153" width="28" height="36" fill="#9c7a2a" stroke="#9c7a2a"/><text x="150" y="175" fill="#fff">θ3'</text>
+    </g>
+    <text x="89.5" y="212" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#4d4736">补上 All-Reduce 的后半段！</text>
+    <text x="89.5" y="230" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#5c4d22">out[Y] = θ'_Y</text>
+    <text x="89.5" y="246" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#5c4d22">单卡通信 = (3/4)Ψ ≈ Ψ</text>
+  </g>
+
+  <!-- Summary Banner at Bottom -->
+  <rect x="20" y="356" width="780" height="76" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+  <text x="410" y="378" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">总通信量精确守恒：Reduce-Scatter（梯度 Ψ）+ All-Gather（参数 Ψ）= 2Ψ ≡ 朴素 DDP 的一次 All-Reduce（2Ψ）</text>
+  <text x="410" y="399" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">• 单卡静态显存从 16Ψ 降为 4Ψ + 12Ψ / N_d（4 卡时从 16Ψ → 7Ψ；64 卡时从 120 GB → 31.4 GB）</text>
+  <text x="410" y="418" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">• 数学语义与朴素 DDP 100% 完全一致——每个参数看到的精确全局梯度与更新公式分毫不差</text>
+</svg>
+    <div class="diagram-cap">图 5-1：ZeRO Stage 1（\(P_{os}\)）在 4 卡集群上的四步完整执行流，精确对应 <a class="chip" href="../../lecture_08.pdf#page=19">PDF p.19</a> 与 <a class="chip" href="../../lecture_08.pdf#page=20">PDF p.20</a>。只需把原本的 \(\AllReduce\) 拆开并在中间插入本地分片优化器更新，就能“白捡”最高 4× 的静态显存缩减。</div>
+  </div>
+
+  <!-- ==================== 4 Free Lunch Proof ==================== -->
+  <h2 id="sec-free-lunch">4 · “免费午餐”严格证明：ZeRO-1 vs 朴素 DDP 逐项对照</h2>
+
+  <p>幻灯片 <a class="chip" href="../../lecture_08.pdf#page=21">PDF p.21</a> 把朴素 DDP 和 ZeRO Stage 1 放进一张三行对照表里，并在底端用斜体写下全讲最爽快的一句工程格言——<strong>“ZeRO stage 1 is <em>free</em> (in the bandwidth limited regime) memory wins”</strong>（在带宽受限区，ZeRO Stage 1 是白捡的显存红利）。我们完整复现并补充精确系数：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>对比维度（对照 p.21）</th>
+          <th>朴素 DDP（Naïve DDP）</th>
+          <th>ZeRO Stage 1（\(P_{os}\)）</th>
+          <th>导师精确推导与解读</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>通信原语</strong><br>(Communication primitive)</td>
+          <td>1 次 \(\AllReduce\)（同步梯度）</td>
+          <td>1 次 \(\ReduceScatter\)（同步梯度）+ 1 次 \(\AllGather\)（收集参数）</td>
+          <td>带宽最优 Ring \(\AllReduce\) 在底层本身就由 1 次 \(\ReduceScatter\) + 1 次 \(\AllGather\) 构成</td>
+        </tr>
+        <tr>
+          <td><strong>通信量</strong><br>(Communication cost)</td>
+          <td>\(2 \cdot \Psi\)（精确为 \(2\frac{N_d-1}{N_d}\Psi\)）</td>
+          <td>\(\Psi + \Psi = 2 \cdot \Psi\)（精确为 \(2\frac{N_d-1}{N_d}\Psi\)）</td>
+          <td>元素数<strong>一模一样</strong>！不仅如此，若梯度用 FP32 归约而参数用 BF16 收集，ZeRO-1 的总字节数反而比 DDP 少 25%（见下文！）</td>
+        </tr>
+        <tr>
+          <td><strong>单卡静态显存</strong><br>(Memory)</td>
+          <td>\((4 + K)\cdot \Psi\)</td>
+          <td>\((4 + K / N_{\text{gpu}})\cdot \Psi\)</td>
+          <td>标准混合精度 \(K=12\) 时，从 \(16\Psi\) 降到 \(4\Psi + 12\Psi/N_d\)；当 \(N_d \to \infty\) 趋近 \(4\Psi\)（4× 压缩上限）</td>
+        </tr>
+        <tr>
+          <td><strong>优化器更新耗时</strong><br>（导师补充）</td>
+          <td>每卡更新 \(\Psi\) 个参数（\(N_d\times\) 冗余）</td>
+          <td>每卡仅更新 \(\Psi / N_d\) 个参数</td>
+          <td>AdamW 是高度 memory-bound 的逐元素算子，ZeRO-1 顺手把它提速 \(N_d\) 倍</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师进阶彩蛋：为什么 FP32 梯度下 ZeRO-1 甚至比 DDP 更省带宽？</span>
+    在很多严肃的大模型训练配方（如 Megatron-LM Distributed Optimizer）中，为了避免大规模集群上 BF16 梯度累加的精度漂移，工程师会要求<strong>梯度跨卡归约使用 FP32（4 B/param）</strong>，而前向/反向的工作权重仍是 <strong>BF16（2 B/param）</strong>。现在算一笔总字节账：<br>
+    • <strong>朴素 DDP</strong>：对 FP32 梯度执行 \(\AllReduce\)，发送+接收折算每卡流量为 \(2 \times 4\Psi = \mathbf{8\Psi\text{ 字节}}\)；<br>
+    • <strong>ZeRO Stage 1</strong>：先对 FP32 梯度执行 \(\ReduceScatter\)（\(\mathbf{4\Psi\text{ 字节}}\)），本地更新完转成 BF16，再对 BF16 参数执行 \(\AllGather\)（\(\mathbf{2\Psi\text{ 字节}}\)），合计仅 <strong>\(6\Psi\text{ 字节}\)</strong>！<br>
+    也就是说，在 FP32 梯度归约配置下，ZeRO Stage 1 不仅显存狂省近 4 倍，<strong>通信字节数还比朴素 DDP 凭空少了 25%</strong>！这正是模块 12 中 DeepSeek-V3 等前沿巨无霸把 ZeRO-1（Distributed Optimizer）当成“呼吸一样自然”的默认选项的原因。
+  </div>
+
+  <h3>4.1 为什么括号里强调 “(in the bandwidth limited regime)”？</h3>
+  <p>回顾第一部分的 \(\alpha\text{-}\beta\) 通信模型（\(t_{\text{comm}} = \alpha \cdot \text{latency} + \beta \cdot \text{bytes}\)）：</p>
+  <ul>
+    <li><strong>带宽受限区（大模型、大消息）</strong>：总耗时几乎完全由 \(\beta \cdot \text{bytes}\) 主导，因为 \(\ReduceScatter + \AllGather\) 与 \(\AllReduce\) 字节数严格相等，所以通信耗时零增加；</li>
+    <li><strong>延迟受限区（极小模型或超细粒度调用）</strong>：ZeRO-1 的 \(\ReduceScatter\) 在反向完成，\(\AllGather\) 必须在优化器步骤之后才能开始（或者延后到下一步前向之前），增加了同步屏障与内核启动次数，且不像 DDP 那样能把后半段 \(\AllGather\) 直接融合在反向钩子的同一次 NCCL 通信里——因此在极小张量上会出现微弱的延迟项 \(\alpha\) 损耗。</li>
+  </ul>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=19">PDF p.19</a> · <a class="chip" href="../../lecture_08.pdf#page=20">PDF p.20</a> · <a class="chip" href="../../lecture_08.pdf#page=21">PDF p.21</a>（ZeRO Stage 1 原理、四步流程与 DDP 免费对比表）</div>
+
+  <!-- ==================== 5 ZeRO Stage 2 ==================== -->
+  <h2 id="sec-zero2">5 · ZeRO Stage 2（\(P_{os+g}\)）：反向逐层即时归约与梯度分片</h2>
+
+  <p>拿到了 Stage 1 的免费 4× 显存红利后，幻灯片 <a class="chip" href="../../lecture_08.pdf#page=22">PDF p.22</a> 乘胜追击：<strong>“Emboldened by our success, let's shard even more stuff”</strong>（初战告捷胆子大了，我们继续切更多东西！）。现在单卡上剩下两块还没切分的“整块张量”：BF16 参数（\(2\Psi\)，蓝色）和 BF16 梯度（\(2\Psi\)，粉色/橙色）。Stage 2 先拿<strong>梯度</strong>开刀。</p>
+
+  <h3>5.1 核心悖论：不存完整梯度，怎么算出完整梯度？</h3>
+  <p>幻灯片 p.22 底部尖锐地指出了 ZeRO Stage 2 必须跨过的工程难点（<strong>Complexity</strong>）：</p>
+  <blockquote style="border-left:3px solid #a1522c; padding-left:14px; margin:14px 0; color:#4c4636;">
+    <em>“we can never instantiate a full gradient vector, but each worker must compute a full gradient (since we're data parallel)”</em><br>
+    （我们绝不能在显存里同时实例化出完整的梯度向量，但因为是数据并行，每张卡又必须对模型的每一层都算出本地梯度！）
+  </blockquote>
+
+  <p>怎么破解这个看似矛盾的命题？答案藏在<strong>时间维度</strong>里——<strong>反向传播本来就是逐层（Incremental）倒着算的，根本不需要等到第 1 层算完才去归约第 \(L\) 层的梯度！</strong></p>
+
+  <p>回顾反向传播的数据依赖（以第 \(\ell\) 层线性层 \(a_\ell = W_\ell a_{\ell-1}\) 为例）：</p>
+  <ul>
+    <li><strong>激活梯度（Activation gradient）</strong> \(\frac{\partial \mathcal{L}}{\partial a_{\ell-1}} = W_\ell^\top \frac{\partial \mathcal{L}}{\partial a_\ell}\)：需要继续传给第 \(\ell - 1\) 层，它是反向链式法则的“接力棒”；</li>
+    <li><strong>权重梯度（Weight gradient）</strong> \(g_\ell = \frac{\partial \mathcal{L}}{\partial W_\ell} = \frac{\partial \mathcal{L}}{\partial a_\ell} a_{\ell-1}^\top\)：一旦算完，<strong>后续第 \(\ell-1, \dots, 1\) 层的反向计算再也不会用到 \(g_\ell\)！</strong></li>
+  </ul>
+
+  <p>因此，只要在第 \(\ell\) 层的权重梯度 \(g_\ell\) 刚算出炉的那一刻，就立刻把它跨卡归约发给负责管理该层优化器状态的“责任卡”，然后<strong>非责任卡立刻把本地的 \(g_\ell\) 显存释放掉</strong>，反向传播从第 \(L\) 层一路退回第 1 层的全过程中，显存里永远只同时存在“正在算的这一层/这一桶临时梯度 + 自己管辖的那 \(1/N_d\) 份持久梯度”！</p>
+
+  <h3>5.2 ZeRO Stage 2 三步走查（严格对照 p.23）</h3>
+  <ol>
+    <li><strong>Step 1 — 沿计算图逐层增量反向传播（Incremental backward）</strong>：
+      <ul>
+        <li><strong>Step 1a（即时归约）</strong>：刚算完第 \(\ell\) 层的权重梯度 \(g_\ell^{(r)}\)，立刻触发归约通信（p.23 示意为指向该层责任卡 Rank 2 的 <code>Reduce(root=owner)</code>，实际框架多采用按桶 <code>Reduce-Scatter</code>，见第 6 节辨析），将全局累加结果直接送到责任卡的梯度分片缓冲里；</li>
+        <li><strong>Step 1b（即时释放）</strong>：一旦该层梯度完成通信、且反向计算图不再需要它，非责任卡<strong>立刻释放（free）</strong>这块梯度显存，腾出空间给更浅层的梯度计算。</li>
+      </ul>
+    </li>
+    <li><strong>Step 2 — 本地分片优化器更新</strong>：与 Stage 1 完全相同，每张卡用自己持久保留的 \(1/N_d\) 全局梯度与 \(1/N_d\) 优化器状态更新自己负责的 \(1/N_d\) 参数。</li>
+    <li><strong>Step 3 — \(\AllGather\) 同步更新后的参数</strong>：与 Stage 1 完全相同，跨卡收集所有最新 BF16 参数分片（通信量 \(\Psi\)）。</li>
+  </ol>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 400" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ZeRO Stage 2 反向逐层即时归约与释放梯度的流水时序图">
+  <defs>
+    <marker id="z2-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+    </marker>
+    <marker id="z2-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="400" rx="8" fill="#faf8f3"/>
+  <text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">ZeRO Stage 2（P_os+g）反向传播逐层归约与即时释放：绝不在显存中凑齐整份梯度</text>
+
+  <!-- Time arrow -->
+  <line x1="95" y1="50" x2="775" y2="50" stroke="#78705d" stroke-width="1.3" marker-end="url(#z2-arr)"/>
+  <text x="785" y="54" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">反向时间轴 t →</text>
+
+  <!-- Compute stream row -->
+  <text x="86" y="92" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">反向计算流</text>
+  <text x="86" y="108" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">(每张 GPU 并行)</text>
+
+  <rect x="98" y="68" width="132" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="164" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">BWD Layer 3</text>
+  <text x="164" y="103" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">产出局部梯度 g₃</text>
+
+  <rect x="238" y="68" width="132" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="304" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">BWD Layer 2</text>
+  <text x="304" y="103" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">产出局部梯度 g₂</text>
+
+  <rect x="378" y="68" width="132" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="444" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">BWD Layer 1</text>
+  <text x="444" y="103" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">产出局部梯度 g₁</text>
+
+  <rect x="518" y="68" width="132" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="584" y="87" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">BWD Layer 0</text>
+  <text x="584" y="103" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">产出局部梯度 g₀</text>
+
+  <!-- Comm stream row -->
+  <text x="86" y="160" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">NCCL 通信流</text>
+  <text x="86" y="176" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">(与浅层计算重叠)</text>
+
+  <!-- Arrows from BWD end to Reduce start -->
+  <line x1="230" y1="112" x2="244" y2="136" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="3,2" marker-end="url(#z2-warn)"/>
+  <line x1="370" y1="112" x2="384" y2="136" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="3,2" marker-end="url(#z2-warn)"/>
+  <line x1="510" y1="112" x2="524" y2="136" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="3,2" marker-end="url(#z2-warn)"/>
+  <line x1="650" y1="112" x2="660" y2="136" stroke="#a1522c" stroke-width="1.3" stroke-dasharray="3,2" marker-end="url(#z2-warn)"/>
+
+  <rect x="238" y="138" width="110" height="40" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+  <text x="293" y="155" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">Reduce g₃→R3</text>
+  <text x="293" y="170" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#5c4d22">R0/1/2 用完即释</text>
+
+  <rect x="351" y="138" width="19" height="40" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+  <text x="360.5" y="162" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" font-weight="700" fill="#5c4d22">释</text>
+
+  <rect x="378" y="138" width="110" height="40" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+  <text x="433" y="155" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">Reduce g₂→R2</text>
+  <text x="433" y="170" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#5c4d22">R0/1/3 用完即释</text>
+
+  <rect x="491" y="138" width="19" height="40" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+  <text x="500.5" y="162" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" font-weight="700" fill="#5c4d22">释</text>
+
+  <rect x="518" y="138" width="110" height="40" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+  <text x="573" y="155" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">Reduce g₁→R1</text>
+  <text x="573" y="170" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#5c4d22">R0/2/3 用完即释</text>
+
+  <rect x="631" y="138" width="19" height="40" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+  <text x="640.5" y="162" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" font-weight="700" fill="#5c4d22">释</text>
+
+  <rect x="658" y="138" width="118" height="40" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+  <text x="717" y="155" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">Reduce g₀→R0</text>
+  <text x="717" y="170" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#5c4d22">R1/2/3 用完即释</text>
+
+  <!-- Memory profile comparison below -->
+  <line x1="28" y1="200" x2="792" y2="200" stroke="#e5dfd0" stroke-width="1"/>
+  <text x="410" y="222" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">单卡梯度显存随时间变化曲线对比（以 Rank 0 视角，假设它只负责 Layer 0 的梯度分片）</text>
+
+  <!-- Plot axes -->
+  <line x1="98" y1="330" x2="770" y2="330" stroke="#2a251d" stroke-width="1.2"/>
+  <line x1="98" y1="236" x2="98" y2="330" stroke="#2a251d" stroke-width="1.2"/>
+  <text x="88" y="246" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#a1522c" font-weight="700">2Ψ</text>
+  <text x="88" y="308" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c" font-weight="700">2Ψ/N_d</text>
+  <text x="88" y="334" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">0</text>
+
+  <!-- ZeRO-1 gradient memory curve (monotonic ramp to 2Ψ!) -->
+  <polyline points="98,330 230,308 370,286 510,264 650,242 770,242" fill="none" stroke="#a1522c" stroke-width="2" stroke-dasharray="6,3"/>
+  <text x="765" y="236" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">ZeRO-1 / DDP：持续堆积至完整 2Ψ</text>
+
+  <!-- ZeRO-2 gradient memory sawtooth (stays near 1 layer bucket, ends at 2Ψ/N_d!) -->
+  <polyline points="98,330 230,308 355,308 360,330 370,308 495,308 500,330 510,308 635,308 640,330 650,308 770,308" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+  <text x="765" y="322" text-anchor="end" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">ZeRO-2：用完即释锯齿波，稳态仅留 2Ψ/N_d（+ 1 个临时桶）</text>
+
+  <!-- Bottom takeaway -->
+  <rect x="28" y="350" width="764" height="36" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+  <text x="410" y="372" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">随后执行 Step 2（本地 1/N_d 更新）+ Step 3（All-Gather 参数 Ψ）→ 总通信量仍为 2Ψ，梯度显存同步压低 N_d 倍！</text>
+</svg>
+    <div class="diagram-cap">图 5-2：ZeRO Stage 2（\(P_{os+g}\)）逐层反向归约与即时释放机制（对照 <a class="chip" href="../../lecture_08.pdf#page=22">PDF p.22</a> 与 <a class="chip" href="../../lecture_08.pdf#page=23">PDF p.23</a>）。非责任卡在每层归约完毕后立即释放梯度，使单卡梯度显存呈现低矮锯齿波，终态仅保留自己负责的 \(2\Psi / N_d\) 分片。</div>
+  </div>
+
+  <h3>5.3 ZeRO-1 vs ZeRO-2 精确显存公式对比（不同精度口径核对）</h3>
+  <p>面试与考试中最容易写错的，是混合精度与纯 FP32 两种口径下的 ZeRO-1 / ZeRO-2 显存公式。请把下面这张表刻进肌肉记忆里：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>精度口径（每参数总静态字节）</th>
+          <th>朴素 DDP</th>
+          <th>ZeRO Stage 1（\(P_{os}\)）</th>
+          <th>ZeRO Stage 2（\(P_{os+g}\)）</th>
+          <th>\(N_d \to \infty\) 理论显存下界</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>标准混合精度（p.17/18 默认）</strong><br>BF16 参数 2B + BF16 梯度 2B + 优化器 \(K=12\)B</td>
+          <td>\(16\Psi\)</td>
+          <td>\(4\Psi + \dfrac{12\Psi}{N_d}\)</td>
+          <td>\(2\Psi + \dfrac{14\Psi}{N_d}\)</td>
+          <td>Z1: \(4\Psi\)（4×）<br>Z2: \(2\Psi\)（8×）</td>
+        </tr>
+        <tr>
+          <td><strong>纯 FP32（无主权重副本）</strong><br>FP32 参数 4B + FP32 梯度 4B + Adam \(m,v\) 8B</td>
+          <td>\(16\Psi\)</td>
+          <td>\(8\Psi + \dfrac{8\Psi}{N_d}\)</td>
+          <td>\(4\Psi + \dfrac{12\Psi}{N_d}\)</td>
+          <td>Z1: \(8\Psi\)（2×）<br>Z2: \(4\Psi\)（4×）</td>
+        </tr>
+        <tr>
+          <td><strong>轻量 BF16 优化器（p.28 口径）</strong><br>BF16 参数 2B + BF16 梯度 2B + 主权重 4B + BF16 \(m,v\) 4B</td>
+          <td>\(12\Psi\)</td>
+          <td>\(4\Psi + \dfrac{8\Psi}{N_d}\)</td>
+          <td>\(2\Psi + \dfrac{10\Psi}{N_d}\)</td>
+          <td>Z1: \(4\Psi\)（3×）<br>Z2: \(2\Psi\)（6×）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>留意中间一行（纯 FP32）与第一行（标准混合精度）的有趣镜像：在纯 FP32 下，ZeRO Stage 2 的公式恰好长成 \(4\Psi + \frac{12\Psi}{N_d}\)（与混合精度 ZeRO Stage 1 形式相同！），原因正是纯 FP32 的参数本身占 4B，而把 4B 梯度 + 8B 动量合计 12B 切分了；而在标准混合精度下，参数只占 2B，把 2B 梯度 + 12B 优化器状态合计 14B 切分，得到 \(2\Psi + \frac{14\Psi}{N_d}\)。<strong>永远不要死背系数，先写清“谁没切 + 谁切了除以 \(N_d\)”就绝不会出错！</strong></p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=22">PDF p.22</a>（ZeRO-2 梯度切分动机与核心悖论）· <a class="chip" href="../../lecture_08.pdf#page=23">PDF p.23</a>（ZeRO-2 逐层即时归约与释放三步图）</div>
+
+  <!-- ==================== 6 Engineering nuances ==================== -->
+  <h2 id="sec-engineering">6 · 工程细粒度核对：Reduce vs Reduce-Scatter、分桶与梯度累积</h2>
+
+  <p>细看幻灯片 <a class="chip" href="../../lecture_08.pdf#page=23">PDF p.23</a> 与 <a class="chip" href="../../lecture_08.pdf#page=27">PDF p.27</a>，有三个非常值得深挖的工程细节——正是它们解释了为什么 p.27 说 ZeRO-1 是 <strong>“it's free!”</strong>，而给 ZeRO-2 加了个括号说 <strong>“it's (almost) free (ignoring overhead)”</strong>。</p>
+
+  <h3>6.1 为什么 p.23 画的是 <code>Reduce(root=rank 2)</code> 而不是 <code>Reduce-Scatter</code>？</h3>
+  <p>你眼尖的话一定发现了：p.20（ZeRO-1）的图画的是标准 <code>Reduce-Scatter</code>（4 张卡各拿 1/4 对角线），而 p.23（ZeRO-2）的 Step 1a 画的是 <code>Reduce</code>（4 张卡把整块张量归约发给单个 <code>rank 2 (root)</code>）。这两种实现都正确，差别在<strong>分片粒度</strong>：</p>
+  <ul>
+    <li><strong>按完整参数/层归属（Layer-level <code>Reduce</code>）</strong>：假设第 \(\ell\) 层的参数整体划归 Rank 2 管辖，那么反向算完第 \(\ell\) 层后，所有卡把该层梯度做一次 <code>Reduce(root=2)</code> 送到 Rank 2 即可。若所有层均匀分摊给 \(N_d\) 个不同的 root，总通信量依然精确等于 \(\frac{N_d-1}{N_d}\Psi \approx \Psi\)！</li>
+    <li><strong>按连续扁平桶切分（Bucketed <code>Reduce-Scatter</code>）</strong>：DeepSpeed ZeRO-2 与 PyTorch FSDP（<code>SHARD_GRAD_OP</code>）实际上把连续若干层的梯度攒成一个固定大小（例如 50 MB–200 MB）的连续扁平桶（Bucket），然后对整桶发起一次 <code>Reduce-Scatter</code>，每个 rank 各收桶里的 \(1/N_d\)。这样做的好处是：① <strong>绝对负载均衡</strong>（不会因为词表 Embedding 层特别巨大而把单个 root 节点网卡打爆）；② <strong>合并小张量通信</strong>，避免逐层小 <code>Reduce</code> 产生大量内核启动延迟 \(\alpha\)。代价则是需要为“当前正在攒的桶”预留一小块固定显存（常数级 \(B_{\text{bucket}}\)），这就是 ZeRO 论文里 <strong>ZeRO-R Constant-Size Buffers</strong> 的由来。</li>
+  </ul>
+
+  <h3>6.2 梯度累积（Gradient Accumulation）下的隐藏陷阱</h3>
+  <p>当你因为全局 Batch Size 需要很大而把一步拆成 \(K_{\text{acc}}\) 个微批次（micro-batches）累积梯度时，ZeRO-2 面临一个精妙的二选一权衡：</p>
+  <ol>
+    <li><strong>每 micro-batch 即时归约释放</strong>：每个 micro-batch 反向时照常执行 <code>Reduce-Scatter</code>，责任卡把结果累加到自己的持久梯度分片中，非责任卡立刻释放。<strong>优点</strong>：显存严格保持 ZeRO-2 水平；<strong>缺点</strong>：通信次数暴增 \(K_{\text{acc}}\) 倍（不再“免费”！）</li>
+    <li><strong>本地累积、末步同步（<code>no_sync</code>）</strong>：前 \(K_{\text{acc}}-1\) 个 micro-batch 不通信，但这意味着每张卡必须把全部 \(\Psi\) 个参数的本地累积梯度一直留在显存里——<strong>梯度显存瞬间退化成 ZeRO-1（\(2\Psi\)）！</strong></li>
+  </ol>
+  <p>因此，在需要大量梯度累积的场景（尤其是跨慢速机间网络时），ZeRO-1 往往比 ZeRO-2 更干脆（只需末尾同步一次，零额外通信）；或者采用 ZeRO-2 配合较大的 bucket 并确保微批次本身足够大以藏住通信。</p>
+
+  <h3>6.3 为什么 ZeRO-2 只能“almost free”？</h3>
+  <p>除了上述梯度累积权衡外，ZeRO-2 在反向传播中频繁触发“小块分配 → 异步归约 → 同步确认完成 → 立即释放”，会带来三点虽小但真实存在的系统开销：① 更多次小粒度通信发起的固定延迟 \(\alpha\)；② CUDA 缓存分配器（Caching Allocator）因生命周期错落而产生的额外碎片风险；③ 需要在通信流与计算流之间管理更细粒度的 CUDA Event 依赖。对于数十 B 级别的大模型，这些开销通常只有 1%–5%，所以幻灯片 p.27 准确地将其定性为 <strong>“(almost) free (ignoring overhead)”</strong>。</p>
+
+  <div class="warn">
+    <span class="tag">承前启后：ZeRO-2 的硬天花板在哪里？</span>
+    把 \(N_d\) 推向无穷大看看 ZeRO-2 的显存极限：
+    \[\lim_{N_d \to \infty} \left(2\Psi + \frac{14\Psi}{N_d}\right) = \mathbf{2\Psi}\]
+    每一张卡仍然必须完整背着 <strong>BF16 模型权重本身（\(2\Psi\)）</strong>！对于 70B 模型，\(2\Psi = 140\text{ GB}\)——就算给你 10,000 张 80 GB H100，仅用 ZeRO Stage 1 或 Stage 2 依然<strong>连模型权重都装不进单卡</strong>！想真正捅破 \(2\Psi\) 这层天花板、实现“把 405B 塞进 80 GB 卡”的线性显存扩展，我们必须把最后的阵地——<strong>参数本身</strong>——也切碎。这就是下一模块 <strong>ZeRO Stage 3 / FSDP</strong> 的使命。
+  </div>
+
+  <!-- ==================== 7 Quiz ==================== -->
+  <h2 id="sec-quiz">7 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】在朴素 DDP 里，每张 GPU 都需要收到全局所有 \(\Psi\) 个参数的梯度；为什么在 ZeRO Stage 1 里，每张 GPU 只需要收到自己负责的那 \(\Psi/N_d\) 份梯度，却依然能得到与朴素 DDP 数学上完全一致的新权重？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        因为 AdamW / SGD 这类逐元素优化器对第 \(j\) 个参数的更新 \(\theta_{t+1}[j] = \text{Update}(\theta_t[j], g[j], m_t[j], v_t[j])\) <strong>只依赖该参数自身</strong>的梯度与优化器状态（注：梯度全局范数裁剪 <code>clip_grad_norm</code> 只需跨卡对单个标量 \(\sum \|g_r\|_2^2\) 做一次 4 字节 All-Reduce 即可还原精确全局范数）。<br>
+        因此完全没有必要让 \(N_d\) 张卡各自重复更新全部 \(\Psi\) 个参数：只要 GPU \(r\) 拿到第 \(r\) 段的精确全局梯度（经 \(\ReduceScatter\)），在本地算好第 \(r\) 段的新权重 \(\theta'_r\)，再通过 \(\AllGather\) 把 \(N_d\) 段新权重拼回每张卡，所有卡拿到的就是与朴素 DDP 逐元素完全一致的新权重 \(\theta_{t+1}\)。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【手算核算】复现幻灯片 p.18 的计算逻辑，但换一个配置：模型参数量 \(\Psi = 30\text{B}\)，标准混合精度（BF16 参数 2B、BF16 梯度 2B、FP32 主权重 + Adam \(m,v\) 合计 \(K=12\) B），集群为 \(N_d = 16\) 张 80 GB H100。(a) 分别计算 Baseline、ZeRO-1、ZeRO-2 的单卡静态显存（GB）；(b) 哪几种方案能把静态状态装进 80 GB 单卡（先忽略激活）？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) 逐项代入公式（\(\Psi = 30\text{B}, N_d = 16, K = 12\)）：<br>
+        • <strong>Baseline（朴素 DDP）</strong>：\(16 \times 30 = \mathbf{480\text{ GB}}\)（远远 OOM）。<br>
+        • <strong>ZeRO Stage 1</strong>：\(4 \times 30 + \frac{12 \times 30}{16} = 120 + 22.5 = \mathbf{142.5\text{ GB}}\)（仍超 80 GB！）。<br>
+        • <strong>ZeRO Stage 2</strong>：\(2 \times 30 + \frac{14 \times 30}{16} = 60 + 26.25 = \mathbf{86.25\text{ GB}}\)（仍然略超 80 GB！）。<br>
+        (b) <strong>三者全都没能把 30B 装进 80 GB 卡！</strong> 即使把卡数拉到 \(N_d = 64\)，ZeRO-2 也需要 \(60 + 420/64 = 66.56\text{ GB}\)，扣除激活与 CUDA 上下文后依然极度紧张。这直观暴露了 ZeRO-1/2 受限于未切分参数 \(4\Psi / 2\Psi\) 下界的致命约束，必须上 ZeRO-3 或模型并行。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【数学证明】在标准 Ring 拓扑上，跨 \(N_d\) 张 GPU 对长度 \(\Psi\) 的张量做 \(\ReduceScatter\) 或 \(\AllGather\) 的单卡总通信量（发送字节数）均为 \(\frac{N_d-1}{N_d}\Psi \cdot b\)。假设梯度以 FP32（4 字节）归约、工作权重以 BF16（2 字节）存储：(a) 比较朴素 DDP（FP32 All-Reduce 梯度）与 ZeRO Stage 1（FP32 Reduce-Scatter 梯度 + BF16 All-Gather 参数）的单卡总通信字节数；(b) 若 \(N_d = 64, \Psi = 7.5\text{B}\)，两者每步通信量各是多少 GB？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) 设 \(\gamma = \frac{N_d - 1}{N_d}\)：<br>
+        • <strong>朴素 DDP（FP32 梯度 All-Reduce）</strong>：需要一次 FP32 \(\ReduceScatter\) + 一次 FP32 \(\AllGather\)，每卡总发送字节数为 \(2\gamma \cdot 4\Psi = \mathbf{8\gamma \Psi}\) 字节。<br>
+        • <strong>ZeRO Stage 1</strong>：FP32 梯度 \(\ReduceScatter\) 占 \(4\gamma \Psi\) 字节；本地更新完主权重并转为 BF16 后，BF16 参数 \(\AllGather\) 仅占 \(2\gamma \Psi\) 字节；合计 \(\mathbf{6\gamma \Psi}\) 字节——<strong>比朴素 DDP 整整省了 25% 的网络带宽！</strong><br>
+        (b) 代入 \(N_d = 64\)（\(\gamma = 63/64 = 0.984375\)）与 \(\Psi = 7.5\text{B}\)：<br>
+        • 朴素 DDP：\(8 \times 0.984375 \times 7.5 = \mathbf{59.06\text{ GB}}\) / 卡 / 步；<br>
+        • ZeRO Stage 1：\(6 \times 0.984375 \times 7.5 = \mathbf{44.30\text{ GB}}\) / 卡 / 步，每步每卡直接少搬 14.77 GB！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【原理辨析】ZeRO Stage 2 在反向传播第 \(\ell\) 层刚算完就释放该层梯度，请问：(a) 它释放的是权重梯度 \(\frac{\partial \mathcal{L}}{\partial W_\ell}\) 还是激活梯度 \(\frac{\partial \mathcal{L}}{\partial a_{\ell-1}}\)？为什么？(b) 如果某模型中存在权重共享（例如大语言模型常见的词表 Embedding 与输出 LM Head 权重绑定 <code>tie_word_embeddings=True</code>），能直接在输出层刚算完反向就释放该权重的梯度吗？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) 释放的是<strong>权重梯度 \(\frac{\partial \mathcal{L}}{\partial W_\ell}\)</strong>（仅在非责任卡上，且必须在异步 Reduce/Reduce-Scatter 读取完毕后释放）。激活梯度 \(\frac{\partial \mathcal{L}}{\partial a_{\ell-1}}\) 是传给第 \(\ell-1\) 层反向计算的输入，在第 \(\ell-1\) 层反向完成前绝不能释放。<br>
+        (b) <strong>绝对不能！</strong> 对于绑定的权重（Tied Weights），它在计算图中有两个使用点：反向最先经过顶端的 LM Head，产生梯度贡献 \(g_{\text{head}}\)；直到反向走到最底端的输入 Embedding 层时，才会产生另一份梯度贡献 \(g_{\text{emb}}\)，总梯度是两者之和 \(g_{\text{total}} = g_{\text{head}} + g_{\text{emb}}\)。因此框架必须等到该参数在反向图中的<strong>最后一次使用</strong>完成后，才能发起归约并释放本地缓冲（或者分别归约并累加到责任卡的梯度分片里）。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】某团队用 8 张 A100 训练一个 13B 模型，为了凑够全局 Batch Size 设置了梯度累积步数 \(K_{\text{acc}} = 8\)。他们把方案从 ZeRO-1 切到 ZeRO-2 后发现两个怪现象：要么显存确实降了但训练速度明显变慢；要么加上 <code>no_sync</code> 延后通信后速度回来了但显存居然立刻 OOM。请精准解释这两种现象背后的机制，并给出工程建议。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        这正是第 6.2 节剖析的 <strong>ZeRO-2 × 梯度累积悖论</strong>：<br>
+        • <strong>现象一（显存降、速度慢）</strong>：不加 <code>no_sync</code> 时，每个 micro-batch 反向都会触发逐层 Reduce-Scatter 并释放非责任分片，因此单卡梯度显存确实只有 \(2\Psi / 8\)；但原本 8 个 micro-batch 只需同步 1 次梯度，现在被强制同步了 <strong>8 次</strong>，总梯度通信量暴增 8×，把带宽直接打满拖慢训练。<br>
+        • <strong>现象二（加 <code>no_sync</code> 后速度回、显存 OOM）</strong>：加了 <code>no_sync</code> 后，前 7 个 micro-batch 的梯度必须全部留在本地显存中累加，无法提前释放——单卡梯度显存瞬间膨胀 8× 回到完整的 \(2\Psi\)（26 GB），完全退化成了 ZeRO-1，把原本勉强留出的余量撑爆导致 OOM。<br>
+        • <strong>工程建议</strong>：① 在显存允许的前提下优先加大单 micro-batch（结合选择性激活重计算），把 \(K_{\text{acc}}\) 降到 1 或 2；② 若模型权重本身已占大头，直接切到 <strong>ZeRO-3 / FSDP</strong>（或机内 TP + 机间 ZeRO-1），避免在 ZeRO-2 上硬扛高倍梯度累积。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_04.html"><span class="dir">← 上一模块</span>模块 4 · 朴素数据并行与训练显存灾难</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>模块 6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+  </div>
+</div></main>
+</body>
+</html>

@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界 · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html" class="active">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 3 · 第一部分 · 集群互连网络与集合通信基础</div>
+  <h1>TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界的物理博弈</h1>
+  <p class="lede">对应 Lecture 8 幻灯片第 9–13 页。上一模块我们把软件层的集合通信拆到了理论极限，但在真实的百兆瓦级 AI 数据中心里，决定并行策略生死的另一半藏在“机柜背后的布线几何”里：<strong>Google TPU 为什么坚持用无交换机的环形网格（Toroidal Mesh），而 NVIDIA GPU 却重金押注 NVSwitch 与胖树（Fat-Tree）全互联？为什么 MoE 时代一来，连最新的 TPU8i / TPU8t（Virgo）也开始向交换式拓扑靠拢？既然全互联这么爽，为什么不把整座机房一万张卡全部连进同一个 Scale-Up 域？</strong>本模块用 Bill Dally 与 Jeff Dean 的巅峰对话、DGX SuperPOD 实测数据以及 SemiAnalysis 的华为 CloudMatrix 384 vs GB200 NVL72 深度解剖，彻底打通 Part 1 的最后一块硬核拼图。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-tpu-vs-gpu">两条路线：TPU 环形网格 vs GPU 全互联交换（PDF p.9）</a></li>
+      <li><a href="#sec-mesh-vs-tree">Mesh 与 Tree 的宿命对决：Dally × Dean 与 MoE 流量冲击（PDF p.10）</a></li>
+      <li><a href="#sec-tpu8">风向突变：TPU8i 层级全互联与 TPU8t “Virgo” 交换网络（PDF p.11）</a></li>
+      <li><a href="#sec-domain-size">为什么不把所有卡全连在一起？CloudMatrix 384 vs GB200 NVL72（PDF p.12）</a></li>
+      <li><a href="#sec-part1-recap">Part 1 全景收束与通往 Part 2 的桥梁（PDF p.13）</a></li>
+      <li><a href="#sec-quiz">自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-tpu-vs-gpu">1 · 两条路线：TPU 环形网格 vs GPU 全互联交换（PDF p.9）</h2>
+
+  <p>如果把芯片算力比作汽车的发动机，互连网络拓扑就是整座城市的高速公路网。在过去十年超大规模 AI 集群的建设史上，全球两家最顶级的 AI 硬件巨头——Google（TPU）与 NVIDIA（GPU）——在通信拓扑上走出了截然相反的两条哲学路线（<a class="chip" href="../../lecture_08.pdf#page=9">PDF p.9</a>）：</p>
+
+  <ul>
+    <li><strong>Google TPU 路线 · 环形网格（Toroidal Mesh / 2D &amp; 3D Torus）</strong>：如 PDF p.9 上半图所示，芯片排成规整的网格（例如 \(4\times 4\) 的 2D 网格，图中左上 \(2\times 2\) 为单块主板托盘；TPU v4 / v5p 进一步扩展为 3D Torus）。<strong>每颗 TPU 只通过片间高速直连链路（ICI，Inter-Chip Interconnect）连向东南西北（3D 下再加前后）的紧邻芯片</strong>，并在边界通过环回线（Wrap-around）首尾相接消除边缘瓶颈。整个互连域内部<strong>不需要任何昂贵的外部电交换机芯片</strong>！</li>
+    <li><strong>NVIDIA GPU 路线 · 交换式全互联（All-to-All via NVSwitch &amp; Fat-Tree，最高可达 256 卡域）</strong>：PDF p.9 下半图并排对比了两代 32 节点（256 卡）SuperPOD 的进化：
+      <ul>
+        <li><strong>DGX A100 256 SuperPOD</strong>：每个 8 卡节点内部用 NVSwitch 全互联，但跨 32 个节点必须经过两层 <strong>InfiniBand HDR Leaf / Spine 胖树交换机（Fat-Tree）</strong>，节点间带宽远低于机内；</li>
+        <li><strong>DGX H100 256 SuperPOD</strong>：引入新一代外部 <strong>NVLink Switch（NVS）</strong>，把全部 32 个节点（256 张 H100）直接接入统一的 NVLink 交换域（图中标语：<code>Fully NVLink-connected · Massive bisection bandwidth</code>），让跨 32 台机器的任意两张 GPU 都享有与机内几乎一致的扁平全互联体验。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 330" width="820" height="330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Google TPU 环形网格 Toroidal Mesh 与 NVIDIA GPU NVSwitch/Fat-Tree 全互联拓扑对比图">
+      <rect x="0" y="0" width="820" height="330" rx="10" fill="#faf8f3"/>
+      <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">互连拓扑双雄对比：TPU 2D Toroidal Mesh（近邻直连） vs GPU Switch / Fat-Tree（全互联）</text>
+
+      <!-- 左栏：TPU 2D Torus -->
+      <rect x="20" y="42" width="380" height="270" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+      <rect x="20" y="42" width="380" height="30" rx="8" fill="#a1522c"/>
+      <rect x="20" y="60" width="380" height="12" fill="#a1522c"/>
+      <text x="210" y="61" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">TPU：2D / 3D Toroidal Mesh（无外部交换芯片）</text>
+
+      <!-- 4x4 节点网格与连线 -->
+      <g stroke="#a1522c" stroke-width="1.5">
+        <!-- 横向直连 -->
+        <line x1="88" y1="112" x2="332" y2="112"/>
+        <line x1="88" y1="150" x2="332" y2="150"/>
+        <line x1="88" y1="188" x2="332" y2="188"/>
+        <line x1="88" y1="226" x2="332" y2="226"/>
+        <!-- 纵向直连 -->
+        <line x1="106" y1="100" x2="106" y2="238"/>
+        <line x1="174" y1="100" x2="174" y2="238"/>
+        <line x1="242" y1="100" x2="242" y2="238"/>
+        <line x1="310" y1="100" x2="310" y2="238"/>
+      </g>
+      <!-- 环回线 Wrap-around arcs -->
+      <g fill="none" stroke="#9c7a2a" stroke-width="1.3" stroke-dasharray="4,2">
+        <path d="M 88,112 C 45,112 45,130 210,130 C 375,130 375,112 332,112"/>
+        <path d="M 88,226 C 45,226 45,246 210,246 C 375,246 375,226 332,226"/>
+        <path d="M 106,100 C 106,80 132,80 132,169 C 132,254 106,254 106,238"/>
+        <path d="M 310,100 C 310,80 342,80 342,169 C 342,254 310,254 310,238"/>
+      </g>
+      <!-- 16 颗 TPU 芯片（左上 2x2 浅橙高亮，匹配 p.9 原图） -->
+      <g font-family="ui-monospace, monospace" font-size="9" text-anchor="middle">
+        <!-- Row 0 -->
+        <rect x="86" y="100" width="40" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/><text x="106" y="115" fill="#a1522c" font-weight="700">Chip</text>
+        <rect x="154" y="100" width="40" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/><text x="174" y="115" fill="#a1522c" font-weight="700">Chip</text>
+        <rect x="222" y="100" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="242" y="115" fill="#2a251d">Chip</text>
+        <rect x="290" y="100" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="310" y="115" fill="#2a251d">Chip</text>
+        <!-- Row 1 -->
+        <rect x="86" y="138" width="40" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/><text x="106" y="153" fill="#a1522c" font-weight="700">Chip</text>
+        <rect x="154" y="138" width="40" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/><text x="174" y="153" fill="#a1522c" font-weight="700">Chip</text>
+        <rect x="222" y="138" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="242" y="153" fill="#2a251d">Chip</text>
+        <rect x="290" y="138" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="310" y="153" fill="#2a251d">Chip</text>
+        <!-- Row 2 -->
+        <rect x="86" y="176" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="106" y="191" fill="#2a251d">Chip</text>
+        <rect x="154" y="176" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="174" y="191" fill="#2a251d">Chip</text>
+        <rect x="222" y="176" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="242" y="191" fill="#2a251d">Chip</text>
+        <rect x="290" y="176" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="310" y="191" fill="#2a251d">Chip</text>
+        <!-- Row 3 -->
+        <rect x="86" y="214" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="106" y="229" fill="#2a251d">Chip</text>
+        <rect x="154" y="214" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="174" y="229" fill="#2a251d">Chip</text>
+        <rect x="222" y="214" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="242" y="229" fill="#2a251d">Chip</text>
+        <rect x="290" y="214" width="40" height="24" rx="4" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/><text x="310" y="229" fill="#2a251d">Chip</text>
+      </g>
+      <text x="210" y="274" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">成本极低 · 规模易扩至数千芯 · 近邻 1 跳极快</text>
+      <text x="210" y="294" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">短板：对分带宽 O(N^(2/3))，远距多跳易拥塞（MoE 痛点）</text>
+
+      <!-- 右栏：GPU Switch / Fat-Tree -->
+      <rect x="420" y="42" width="380" height="270" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="420" y="42" width="380" height="30" rx="8" fill="#1f5a4c"/>
+      <rect x="420" y="60" width="380" height="12" fill="#1f5a4c"/>
+      <text x="610" y="61" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">GPU：NVSwitch / Fat-Tree 交换全互联</text>
+
+      <!-- Top Spine / NVS Switches -->
+      <rect x="456" y="92" width="60" height="26" rx="4" fill="#1f5a4c"/><text x="486" y="109" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#fff">NVS 0</text>
+      <rect x="540" y="92" width="60" height="26" rx="4" fill="#1f5a4c"/><text x="570" y="109" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#fff">NVS 1</text>
+      <rect x="624" y="92" width="60" height="26" rx="4" fill="#1f5a4c"/><text x="654" y="109" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#fff">NVS 2</text>
+      <rect x="708" y="92" width="60" height="26" rx="4" fill="#1f5a4c"/><text x="738" y="109" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#fff">NVS 3</text>
+
+      <!-- All-to-all lines to 4 nodes (representing 32 nodes / 256 GPUs) -->
+      <g stroke="#1f5a4c" stroke-width="1.2" opacity="0.65">
+        <line x1="486" y1="118" x2="478" y2="200"/><line x1="486" y1="118" x2="566" y2="200"/><line x1="486" y1="118" x2="654" y2="200"/><line x1="486" y1="118" x2="742" y2="200"/>
+        <line x1="570" y1="118" x2="478" y2="200"/><line x1="570" y1="118" x2="566" y2="200"/><line x1="570" y1="118" x2="654" y2="200"/><line x1="570" y1="118" x2="742" y2="200"/>
+        <line x1="654" y1="118" x2="478" y2="200"/><line x1="654" y1="118" x2="566" y2="200"/><line x1="654" y1="118" x2="654" y2="200"/><line x1="654" y1="118" x2="742" y2="200"/>
+        <line x1="738" y1="118" x2="478" y2="200"/><line x1="738" y1="118" x2="566" y2="200"/><line x1="738" y1="118" x2="654" y2="200"/><line x1="738" y1="118" x2="742" y2="200"/>
+      </g>
+
+      <!-- 4 Nodes (8 GPUs each) -->
+      <rect x="444" y="200" width="68" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="478" y="216" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">Node 0</text>
+      <text x="478" y="229" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.5" fill="#4c4636">8×GPU</text>
+
+      <rect x="532" y="200" width="68" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="566" y="216" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">Node 1</text>
+      <text x="566" y="229" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.5" fill="#4c4636">8×GPU</text>
+
+      <rect x="620" y="200" width="68" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="654" y="216" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">...</text>
+      <text x="654" y="229" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.5" fill="#4c4636">多节点</text>
+
+      <rect x="708" y="200" width="68" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="742" y="216" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">Node 31</text>
+      <text x="742" y="229" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.5" fill="#4c4636">8×GPU</text>
+
+      <rect x="510" y="148" width="200" height="22" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="610" y="163" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">任意两卡：1 跳上交换机 + 1 跳下达</text>
+
+      <text x="610" y="274" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#1f5a4c">满对分带宽 O(N) · 任意不规则 All-to-All 毫无拥塞</text>
+      <text x="610" y="294" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">短板：交换芯片 + 线缆/光模块成本与功耗随域尺寸飙升</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-1：TPU 环形网格与 GPU 交换全互联的结构性差异。</strong>左侧无交换机、每芯仅需低基数（Low-Radix）邻接端口，极其省钱省电；右侧引入独立交换层换取恒定 2 跳延迟与满对分带宽，代价是域规模受限于交换芯片基数与布线功耗。</div>
+  </div>
+
+  <p>PDF 第 9 页底部给出了一张极有含金量的实测对比表，把 <strong>A100 SuperPOD（机间走 IB HDR 胖树）</strong>与 <strong>H100 SuperPOD（256 卡全 NVLink Switch 互联）</strong>的算力、对分带宽（Bisection Bandwidth）与 All-Reduce 速率摆在了同一张台面上：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>集群规模（PDF p.9 原表）</th><th>A100 Dense PFLOP/s</th><th>A100 Bisection [GB/s]</th><th>A100 Reduce [GB/s]</th><th>H100 Dense PFLOP/s</th><th>H100 Bisection [GB/s]</th><th>H100 Reduce [GB/s]</th><th>Bisection 加速比</th><th>Reduce 加速比</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>1 DGX / 8 GPUs</strong></td><td>2.5</td><td>2,400</td><td>150</td><td>16</td><td>3,600</td><td>450</td><td><strong>1.5×</strong></td><td><strong>3×</strong></td></tr>
+      <tr><td><strong>32 DGXs / 256 GPUs</strong></td><td>80</td><td>6,400</td><td>100</td><td>512</td><td><strong>57,600</strong></td><td><strong>450</strong></td><td><strong>9×</strong></td><td><strong>4.5×</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师细读 · 表格里隐藏的两个硬核彩蛋</span>
+    <ol>
+      <li><strong>为什么单机 8 卡 H100 的 Bisection 只涨了 1.5×（2,400 → 3,600 GB/s），但 Reduce 速率却暴涨了整整 3×（150 → 450 GB/s）？</strong>答案是第三代 NVSwitch 引入了<strong>网络内计算（SHARP，In-Network Reduction）</strong>！回忆模块 2 的证明：普通端到端 Ring All-Reduce 每卡要传 \(2\Psi\) 数据，所以算法带宽只有单向物理带宽的一半（A100 单向 300 GB/s ÷ 2 = <code>150 GB/s</code>）；而在 H100 NVSwitch 里，交换芯片本身自带硬件加法器，各卡只需把数据发进交换机做完归约再领回（相当于单向仅传 \(\Psi\)），直接把 Reduce 速率翻倍到等于满单向带宽（<code>450 GB/s</code>），\(1.5\times \times 2 = \mathbf{3\times}\)！</li>
+      <li><strong>为什么到了 256 卡规模，H100 的对分带宽竟然领先 A100 高达 9×（57,600 vs 6,400 GB/s），且 Reduce 速率纹丝不动保持 450 GB/s？</strong>因为 A100 SuperPOD 超过 8 卡后跌下了 IB 带宽悬崖（每机 8 块 200 Gb/s HDR 网卡 = 200 GB/s 单向，32 机对半切开 16 机发给另外 16 机，对分带宽被锁死在 \(16 \times 200 \times 2 = 6{,}400\;\mathrm{GB/s}\) 双向口径，Reduce 也从 150 掉到 100 GB/s）；而全 NVLink 连接的 H100 256 卡域维持着每卡 450 GB/s 单向无阻塞，128 卡对 128 卡双向总对分高达 \(128 \times 450 = 57{,}600\;\mathrm{GB/s}\)（单向总吞吐口径，是 A100 的 9 倍）！</li>
+    </ol>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=9">PDF p.9</a></div>
+
+  <h2 id="sec-mesh-vs-tree">2 · Mesh 与 Tree 的宿命对决：Dally × Dean 与 MoE 流量冲击（PDF p.10）</h2>
+
+  <p>既然全互联这么快，为什么 Google 造了整整五代 TPU（v2 / v3 / v4 / v5e / v5p）都死磕 2D/3D Torus Mesh 呢？PDF 第 10 页（<code>Mesh vs tree vs other</code>）用两句精准提炼与一段计算机体系结构界“神仙打架”的珍贵对话给出了终极答案：</p>
+
+  <ul>
+    <li><strong>支持 Mesh（Pro mesh）</strong>：<em>“Cheaper to operate, can be made fast (and just do tensor parallel)”</em>——省掉了海量外部交换机芯片与复杂长距布线，建设与运维成本低得多，而且对规则、局部的通信（如稠密模型的张量并行、数据并行环形归约）完全可以跑满极速；</li>
+    <li><strong>支持 Tree / All-to-All（Pro tree/A2A）</strong>：<em>“Better for less structured communications (expert parallel)”</em>——天生适配非结构化、动态跳变的全对全通信，尤其是稀疏 <strong>Mixture-of-Experts（MoE）专家并行</strong>！</li>
+  </ul>
+
+  <p>PDF p.10 下半页完整截取了专栏作家 Tae Kim 对 <strong>NVIDIA 首席科学家 Bill Dally</strong> 与 <strong>Google 首席科学家 Jeff Dean</strong> 的经典访谈（<code>taekim.substack.com/p/nvidias-bill-dally-and-googles-jeff</code>）：</p>
+
+  <div class="formula formula-quote no-mathjax">
+    <strong>Bill Dally（NVIDIA）</strong>：“你不能笼统地说哪一种网络绝对更好，因为这完全取决于<strong>工作负载（workload）和流量模式（traffic pattern）</strong>。如果你的负载具有高度局部性，那么像 3D Torus 这样低基数、直接相连的网络是完美的——你可以把问题切开映射上去，数据只需跳 1 步（one hop）就能到达相邻 TPU。但在另一些场景里，比如一个 <strong>MoE 模型</strong>，大量专家分散在集群各处，在 Torus 上为了把 Token 送到目标专家不得不连跳很多步（many hops）。此时通过交换机<strong>一跳上去、一跳下来（one hop up to a switch and one hop down to the expert）</strong>会高效得多。给定一种流量模式，你总能设计出最优网络，但世界上不存在对所有流量模式都最优的万能网络。”<br>
+    <strong>Jeff Dean（Google）</strong>：“我完全同意（I totally agree）。这完全取决于你的工作负载究竟是什么。”
+    <small>摘译自 PDF p.10 原文截图——两位芯片与系统界泰斗达成罕见共识：拓扑无绝对优劣，唯有“网络几何”与“算法流量模式”的精准匹配。</small>
+  </div>
+
+  <p>我们可以用两行极其简洁的图论缩放公式，把 Bill Dally 这段定性洞察变成铁一般的定量定理（<em>导师数学补充</em>）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>拓扑几何（\(N\) 颗芯片，单向单链带宽 \(b\)）</th><th>网络直径（最远跳数）</th><th>总对分带宽（Bisection BW）</th><th>单卡平均对分带宽</th><th>稠密模型 Ring / TP 表现</th><th>稀疏 MoE All-to-All 表现</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>2D Torus（\(k \times k,\; N=k^2\)）</strong></td><td>\(k = N^{1/2}\)</td><td>\(4k\,b = O(N^{1/2})\)</td><td>\(O(N^{-1/2})\)（随规模稀释！）</td><td>极佳（完美贴合 2D 环形归约）</td><td>大 \(N\) 下跨半网流量严重拥塞</td></tr>
+      <tr><td><strong>3D Torus（\(k \times k \times k,\; N=k^3\)）</strong></td><td>\(\frac{3}{2}k = O(N^{1/3})\)</td><td>\(4k^2\,b = O(N^{2/3})\)</td><td>\(O(N^{-1/3})\)（缓慢稀释）</td><td>极佳（每芯 6 条链全速并行）</td><td>中等规模尚可，大 EP 域仍受多跳拖累</td></tr>
+      <tr><td><strong>无阻塞胖树 / NVSwitch（Clos）</strong></td><td><strong>\(O(1)\)（2–4 跳）</strong></td><td><strong>\(\frac{N}{2}b_{\text{nic}} = O(N)\)</strong></td><td><strong>\(O(1)\)（恒定满速！）</strong></td><td>极佳（任意映射均等距）</td><td><strong>王者（任意专家 1 跳上、1 跳下）</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="paper-card" id="paper-scaling-book">
+    <h3>How to Scale Your Model: A Systems View of LLMs on TPUs &amp; GPUs</h3>
+    <div class="paper-meta"><span class="org">Google DeepMind</span> · Jacob Austin, Sholto Douglas, Roy Frostig, Anselm Levskaya, Charlie Chen, Sharad Vikram, Federico Lebron, Peter Choy, Vinay Ramasesh, Albert Webson, Reiner Pope · 2025 · <a href="https://jax-ml.github.io/scaling-book/">jax-ml.github.io/scaling-book</a></div>
+    <div class="tldr">一句话定位：Lecture 8 反复引用的现代大模型并行系统圣经——从 3D Torus 的 ICI 对分带宽与物理跳数出发，一路推导出 TPU 与 GPU 上所有集合通信公式、临界 Batch Size（模块 11）与多维并行切分账本。</div>
+
+    <h4>与本模块最相关的核心洞见</h4>
+    <p>该书第 3 章（<em>Sharded Matrices and How to Multiply Them</em>）精确推导了 1D/2D/3D Torus 上 All-Gather、Reduce-Scatter 与 All-to-All 的精确耗时：在 \(d\) 维 Torus 上，只要把张量切分轴（例如 DP 轴、TP 轴、FSDP 轴）分别映射到 Torus 的正交坐标轴上，<strong>Ring 风格的集合通信每跳只需相邻 1 步，完全不吃对分带宽的亏！</strong>但一旦换成 MoE 的全局 <code>All-to-All</code>，每个芯片发往远端一半芯片的数据都必须穿过网格的中央切面（Bisection Cut），通信时间会从 \(O(1)\) 退化为 \(O(N^{1/d})\)——这正是下一节 Google 新一代 TPU 悄然变阵的直接推手。</p>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=10">PDF p.10</a></div>
+
+  <h2 id="sec-tpu8">3 · 风向突变：TPU8i 层级全互联与 TPU8t “Virgo” 交换网络（PDF p.11）</h2>
+
+  <p>体系结构的历史从来不是一成不变的教条。就在大家以为“Google 永远只造 Torus、NVIDIA 永远只造 Switch”的定局已成之际，Tatsu 在 PDF 第 11 页甩出了一句转折意味十足的标题——<strong>“But then things change.. TPU8i/t”</strong>！</p>
+
+  <p>随着前沿大模型全面拥抱 <strong>稀疏 MoE（Mixture of Experts）</strong>——从 Gemini、Mixtral 到 DeepSeek-V3、Qwen 3，几乎所有顶级旗舰模型都在用几十上百个稀疏专家换取“大总参 + 低激活 FLOPs”——纯低基数 Torus 面对大范围 MoE All-to-All 路由的天然短板被急剧放大。PDF 第 11 页左右两张架构图清晰记录了 Google 新一代 TPU（推理版 <code>TPU8i</code> 与训练版 <code>TPU8t</code>）在网络拓扑上的历史性转向：</p>
+
+  <ol>
+    <li><strong>左图 · TPU8i 拓扑（更接近树状/层级全互联，Tatsu 批注 <em>“closer to tree-style topologies (maybe for MoEs?)”</em>）</strong>：
+      <ul>
+        <li><strong>第一层（板级）</strong>：每张主板（Machine）上的 <strong>4 颗 TPU 两两全互联</strong>（<code>Fully-connected 4 TPUs on each board</code>）；</li>
+        <li><strong>第二层（机柜组级）</strong>：每个机柜组（Group / Rack）内的 <strong>8 块主板构成 \(K_8\) 全互联图</strong>（<code>Fully connected 8 boards in each group</code>，即 \(8 \times 4 = 32\) 颗芯片高基数全互联！）；</li>
+        <li><strong>第三层（Pod 级）</strong>：每个 Pod 内 <strong>36 个组之间全互联</strong>（<code>Fully-connected 36 groups in each pod, total 1152 chips</code>，\(36 \times 32 = \mathbf{1{,}152\;\text{颗芯片}}\)）！这种类 Dragonfly / 层级全互联拓扑把全 Pod 直径压到极低，专门消除大范围 MoE 专家路由（尤其大规模推理 Decode 阶段极度敏感的 All-to-All 尾延迟）的多跳拥塞。</li>
+      </ul>
+    </li>
+    <li><strong>右图 · TPU8t 规模扩展网络（Scale-Out Networking —— <code>‘Virgo’ with switched networks</code>）</strong>：
+      <ul>
+        <li>在数据中心建筑内部，Google 为加速器机柜引入了独立的 <strong>Virgo Network</strong> 交换式扩展网络，具备图中右侧标出的三大特性：
+          <ol>
+            <li><strong>两层全无阻塞交换（2-layer switching, fully non-blocking）</strong>：标准叶脊（Leaf-Spine）无阻塞交换架构；</li>
+            <li><strong>多独立平面弹性织网（Resilient fabric with independent planes）</strong>：类似 NVIDIA Rail-Optimized 多轨平面设计，单平面故障不影响全局连通性；</li>
+            <li><strong>可横向扩展至多数据中心园区（Expandable to multi-datacenter sites）</strong>：旁路衔接 Google 传统的 <strong>Jupiter Network</strong>（Aggregation blocks → <strong>Apollo 光电路交换机 OCS</strong> → <code>Distributed Global WAN</code>），支持跨园区的超大规模分布式训练。</li>
+          </ol>
+        </li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="note">
+    <span class="tag">技术演进观察 · 两大阵营的殊途同归</span>
+    把 PDF p.9 到 p.11 连起来读，你会看到一场极具戏剧性的<strong>硬件趋同（Convergence）</strong>：Google 过去靠纯 Torus 打天下，如今面对 MoE 的稀疏 All-to-All 洪流，不得不在 TPU8i/t 中引入高基数层级全互联与 <strong>Virgo</strong> 交换式网络；而另一边，NVIDIA 虽然天生擅长交换式全互联，但为了把 Scale-Up 域越做越大又不至于在成本和功耗上崩溃，同样面临着“到底该连多大”的物理极限拷问——这就是 PDF 第 12 页的核心悬念。
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=11">PDF p.11</a></div>
+
+  <h2 id="sec-domain-size">4 · 为什么不把所有卡全连在一起？CloudMatrix 384 vs GB200 NVL72（PDF p.12）</h2>
+
+  <p>学到这里，任何有好奇心的学生都会提出那个最犀利的问题——也是 PDF 第 12 页的标题：<strong>“Why not connect everything? Domain sizes – why not connect everything?”（既然无阻塞全互联 Scale-Up 域这么好用，为什么不干脆把 1,000 张甚至 10,000 张 GPU 全都连进同一个大 NVSwitch 域里，一劳永逸消灭机间带宽悬崖？）</strong></p>
+
+  <p>Tatsu 没有讲空洞的泛泛之谈，而是直接搬出了 2025 年半导体分析机构 <strong>SemiAnalysis</strong> 轰动业界的一篇重磅对比拆解报告——<strong>华为昇腾 AI CloudMatrix 384（CM384）正面迎战 NVIDIA GB200 NVL72</strong>！</p>
+
+  <div class="paper-card" id="paper-cm384">
+    <h3>Huawei AI CloudMatrix 384: China’s Answer to NVIDIA GB200 NVL72</h3>
+    <div class="paper-meta"><span class="org">SemiAnalysis</span> · Dylan Patel, Myron Xie, Doug O’Laughlin 等 · 2025 年 4 月 · <a href="https://newsletter.semianalysis.com/p/huawei-ai-cloudmatrix-384-chinas-answer-to-nvidia-gb200-nvl72">SemiAnalysis Newsletter</a></div>
+    <div class="tldr">一句话定位：一份把“单芯片劣势 vs 系统级大 Scale-Up 域反超 vs 全光互连功耗与成本税”量化到小数点后两位的教科书级案例——完美回答了为什么全互联域不能无限扩大！</div>
+
+    <h4>背景与核心架构差异</h4>
+    <p>受限于先进光刻工艺与 HBM 产能约束，单颗华为昇腾 910C 芯片的 BF16 稠密算力、HBM 带宽和单芯 Scale-Up 带宽均只有 NVIDIA GB200 单芯的 <strong>0.3×–0.4×</strong>。然而华为采取了极为激进的<strong>“以网补算、以大域胜单芯”</strong>系统工程策略：</p>
+    <ul>
+      <li><strong>NVIDIA GB200 NVL72（单机柜铜缆极致密度）</strong>：利用无源高速铜缆背板（Copper Backplane，廉价、极低功耗、亚微秒延迟，但 224G PAM4 高频信号在铜线中衰减严重，物理传输距离被锁死在 <strong>1–2 米以内</strong>！），将 <strong>72 颗 Blackwell GPU</strong> 塞进同一个液冷机柜内完成全互联 Scale-Up 域。</li>
+      <li><strong>Huawei CloudMatrix 384（跨 16 机柜全光超节点）</strong>：干脆打破铜缆的 2 米魔咒，砸下 <strong>6,912 个 400G 光模块</strong> 与 <strong>3,168 根光纤</strong>（PDF p.12 右图清晰可见 12 个计算柜 + 4 个超节点网络交换柜，采用 <code>2.8 Tbps</code> 卡间互联带宽、<code>内存池化，统一编址</code> 与 <code>UB 统一通信协议</code>），把整整 <strong>384 颗昇腾 910C</strong> 连进了同一个扁平 All-to-All Scale-Up 超节点域——域规模达到 NVL72 的 <strong>5.3 倍</strong>！</li>
+    </ul>
+
+    <h4>完整定量对照表（逐项精确还原 PDF p.12 原表）</h4>
+    <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>对比层级与核心指标</th><th>单位</th><th>NVIDIA GB200 / NVL72</th><th>Huawei Ascend 910C / CM384</th><th>Huawei vs NVIDIA</th></tr>
+      </thead>
+      <tbody>
+        <tr><td colspan="5"><strong>一、单芯片与封装级（Chip and Package Level）</strong></td></tr>
+        <tr><td>BF16 稠密算力（BF16 dense TFLOPS）</td><td>TFLOPS</td><td><strong>2,500</strong></td><td>780</td><td>0.3×</td></tr>
+        <tr><td>HBM 显存容量（HBM capacity）</td><td>GB</td><td><strong>192</strong></td><td>128</td><td>0.7×</td></tr>
+        <tr><td>HBM 显存带宽（HBM bandwidth）</td><td>TB/s</td><td><strong>8.0</strong></td><td>3.2</td><td>0.4×</td></tr>
+        <tr><td>Scale-Up 域内单向带宽</td><td>Gb/s uni-di</td><td><strong>7,200</strong></td><td>2,800</td><td>0.4×</td></tr>
+        <tr><td>Scale-Out 域外单向带宽</td><td>Gb/s uni-di</td><td>400</td><td>400</td><td>1.0×</td></tr>
+        <tr><td colspan="5"><strong>二、整系统超节点级（System Level：NVL72 vs CloudMatrix 384）</strong></td></tr>
+        <tr><td>BF16 稠密总算力（BF16 dense PFLOPS）</td><td>PFLOPS</td><td>180</td><td><strong>300</strong></td><td><strong>1.7×</strong></td></tr>
+        <tr><td>系统总 HBM 容量（HBM capacity）</td><td>TB</td><td>13.8</td><td><strong>49.2</strong></td><td><strong>3.6×</strong></td></tr>
+        <tr><td>系统总 HBM 带宽（HBM bandwidth）</td><td>TB/s</td><td>576</td><td><strong>1,229</strong></td><td><strong>2.1×</strong></td></tr>
+        <tr><td>系统总 Scale-Up 带宽</td><td>Gb/s uni-di</td><td>518,400</td><td><strong>1,075,200</strong></td><td><strong>2.1×</strong></td></tr>
+        <tr><td>Scale-Up 全互联域规模（Domain Size）</td><td>芯片数</td><td>72</td><td><strong>384</strong></td><td><strong>5.3×</strong></td></tr>
+        <tr><td>系统总 Scale-Out 带宽</td><td>Gb/s uni-di</td><td>28,800</td><td><strong>153,600</strong></td><td><strong>5.3×</strong></td></tr>
+        <tr><td><strong>全系统总功耗（All-In System Power¹）</strong></td><td>W</td><td><strong>145,000</strong>（145 kW）</td><td>599,821（~600 kW）</td><td><strong>4.1×（高功耗代价！）</strong></td></tr>
+        <tr><td><strong>单位 BF16 算力功耗（Power / BF16 FLOP）</strong></td><td>W / TFLOP</td><td><strong>0.81</strong></td><td>2.00</td><td><strong>2.5×（能效税！）</strong></td></tr>
+        <tr><td><strong>单位显存带宽功耗（Power / Mem BW）</strong></td><td>W per TB/s</td><td><strong>251.7</strong></td><td>488.1</td><td><strong>1.9×</strong></td></tr>
+        <tr><td><strong>单位显存容量功耗（Power / Mem Cap）</strong></td><td>kW / TB</td><td><strong>10.5</strong></td><td>12.2</td><td><strong>1.2×</strong></td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p><small>注 ¹（原表脚注还原）：<em>All-in System Power is total cluster power including scale-out networking, storage, etc.</em>（全系统总功耗包含域外网络、存储等集群配套设施功耗）。</small></p>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 295" width="820" height="295" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Scale-Up 域边界的物理与能耗权衡：GB200 NVL72 铜缆单柜 vs CloudMatrix 384 跨柜全光">
+      <rect x="0" y="0" width="820" height="295" rx="10" fill="#faf8f3"/>
+      <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">为什么不把一切全连在一起？铜缆单柜边界（NVL72） vs 跨柜全光代价（CM384）</text>
+
+      <!-- 左栏：GB200 NVL72 -->
+      <rect x="22" y="44" width="368" height="196" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <rect x="22" y="44" width="368" height="30" rx="8" fill="#1f5a4c"/>
+      <rect x="22" y="62" width="368" height="12" fill="#1f5a4c"/>
+      <text x="206" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">NVIDIA GB200 NVL72（1 机柜 · 铜缆背板）</text>
+
+      <!-- 单机柜图示 -->
+      <rect x="44" y="88" width="66" height="114" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="77" y="108" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" font-weight="700" fill="#1f5a4c">1 Rack</text>
+      <rect x="52" y="116" width="50" height="14" rx="2" fill="#1f5a4c"/><text x="77" y="126" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8" fill="#fff">72 GPUs</text>
+      <rect x="52" y="136" width="50" height="14" rx="2" fill="#9c7a2a"/><text x="77" y="146" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8" fill="#fff">铜缆 &lt;2m</text>
+      <rect x="52" y="156" width="50" height="14" rx="2" fill="#605690"/><text x="77" y="166" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8" fill="#fff">NVSwitch</text>
+      <text x="77" y="192" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">145 kW</text>
+
+      <!-- 指标条 -->
+      <text x="128" y="103" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">域规模：72 芯 · 180 PFLOPS · 13.8 TB</text>
+      <text x="128" y="126" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#1f5a4c">• 介质：高速无源铜缆（几乎零光电转换功耗）</text>
+      <text x="128" y="146" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#1f5a4c">• 能效：仅 0.81 W/TFLOP · 251.7 W/(TB/s)</text>
+      <text x="128" y="166" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">• 物理上限：224G 铜缆衰减锁死在单机柜 ~2m</text>
+      <text x="128" y="186" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">• 跨出 72 卡域：通过 400G/800G IB Scale-Out</text>
+      <rect x="44" y="210" width="326" height="20" rx="4" fill="#e9f2ee"/>
+      <text x="207" y="224" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#1f5a4c">极致单瓦算力与成本效率，严守铜缆物理边界</text>
+
+      <!-- 右栏：CloudMatrix 384 -->
+      <rect x="410" y="44" width="388" height="196" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.6"/>
+      <rect x="410" y="44" width="388" height="30" rx="8" fill="#a1522c"/>
+      <rect x="410" y="62" width="388" height="12" fill="#a1522c"/>
+      <text x="604" y="63" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">Huawei CloudMatrix 384（16 机柜 · 全光超节点）</text>
+
+      <!-- 16机柜图示 -->
+      <rect x="426" y="88" width="90" height="114" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="471" y="106" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#a1522c">16 Racks</text>
+      <rect x="433" y="114" width="34" height="24" rx="2" fill="#a1522c"/><text x="450" y="129" text-anchor="middle" font-family="ui-monospace, monospace" font-size="7.5" fill="#fff">6 算柜</text>
+      <rect x="475" y="114" width="34" height="24" rx="2" fill="#a1522c"/><text x="492" y="129" text-anchor="middle" font-family="ui-monospace, monospace" font-size="7.5" fill="#fff">6 算柜</text>
+      <rect x="433" y="144" width="76" height="18" rx="2" fill="#605690"/><text x="471" y="156" text-anchor="middle" font-family="ui-monospace, monospace" font-size="7.5" fill="#fff">4 交换柜 + 全光</text>
+      <text x="471" y="177" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8" fill="#a1522c">6912 光模块</text>
+      <text x="471" y="193" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#a1522c">~600 kW</text>
+
+      <!-- 指标条 -->
+      <text x="530" y="103" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">域规模：384 芯 (5.3×) · 300 PF (1.7×) · 49.2 TB</text>
+      <text x="530" y="126" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#1f5a4c">• 系统反超：总算力 1.7× · 总显存 3.6× · 带宽 2.1×</text>
+      <text x="530" y="146" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#a1522c">• 介质：3,168 根光纤 + 6,912 个 400G 光模块</text>
+      <text x="530" y="166" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#a1522c">• 代价：总功耗 4.1× · 单算力功耗 2.00 W/TF (2.5×)</text>
+      <text x="530" y="186" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#a1522c">• 可靠性：平均每芯 18 个光模块，故障面与 BOM 暴涨</text>
+      <rect x="426" y="210" width="356" height="20" rx="4" fill="#fbf0e5"/>
+      <text x="604" y="224" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#a1522c">用光电能耗、硬件成本与运维复杂度换取超大 Scale-Up 域</text>
+
+      <!-- 底部结论栏 -->
+      <rect x="22" y="252" width="776" height="32" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="410" y="272" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600" fill="#5c4d22">物理铁律：Scale-Up 全互联域绝非越大越免费——它受困于铜缆距离极限、交换机基数、光电转换功耗与光模块失效率四重约束！</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-2：Scale-Up 域边界的物理与经济权衡（对照 PDF p.12 SemiAnalysis 报告）。</strong>跨越铜缆距离墙（~2 米）强行扩大全互联域，必须用海量可插拔光模块买单——每 18 个 400G 光模块服务 1 颗计算芯片，将系统功耗推高至 600 kW（单位算力能耗 2.5×）。</div>
+  </div>
+
+  <p>现在，面对“为什么不把整座数据中心全连在一起”这道面试高频题，你可以条理清晰地甩出<strong>四道物理与经济高墙</strong>：</p>
+
+  <ol>
+    <li><strong>铜缆物理衰减墙（Copper Reach Limit）</strong>：在 112G/224G PAM4 超高频信号下，无源铜缆的传输极限仅 <strong>1–2 米</strong>，这意味着低功耗低成本的铜缆全互联天生被锁死在单个机柜（或背靠背双机柜，约 72–144 颗 GPU）之内；</li>
+    <li><strong>光电转换功耗与 BOM 成本墙（Optics Power &amp; Cost Tax）</strong>：一旦跨出机柜就必须换光纤 + 可插拔光模块（直到未来共封装光学 CPO 彻底成熟）。如 CloudMatrix 384 所示，仅 384 颗芯片就需要 <strong>6,912 个 400G 光模块</strong>（平均每颗芯片背负 18 个光模块！），光电转换不仅直接烧掉上百千瓦额外电力（单位 FLOP 功耗升至 2.5×），还让网络 BOM 成本在整机中占比急剧膨胀；</li>
+    <li><strong>交换芯片基数墙（Switch Radix Limit）</strong>：单颗交换芯片的物理引脚与 SerDes 通道数有上限（例如 64–128 个高速端口），要全互联更多芯片就必须堆叠多级交换机（2 层 → 3 层胖树），线缆数与交换机数量呈超线性暴增（\(O(N \log N)\)），且每多一级就多两段光电转换与跳数延迟；</li>
+    <li><strong>大规模故障率墙（Reliability / Blast Radius）</strong>：成千上万个光模块与激光器是数据中心故障率最高的易损件之一（我们将在模块 12 看到 Llama 3 405B 16,384 卡集群的真实故障账本）。把 384 颗甚至几千颗芯片绑进同一个紧耦合 Scale-Up 域，意味着单颗芯片或单条光链路故障的爆炸半径也会同步放大。</li>
+  </ol>
+
+  <p>因此，任何现实世界的 AI 超级计算机，都必然呈现<strong>分层异构结构</strong>：<strong>局部是超高速的 Scale-Up 域（8 卡机内 NVLink、72 卡机柜 NVL72 或 384 卡光超节点），域外是带宽低一个数量级的 Scale-Out 网络（InfiniBand / RoCE / Virgo 交换网）</strong>。软件并行算法的最高艺术，正是顺着这道硬件域边界精准落子！</p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=12">PDF p.12</a></div>
+
+  <h2 id="sec-part1-recap">5 · Part 1 全景收束与通往 Part 2 的桥梁（PDF p.13）</h2>
+
+  <p>走到 PDF 第 13 页（<code>Part 1 recap</code>），我们正式完成了整堂 Lecture 8 第一大部分“集群互连网络与集合通信基础”的全部地基浇筑。Tatsu 用三条极度精炼的命题为 Part 1 画下句号：</p>
+
+  <div class="formula formula-tree no-mathjax">
+    <strong>Part 1 核心公理总结（PDF p.1–13 闭环）</strong><br>
+    ├─ <strong>1. 新的计算基本单元：整座数据中心（New unit of compute – the datacenter）</strong><br>
+    │&nbsp;&nbsp;&nbsp;└─ 单卡算力落后前沿训练需求 3–4 个数量级（ExaFLOPs），单卡 HBM 更装不下百亿/千亿模型 → 必须多卡多机协同<br>
+    ├─ <strong>2. 多机扩展的两条黄金标准（What we want from multi-machine scaling）</strong><br>
+    │&nbsp;&nbsp;&nbsp;├─ <strong>线性显存扩展</strong>：可训练最大参数量（与激活）随卡数 N 线性增长<br>
+    │&nbsp;&nbsp;&nbsp;└─ <strong>线性算力扩展</strong>：有效训练吞吐（Model FLOP/s）随卡数 N 线性增长（MFU 保持平坦）<br>
+    └─ <strong>3. 简洁而锋利的通信与拓扑底座（Simple collective comms primitives &amp; domain hierarchy）</strong><br>
+    &nbsp;&nbsp;&nbsp;&nbsp;├─ 仅靠 5 大集合通信原语（及 All-to-All / P2P），且带宽受限区 All-Reduce = Reduce-Scatter + All-Gather 达到 2Ψ 理论极限<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;└─ 物理网络受限于铜缆/功耗/基数，天然分化为高速 Scale-Up 域（Mesh / NVSwitch）与低速 Scale-Out 网络
+  </div>
+
+  <p>地基已经稳如磐石，工具箱已经备齐。从下一模块（<strong>模块 4 · 朴素数据并行与训练显存灾难</strong>）开始，我们正式踏入 Lecture 8 的核心主战场——<strong>Part 2：分布式并行训练算法演进</strong>！我们将首先检验最直觉的想法“朴素数据并行（Naive DP）”为什么会在一条 <code>16 bytes/param</code> 的混合精度账本上撞得头破血流，以及如何立刻掏出我们在模块 2 磨好的那把手术刀——<code>All-Reduce = Reduce-Scatter + All-Gather</code>——劈开 ZeRO Stage 1、2、3 的显存革命！</p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=13">PDF p.13</a></div>
+
+  <h2 id="sec-quiz">6 · 自测题</h2>
+  <p>完成 Part 1 全部学习后，独立推演以下 5 道分层自测题，检验自己是否真正吃透互连拓扑与域边界工程。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】解释什么是网络的<strong>对分带宽（Bisection Bandwidth）</strong>，并说明为何在 2D/3D Torus 上运行稠密模型的 Ring All-Reduce 不受对分带宽缩放衰减的拖累，而运行大规模 MoE 专家并行的 All-to-All 却会严重撞上对分带宽瓶颈？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>对分带宽定义：</strong>将包含 \(N\) 个节点的网络切成节点数相等（各 \(N/2\) 个）的两半时，所有跨过该切面的链路总带宽的最小值，称为该网络的对分带宽。它衡量“集群左半边与右半边同时发生随机全对全通信时的最大总吞吐上限”。</p>
+        <p><strong>两种流量的本质差异：</strong></p>
+        <ul>
+          <li><strong>稠密模型 Ring All-Reduce（高度局部化）</strong>：每颗芯片只和物理紧邻的下一跳芯片交换数据（每条消息仅走 1 跳），绝大多数流量根本不穿越全局中线；每个节点同时打满全部 4 条（2D）或 6 条（3D）本地近邻 ICI 链路即可，因此单卡吞吐与总规模 \(N\) 无关。</li>
+          <li><strong>MoE 专家并行 All-to-All（全局非结构化）</strong>：每个 Token 动态路由到均匀分布在全网的任意专家，平均有 <strong>50% 的数据包必须从网络左半边跨越中线到达右半边</strong>（另 50% 反向跨越）。在 3D Torus 上总对分带宽仅按 \(O(N^{2/3})\) 增长，平摊到每颗芯片上的跨半网带宽按 \(O(N^{-1/3})\) 萎缩，且每个包要经过 \(O(N^{1/3})\) 跳不断争用中间芯片的转发链路，从而成为致命瓶颈。</li>
+        </ul>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【数学推导】考虑一个 \(k \times k \times k\) 的 3D Torus（共 \(N = k^3\) 颗芯片，每颗芯片拥有 6 个双向端口、每个方向单向带宽为 \(b\)）。(a) 推导把该 3D Torus 沿某一个坐标轴对半切开时的总单向对分带宽（注意 Torus 有边界环回线！）；(b) 假设每个芯片都在做均匀全对全（All-to-All）通信，需要向其他 \(N-1\) 颗芯片总共发送 \(\Psi\) 字节（其中约一半发往另一半切面），推导对分带宽给出的理论最短通信时间下界，并说明它随 \(N\) 的缩放阶。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>(a) 3D Torus 单向对分带宽推导：</strong></p>
+        <p>沿 \(x\) 轴将立方体切成左右两半（各含 \(k^2 \times (k/2)\) 颗芯片）。穿过中间切面的 \(x\) 方向直连边有 \(k^2\) 条；但因为是 <strong>Torus（带首尾环回线）</strong>，最左面与最右面之间还有另外 \(k^2\) 条环回边也跨越了左右两半！因此从左半边指向右半边的单向跨切面链路总数恰好为 <strong>\(2k^2\) 条</strong>，总单向对分带宽为：</p>
+        <div class="formula">\[B_{\text{bisect}}^{\text{uni}} = 2 k^2 b = 2 N^{2/3} b\]</div>
+        <p>（双向对分带宽为 \(4k^2 b = 4 N^{2/3} b\)。）</p>
+        <p><strong>(b) 均匀 All-to-All 的对分下界耗时：</strong></p>
+        <p>左半边共有 \(N/2\) 颗芯片，每颗芯片有 \(\frac{N/2}{N-1}\Psi \approx \frac{1}{2}\Psi\) 字节需要发给右半边的芯片，因此从左向右穿越切面的总字节数约为 \(V_{\text{cross}} \approx \frac{N}{2} \cdot \frac{\Psi}{2} = \frac{N\Psi}{4}\)。除以单向对分带宽 \(2 N^{2/3} b\)，得下界耗时：</p>
+        <div class="formula">\[T_{\text{A2A}}^{\text{3D-Torus}} \;\ge\; \frac{N\Psi / 4}{2 N^{2/3} b} \;=\; \frac{N^{1/3} \Psi}{8 b} \;=\; \frac{k \Psi}{8 b}\]</div>
+        <p>可见耗时随芯片总数按 <strong>\(O(N^{1/3})\)（即边长 \(k\)）线性恶化</strong>！对比无阻塞交换网（\(B_{\text{bisect}}^{\text{uni}} = \frac{N}{2} b_{\text{port}}\)），其 All-to-All 耗时恒定为 \(O(1)\)，不随规模 \(N\) 增长。这正是 Bill Dally 在 PDF p.10 所强调的数学根源。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【手算核算】对照 PDF p.12 的 SemiAnalysis 表格数据，验证表格中“单芯片级”到“整系统级”的几组乘积关系：(a) 核对 NVIDIA GB200 NVL72（72 芯）与 Huawei CloudMatrix 384（384 芯）的 BF16 稠密总算力、总 HBM 容量与总 Scale-Up 带宽；(b) 假设一座数据中心园区被电网严格限电 <strong>10 MW（10,000 kW）</strong>，分别计算该电力上限能部署多少套 NVL72 与多少套 CM384，以及两套方案在 10 MW 电力红线下各自能交付的总 BF16 PFLOPS 与总 HBM TB 容量！</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>(a) 单芯 → 系统乘积精确复核：</strong></p>
+        <ul>
+          <li><strong>GB200 NVL72（72 芯）</strong>：总算力 \(72 \times 2{,}500\;\mathrm{TF} = \mathbf{180\;\mathrm{PFLOPS}}\)；总 HBM \(72 \times 192\;\GB = 13{,}824\;\GB \approx \mathbf{13.8\;\TB}\)；总 Scale-Up 带宽 \(72 \times 7{,}200 = \mathbf{518{,}400\;\mathrm{Gb/s}}\)，与原表分毫不差！</li>
+          <li><strong>CloudMatrix 384（384 芯）</strong>：总算力 \(384 \times 780\;\mathrm{TF} = 299.52 \approx \mathbf{300\;\mathrm{PFLOPS}}\)；总 HBM \(384 \times 128\;\GB = 49{,}152\;\GB \approx \mathbf{49.2\;\TB}\)；总 Scale-Up 带宽 \(384 \times 2{,}800 = \mathbf{1{,}075{,}200\;\mathrm{Gb/s}}\)，同样严丝合缝！</li>
+        </ul>
+        <p><strong>(b) 10 MW（10,000 kW）电力上限下的总产出核算：</strong></p>
+        <ul>
+          <li><strong>GB200 NVL72（145 kW/套）</strong>：可部署 \(\lfloor 10{,}000 / 145 \rfloor = \mathbf{68\;\text{套}}\)（约 4,896 颗 GPU）。交付总算力 \(68 \times 180 = \mathbf{12{,}240\;\mathrm{PFLOPS}}\)（12.24 ExaFLOPS），总 HBM 容量 \(68 \times 13.8 = \mathbf{938.4\;\TB}\)。</li>
+          <li><strong>CloudMatrix 384（599.821 kW/套）</strong>：可部署 \(\lfloor 10{,}000 / 599.821 \rfloor = \mathbf{16\;\text{套}}\)（6,144 颗芯片）。交付总算力 \(16 \times 300 = \mathbf{4{,}800\;\mathrm{PFLOPS}}\)（4.80 ExaFLOPS，仅为 NVL72 的 39%，对应 0.81 vs 2.00 W/TFLOP 的 2.5× 差距！），但总 HBM 容量高达 \(16 \times 49.2 = \mathbf{787.2\;\TB}\)（与 NVL72 接近，因为单 TB 容量功耗仅差 1.2×：10.5 vs 12.2 kW/TB！）。</li>
+        </ul>
+        <p>这一核算清晰揭示了工程取舍：<strong>在电力受限场景下，单卡先进制程 + 铜缆单柜在总算力上优势巨大；而在单域需要装下超大 MoE 权重与大显存带宽（如超高并发长上下文推理 Decode）时，384 芯大域的 49.2 TB 统一池化内存展现出了极强的系统级韧性。</strong></p>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【系统权衡】PDF p.11 显示 Google 在 TPU8i/t 中转向了类树状层级全互联和 Virgo 交换式网络。请站在架构师视角回答：在 MoE 成为主流的今天，Google 为什么不干脆像 NVIDIA 一样彻底抛弃芯片直连、从 2 颗芯片开始就全部走外部电交换机？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>因为哪怕在 MoE 时代，大模型训练的大部分流量依然具有极强的局部性（如 DP 梯度同步、Attention 层的 TP/SP 与 PP），且全互联外部交换机的成本与功耗实在太高。采取<strong>混合/分层拓扑</strong>才是帕累托最优：</p>
+        <ul>
+          <li><strong>小尺度内（如板内 4 芯、机柜内 32 芯）</strong>：物理距离极短（数十厘米内），可以直接用 PCB 走线或廉价短铜缆做成无交换机（或极低开销）的高基数直连全互联，既零跳延迟、又省下大量交换芯片和光电功耗；</li>
+          <li><strong>中大尺度（跨机柜 Scale-Out / 大范围 EP 路由）</strong>：再引入 2 层无阻塞交换网（如 <strong>Virgo</strong>）或层级全互联，专门承接跨越数百上千芯片的稀疏 MoE All-to-All 与弹性多园区扩展。</li>
+        </ul>
+        <p>换言之，现代顶尖系统不是“非 Mesh 即 Tree”的二选一，而是<strong>“低层级靠直连/铜缆死守极致能效，高层级靠交换网络补齐 MoE 的全局扁平路由”</strong>。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】某团队刚从 128 张 H100（16 台 8 卡机，InfiniBand Fat-Tree）集群迁移到一块 128 芯片的 3D Torus（4×4×8）TPU 切片上训练一个 256 专家的稀疏 MoE 模型。他们把原本在 GPU 上跑得飞快的并行配方（\(\EP = 64,\; \DP = 2\)，跨 64 张卡做全范围 MoE All-to-All）原封不动照搬过去，结果发现 Step Time 里超过 65% 都卡在了 <code>All-to-All</code> 通信上。请诊断根因，并提出两条针对 Torus 拓扑的并行策略调整建议。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>根因诊断：</strong>在 GPU 的无阻塞 InfiniBand Fat-Tree（或大 NVSwitch 域）上，64 路 \(\EP\) 的 <code>All-to-All</code> 享有恒定 2 跳延迟和满对分带宽；但照搬到 \(4\times 4\times 8\) 的 3D Torus 上，64 路 \(\EP\) 必须跨越至少 \(4\times 4\times 4\) 的三维体块，半数 Token 每次都要穿越 Torus 对分切面并走多跳中继，直接撞上了我们在第 2 题推导的 \(O(N^{1/3})\) 对分瓶颈与多跳拥塞墙。</p>
+        <p><strong>两条针对性优化建议：</strong></p>
+        <ol>
+          <li><strong>收缩 \(\EP\) 域尺寸并贴合紧凑局部子网格（Sub-mesh）</strong>：把 \(\EP\) 从 64 收缩到更小的紧凑子块（例如 \(2\times 2\times 2 = 8\) 或 \(2\times 2\times 4 = 16\) 芯，对应更小的直径与更高的单位芯片对分带宽），把省下来的并行度交给极度契合 3D Torus 近邻环通信的 \(\DP\) / \(\FSDP\)（沿最长的 8-芯片轴做 Ring Reduce-Scatter / All-Gather！）；</li>
+          <li><strong>引入拓扑感知路由限制（Node/Sub-mesh-Limited Routing）</strong>：仿照 DeepSeek-V3 的节点受限路由思想（模块 12），在门控路由器中约束每个 Token 最多只发往距离最近（或少数几个相邻子块）的专家组，人为在算法层注入空间局部性，让 MoE 流量重新适配 Torus 的物理几何！</li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_02.html"><span class="dir">← 上一模块</span>模块 2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>模块 4 · 朴素数据并行与训练显存灾难</a>
+  </div>
+</div></main>
+</body>
+</html>

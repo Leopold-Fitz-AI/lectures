@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 12 · 前沿开源大模型配方全景与全讲总复盘 · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html" class="active">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">MODULE 12 · 第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+<h1>前沿开源大模型配方全景与全讲总复盘</h1>
+<p class="lede">所有的并行理论、公式与经验法则，最终都要接受万卡级真实训练集群的残酷检验。在本讲的收官模块里，我们逐一打开幻灯片 p.63–72 点名的<strong>八大前沿开源模型家族</strong>（<strong>Dolma/OLMo、DeepSeek &amp; V3、Yi &amp; Yi-Lightning、Llama 3 405B、Gemma 2、Mixtral 8×22B、Nemotron 3 Super 120B-A12B、Qwen 3</strong>）的底层并行配方与硬件故障日志，亲眼见证前十一个模块学到的每一条原则如何在真实世界中开花结果、又在什么边界下演化出全新突破；最后站在 PDF p.73 的终点回望，将整堂 Lecture 8 熔铸为一张伴随你整个大模型系统生涯的<strong>并行训练大统一心智地图</strong>。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页内容</div>
+  <ol>
+    <li><a href="#sec-early-dense-moe">配方解剖（上）：Dolma / OLMo · DeepSeek &amp; V3 · Yi &amp; Yi-Lightning</a></li>
+    <li><a href="#sec-llama3">万卡巨兽与硬件可靠性尸检：Llama 3 405B 4D 配置与 54 天故障全表</a></li>
+    <li><a href="#sec-tpu-frontier-moe">配方解剖（下）：Gemma 2（TPU）· Mixtral 8×22B · Nemotron 3（1M）· Qwen 3</a></li>
+    <li><a href="#sec-overview-table">八大前沿模型全景总表与三大时代规律</a></li>
+    <li><a href="#sec-grand-recap">Lecture 8 全讲 12 模块大统一总复盘与 6 步集群诊断清单</a></li>
+    <li><a href="#sec-quiz">终极综合自测题（6 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-early-dense-moe">1 · 配方解剖（上）：Dolma / OLMo · DeepSeek &amp; V3 · Yi &amp; Yi-Lightning</h2>
+
+<h3>1.1 Dolma / OLMo 7B：纯 FSDP 极简主义的教科书范例（PDF p.63）</h3>
+
+<p>幻灯片 p.63 截取了 AI2 开源大模型 <strong>OLMo（训练语料 Dolma）</strong> 论文第 3.1 节 <em>Distributed Training Framework</em> 的原文（注：幻灯片底部文字把 <code>FSDP</code> 笔误拼成了 <code>FDSP</code>）：</p>
+<ul>
+  <li><strong>核心策略</strong>：纯 <strong>PyTorch FSDP（ZeRO-3）</strong>，零 TP、零 PP！在 7B 规模下，模型总静态状态仅 \(16\text{ B} \times 7\text{B} \approx 112\text{ GB}\)，跨单机 8 卡或小集群切分后每卡静态显存极轻，轻松装入单卡。</li>
+  <li><strong>批大小设计</strong>：单卡 micro-batch 为 <strong>4,096 tokens/GPU</strong>（2 条 2048 序列）。OLMo-1B 与 OLMo-7B 采用恒定全局批大小 <strong>~4M tokens</strong>（2,048 条 × 2,048 长度）；而 <strong>OLMo-65B</strong> 采用批大小热身（Batch Size Warmup）——从 ~2M tokens（1,024 条）起步，每训练 100B tokens 翻倍一次，直至达到 ~16M tokens（8,192 条）。</li>
+  <li><strong>混合精度细节（回扣模块 4）</strong>：结合 FSDP 内置选项与 <code>torch.amp</code>，强制 Softmax 等敏感算子全程保持 FP32，其余算子跑 BF16；<strong>每张卡本地分片保存的权重副本与优化器状态全部保持 FP32</strong>，仅在前向/反向 <code>AllGather</code> 物化整块 Transformer 权重时临时转为 BF16，而跨卡梯度归约（<code>ReduceScatter</code>）同样在 <strong>FP32</strong> 精度下完成！</li>
+  <li><strong>为什么不加 TP/PP？</strong>直接回扣模块 11 §1 的 \(B/N\) 曲线：对于 7B 模型与 4M 全局 Batch Size，每卡分到的 token 数远超 \(B/N &gt; 850\) 的相变阈值，纯 FSDP 稳稳落在 Compute-bound 区，无需为 TP/PP 付出任何代码复杂度与气泡税！</li>
+</ul>
+
+<h3>1.2 DeepSeek（Dense）到 DeepSeek-V3（671B-A37B MoE）：工程极限的代际跃迁（PDF p.64）</h3>
+
+<p>幻灯片 p.64 先引用了初代 <strong>DeepSeek LLM</strong> 论文第 2.4 节（自研轻量框架 <code>HAI-LLM</code>），再在下方亮出了震撼全行业的 <strong>DeepSeek-V3</strong> 配方：</p>
+<ul>
+  <li><strong>初代 DeepSeek（稠密 7B / 67B）</strong>：经典的 Megatron 3D+SP+ZeRO-1 满配——\(\DP\)（配 ZeRO-1 优化器切分）+ \(\TP\) + \(\SP\) + <strong>1F1B \(\PP\)</strong> + FlashAttention。细节拉满：把最后一个微批次的反向传播与 ZeRO-1 的 \(\ReduceScatter\) 重叠、把 GEMM 与 SP 的 \(\AllGather/\ReduceScatter\) 重叠；融合 LayerNorm、GEMM 与 Adam 更新；BF16 训练 + FP32 梯度累积；甚至手写了 <strong>In-place Cross-Entropy CUDA 内核</strong>——在片上寄存器把庞大的 BF16 词表 logits 实时转成 FP32 算完交叉熵与 BF16 梯度后，直接<strong>原地覆写 logits 显存</strong>，省去整张 FP32 logits 巨表！</li>
+  <li><strong>DeepSeek-V3（671B 总参 / 37B 激活，256 路由专家 + 1 共享专家，2,048×H800）</strong>：彻底颠覆传统 3D 模板，采用：
+    <div class="formula">\[
+      \text{DeepSeek-V3 原生配置：}\quad \PP = \mathbf{16}, \quad \EP = \mathbf{64}\text{（跨 8 个节点）}, \quad \TP = \mathbf{1}\text{（完全关闭张量并行！）}, \quad \ZeRO\text{-1}
+    \]<small>配合 <strong>1F1B A2A Overlap（DualPipe 双向流水线）</strong>、原生 <strong>FP8 细粒度量化</strong>（将 Dispatch 通信量直接再砍半！）以及 MLA 低秩 KV 压缩。为什么敢彻底放弃 TP（\(\TP=1\)）却大胆把 EP 跨 8 个节点拉到 64？因为：① 256 个细粒度专家单专家极窄（\(d_{\text{ff}}=2048\)），开 TP 会毁掉 GEMM 效率（模块 10 §2）；② H800 的 NVLink 带宽被阉割过半，关掉同步阻塞的 TP 彻底消灭了层内临界路径等待；③ 借助受限节点路由（每 token 最多去 4 个节点）+ DualPipe 把跨节点 All-to-All 完全藏在计算背后，把 2,048 张“降配版”H800 压榨出了惊人的端到端效率！</small></div>
+  </li>
+</ul>
+
+<h3>1.3 Yi 到 Yi-Lightning（2025）：稠密 3D 到稀疏 EP 的同频转向（PDF p.65）</h3>
+
+<p>幻灯片 p.65 展示了零一万物 <strong>Yi</strong> 论文的 <em>Performance and Cost Efficiency</em> 段落及 2025 年 <strong>Yi-Lightning</strong> 的演化：</p>
+<ul>
+  <li><strong>初代 Yi（6B / 34B 稠密）</strong>：四板斧齐出——(1) <strong>ZeRO-1</strong> 切分优化器状态；(2) 精心调校机内 \(\TP\) + 跨机 \(\PP\) 3D 并行，甚至把单卡显存压到<strong>完全免除激活重计算（avoid using activation checkpointing）</strong>，省下那 33% 的重算算力税（呼应模块 11 自测题 5！）；(3) FlashAttention + JIT 算子融合；(4) <strong>拓扑感知资源分配（Topology-aware ranking strategy）</strong>，在典型的 Fat-Tree 网络中将通信最密的进程组绑定到同一叶交换机下，最大限度减少跨多层交换机跳数。</li>
+  <li><strong>Yi-Lightning（2025）</strong>：迈向 MoE 架构后，与 DeepSeek-V3 殊途同归——<strong>直接用专家并行（EP）取代了张量并行（TP）</strong>！</li>
+</ul>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=63">PDF p.63</a> <a class="chip" href="../../lecture_08.pdf#page=64">PDF p.64</a> <a class="chip" href="../../lecture_08.pdf#page=65">PDF p.65</a></div>
+
+<h2 id="sec-llama3">2 · 万卡巨兽与硬件可靠性尸检：Llama 3 405B 4D 配置与 54 天故障全表</h2>
+
+<p>如果说 DeepSeek-V3 代表了 2025 年超巨型 MoE 集群的工艺巅峰，那么 Meta 的 <strong>Llama 3 405B</strong>（16,384 张 NVIDIA H100 80GB，BF16 理论峰值 989 TFLOP/s）就是人类历史上最透明、最详尽的<strong>万卡稠密模型 4D 并行工程实录</strong>（PDF p.66–67）。</p>
+
+<h3>2.1 三阶段 4D 并行精确配置表与网络感知序 <code>[TP, CP, PP, DP]</code>（PDF p.66）</h3>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>训练阶段（PDF p.66 原表）</th>
+      <th>总 GPU 数</th>
+      <th>\(\TP\)</th>
+      <th>\(\CP\)</th>
+      <th>\(\PP\)</th>
+      <th>\(\DP\)<br>(FSDP)</th>
+      <th>序列长度</th>
+      <th>Batch / DP</th>
+      <th>Tokens / Batch</th>
+      <th>单卡实测<br>(TFLOP/s)</th>
+      <th>BF16 MFU</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Stage 1</strong>（初期 / 8K 集群）</td>
+      <td>8,192</td><td><strong>8</strong></td><td>1</td><td><strong>16</strong></td><td>64</td><td>8,192</td><td>32</td><td>16M</td><td><strong>430</strong></td><td><strong>43%</strong></td>
+    </tr>
+    <tr>
+      <td><strong>Stage 2</strong>（主预训练 / 16K 集群）</td>
+      <td>16,384</td><td><strong>8</strong></td><td>1</td><td><strong>16</strong></td><td><strong>128</strong></td><td>8,192</td><td>16</td><td>16M</td><td><strong>400</strong></td><td><strong>41%</strong></td>
+    </tr>
+    <tr>
+      <td><strong>Stage 3</strong>（128K 长上下文退火）</td>
+      <td>16,384</td><td><strong>8</strong></td><td><strong>16</strong></td><td><strong>16</strong></td><td><strong>8</strong></td><td><strong>131,072</strong></td><td>16</td><td>16M</td><td><strong>380</strong></td><td><strong>38%</strong></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>请仔细核验表中每一行的数学自洽性，并读透三行之间 MFU 缓降（<strong>43% → 41% → 38%</strong>）背后的系统因果链：</p>
+<ol>
+  <li><strong>总卡数与总 Token 数的精确守恒</strong>：
+    <ul>
+      <li>Stage 1：\(8 \times 1 \times 16 \times 64 = 8{,}192\) 卡；全局批 token 数 \(= \DP \times (\text{Batch/DP}) \times \text{SeqLen} = 64 \times 32 \times 8192 = \mathbf{16{,}777{,}216}\)（精确 16M）！</li>
+      <li>Stage 2：集群翻倍到 16,384 卡，保持全局批大小 16M 不变（避免踩穿收敛临界批大小！），于是 \(\DP\) 从 64 翻倍到 128，但 <code>Batch size/DP</code> 被迫从 32 腰斩至 16——在 \(\PP=16\) 的深流水线上，每份副本的微批数减半导致气泡占比微升、同时外层 128 路 FSDP 的跨机架流量增加，因此单卡吞吐从 430 缓降至 400 TFLOP/s（MFU 43% → 41%），依然拿到了接近 <strong>1.86×</strong> 的近线性强扩展加速！</li>
+      <li>Stage 3：上下文长度暴涨 <strong>16 倍</strong>（8,192 → 131,072）！为守住 16,384 张卡和 16M tokens/batch 两个硬约束，Meta 精准地把 16 路卡位从 \(\DP\) 划拨给 \(\CP\)（\(\DP: 128 \to 8\)，\(\CP: 1 \to 16\)，验算 \(8 \times 16 \times 16 \times 8 = 16{,}384\)，且 \(8 \times 16 \times 131{,}072 = 16\text{M}\)）！因为 \(\CP=16\) 引入了环形 KV 通信且 128K 序列下 \(O(s^2)\) 的 Attention 算子占比大幅抬头，MFU 温和回落至 <strong>38%</strong>（380 TFLOP/s）——在 128K 上下文与 1.6 万卡规模下堪称工程奇迹！</li>
+    </ul>
+  </li>
+  <li><strong>网络感知并行维度嵌套序 <code>[TP, CP, PP, DP]</code>（PDF p.66 下半段原文）</strong>：最内层的 \(\TP=8\) 要求最高带宽和最低延迟，死锁在单台 8 卡 H100 服务器 NVLink 内部；往外依次是 \(\CP\)、\(\PP\)；最外层的 \(\DP\)（Meta 采用 FSDP）横跨庞大的多跳 RoCE/IB 数据中心网络，因为它可以利用<strong>异步预取分片权重（asynchronously prefetching sharded model weights）和异步归约梯度</strong>完美容忍跨机架的高延迟！此外，Meta 专门开发了<strong>显存估算器（memory consumption estimator）与性能预测工具（performance-projection tool）</strong>，在烧钱跑真机之前先在数学模型里搜索全局最优并行元组。</li>
+</ol>
+
+<h3>2.2 万卡集群的另一面：54 天 419 次硬件故障全尸检（PDF p.67 Table 5）</h3>
+
+<p>翻到幻灯片 p.67，讲师专门用一整页敲响了纸面理论最容易忽略的现实警钟：<strong>“Side note – Lots of GPU failures at this scale!”</strong> 当你把 16,384 张功耗 700W 的 H100、数万条高速光模块、数千台主机和几十万颗 HBM3 颗粒捆绑在同一个同步 All-Reduce 训练任务里时，<strong>只要全集群里任意 1 张卡掉线，整套 16,384 卡同步作业就会瞬间全军停摆！</strong></p>
+
+<p>在 Llama 3 405B 预训练的一段 <strong>54 天</strong>实测窗口内，Meta 记录了整整 <strong>419 次意外训练中断</strong>（平均每天 <strong>7.76 次</strong>，相当于<strong>每隔 3.1 小时就发生一次集群级崩溃</strong>！），其中约 <strong>78%</strong> 归因于确认或疑似硬件故障。下面是幻灯片 p.67 原表 Table 5 的完整数据与可视化剖析：</p>
+
+<!-- 原创高清 SVG 12-1：Llama 3 405B 54 天 419 次硬件故障归因水平条形图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Llama 3 405B 16384 卡 54 天预训练 419 次意外中断根因分布条形图">
+    <rect x="0" y="0" width="820" height="330" rx="10" fill="#faf8f3"/>
+    <text x="410" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">Llama 3 405B（16,384×H100 · 54 天）意外中断 Top 根因分布（PDF p.67 Table 5）</text>
+    <text x="410" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#78705d">总计 419 次意外中断（平均每 3.1 小时 1 次）· 约 78% 源于确认或疑似硬件故障 · GPU 与 HBM3 合占半壁江山</text>
+
+    <!-- 背景面板 -->
+    <rect x="20" y="54" width="780" height="260" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+
+    <!-- 图例 -->
+    <rect x="440" y="66" width="12" height="10" rx="2" fill="#a1522c"/>
+    <text x="456" y="75" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">GPU 硬件类</text>
+    <rect x="526" y="66" width="12" height="10" rx="2" fill="#605690"/>
+    <text x="542" y="75" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">软件/依赖类</text>
+    <rect x="616" y="66" width="12" height="10" rx="2" fill="#9c7a2a"/>
+    <text x="632" y="75" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">网络/维护类</text>
+    <rect x="704" y="66" width="12" height="10" rx="2" fill="#1f5a4c"/>
+    <text x="720" y="75" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">主机/其他</text>
+
+    <!-- 柱子基线 x=228, 最大宽度 450px 对应 148 次 (约 3.04 px/次) -->
+    <!-- 1. Faulty GPU: 148 (30.1%) -->
+    <text x="220" y="102" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">Faulty GPU (GPU 损坏)</text>
+    <rect x="228" y="90" width="450" height="16" rx="3" fill="#a1522c"/>
+    <text x="686" y="102" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#a1522c">148 (30.1%)</text>
+
+    <!-- 2. GPU HBM3 Memory: 72 (17.2%) -->
+    <text x="220" y="126" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">GPU HBM3 显存故障</text>
+    <rect x="228" y="114" width="219" height="16" rx="3" fill="#a1522c" fill-opacity="0.82"/>
+    <text x="455" y="126" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#a1522c">72 (17.2%)</text>
+
+    <!-- 3. Software Bug: 54 (12.9%) -->
+    <text x="220" y="150" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#2a251d">Software Bug (软件缺陷)</text>
+    <rect x="228" y="138" width="164" height="16" rx="3" fill="#605690"/>
+    <text x="400" y="150" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#605690">54 (12.9%)</text>
+
+    <!-- 4. Network Switch/Cable: 35 (8.4%) -->
+    <text x="220" y="174" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#2a251d">Network Switch / Cable</text>
+    <rect x="228" y="162" width="106" height="16" rx="3" fill="#9c7a2a"/>
+    <text x="342" y="174" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#9c7a2a">35 (8.4%)</text>
+
+    <!-- 5. Host Maintenance: 32 (7.6%) -->
+    <text x="220" y="198" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#2a251d">Host Maintenance (非计划维护)</text>
+    <rect x="228" y="186" width="97" height="16" rx="3" fill="#9c7a2a" fill-opacity="0.72"/>
+    <text x="333" y="198" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#9c7a2a">32 (7.6%)</text>
+
+    <!-- 6. GPU SRAM: 19 (4.5%) -->
+    <text x="220" y="222" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#2a251d">GPU SRAM 显存</text>
+    <rect x="228" y="210" width="58" height="16" rx="3" fill="#a1522c" fill-opacity="0.65"/>
+    <text x="294" y="222" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#a1522c">19 (4.5%)</text>
+
+    <!-- 7. GPU System Processor: 17 (4.1%) -->
+    <text x="220" y="246" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#2a251d">GPU System Processor</text>
+    <rect x="228" y="234" width="52" height="16" rx="3" fill="#a1522c" fill-opacity="0.55"/>
+    <text x="288" y="246" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#a1522c">17 (4.1%)</text>
+
+    <!-- 8. NIC + NCCL + SDC + Thermal: 7+7+6+6=26 -->
+    <text x="220" y="270" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#2a251d">NIC(7) · NCCL超时(7) · SDC(6) · 温控(6)</text>
+    <rect x="228" y="258" width="79" height="16" rx="3" fill="#1f5a4c" fill-opacity="0.8"/>
+    <text x="315" y="270" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#1f5a4c">26 (合计 6.2%)</text>
+
+    <!-- 9. 长尾 Host/Dep: SSD(3)+PSU(3)+Chassis(2)+IO(2)+Dep(2)+CPU(2)+SysMem(2)=16 -->
+    <text x="220" y="294" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#2a251d">长尾项（SSD/电源/机箱/CPU/内存等 7 项）</text>
+    <rect x="228" y="282" width="49" height="16" rx="3" fill="#1f5a4c" fill-opacity="0.5"/>
+    <text x="285" y="294" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#1f5a4c">16 (合计 3.9%)</text>
+
+    <!-- 右侧特别警示框：SDC -->
+    <rect x="524" y="142" width="256" height="150" rx="7" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="4,2"/>
+    <text x="652" y="164" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#a1522c">万卡集群最隐蔽的杀手：SDC (6 次)</text>
+    <text x="538" y="185" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">• 硬件不报错也不宕机，却悄悄算出错误</text>
+    <text x="538" y="201" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">  浮点数，通过 AllReduce 污染全网梯度！</text>
+    <text x="538" y="222" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">• 工程对策：高频异步内存 Checkpoint +</text>
+    <text x="538" y="238" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#4c4636">  自动坏卡隔离重调度 + 周期性确定性校验，</text>
+    <text x="538" y="254" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#1f5a4c">  最终 Meta 将集群有效训练时长推至 &gt;90%!</text>
+    <text x="538" y="278" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#78705d">注：原论文表 5 忠实印制首行 148 对应 30.1%</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 12-1</strong> · 精准复刻 Llama 3 405B 论文 Table 5（PDF p.67）。16,384 张 GPU 规模下，单纯的 <strong>Faulty GPU（148 次）+ HBM3 故障（72 次）+ SRAM（19 次）+ GSP（17 次）+ SDC（6 次）+ 热传感器（6 次）</strong> 六项 GPU 内部组件合计达 268 次中断；另外包括软件 Bug 54 次、网络交换机/线缆 35 次、主机非计划维护 32 次、NIC 7 次、NCCL Watchdog 超时 7 次，以及 SSD/电源各 3 次、机箱/IO 扩展板/依赖/CPU/系统内存各 2 次。</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=66">PDF p.66</a> <a class="chip" href="../../lecture_08.pdf#page=67">PDF p.67</a></div>
+
+<h2 id="sec-tpu-frontier-moe">3 · 配方解剖（下）：Gemma 2 · Mixtral 8×22B · Nemotron 3（1M）· Qwen 3</h2>
+
+<h3>3.1 Gemma 2（2B / 9B / 27B）：Google TPU 3D 网格与零流水线哲学（PDF p.68）</h3>
+
+<p>把视角从 NVIDIA GPU 集群切换到 Google TPU Pod（幻灯片 p.68，引用 Gemma 2 论文第 3.3 节 <em>Compute Infrastructure</em>），你会立刻看到硬件拓扑如何重塑并行配方：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>Gemma 2 模型</th><th>TPU 硬件与 3D 网格形状</th><th>总芯片数</th><th>数据并行 (\(\DP\))</th><th>模型并行 (\(\text{MP} = \TP+\SP\))</th><th>\(\PP\)</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Gemma 2 2B</strong></td><td>TPUv5e · <code>2 × 16 × 16</code></td><td>512</td><td>512-way</td><td>1-way（无切分）</td><td>0（无）</td></tr>
+    <tr><td><strong>Gemma 2 9B</strong></td><td>TPUv4 · <code>8 × 16 × 32</code></td><td>4,096</td><td>1,024-way</td><td>4-way</td><td>0（无）</td></tr>
+    <tr><td><strong>Gemma 2 27B</strong></td><td>TPUv5p · <code>8 × 24 × 32</code></td><td>6,144</td><td><strong>768-way</strong></td><td><strong>8-way</strong></td><td>0（无）</td></tr>
+  </tbody>
+</table>
+</div>
+
+<ul>
+  <li><strong>配方核心</strong>：<strong>ZeRO-3（分片优化器与权重）+ MP（TP + SP）+ DP</strong>，配合 <strong>单控制器 JAX + GSPMD 自动切分器 + MegaScale XLA 编译器</strong>；当扩展超过单个 TPU Pod 时，借 <strong>Pathways</strong> 系统在数据中心网络上做跨 Pod 数据副本梯度归约。</li>
+  <li><strong>为什么 27B 用了 6,144 颗芯片却完全不用 \(\PP\)？</strong>原因有二：① 27B 经过 8 路 MP + ZeRO-3 切分后已轻松装入 TPUv5p 高速 HBM，无需引入带气泡的流水线；② TPU 拥有全 Pod 统一超高速 3D Toroidal ICI 网格（模块 3），没有 GPU“8 卡 NVLink 悬崖跳变到慢速 IB”的剧烈带宽断层，因此 <code>FSDP/ZeRO-3 + MP</code> 就能一路平推数千芯片！</li>
+</ul>
+
+<h3>3.2 Mixtral 8×7B &amp; 8×22B：经典 Megatron MoE 黄金组合（PDF p.69）</h3>
+
+<p>幻灯片 p.69 引用了 Megatron-Core 官方 MoE 基准配置表，完整对比了三款代表性 MoE：</p>
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>模型（PDF p.69 原表）</th><th>规模</th><th>GPU 数</th><th>\(\TP\)</th><th>\(\PP\)</th><th>\(\CP\)</th><th>\(\EP\)</th><th>推算 \(\DP\)（验算）</th><th>配置说明（Configuration Notes）</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Mixtral 8×7B</strong></td><td>8×7B</td><td>64</td><td>1</td><td>4</td><td>1</td><td><strong>8</strong></td><td>2（\(1\times 4\times 1\times 8\times 2 = 64\)）</td><td><code>EP=8 for 8 experts</code>（一卡一专家，零重排！）</td></tr>
+    <tr><td><strong>Mixtral 8×22B</strong></td><td>8×22B</td><td>256</td><td><strong>4</strong></td><td><strong>4</strong></td><td>1</td><td><strong>8</strong></td><td>2（\(4\times 4\times 1\times 8\times 2 = 256\)）</td><td><code>TP+PP+EP for large MoE</code></td></tr>
+    <tr><td><strong>DeepSeek-V3</strong>（Megatron 复现）</td><td>671B</td><td>1,024</td><td>2</td><td>16</td><td>1</td><td><strong>64</strong></td><td>1（EP 已含 64 路）</td><td><code>Massive MoE with 256 experts</code></td></tr>
+  </tbody>
+</table>
+</div>
+<p>留意 Mixtral 8×7B 到 8×22B 的跃迁：8×7B 单专家较小，严守 <code>TP=1, EP=8</code>；到了 8×22B（单专家 22B 级、总参 141B），单卡放不下完整单个专家及其激活，因此在保持 <code>EP=8</code>（一卡一专家槽位）和 <code>PP=4</code> 的基础上，谨慎打开了 <code>TP=4</code>！</p>
+
+<h3>3.3 Nemotron 3 Super 120B-A12B（1M 超长上下文）：GB200 NVL72 + Parallel Folding 的终极秀场（PDF p.70）</h3>
+
+<p>幻灯片 p.70 截取了 NVIDIA <strong>Nemotron 3 Super 120B-A12B</strong> 长上下文扩展阶段（LC-Phase）的原文，这组数字堪称当代硬件与算法协同演化的活标本：</p>
+<ul>
+  <li><strong>训练任务</strong>：在预训练末尾增加持续预训练（CPT），使用恒定学习率 \(4.5 \times 10^{-6}\)、极小的<strong>全局批大小 16（global batch size = 16）</strong>，先在 <strong>1,048,576（1M tokens！）</strong> 超长上下文上训练 34B tokens（20% 文档 QA + 80% Phase 2 降采样数据），随后交替使用 1M 与 4K 序列再训练 17B tokens 以防数学基准退化。</li>
+  <li><strong>震撼的并行配置</strong>：在 <strong>GB200 GPU</strong> 上采用 <strong><code>TP = 2, PP = 0 (即无 PP), CP = 64, EP = 64</code></strong>！</li>
+  <li><strong>深度解密三个“为什么”</strong>：
+    <ol>
+      <li><strong>为什么 \(\CP = 64\)？</strong>1,048,576 tokens 经 64 路上下文并行切分后，每张 GPU 只分到 \(1{,}048{,}576 / 64 = \mathbf{16{,}384\text{ tokens}}\)（16K），不仅瞬间将 KV/激活显存压降 64 倍，且 \(16\text{K}\) 块长远超 Ring Attention 通信隐藏阈值！</li>
+      <li><strong>为什么能同时开 \(\CP = 64\) 和 \(\EP = 64\) 而不需要数千张卡？</strong>正是模块 10 §3.2 讲透的 <strong>MoE Parallel Folding</strong>！在单套 128 卡实例里，Attention 层按 \(\TP(2) \times \CP(64) = 128\) 排布，进入 MoE 层后无缝折叠为 \(\ETP(2) \times \EP(64) = 128\)，同一批 GPU 在两个子层各司其职！</li>
+      <li><strong>为什么 \(\EP = 64\) 和 \(\CP = 64\) 敢直接开到 64 且完全抛弃 \(\PP\)（<code>PP=0</code>）？</strong>① 全球批大小只有 16，如果开 \(\PP=8\) 或 \(16\) 会引发惨烈气泡；② 更关键的是硬件代际跃迁——<strong>GB200 NVL72 单个 NVLink 域高达 72 张 GPU</strong>（回扣模块 3 <a class="chip" href="../../lecture_08.pdf#page=12">PDF p.12</a>）！在 H100 时代跨 8 台机器的 64 路 EP/CP，到了 GB200 上直接被关进了一座超高速全互联机柜域内！</li>
+    </ol>
+  </li>
+</ul>
+
+<h3>3.4 Qwen 3（235B-A22B &amp; 30B-A3B）与跨代 GPU 硬件演进表（PDF p.71）</h3>
+
+<p>幻灯片 p.71 展示了阿里 <strong>Qwen 3</strong> 两款主力 MoE 模型的 Megatron 推荐配置（注：原幻灯片标题文字将 <code>235B-A22B</code> 笔误写成了 <code>225B-A22B</code>，左侧表格正文明确为 <strong>Qwen3-235B-A22B</strong>）以及右侧一张极具行业洞察力的<strong>跨四代 NVIDIA 芯片（H100 → B200 → GB200 → GB300）MoE 吞吐与并行演化对照表</strong>：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>模型（左表 · 全部模式 Pretrain / Full SFT / LoRA/DoRA 统一）</th><th>\(\TP\)</th><th>\(\PP\)</th><th>\(\EP\)</th><th>总 GPU 数</th><th>部署形态</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Qwen3-30B-A3B</strong></td><td>1</td><td>1</td><td><strong>8</strong></td><td>8</td><td>单节点 8 卡（纯机内 EP=8！）</td></tr>
+    <tr><td><strong>Qwen3-235B-A22B</strong></td><td><strong>2</strong></td><td><strong>8</strong></td><td><strong>32</strong></td><td>512</td><td>64 节点（\(2\times 8\times 32 = 512\)）</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>工作负载家族（PDF p.71 右表）</th><th>硬件平台</th><th>典型性能带（Typical Band）</th><th>代表性并行与通信形态（Representative Shape）</th></tr></thead>
+  <tbody>
+    <tr><td><strong>DSV3, large-scale</strong></td><td>H100</td><td>百级中低 TFLOPS/GPU，高十几% MFU</td><td><code>TP2, EP64, PP8, DeepEP</code></td></tr>
+    <tr><td><strong>DSV3, large-scale</strong></td><td>B200</td><td>百级高段 TFLOPS/GPU，中十几% MFU</td><td><code>TP1, EP32, PP8, DeepEP</code></td></tr>
+    <tr><td><strong>DSV3, large-scale</strong></td><td>GB200</td><td>约 <strong>1K TFLOPS/GPU</strong>，20%+ 低段 MFU</td><td><code>TP1, EP64, PP4, HybridEP</code></td></tr>
+    <tr><td><strong>DSV3, large-scale</strong></td><td>GB300</td><td>超越 GB200 性能带，常达 20%+ 中段 MFU</td><td><code>TP1, EP64, PP4, HybridEP</code></td></tr>
+    <tr><td><strong>Qwen3 235B</strong></td><td>H100</td><td>300+ 低段 TFLOPS/GPU，约 <strong>30% MFU</strong></td><td><code>TP2, EP32, PP8, DeepEP</code></td></tr>
+    <tr><td><strong>Qwen3 235B</strong></td><td>GB200</td><td>调优运行可达百级高段 TFLOPS/GPU</td><td><code>TP1 or TP2, EP32–64, PP4, HybridEP</code></td></tr>
+    <tr><td><strong>Qwen3 30B</strong></td><td>H100</td><td>200+ 低段 TFLOPS/GPU</td><td><code>TP1, EP8, PP1, DeepEP</code></td></tr>
+    <tr><td><strong>Qwen3-Next 80B</strong></td><td>GB200</td><td>BF16 级约 300+ 低段 TFLOPS/GPU</td><td><code>TP1, EP32, PP2, HybridEP</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="insight"><span class="tag">从右表读懂 2025–2026 的硬件红利趋势！</span>对比 H100 与 GB200/GB300 两行：得益于 GB200 NVL72 将单卡显存扩大至 192 GB HBM3e 且把高速 NVLink 域扩大 9 倍（8 → 72 卡），同样训练 671B DeepSeek-V3，<strong>\(\TP\) 从 2 直接归零为 1，\(\PP\) 从 8 直接腰斩为 4，通信内核从跨机 <code>DeepEP</code> 演进为机柜内+跨机混合的 <code>HybridEP</code></strong>——越大的高速 Scale-Up 域，就能消灭越多的模型切分与流水线气泡，单卡吞吐直接迈入 <strong>1,000+ TFLOPS/GPU</strong> 时代！</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=68">PDF p.68</a> <a class="chip" href="../../lecture_08.pdf#page=69">PDF p.69</a> <a class="chip" href="../../lecture_08.pdf#page=70">PDF p.70</a> <a class="chip" href="../../lecture_08.pdf#page=71">PDF p.71</a></div>
+
+<h2 id="sec-overview-table">4 · 八大前沿模型全景总表与三大时代规律</h2>
+
+<p>幻灯片 p.72（“Overview table of model parallelism”）将上述所有前沿模型压进了一张极具历史纵深感的横向对照表。下面完整复刻原表数值，并在右列补上我们的精准注释（统一澄清原表中的 <code>??</code>、<code>0 vs 1</code> 写法以及各模型版本/阶段口径）：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>模型（PDF p.72 原表）</th>
+      <th>\(\DP\)</th>
+      <th>\(\TP/\SP\)</th>
+      <th>\(\EP\)</th>
+      <th>\(\PP\)</th>
+      <th>\(\CP\)</th>
+      <th>导师口径注记与关键洞见</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>DeepSeek</strong></td><td><code>??</code> (ZeRO-1)</td><td>1</td><td>8</td><td>16</td><td><code>??</code></td><td>指 DeepSeek MoE/V2 路线（初版稠密曾用 TP+SP+PP+ZeRO-1）</td></tr>
+    <tr><td><strong>DeepSeek-V3</strong></td><td><code>??</code> (ZeRO-1)</td><td><strong>1</strong></td><td><strong>64</strong></td><td>16</td><td><code>??</code></td><td>2048×H800 原生配置；零 TP + 跨 8 节点 64 路 EP + DualPipe 重叠</td></tr>
+    <tr><td><strong>Yi</strong></td><td><code>??</code> (ZeRO-1)</td><td><code>&gt;0</code></td><td>1</td><td><code>&gt;0</code></td><td><code>??</code></td><td>稠密 3D（免重计算 + 拓扑感知）；2025 Yi-Lightning 用 EP 取代 TP</td></tr>
+    <tr><td><strong>Llama 3 405B</strong></td><td><strong>128</strong></td><td><strong>8</strong></td><td>0</td><td><strong>16</strong></td><td>1</td><td>此行录 Stage 2 主预训练（16,384 卡）；Stage 3 长上下文切为 <code>CP=16, DP=8</code></td></tr>
+    <tr><td><strong>Gemma 2</strong></td><td><strong>768</strong></td><td><strong>8</strong></td><td>0</td><td><strong>0</strong></td><td>0</td><td>此行录 27B（6,144×TPUv5p + ZeRO-3 + GSPMD）；零流水线典范</td></tr>
+    <tr><td><strong>Mixtral 8×22B</strong> (Megatron)</td><td>2</td><td>4</td><td><strong>8</strong></td><td>4</td><td>1</td><td>256 卡 Megatron 配方；2×4×8×4×1 = 256，一卡对应 1 专家槽</td></tr>
+    <tr><td><strong>Nemotron 3 120B</strong> (长上下文)</td><td><code>??</code></td><td>2</td><td><strong>64</strong></td><td><code>??</code></td><td><strong>64</strong></td><td>GB200 NVL72 上 1M 上下文阶段；<code>PP=0</code>，借 Parallel Folding 复用 64 路</td></tr>
+    <tr><td><strong>Qwen 3</strong> (Megatron)</td><td><code>??</code></td><td>2</td><td><strong>32</strong></td><td>8</td><td>1</td><td>512 卡 Qwen3-235B-A22B 配方；30B-A3B 单机直接 <code>TP1/PP1/EP8</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>站在幻灯片 p.72 最底部那句浓缩金句之上——<strong>“Patterns – TP generally \(\le 8\). EP can be big (but hard!). Long context phases use large CP.”</strong>——我们可以提炼出主宰当代大模型训练的<strong>三大铁律</strong>：</p>
+<ol>
+  <li><strong>铁律一：\(\TP\) 几乎永远 \(\le 8\)，且在 MoE 时代持续退潮（8 → 2 → 1）</strong>。只要集群还是 8 卡机内 NVLink，跨机 TP 就是性能毒药；而在细粒度 MoE 上，EP 凭借更优的 GEMM 形状与通信重叠正在全面接管传统 TP 的领地。</li>
+  <li><strong>铁律二：\(\EP\) 可以做到很大（32–64），但工程难度极高！</strong>一旦 EP 跨出单节点（8 → 64），必须配套受限路由、FP8 Dispatch、1F1B A2A 重叠（DualPipe / DeepEP）或 GB200 NVL72 大互联域，否则跨机 All-to-All 拥塞与热点专家木桶效应会瞬间吞噬全部算力。</li>
+  <li><strong>铁律三：长上下文阶段（128K–1M）统一靠大 \(\CP\) 破局</strong>。从 Llama 3 405B 的 <code>CP=16</code>（128K）到 Nemotron 3 的 <code>CP=64</code>（1M），把外层 DP 卡位平移给 Ring Attention 已成为全行业标准动作。</li>
+</ol>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=72">PDF p.72</a></div>
+
+<h2 id="sec-grand-recap">5 · Lecture 8 全讲 12 模块大统一总复盘与 6 步集群诊断清单</h2>
+
+<p>翻到幻灯片最后一页（PDF p.73，“Recap for the whole lecture”），Tatsu Hashimoto 用三句朴实却重若千钧的话结束了这堂 73 页的并行训练全景课：</p>
+<ol>
+  <li><strong>“Scaling beyond a certain point requires multi-gpu, multi-node parallelism.”</strong>——单卡算力与显存的物理天花板迫使我们把整座数据中心当作一台巨型计算机来编程（Part 1，模块 1–3）。</li>
+  <li><strong>“No single solution to the parallelism problem (probably want all 3 approaches).”</strong>——数据并行会撞上临界批大小墙，流水线并行会撞上气泡墙，张量并行会撞上节点内带宽墙，单靠任何一维都无法通往万亿参数与百万上下文；必须把数据并行（ZeRO/FSDP）、模型并行（PP/TP/EP）与激活/序列并行（SP/CP）有机熔合（Part 2–3，模块 4–10）。</li>
+  <li><strong>“Simple, interpretable rules of thumb for combining different forms of parallelism.”</strong>——尽管组合空间浩如烟海，但顺着硬件带宽层级由内向外排布（<code>NVLink [TP/EP] → Ring [CP] → Inter-node [PP] → Outermost [DP/ZeRO]</code>），再加上 \(B/N\) 临界法则与激活重计算，就能以极高的确定性推导出接近理论极限的前沿配方（Part 4，模块 11–12）。</li>
+</ol>
+
+<!-- 原创高清 SVG 12-2：CS336 Lecture 8 全讲 12 模块大统一因果架构图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CS336 Lecture 8 全讲 12 模块大统一因果架构图">
+    <rect x="0" y="0" width="820" height="420" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">CS336 Lecture 8 全讲大统一地图：从硬件物理边界到万卡 4D 并行配方</text>
+
+    <!-- Part 1: M1-M3 -->
+    <rect x="20" y="42" width="780" height="76" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+    <rect x="20" y="42" width="112" height="76" rx="8" fill="#1f5a4c"/>
+    <text x="76" y="72" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">Part 1</text>
+    <text x="76" y="90" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#e9f2ee">硬件与通信</text>
+    <text x="76" y="106" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#e9f2ee">M1 · M2 · M3</text>
+
+    <rect x="144" y="52" width="204" height="56" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-opacity="0.4"/>
+    <text x="246" y="71" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">M1 · 单卡撞墙 → 双线性目标</text>
+    <text x="246" y="88" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">算力/显存触顶 · 数据中心即计算机</text>
+    <text x="246" y="102" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">线性显存扩展 + 线性算力扩展</text>
+
+    <rect x="360" y="52" width="206" height="56" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.5"/>
+    <text x="463" y="71" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#9c7a2a">M2 · 五大集合通信与 2Ψ 等价</text>
+    <text x="463" y="88" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">AllReduce = RS + AG（带宽最优）</text>
+    <text x="463" y="102" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">直接孕育 ZeRO 与 SP 免费切分</text>
+
+    <rect x="578" y="52" width="210" height="56" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-opacity="0.5"/>
+    <text x="683" y="71" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#a1522c">M3 · Mesh vs Tree 与域边界</text>
+    <text x="683" y="88" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">NVLink 8卡 → NVL72 / CloudMatrix</text>
+    <text x="683" y="102" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">MoE All-to-All 驱动交换式拓扑</text>
+
+    <!-- 箭头 1 -->
+    <line x1="410" y1="118" x2="410" y2="132" stroke="#2a251d" stroke-width="1.6"/>
+    <polygon points="406,130 410,136 414,130" fill="#2a251d"/>
+
+    <!-- Part 2: M4-M6 -->
+    <rect x="20" y="136" width="780" height="76" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.3"/>
+    <rect x="20" y="136" width="112" height="76" rx="8" fill="#9c7a2a"/>
+    <text x="76" y="166" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">Part 2</text>
+    <text x="76" y="184" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#faf4e1">数据并行演进</text>
+    <text x="76" y="200" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#faf4e1">M4 · M5 · M6</text>
+
+    <rect x="144" y="146" width="204" height="56" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-opacity="0.45"/>
+    <text x="246" y="165" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#a1522c">M4 · 朴素 DDP 与 16 B/param</text>
+    <text x="246" y="182" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">2Ψ 梯度同步 · 显存零扩展</text>
+    <text x="246" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">5 份副本：2+2+4+4+4 = 16 B</text>
+
+    <rect x="360" y="146" width="206" height="56" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-opacity="0.45"/>
+    <text x="463" y="165" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">M5 · ZeRO-1 &amp; 2（免费切分）</text>
+    <text x="463" y="182" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">Z1 切优化器 · Z2 逐层即时释梯度</text>
+    <text x="463" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">通信仍精确为 2Ψ，零额外流量！</text>
+
+    <rect x="578" y="146" width="210" height="56" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.5"/>
+    <text x="683" y="165" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#9c7a2a">M6 · FSDP (ZeRO-3) 与双天花板</text>
+    <text x="683" y="182" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">3Ψ 异步预取重叠 · 全静态 1/DP</text>
+    <text x="683" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#a1522c">瓶颈：临界批大小 + 不切动态激活</text>
+
+    <!-- 箭头 2 -->
+    <line x1="410" y1="212" x2="410" y2="226" stroke="#2a251d" stroke-width="1.6"/>
+    <polygon points="406,224 410,230 414,224" fill="#2a251d"/>
+
+    <!-- Part 3: M7-M10 -->
+    <rect x="20" y="230" width="780" height="78" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.3"/>
+    <rect x="20" y="230" width="112" height="78" rx="8" fill="#605690"/>
+    <text x="76" y="261" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">Part 3</text>
+    <text x="76" y="279" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#f0edf8">模型与激活</text>
+    <text x="76" y="295" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#f0edf8">M7 — M10</text>
+
+    <rect x="144" y="241" width="152" height="56" rx="5" fill="#faf8f3" stroke="#9c7a2a"/>
+    <text x="220" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.3" font-weight="700" fill="#9c7a2a">M7 · 流水线并行 PP</text>
+    <text x="220" y="276" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.1" fill="#4c4636">极轻 P2P (bsh) 跨机</text>
+    <text x="220" y="290" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.1" fill="#4c4636">1F1B → VPP → Zero-Bubble</text>
+
+    <rect x="304" y="241" width="152" height="56" rx="5" fill="#faf8f3" stroke="#a1522c"/>
+    <text x="380" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.3" font-weight="700" fill="#a1522c">M8 · 张量并行 TP</text>
+    <text x="380" y="276" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.1" fill="#4c4636">列切 A + 行切 B (f/g)</text>
+    <text x="380" y="290" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.1" fill="#4c4636">严锁单机 NVLink ≤ 8</text>
+
+    <rect x="464" y="241" width="152" height="56" rx="5" fill="#faf8f3" stroke="#605690"/>
+    <text x="540" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.3" font-weight="700" fill="#605690">M9 · 激活与序列 SP</text>
+    <text x="540" y="276" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.1" fill="#4c4636">34sbh+5as²b 重算消平方</text>
+    <text x="540" y="290" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.1" fill="#4c4636">SP 切余下 10sbh → 全线性</text>
+
+    <rect x="624" y="241" width="164" height="56" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="706" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.3" font-weight="700" fill="#1f5a4c">M10 · EP / CP / Folding</text>
+    <text x="706" y="276" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.1" fill="#4c4636">MoE 双 A2A + 解耦网格</text>
+    <text x="706" y="290" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.1" fill="#4c4636">Ring Attn 征服 1M 序列</text>
+
+    <!-- 箭头 3 -->
+    <line x1="410" y1="308" x2="410" y2="322" stroke="#2a251d" stroke-width="1.6"/>
+    <polygon points="406,320 410,326 414,320" fill="#2a251d"/>
+
+    <!-- Part 4: M11-M12 -->
+    <rect x="20" y="326" width="780" height="80" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+    <rect x="20" y="326" width="112" height="80" rx="8" fill="#a1522c"/>
+    <text x="76" y="357" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">Part 4</text>
+    <text x="76" y="375" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#fbf0e5">总装与前沿</text>
+    <text x="76" y="391" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#fbf0e5">M11 · M12</text>
+
+    <rect x="144" y="337" width="314" height="58" rx="6" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="301" y="356" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#9c7a2a">M11 · 3D/4D 法则与 Narayanan 2021 实证</text>
+    <text x="301" y="373" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">B/N 相变线 · 两步铁律 · Megatron 5 军规</text>
+    <text x="301" y="388" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">8×8 峰顶 · 3,072 卡万亿 52% MFU · 重计算 2× 反超</text>
+
+    <rect x="470" y="337" width="318" height="58" rx="6" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="629" y="356" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">M12 · 八大前沿配方 + 万卡容错真相</text>
+    <text x="629" y="373" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">OLMo · DeepSeek-V3 · Yi · Llama 3 (419 次故障)</text>
+    <text x="629" y="388" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" fill="#4c4636">Gemma 2 · Mixtral · Nemotron 3 (1M) · Qwen 3</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 12-2</strong> · CS336 Lecture 8 全讲十二模块大统一因果地图。所有看似繁复的分布式名词，归根结底都围绕「单卡显存容量 + 多级互联带宽 + 临界批大小」三大物理硬约束展开。</div>
+</div>
+
+<h3>5.1 分布式系统工程师随身携带：面对「多机训练慢 / OOM」的 6 步诊断表</h3>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead><tr><th>排查步序</th><th>核心灵魂问题</th><th>关键定量指标 / 工具</th><th>标准工程处方</th></tr></thead>
+  <tbody>
+    <tr><td><strong>第 1 步</strong></td><td>OOM 究竟是「静态状态」爆了，还是「动态激活」爆了？</td><td>PyTorch Memory Snapshot（对比 \(16\Psi\) vs \(34sbhL\)）</td><td>静态爆先开 ZeRO-1/FSDP 或加 \(\TP/\PP/\EP\)；动态爆必须开选择性重计算 + SP + CP（切忌盲目加 DP！）。</td></tr>
+    <tr><td><strong>第 2 步</strong></td><td>是否把高带宽同步通信错误跨出了 NVLink 域？</td><td>检查 \(\TP \times \EP\) 是否 \( &gt; 8\)（或超出单机架 NVL 域）</td><td>立即把 \(\TP\) 压回 \(\le 8\)，超节点扩展改走 \(\PP\) 或 1F1B 重叠 \(\EP\)；核查网络排布是否严守 <code>[TP/EP, CP, PP, DP]</code>。</td></tr>
+    <tr><td><strong>第 3 步</strong></td><td>每卡批大小 \(B/N\) 跌破通信隐藏相变线了吗？</td><td>计算 \(B/N\) 与实测通信占比（NCCL trace）</td><td>增大梯度累积步数 \(m\)；若纯 FSDP 在小 \(B/N\) 下通信受限，切换为混合 FSDP + MP 或 3D 并行。</td></tr>
+    <tr><td><strong>第 4 步</strong></td><td>流水线并行有没有被气泡吃掉大半算力？</td><td>核算 \(\frac{\PP-1}{m+\PP-1}\) 与 <code>nsys</code> 空闲空洞</td><td>开启 VPP（交错式 1F1B）或 Zero-Bubble；开启激活重计算解放更大 \(m\)（确保 \(m \ge 4\PP\)）。</td></tr>
+    <tr><td><strong>第 5 步</strong></td><td>MoE 或长上下文是否存在「木桶短板」负载倾斜？</td><td>监控单卡 token 接收分布（EP）与 Causal 耗时分布（CP）</td><td>MoE 检查负载均衡损失/无损偏置、启用 Parallel Folding 降 \(\ETP\)；CP 必开 Zig-Zag 头尾折叠切分。</td></tr>
+    <tr><td><strong>第 6 步</strong></td><td>大集群有效训练时间（Goodput）有没有被硬件故障吞噬？</td><td>统计 MTBF、NCCL 超时与 Checkpoint 恢复耗时</td><td>引入内存异步高频 Checkpoint、自动坏卡健康巡检与热替换、周期性确定性前向校验拦截 SDC。</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=73">PDF p.73</a></div>
+
+<h2 id="sec-quiz">6 · 终极综合自测题（贯通全讲 12 模块）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [配方对比 · DeepSeek-V3 vs Llama 3 405B] 同样是训练数千亿参数的顶尖大模型，为什么 Llama 3 405B 始终坚持 <code>TP = 8</code>，而总参高达 671B 的 DeepSeek-V3 却彻底关闭了张量并行（<code>TP = 1</code>），反倒大胆开了跨 8 个节点的 <code>EP = 64</code>？请从模型架构、矩阵形状与硬件互联三个层面给出严密分析。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>模型架构差异（Dense vs 细粒度 MoE）</strong>：Llama 3 405B 是纯稠密模型（\(h=16384, d_{\text{ff}}=53248\)），没有专家可切，单卡装不下巨型稠密层且激活庞大，必须在单机 8 卡 H100 NVLink 上开满 <code>TP=8</code>（加 SP）来同步分摊参数和激活；而 DeepSeek-V3 是 256 专家的细粒度 MoE，单专家 FFN 维度仅 \(d_{\text{ff}}=2048\)，若开 <code>TP=8</code> 会把矩阵切成宽度 256 的细碎块导致 GEMM 效率骤降。</li>
+        <li><strong>通信重叠潜力</strong>：<code>TP=8</code> 的同步阻塞 All-Reduce 嵌在每层 Attention 和 MLP 内部极难彻底掩盖；DeepSeek-V3 关掉 TP 后，配合 DualPipe 双向流水（1F1B A2A Overlap）将 <code>EP=64</code> 的跨节点 All-to-All 通信与计算并行隐藏，并用 FP8 量化直接减半 Dispatch 流量。</li>
+        <li><strong>硬件约束差异</strong>：Meta 拥有全血 H100 NVLink（900 GB/s）适合跑满 <code>TP=8</code>；DeepSeek-V3 运行在 NVLink 带宽减半的 H800 集群上，消灭重度依赖机内 NVLink 的 TP、转而用精细重叠的 EP+PP+MLA 是因地制宜的绝顶硬件协同设计。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [定量核算 · Llama 3 405B 三阶段切换] 对照 PDF p.66 Llama 3 405B 配置表：在从 Stage 2（16,384 卡，Seq Len = 8,192）切换到 Stage 3（16,384 卡，Seq Len = 131,072）时，为什么 Meta 把 <code>CP</code> 从 1 提高到 16、同时把 <code>DP</code> 从 128 缩小到 8，而保持 <code>TP=8, PP=16, Batch size/DP=16</code> 不变？请通过显式算式验证：(1) 总 GPU 数守恒；(2) 全局 Tokens/Batch 守恒；(3) 单卡单微批次处理的序列 token 数守恒！</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>总 GPU 数守恒</strong>：
+          <ul>
+            <li>Stage 2：\(\TP \times \CP \times \PP \times \DP = 8 \times 1 \times 16 \times 128 = \mathbf{16{,}384}\)；</li>
+            <li>Stage 3：\(\TP \times \CP \times \PP \times \DP = 8 \times 16 \times 16 \times 8 = \mathbf{16{,}384}\)。</li>
+          </ul>
+        </li>
+        <li><strong>全局 Tokens/Batch 守恒（维持优化超参一致）</strong>：
+          <ul>
+            <li>Stage 2：\(\DP \times (\text{Batch/DP}) \times \text{SeqLen} = 128 \times 16 \times 8{,}192 = \mathbf{16{,}777{,}216}\)（16M）；</li>
+            <li>Stage 3：\(8 \times 16 \times 131{,}072 = \mathbf{16{,}777{,}216}\)（16M）！</li>
+          </ul>
+        </li>
+        <li><strong>单卡单微批次序列块长度守恒（防止单卡激活 OOM！）</strong>：
+          <ul>
+            <li>Stage 2：单卡分得序列长 \(= 8{,}192 / 1 = \mathbf{8{,}192\text{ tokens}}\)；</li>
+            <li>Stage 3：单卡分得序列长 \(= 131{,}072 / 16 = \mathbf{8{,}192\text{ tokens}}\)！</li>
+          </ul>
+          正因如此，Stage 3 虽然把上下文拉长了整整 16 倍，但每张 GPU 上的动态激活显存、微批次数量（16 匹配 \(\PP=16\) 的流水线节奏）以及每步全局总 token 数竟然全部严丝合缝地保持完全不变！</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [跨硬件架构比较 · Gemma 2 (TPU) vs Llama 3 (GPU)] 同样在数千颗加速卡上训练稠密 Transformer，为什么 Gemma 2 27B（6,144 颗 TPUv5p）采用 <code>DP=768, MP=8, PP=0</code>（零流水线），而 Llama 3 405B（16,384 张 H100）必须开启 <code>PP=16</code>？请从模型参数规模与 TPU/GPU 互连拓扑两个维度分析。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>模型静态显存规模差距（15×）</strong>：Gemma 2 27B 混合精度总静态状态仅 \(16\text{ B} \times 27\text{B} \approx 432\text{ GB}\)，经 8 路 MP（TP+SP）与 768 路 ZeRO-3 切分后，单卡权重仅 \(27\text{B}\times 2\text{B}/8 \approx 6.75\text{ GB}\)，优化器状态更是微不足道，完全无需再用 PP 跨层切分；而 Llama 3 405B 仅 BF16 权重就高达 810 GB，即便机内 <code>TP=8</code> 每卡权重仍超 101 GB（直接超过单张 H100 80 GB 显存！），必须跨节点再开 <code>PP=16</code> 把单卡权重压到 ~6.3 GB 才装得下（外加 128 路 FSDP 进一步分摊状态）。</li>
+        <li><strong>互连拓扑差异</strong>：TPUv5p 在 <code>8×24×32</code>（6,144 芯）整座 Pod 内部由统一高带宽 3D Toroidal ICI 网格直接互联，没有 GPU 从 8 卡 NVLink 跨到慢速跨机网络时的剧烈断层，且配合单控制器 JAX/GSPMD 编译器，<code>FSDP/ZeRO-3 + MP</code> 就能直接高效覆盖全 Pod，避免了 PP 复杂的 1F1B 调度与气泡税。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [前沿深度 · Nemotron 3 Super 1M 上下文] 对照 PDF p.70：Nemotron 3 Super 120B-A12B 在 1M（1,048,576 tokens）长上下文阶段仅用 <code>global batch size = 16</code>，却能在 GB200 上跑出 <code>TP=2, PP=0, CP=64, EP=64</code>。请问：(1) 如果把它搬回传统 8 卡 H100 集群且不启用 Parallel Folding，会立即撞上哪两堵死墙？(2) 为什么它在 1M 阶段绝不能像 Llama 3 那样开 <code>PP=16</code>？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>在传统 8 卡 H100 + 无 Parallel Folding 下的两堵死墙</strong>：
+          <ul>
+            <li><strong>卡数爆炸墙</strong>：若无 Parallel Folding，\(2 \times 64 \times 64 = 8{,}192\) 张卡才能构成一个最小副本，远超该阶段极小的 <code>global batch size = 16</code> 所需（Parallel Folding 让 128 卡同时充当 Attention 的 <code>TP2×CP64</code> 与 MoE 的 <code>ETP2×EP64</code>，省掉 64 倍最低卡数门槛！）。</li>
+            <li><strong>跨机带宽墙</strong>：在 8 卡 H100 机器上，<code>EP=64</code> 和 <code>CP=64</code> 都要横跨 8 台机器的慢速 IB 网络；而在 <strong>GB200 NVL72</strong> 上，单个 NVLink 域高达 72 张卡，64 路 EP 与 64 路 CP 几乎全部留在机柜内超高带宽 NVLink 域中运行！</li>
+          </ul>
+        </li>
+        <li><strong>为什么绝不能开 <code>PP=16</code>？</strong>因为该阶段全局批大小仅为 <strong>16 条序列</strong>（每条长达 1M tokens，已等效 16M tokens/batch！）。如果开 <code>PP=16</code>，即使 <code>DP=1</code>，全部微批数最多也只有 \(m = 16\)，流水线气泡率直接飙到 \(\frac{16-1}{16+15} = \mathbf{48.4\%}\)（一半算力白白浪费！），若还有 DP 则 \(m &lt; 16\) 气泡更是突破 65%！因此必须取 <code>PP=0</code>（无流水线），靠 <code>CP=64 + EP=64 + TP=2</code> 解决全部显存压力。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [万卡可靠性计算 · p.67 Table 5] 根据 Llama 3 405B 54 天 16,384 张 H100 出现 419 次意外中断的实测数据：(1) 推算单张 GPU 及其附属路径的等效平均无故障时间（MTBF，以年计）大约是多少？(2) 假设如果未来我们要把同步训练集群从 16,384 卡再放大 6 倍到 100,000 卡（硬件失效率不变），同步作业平均每隔多少分钟就会中断一次？这给未来十万卡训练系统提出了什么颠覆性架构需求？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>单卡等效 MTBF 推算</strong>：54 天 \(= 54 \times 24 = 1{,}296\) 小时，全集群平均中断间隔 \(\text{MTBF}_{\text{cluster}} = 1{,}296 / 419 \approx \mathbf{3.09\text{ 小时}}\)。由于同步集群是 16,384 节点串联模型（任意一节点出错即中断），单卡等效 MTBF 约为：
+          \[\text{MTBF}_{\text{single}} \approx 16{,}384 \times 3.09\text{ 小时} \approx 5.06 \times 10^7\text{ 小时} \approx \mathbf{5{,}780\text{ 年}}\]
+          （换言之，单张 H100 极其可靠，年故障率仅约 0.017% 左右；但乘上 16,384 后，灾难就变成了每 3 小时一次的日常！）
+        </li>
+        <li><strong>十万卡（100,000 GPUs）中断频率</strong>：集群规模放大 \(100{,}000 / 16{,}384 \approx 6.10\) 倍后，平均中断间隔缩短为：
+          \[\text{MTBF}_{100\text{K}} \approx \frac{3.09\text{ 小时}}{6.10} \approx 0.507\text{ 小时} \approx \mathbf{30.4\text{ 分钟}}\]
+          即<strong>每半小时就必然炸一次机</strong>！如果传统冷重启 + 从磁盘读 Checkpoint 需要 15 分钟，十万卡集群将把一半电费全烧在反复重启里！</li>
+        <li><strong>架构颠覆需求</strong>：必须全面采用①<strong>秒级内存对等恢复（In-memory Peer Checkpoint Recovery）</strong>；②<strong>热备池自动无感剔除坏卡（Elastic Training / Spare Nodes）</strong>；③ 甚至探索<strong>局部异步 / 低频通信（DiLoCo / Local SGD）</strong>，打破“一卡宕机、十万卡陪葬”的全局刚性同步锁！</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>6. [全讲终极综合设计] 你是一家前沿 AI 实验室的系统架构师，现要在 <strong>1,024 张 H100 80GB（128 台 8 卡机，机内 900 GB/s NVLink，跨机 400 Gbps IB）</strong> 上从头预训练一个 <strong>400B 总参 / 40B 激活、64 专家（Top-4）的 MoE 模型</strong>，分两阶段：阶段 A 上下文 8K、全局批大小 16M tokens；阶段 B 扩展至 128K 上下文、全局批大小 16M tokens。请给出两阶段完整的 <strong>Parallel Folding 并行元组（Attention: <code>TP, CP, PP, DP</code>；MoE: <code>ETP, EP, EDP, PP</code>）</strong>，校验每阶段卡数与显存账本，并指明最核心的 3 项工程重叠/优化措施。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p><strong>静态显存初算</strong>：400B 总参（假设 ~360B 在 64 个专家、~40B 在 Attention/Embedding），总静态状态（BF16 权重+梯度+FP32 优化器，或配合 ZeRO-1 切分）约 \(16\text{ B} \times 400\text{B} = 6.4\text{ TB}\)（其中 BF16 权重 800 GB）。</p>
+      <p><strong>阶段 A（8K 上下文，1,024 卡，全局 16M tokens = 2,048 条 8K 序列）</strong>：</p>
+      <ul>
+        <li>选定 <strong>\(\PP = 8\)</strong>（每流水级 128 张卡，单级仅担 1/8 层，BF16 权重降至 100 GB/级，开启 VPP 压缩气泡）；</li>
+        <li><strong>MoE 网格（128 卡/级）</strong>：为保 GEMM 效率关闭专家 TP（\(\mathbf{\ETP = 1}\)）；开 \(\mathbf{\EP = 32}\)（每卡恰好放 \(64/32 = 2\) 个完整专家，单卡专家权重仅 ~1.4 GB！），剩余 \(\mathbf{\EDP = 4}\)（验算 \(1 \times 32 \times 4 \times 8 = 1{,}024\)）；</li>
+        <li><strong>Attention 网格（同一批 128 卡/级）</strong>：8K 序列单卡可承，取 \(\mathbf{\CP = 1}\)，机内取 \(\mathbf{\TP = 2}\)（加 SP 切分 Attention 激活与 40B 稠密权重），剩余 \(\mathbf{\DP = 64}\)（验算 \(2 \times 1 \times 64 \times 8 = 1{,}024\)）；</li>
+        <li><strong>流水线微批校验</strong>：2,048 条序列 ÷ \(\DP(64)\) = 每份副本 \(m = 32\) 条序列（\(m = 4 \times \PP\)），配合 VPP 气泡压至 &lt;10%，且开启 ZeRO-1（分布式优化器）将静态显存进一步压至单卡 &lt;15 GB！</li>
+      </ul>
+      <p><strong>阶段 B（128K 长上下文，1,024 卡，全局 16M tokens = 128 条 128K 序列）</strong>：</p>
+      <ul>
+        <li>上下文暴涨 16 倍！保持 \(\PP = 8\) 与 MoE 网格（\(\ETP = 1, \EP = 32, \EDP = 4\)）纹丝不动；</li>
+        <li>借助 <strong>Parallel Folding</strong>，把 Attention 网格无缝切为 \(\mathbf{\TP = 2, \CP = 16, \DP = 4}\)（验算 \(2 \times 16 \times 4 \times 8 = 1{,}024\)，单卡序列块仍严格守在 \(128\text{K} / 16 = \mathbf{8\text{K}}\)，激活不 OOM！且每份副本分到 \(128 / 4 = 32\) 条序列，流水线微批数 \(m = 32\) 同样纹丝不动！）。</li>
+      </ul>
+      <p><strong>三项核心工程优化措施</strong>：① <strong>1F1B A2A Overlap（或 DualPipe）+ FP8 Dispatch</strong> 彻底隐藏 <code>EP=32</code> 跨 4 节点的 All-to-All 通信；② <strong>Zig-Zag Ring Attention</strong> 消除阶段 B <code>CP=16</code> 的因果掩码下三角倾斜；③ <strong>FlashAttention-2/3 + 选择性激活重计算 + 异步内存 Checkpoint</strong> 兼顾高 MFU 与千卡容错。</p>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_11.html"><span class="dir">← 上一模块</span>模块 11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+  <a class="next" href="index.html"><span class="dir">返回总览 →</span>Lecture 8 深度讲义总览与学习路线</a>
+</div>
+
+</div></main>
+</body>
+</html>

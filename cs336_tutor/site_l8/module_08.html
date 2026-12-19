@@ -1,0 +1,706 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8 · 张量并行（TP）：Megatron-LM 行列切分 · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html" class="active">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 8 · 第三部分 · 模型并行、激活显存与专家并行</div>
+  <h1>张量并行（TP）：Megatron-LM 行列切分</h1>
+  <p class="lede">如果说流水线并行（\(\PP\)）是拿一把横刀沿 Transformer 的<strong>深度轴（层数 \(L\)）</strong>一刀刀劈开，那么<strong>张量并行（Tensor Parallelism, \(\TP\)）</strong>就是拿一把纵刀沿模型的<strong>宽度轴（隐藏维 \(h\) 与注意力头 \(a\)）</strong>直接把每一个权重矩阵和矩阵乘法劈成多份，让多张 GPU 在同一毫秒内齐心协力算完同一层的同一次 GEMM！它彻底消灭了流水线气泡、对批大小零依赖（哪怕 \(b=1\) 也能满速跑），却也把高强度的阻塞式 \(\AllReduce\) 塞进了每一层的核心计算路径中。本模块带你逐行推演 <strong>Megatron-LM（Shoeybi et al., 2019）</strong> 令人拍案叫绝的“先列并行、后行并行”黄金配对、共轭算子 \(f/g\) 的自动微分严格证明、Transformer 全模块切分解剖，以及为何 \(\TP\) 几乎永远止步于单节点 8 卡 NVLink 域之内。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-width-matmul">沿宽度轴切分：分块矩阵乘法的第一性原理（PDF p.39 手算复现）</a></li>
+      <li><a href="#sec-megatron-mlp">Megatron-LM 黄金配对：先列并行、后行并行，零中间同步</a></li>
+      <li><a href="#sec-conjugate-fg">共轭算子 \(f\) 与 \(g\) 的前反向严格证明与 PyTorch Autograd 代码</a></li>
+      <li><a href="#sec-transformer-tp">完整 Transformer 块的 TP 解剖：Self-Attention、MLP 与 SwiGLU</a></li>
+      <li><a href="#sec-comm-volume">精确通信账本：为什么每层恰好是 \(8bsh\frac{t-1}{t}\)？</a></li>
+      <li><a href="#sec-intra-node">硬件边界：3B 吞吐断崖实证与“节点内 \(\le 8\) 卡”铁律</a></li>
+      <li><a href="#sec-tp-vs-pp">TP vs. PP 终极对比总表与工程避坑清单</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-width-matmul">1 · 沿宽度轴切分：分块矩阵乘法的第一性原理（PDF p.39 手算复现）</h2>
+
+  <p>幻灯片 p.39 用一句极简的发问开启了张量并行：<strong>“We can think of pipeline parallel as cutting up along depth. What about width?”</strong>（流水线并行按深度切，那按宽度切呢？）</p>
+
+  <p>在深度学习框架里，Transformer 超过 95% 的计算量都是形如 \(Y = X A\) 的矩阵乘法。线性代数早就告诉我们，对于分块矩阵，乘法有两种最基本的并行分解方式：</p>
+  <ol>
+    <li><strong>按列切分权重（Column-Parallel）</strong>：保持输入 \(X\) 完整，将权重 \(A = [A_1,\; A_2]\) 按列劈给两张 GPU。则：
+      \[Y = X [A_1,\; A_2] = [X A_1,\; X A_2] = [Y_1,\; Y_2]\]
+      两张卡各自算出输出矩阵的一半列，<strong>前向过程无需任何通信</strong>（结果天然按列分布在两张卡上）。</li>
+    <li><strong>按行切分权重（Row-Parallel）</strong>：若输入 \(X = [X_1,\; X_2]\) 恰好已经按列分布在两张卡上，则将权重 \(A = \begin{bmatrix} A_1 \\ A_2 \end{bmatrix}\) 按行劈开，两张卡各自算出一个完整形状的<strong>部分和（Partial Sum）</strong>，最后只需把部分和相加（一次 \(\AllReduce\)）：
+      \[Y = [X_1,\; X_2] \begin{bmatrix} A_1 \\ A_2 \end{bmatrix} = X_1 A_1 + X_2 A_2 = Y_1 + Y_2\]</li>
+  </ol>
+
+  <p>让我们严格验算幻灯片 p.39 中央那张经典的 \(2\times 4\) 乘 \(4\times 2\) 教学数字矩阵（Row-Parallel 部分和分解）：</p>
+
+  <div class="formula">\[
+  \underbrace{\begin{bmatrix} 0 & 1 & 2 & 3 \\ 4 & 5 & 6 & 7 \end{bmatrix}}_{X \;(2\times 4)}
+  \cdot
+  \underbrace{\begin{bmatrix} 10 & 14 \\ 11 & 15 \\ 12 & 16 \\ 13 & 17 \end{bmatrix}}_{A \;(4\times 2)}
+  =
+  \underbrace{\begin{bmatrix} 0 & 1 \\ 4 & 5 \end{bmatrix}}_{X_1}
+  \underbrace{\begin{bmatrix} 10 & 14 \\ 11 & 15 \end{bmatrix}}_{A_1}
+  +
+  \underbrace{\begin{bmatrix} 2 & 3 \\ 6 & 7 \end{bmatrix}}_{X_2}
+  \underbrace{\begin{bmatrix} 12 & 16 \\ 13 & 17 \end{bmatrix}}_{A_2}
+  =
+  \underbrace{\begin{bmatrix} 11 & 15 \\ 95 & 131 \end{bmatrix}}_{Y_1 \text{ (GPU 0)}}
+  +
+  \underbrace{\begin{bmatrix} 63 & 83 \\ 163 & 215 \end{bmatrix}}_{Y_2 \text{ (GPU 1)}}
+  =
+  \underbrace{\begin{bmatrix} 74 & 98 \\ 258 & 346 \end{bmatrix}}_{Y \text{ (All-Reduce 后)}}
+  \]<small>逐项核对：\(0\times 10 + 1\times 11 = 11\)、\(2\times 12 + 3\times 13 = 63\)，相加得 \(11 + 63 = 74\)；左下角 \(4\times 10 + 5\times 11 = 95\)、\(6\times 12 + 7\times 13 = 163\)，相加得 \(95 + 163 = 258\)。每张 GPU 只存一半参数、只做一半 FLOPs，最终通过一次求规约得到比特级等价的精确输出！</small></div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=39">PDF p.39</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-megatron-mlp">2 · Megatron-LM 黄金配对：先列并行、后行并行，零中间同步</h2>
+
+  <p>单看一层矩阵乘法很简单，但神经网络是<strong>两层线性变换中间夹着一个非线性激活函数</strong>（例如 Transformer 的 MLP：\(Z = \operatorname{Dropout}(\GELU(X A) B)\)）。如果你不加思索地对第一层 \(A\) 用<strong>行并行</strong>，就会立刻撞墙：</p>
+
+  <div class="formula">\[\GELU(X_1 A_1 + X_2 A_2) \;\neq\; \GELU(X_1 A_1) + \GELU(X_2 A_2)\]<small>非线性函数 \(\GELU\) 对加法不满足分配律！如果第一层用了行并行，你必须先做一次昂贵的 \(\AllReduce\) 把 \(X_1 A_1 + X_2 A_2\) 拼回完整值，才能过 \(\GELU\)——意味着每一层都要多通信一次！</small></div>
+
+  <p>NVIDIA 的 <strong>Megatron-LM（Shoeybi et al., 2019）</strong> 提出了一个优雅到让人拍案的绝配——<strong>第一层用列并行（Column-Parallel），紧接着第二层用行并行（Row-Parallel）</strong>（PDF p.40）：</p>
+  <ol>
+    <li><strong>第一层（列并行 \(A = [A_1,\; A_2]\)）</strong>：两张卡上都持有完整的输入 \(X\)。GPU 0 算出 \(X A_1\)，GPU 1 算出 \(X A_2\)。因为 \(\GELU\) 是<strong>逐元素（Elementwise）</strong>运算，作用在拼接矩阵上完全等价于分别作用在每一半列上：
+      \[Y = \GELU(X [A_1,\; A_2]) = \big[\GELU(X A_1),\; \GELU(X A_2)\big] = [Y_1,\; Y_2]\]
+      <strong>关键奇迹</strong>：从第一层乘完 \(A\) 到过完 \(\GELU\)，两张 GPU 之间<strong>零通信、零同步</strong>！而且输出 \(Y = [Y_1, Y_2]\) 恰好天然就是按列切分好的状态！</li>
+    <li><strong>第二层（行并行 \(B = \begin{bmatrix} B_1 \\ B_2 \end{bmatrix}\)）</strong>：紧接其后的行并行矩阵乘法，输入要求的恰恰就是按列切分好的 \([Y_1, Y_2]\)！于是 GPU 0 直接拿本地的 \(Y_1\) 乘本地的 \(B_1\) 得部分和 \(Z_1 = Y_1 B_1\)，GPU 1 直接拿 \(Y_2\) 乘 \(B_2\) 得 \(Z_2 = Y_2 B_2\)；最后由算子 \(g\) 做<strong>仅仅 1 次 \(\AllReduce\)</strong> 求和 \(Z_1 + Z_2\)，再过 \(\operatorname{Dropout}\) 得到完整的输出 \(Z\)！</li>
+  </ol>
+
+  <div class="paper-card" id="card-megatron-lm">
+    <h3>Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism</h3>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · Mohammad Shoeybi, Mostofa Patwary, Raul Puri, Patrick LeGresley, Jared Casper, Bryan Catanzaro · arXiv 2019 · <a href="https://arxiv.org/abs/1909.08053">arXiv:1909.08053</a></div>
+    <div class="tldr">一句话定位：现代大语言模型层内模型并行（Intra-layer Tensor Parallelism）的奠基之作——用“列并行接行并行”把整个 Transformer 层的同步次数压缩至前向仅 2 次 All-Reduce，并首次将 GPT-2/BERT 扩展至 8.3B 参数且保持 76% 的扩展效率。</div>
+
+    <h4>核心设计哲学</h4>
+    <p>Megatron-LM 团队没有发明需要改动编译器或重塑算法的新算子，而是深刻洞察了 Transformer 的结构对称性：无论是 <strong>MLP（上投影 \(h \to 4h\) 接下投影 \(4h \to h\)）</strong>，还是 <strong>Multi-Head Self-Attention（多头 \(W_Q, W_K, W_V\) 投影接输出投影 \(W_O\)）</strong>，天然都是“成对出现的双线性层 + 中间可按列独立计算的运算（\(\GELU\) 或多头注意力）”。利用这一结构，只需要在标准 PyTorch 代码里插入一对极简的自定义通信算子 \(f\) 和 \(g\)，就能零改动数学语义地把整个 Transformer 切分到 \(t\) 张卡上。</p>
+
+    <h4>容易被忽略的工程细节：随机数种子管理</h4>
+    <p>既然 Dropout 等层被复制到所有 TP 卡上执行，那两张卡跑 <code>Dropout(Z)</code> 时，如果各自生成不同的随机掩码（mask），各卡上的残差流 \(Z\) 就会立刻分道扬镳！因此 Megatron-LM 维护了<strong>两套独立 RNG 状态</strong>：① <strong>同步种子（Replicated RNG）</strong>用于 TP 区域外的 Dropout（保证所有 TP rank 丢弃完全相同的神经元）；② <strong>分片种子（Model-Parallel RNG）</strong>用于 TP 区域内的 Attention Dropout（保证不同 GPU 负责的不同注意力头使用互不相关的随机掩码）。</p>
+
+    <h4>历史地位</h4>
+    <p>自 2019 年至今，从 GPT-3、Megatron-Turing NLG 530B、Llama 3 405B 到 Qwen、Gemma 2，几乎所有超大规模 Transformer 训练框架（Megatron-Core、DeepSpeed、PyTorch DTensor）都直接沿用这套列-行张量并行范式。</p>
+  </div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-conjugate-fg">3 · 共轭算子 \(f\) 与 \(g\) 的前反向严格证明与 PyTorch Autograd 代码</h2>
+
+  <p>幻灯片 p.40 底部写着两条让无数面试官最爱追问的规则：</p>
+  <ul>
+    <li><strong>前向传播（Forward pass）</strong>：\(f\) 是恒等映射（Identity，无通信），\(g\) 是 \(\AllReduce\)（求和同步）。</li>
+    <li><strong>反向传播（Backward pass）</strong>：\(f\) 是 \(\AllReduce\)（求和同步），\(g\) 是恒等映射（Identity，无通信）。</li>
+  </ul>
+
+  <p>不要死背这两句话！用 5 行多元链式法则，你可以像呼吸一样自然地把它当场推出来——在自动微分（Reverse-Mode AD）中，<strong>前向的“复制扇出（Fan-out / Copy）”与反向的“求和规约（Sum / All-Reduce）”互为线性转置（共轭对偶）</strong>：</p>
+
+  <ol>
+    <li><strong>为什么 \(f\) 前向是 Identity、反向却是 \(\AllReduce\)？</strong><br>
+      前向时，同一份输入 \(X\) 已经被复制到 \(t\) 张卡上（形式上可写成向量映射 \(f(X) = (X^{(1)}, X^{(2)}, \dots, X^{(t)})\)，其中 \(X^{(i)} = X\)），然后第 \(i\) 张卡独立拿它算 \(U_i = X^{(i)} A_i\)。到了反向传播，第 \(i\) 张卡根据自己本地的 \(A_i\) 和上游梯度 \(\nabla_{U_i}\mathcal{L}\)，只能算出输入 \(X\) 通过自己这一路分支贡献的<strong>局部梯度</strong>：
+      \[\nabla_{X^{(i)}}\mathcal{L} = (\nabla_{U_i}\mathcal{L}) A_i^\top\]
+      由多元微积分链式法则，总损失对原始输入 \(X\) 的完整梯度必须把所有 \(t\) 条分支的偏导<strong>加总</strong>起来：
+      \[\nabla_X \mathcal{L} = \sum_{i=1}^{t} \frac{\partial \mathcal{L}}{\partial X^{(i)}} \frac{\partial X^{(i)}}{\partial X} = \sum_{i=1}^{t} \nabla_{X^{(i)}}\mathcal{L} = \AllReduce_{\text{sum}}\big(\nabla_{X^{(i)}}\mathcal{L}\big)\]
+      所以 \(f\) 在反向传播里必须做一次 \(\AllReduce\)！如果不做，每张卡拿到的 \(\nabla_X \mathcal{L}\) 都只缺了另外 \(t-1\) 份列块的梯度，数学立刻全错！</li>
+    <li><strong>为什么 \(g\) 前向是 \(\AllReduce\)、反向却是 Identity？</strong><br>
+      前向时，\(g(Z_1, \dots, Z_t) = \sum_{i=1}^{t} Z_i = Z\)，通过 \(\AllReduce\) 让每张卡都拿到了完整的 \(Z\)。到了反向传播，因为各卡上的后续层（Dropout、残差连接）都是完全复制执行的，每张卡都已经拥有完全相同的完整梯度 \(\nabla_Z \mathcal{L}\)。根据求导法则，对加法 \(Z = Z_1 + Z_2 + \dots + Z_t\) 求偏导：
+      \[\frac{\partial \mathcal{L}}{\partial Z_i} = \frac{\partial \mathcal{L}}{\partial Z} \cdot \frac{\partial Z}{\partial Z_i} = \nabla_Z \mathcal{L} \cdot 1 = \nabla_Z \mathcal{L}\]
+      也就是说，每张卡直接把本地现成的 \(\nabla_Z \mathcal{L}\) 原封不动传给自己的行并行线性层 \(Y_i B_i\) 即可，<strong>一字节也不用通信</strong>！紧接着第 \(i\) 张卡算权重梯度 \(\nabla_{B_i}\mathcal{L} = Y_i^\top \nabla_Z\mathcal{L}\) 和激活梯度 \(\nabla_{Y_i}\mathcal{L} = (\nabla_Z\mathcal{L}) B_i^\top\)，恰好仍是按列独立切分的，无缝接回第一层 \(\GELU\) 和 \(A_i\) 的反向传播！</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Megatron-LM 列并行接行并行前向与反向共轭算子原理图">
+      <rect x="0" y="0" width="840" height="370" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 8-1：Megatron-LM 列并行 + 行并行（PDF p.40）—— 前向 / 反向共轭算子 f 与 g 精确流向</text>
+
+      <defs>
+        <marker id="tp-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="tp-arr-bwd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+      </defs>
+
+      <!-- Left Container: Column-Parallel Y = GeLU(XA) -->
+      <rect x="20" y="44" width="386" height="222" rx="14" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5" stroke-dasharray="6 3"/>
+      <text x="213" y="66" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">阶段一：列并行（Column-Parallel）  Y = GeLU(X · [A₁, A₂])</text>
+
+      <!-- Right Container: Row-Parallel Z = Dropout(YB) -->
+      <rect x="424" y="44" width="396" height="222" rx="14" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.5" stroke-dasharray="6 3"/>
+      <text x="622" y="66" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#9c7a2a">阶段二：行并行（Row-Parallel）  Z = Dropout(Y₁B₁ + Y₂B₂)</text>
+
+      <!-- Input X -->
+      <rect x="34" y="128" width="34" height="58" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="51" y="161" text-anchor="middle" font-family="monospace" font-size="12" font-weight="700" fill="#2a251d">X</text>
+
+      <!-- Operator f -->
+      <rect x="92" y="84" width="34" height="146" rx="5" fill="#1f5a4c"/>
+      <text x="109" y="152" text-anchor="middle" font-family="serif" font-size="16" font-style="italic" font-weight="700" fill="#ffffff">f</text>
+      <text x="109" y="170" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#d9ebe4">前:Id</text>
+      <text x="109" y="183" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#ffd9a8">反:AR</text>
+
+      <line x1="68" y1="157" x2="88" y2="157" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#tp-arr)"/>
+
+      <!-- GPU 0 lane (top, y=108) -->
+      <text x="148" y="92" font-family="sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">GPU 0 分支</text>
+      <line x1="126" y1="115" x2="146" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="150" y="98" width="28" height="34" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="164" y="119" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#2a251d">X</text>
+      <line x1="178" y1="115" x2="196" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="200" y="98" width="60" height="34" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/><text x="230" y="119" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f5a4c">X·A₁</text>
+      <line x1="260" y1="115" x2="278" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="282" y="98" width="46" height="34" rx="4" fill="#f0edf8" stroke="#605690"/><text x="305" y="119" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#605690">GeLU</text>
+      <line x1="328" y1="115" x2="346" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="350" y="98" width="36" height="34" rx="4" fill="#d9ebe4" stroke="#1f5a4c"/><text x="368" y="119" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f5a4c">Y₁</text>
+
+      <!-- Zero sync arrow between stages (GPU 0) -->
+      <line x1="386" y1="115" x2="442" y2="115" stroke="#1f5a4c" stroke-width="2" marker-end="url(#tp-arr)"/>
+
+      <!-- GPU 0 stage 2 -->
+      <rect x="446" y="98" width="64" height="34" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/><text x="478" y="119" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#9c7a2a">Y₁·B₁</text>
+      <line x1="510" y1="115" x2="528" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="532" y="98" width="38" height="34" rx="4" fill="#f5e9c6" stroke="#9c7a2a"/><text x="551" y="119" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#9c7a2a">Z₁</text>
+      <line x1="570" y1="115" x2="602" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+
+      <!-- GPU 1 lane (bottom, y=195) -->
+      <text x="148" y="176" font-family="sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">GPU 1 分支</text>
+      <line x1="126" y1="199" x2="146" y2="199" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="150" y="182" width="28" height="34" rx="3" fill="#faf4e1" stroke="#9c7a2a"/><text x="164" y="203" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#2a251d">X</text>
+      <line x1="178" y1="199" x2="196" y2="199" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="200" y="182" width="60" height="34" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/><text x="230" y="203" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f5a4c">X·A₂</text>
+      <line x1="260" y1="199" x2="278" y2="199" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="282" y="182" width="46" height="34" rx="4" fill="#f0edf8" stroke="#605690"/><text x="305" y="203" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#605690">GeLU</text>
+      <line x1="328" y1="199" x2="346" y2="199" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="350" y="182" width="36" height="34" rx="4" fill="#d9ebe4" stroke="#1f5a4c"/><text x="368" y="203" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f5a4c">Y₂</text>
+
+      <!-- Zero sync badge -->
+      <rect x="390" y="143" width="52" height="28" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="416" y="155" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#1f5a4c">零通信!</text>
+      <text x="416" y="166" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#4d4736">直接直连</text>
+
+      <line x1="386" y1="199" x2="442" y2="199" stroke="#1f5a4c" stroke-width="2" marker-end="url(#tp-arr)"/>
+
+      <!-- GPU 1 stage 2 -->
+      <rect x="446" y="182" width="64" height="34" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/><text x="478" y="203" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#9c7a2a">Y₂·B₂</text>
+      <line x1="510" y1="199" x2="528" y2="199" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+      <rect x="532" y="182" width="38" height="34" rx="4" fill="#f5e9c6" stroke="#9c7a2a"/><text x="551" y="203" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#9c7a2a">Z₂</text>
+      <line x1="570" y1="199" x2="602" y2="199" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#tp-arr)"/>
+
+      <!-- Operator g -->
+      <rect x="606" y="84" width="38" height="146" rx="5" fill="#9c7a2a"/>
+      <text x="625" y="152" text-anchor="middle" font-family="serif" font-size="16" font-style="italic" font-weight="700" fill="#ffffff">g</text>
+      <text x="625" y="170" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#faf4e1">前:AR</text>
+      <text x="625" y="183" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#e9f2ee">反:Id</text>
+
+      <!-- Dropout & Output Z -->
+      <line x1="644" y1="157" x2="668" y2="157" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#tp-arr)"/>
+      <rect x="672" y="114" width="54" height="86" rx="4" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="699" y="161" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#a1522c">Dropout</text>
+      <line x1="726" y1="157" x2="754" y2="157" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#tp-arr)"/>
+      <rect x="758" y="128" width="44" height="58" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="780" y="161" text-anchor="middle" font-family="monospace" font-size="12" font-weight="700" fill="#1f5a4c">Z</text>
+
+      <!-- Bottom Conjugate Summary Strip -->
+      <rect x="20" y="280" width="800" height="76" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <line x1="420" y1="288" x2="420" y2="348" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="220" y="302" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">前向传播（→）：仅在 g 处做 1 次 All-Reduce</text>
+      <text x="220" y="322" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#4d4736">f(X) = Identity（零通信）   →   g(Z₁,Z₂) = Z₁ + Z₂（All-Reduce）</text>
+      <text x="220" y="342" text-anchor="middle" font-family="sans-serif" font-size="9.8" fill="#78705d">中间 GeLU 逐元素独立计算，彻底省去层间同步</text>
+
+      <text x="620" y="302" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">反向传播（←）：仅在 f 处做 1 次 All-Reduce</text>
+      <text x="620" y="322" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#4d4736">∇g = Identity（零通信）   ←   ∇f = ∇X₁ + ∇X₂（All-Reduce）</text>
+      <text x="620" y="342" text-anchor="middle" font-family="sans-serif" font-size="9.8" fill="#78705d">多元链式法则：输入 X 扇出到多路，反向必将局部梯度相加</text>
+    </svg>
+    <div class="diagram-cap">图 8-1：复现并深化幻灯片 p.40 的 Megatron-LM MLP 张量并行图。列并行（\(A=[A_1,A_2]\)）天然对接行并行（\(B=[B_1;B_2]\)），中间的 \(\GELU\) 零通信透传；共轭算子 \(f\) 与 \(g\) 在前反向互换角色，整个双层 MLP 前向仅 1 次 \(\AllReduce\)、反向仅 1 次 \(\AllReduce\)。</div>
+  </div>
+
+  <p>把 \(f\) 和 \(g\) 写成 PyTorch <code>autograd.Function</code>，加起来不到 20 行代码——这也是为什么 Tatsu 在 p.43 评价 TP <strong>“low complexity – simple to ‘wrap’ models without major infra changes”</strong>：</p>
+
+  <pre class="code-block"><code>import torch
+import torch.distributed as dist
+
+class _CopyToTPRegion(torch.autograd.Function):
+    """算子 f：前向 Identity（零通信），反向 All-Reduce（汇总各列分支的 dX）"""
+    @staticmethod
+    def forward(ctx, x, tp_group):
+        ctx.tp_group = tp_group
+        return x  # 各卡已持有相同的完整 X，直接透传！
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # 每张卡只算出了 dX_i = dU_i @ A_i.T，必须求和还原完整 dX
+        dist.all_reduce(grad_output, op=dist.ReduceOp.SUM, group=ctx.tp_group)
+        return grad_output, None
+
+class _ReduceFromTPRegion(torch.autograd.Function):
+    """算子 g：前向 All-Reduce（求和部分和 Z_i），反向 Identity（零通信）"""
+    @staticmethod
+    def forward(ctx, x, tp_group):
+        dist.all_reduce(x, op=dist.ReduceOp.SUM, group=ctx.tp_group)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # 上游梯度 dZ 在各卡上已是完整相同的，直接透传给行并行线性层！
+        return grad_output, None</code></pre>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=40">PDF p.40</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-transformer-tp">4 · 完整 Transformer 块的 TP 解剖：Self-Attention、MLP 与 SwiGLU</h2>
+
+  <p>现在把视角放大到一整个 Transformer Layer（PDF p.41）：它由一个 <strong>Multi-Head Self-Attention</strong> 子层和一个 <strong>MLP</strong> 子层串联组成。为什么多头注意力也能套进一模一样的“列并行 → 行并行”模板里？</p>
+
+  <p>答案美得令人窒息：<strong>多头注意力（Multi-Head Attention）里的 \(a\) 个注意力头本来就是互相独立的并行子空间！</strong>如果我们有 \(t\) 张 TP GPU，只需把 \(a\) 个头均分成 \(t\) 组（每张卡负责 \(a/t\) 个头）：</p>
+  <ul>
+    <li><strong>列并行（Column-wise）部分</strong>：
+      <ul>
+        <li>Self-Attention 的 <strong>\(W_Q, W_K, W_V\) 投影矩阵</strong>：按列（即按注意力头！）切成 \(t\) 份，GPU \(i\) 独立算出自己的 \(Q_i, K_i, V_i\)，并在本地独立跑完 \(\softmax\!\left(\frac{Q_i K_i^\top}{\sqrt{d_k}}\right) V_i\) 和 Attention Dropout，得到本地输出 \(Y_i\)（形状 \([b, s, h/t]\)）——<strong>全程零通信！</strong></li>
+        <li>MLP 的 <strong>上投影（Up-projection，\(h \to 4h\)）</strong>：按列切成 \(t\) 份，每卡输出宽度 \(4h/t\)，本地过 \(\GELU\)（若是 LLaMA / Qwen / DeepSeek 使用的 <strong>SwiGLU</strong>：\(\operatorname{SiLU}(X W_{\text{gate}}) \odot (X W_{\text{up}})\)，则 \(W_{\text{gate}}\) 和 \(W_{\text{up}}\) <strong>同时按列切分</strong>，两者的逐元素乘积 \(\odot\) 依然在每张卡本地独立完成，零通信！）。</li>
+      </ul>
+    </li>
+    <li><strong>行并行（Row-wise）部分</strong>：
+      <ul>
+        <li>Self-Attention 的 <strong>输出投影 \(W_O\)</strong>（p.41 图中标为 \(B = \begin{bmatrix} B_1 \\ B_2 \end{bmatrix}\)）：按行切成 \(t\) 份，本地算 \(Z_i = Y_i B_i\)（形状 \([b, s, h]\)），经由 \(g\) 做 <strong>1 次 \(\AllReduce\)</strong> 合并！</li>
+        <li>MLP 的 <strong>下投影（Down-projection，\(4h \to h\)）</strong>：按行切成 \(t\) 份，本地算部分和，经由 \(g\) 做 <strong>1 次 \(\AllReduce\)</strong> 合并！</li>
+      </ul>
+    </li>
+    <li><strong>复制（Replicated）部分（纯 TP 模式下）</strong>：
+      <ul>
+        <li><strong>LayerNorm / RMSNorm、残差加法（Residual Add）、残差支路 Dropout、MoE Router（门控网络）</strong>的参数量微乎其微（占整层不到 0.1%），在纯 TP 中直接在每张卡上完整复制计算——但请记住：这些看似微不足道的“复制层”，将在<strong>下一章（模块 9）</strong>引爆致命的 <code>10sbh</code> 动态激活显存瓶颈，逼出 <strong>Sequence Parallelism（\(\SP\)）</strong>！</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="warn">
+    <span class="tag">现代 GQA 架构的 TP 约束 · 导师补充</span>
+    在经典 MHA（Multi-Head Attention）中，只要总头数 \(a\) 能被 \(t\) 整除即可。但在现代大模型（Llama 3、Qwen 3、Gemma 2）广泛采用的 <strong>GQA（Grouped-Query Attention）</strong> 中，KV 头数 \(n_{\text{kv}}\) 往往很小（例如 Llama 3 70B/405B 的 \(n_{\text{kv}} = 8\)，某些 7B/8B 模型甚至只有 \(n_{\text{kv}} = 4\) 或 \(2\)）。
+    <ul>
+      <li>当 \(t \le n_{\text{kv}}\) 且 \(t \mid n_{\text{kv}}\) 时（如 Llama 3 405B 用 TP=8 配 \(n_{\text{kv}}=8\)），每卡恰好分到 1 个 KV 头，完美切分；</li>
+      <li>当 \(t &gt; n_{\text{kv}}\) 时（例如 \(n_{\text{kv}}=4\) 却想跑 TP=8），无法再切分单个 KV 头，只能把 KV 权重和 KV Cache 在多张卡之间<strong>重复复制</strong>（丧失 KV 显存缩减收益）。这就是为什么如今很多架构师在设计 \(n_{\text{kv}}\) 时特意将其设为 <strong>8 的倍数</strong>，专门为了对齐单机 8 卡 NVLink 的 TP=8！</li>
+    </ul>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 335" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="完整 Transformer 块张量并行切分架构图">
+      <rect x="0" y="0" width="840" height="335" rx="8" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 8-2：完整 Transformer 块的张量并行（PDF p.41）—— 每层前向仅 2 次 All-Reduce，反向仅 2 次</text>
+
+      <defs>
+        <marker id="tb-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d4736"/>
+        </marker>
+      </defs>
+
+      <!-- Residual skip lines -->
+      <path d="M 46 150 L 46 58 L 386 58 L 386 140" fill="none" stroke="#605690" stroke-width="1.5" stroke-dasharray="4 2" marker-end="url(#tb-arr)"/>
+      <text x="216" y="51" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#605690">残差直连（Replicated）</text>
+      <path d="M 426 150 L 426 58 L 786 58 L 786 140" fill="none" stroke="#605690" stroke-width="1.5" stroke-dasharray="4 2" marker-end="url(#tb-arr)"/>
+      <text x="606" y="51" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#605690">残差直连（Replicated）</text>
+
+      <!-- Input -->
+      <rect x="16" y="130" width="24" height="58" rx="3" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="28" y="163" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#2a251d">X</text>
+
+      <!-- LN1 -->
+      <rect x="56" y="130" width="34" height="58" rx="4" fill="#f3efe5" stroke="#78705d"/>
+      <text x="73" y="156" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">LN</text>
+      <text x="73" y="170" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#78705d">复制</text>
+      <line x1="40" y1="159" x2="54" y2="159" stroke="#4d4736" stroke-width="1.4" marker-end="url(#tb-arr)"/>
+
+      <!-- Attention TP Region Box -->
+      <rect x="98" y="72" width="248" height="176" rx="10" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="222" y="90" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">Self-Attention（按头列切 QKV → 行切 W_O）</text>
+
+      <!-- f1 -->
+      <rect x="106" y="102" width="22" height="118" rx="4" fill="#1f5a4c"/>
+      <text x="117" y="165" text-anchor="middle" font-family="serif" font-size="14" font-style="italic" font-weight="700" fill="#fff">f</text>
+      <line x1="90" y1="159" x2="104" y2="159" stroke="#4d4736" stroke-width="1.4" marker-end="url(#tb-arr)"/>
+
+      <!-- Top Heads (GPU 0) -->
+      <rect x="138" y="105" width="96" height="46" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="186" y="123" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">Q₁,K₁,V₁ (列切)</text>
+      <text x="186" y="140" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#4d4736">前 a/t 个头 Softmax</text>
+      <line x1="128" y1="128" x2="136" y2="128" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+      <rect x="246" y="105" width="56" height="46" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="274" y="125" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#9c7a2a">W_O,1</text>
+      <text x="274" y="140" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#78705d">(行切)</text>
+      <line x1="234" y1="128" x2="244" y2="128" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+
+      <!-- Bottom Heads (GPU 1) -->
+      <rect x="138" y="166" width="96" height="46" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="186" y="184" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">Q₂,K₂,V₂ (列切)</text>
+      <text x="186" y="201" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#4d4736">后 a/t 个头 Softmax</text>
+      <line x1="128" y1="189" x2="136" y2="189" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+      <rect x="246" y="166" width="56" height="46" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="274" y="186" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#9c7a2a">W_O,2</text>
+      <text x="274" y="201" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#78705d">(行切)</text>
+      <line x1="234" y1="189" x2="244" y2="189" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+
+      <!-- g1 -->
+      <rect x="314" y="102" width="24" height="118" rx="4" fill="#9c7a2a"/>
+      <text x="326" y="165" text-anchor="middle" font-family="serif" font-size="14" font-style="italic" font-weight="700" fill="#fff">g</text>
+      <line x1="302" y1="128" x2="312" y2="128" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+      <line x1="302" y1="189" x2="312" y2="189" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+
+      <!-- Dropout + Add1 + LN2 -->
+      <line x1="338" y1="159" x2="352" y2="159" stroke="#4d4736" stroke-width="1.4" marker-end="url(#tb-arr)"/>
+      <rect x="354" y="138" width="20" height="42" rx="3" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="364" y="162" text-anchor="middle" font-family="sans-serif" font-size="8" font-weight="700" fill="#a1522c">Drp</text>
+      <circle cx="386" cy="159" r="10" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="386" y="163" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="700" fill="#605690">+</text>
+      <line x1="396" y1="159" x2="434" y2="159" stroke="#4d4736" stroke-width="1.4" marker-end="url(#tb-arr)"/>
+      <rect x="436" y="130" width="34" height="58" rx="4" fill="#f3efe5" stroke="#78705d"/>
+      <text x="453" y="156" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">LN</text>
+      <text x="453" y="170" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#78705d">复制</text>
+
+      <!-- MLP TP Region Box -->
+      <rect x="478" y="72" width="268" height="176" rx="10" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="612" y="90" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">MLP / SwiGLU（列切 Up/Gate → 行切 Down）</text>
+
+      <!-- f2 -->
+      <rect x="486" y="102" width="22" height="118" rx="4" fill="#1f5a4c"/>
+      <text x="497" y="165" text-anchor="middle" font-family="serif" font-size="14" font-style="italic" font-weight="700" fill="#fff">f</text>
+      <line x1="470" y1="159" x2="484" y2="159" stroke="#4d4736" stroke-width="1.4" marker-end="url(#tb-arr)"/>
+
+      <!-- MLP GPU 0 -->
+      <rect x="518" y="105" width="76" height="46" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="556" y="124" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">W_up,1 (列)</text>
+      <text x="556" y="140" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">h → 4h/t</text>
+      <rect x="602" y="105" width="38" height="46" rx="4" fill="#f0edf8" stroke="#605690"/>
+      <text x="621" y="132" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#605690">GeLU</text>
+      <rect x="648" y="105" width="56" height="46" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="676" y="124" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#9c7a2a">W_dn,1</text>
+      <text x="676" y="140" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#78705d">(行切)</text>
+      <line x1="508" y1="128" x2="516" y2="128" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+      <line x1="594" y1="128" x2="600" y2="128" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+      <line x1="640" y1="128" x2="646" y2="128" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+
+      <!-- MLP GPU 1 -->
+      <rect x="518" y="166" width="76" height="46" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="556" y="185" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">W_up,2 (列)</text>
+      <text x="556" y="201" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">h → 4h/t</text>
+      <rect x="602" y="166" width="38" height="46" rx="4" fill="#f0edf8" stroke="#605690"/>
+      <text x="621" y="193" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#605690">GeLU</text>
+      <rect x="648" y="166" width="56" height="46" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+      <text x="676" y="185" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="700" fill="#9c7a2a">W_dn,2</text>
+      <text x="676" y="201" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#78705d">(行切)</text>
+      <line x1="508" y1="189" x2="516" y2="189" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+      <line x1="594" y1="189" x2="600" y2="189" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+      <line x1="640" y1="189" x2="646" y2="189" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+
+      <!-- g2 -->
+      <rect x="714" y="102" width="24" height="118" rx="4" fill="#9c7a2a"/>
+      <text x="726" y="165" text-anchor="middle" font-family="serif" font-size="14" font-style="italic" font-weight="700" fill="#fff">g</text>
+      <line x1="704" y1="128" x2="712" y2="128" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+      <line x1="704" y1="189" x2="712" y2="189" stroke="#4d4736" stroke-width="1.3" marker-end="url(#tb-arr)"/>
+
+      <!-- Dropout + Add2 + Out -->
+      <line x1="738" y1="159" x2="752" y2="159" stroke="#4d4736" stroke-width="1.4" marker-end="url(#tb-arr)"/>
+      <rect x="754" y="138" width="20" height="42" rx="3" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="764" y="162" text-anchor="middle" font-family="sans-serif" font-size="8" font-weight="700" fill="#a1522c">Drp</text>
+      <circle cx="786" cy="159" r="10" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="786" y="163" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="700" fill="#605690">+</text>
+      <line x1="796" y1="159" x2="808" y2="159" stroke="#4d4736" stroke-width="1.4" marker-end="url(#tb-arr)"/>
+      <rect x="810" y="130" width="20" height="58" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="820" y="163" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">Y</text>
+
+      <!-- Bottom Communication Accounting Banner -->
+      <rect x="20" y="262" width="800" height="60" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="420" y="284" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">单层 Transformer 完整通信统计（共 4 次 All-Reduce，每次张量大小 = b·s·h）</text>
+      <text x="420" y="306" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#4d4736">前向：2 次 All-Reduce（两处 g） + 反向：2 次 All-Reduce（两处 f） → 4 × 2bsh(t-1)/t = <tspan font-weight="700" fill="#a1522c">8 bsh (t-1)/t 元素/层</tspan>（BF16 下 16 bsh (t-1)/t 字节）</text>
+    </svg>
+    <div class="diagram-cap">图 8-2：对照幻灯片 p.41 绘制的完整 Transformer Layer 张量并行流图。两个子层共享同构设计（列并行 QKV / Up → 行并行 \(W_O\) / Down），整层前向只需 2 次 \(\AllReduce\)、反向只需 2 次 \(\AllReduce\)；但处于 \(f/g\) 外部的 LayerNorm、Dropout 与残差支路仍是每卡完整复制的。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=41">PDF p.41</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-comm-volume">5 · 精确通信账本：为什么每层恰好是 \(8bsh\frac{t-1}{t}\)？</h2>
+
+  <p>在幻灯片 p.43 中，Tatsu 列出了张量并行的核心通信公式——<strong>“Tensor: \(8bsh\left(\frac{n_{\text{devices}} - 1}{n_{\text{devices}}}\right)\) per layer and all-reduce communication”</strong>。让我们把系数 <strong>8</strong> 的每一分来历拆解得明明白白，顺便与模块 2 的 Ring All-Reduce 定律严密扣合：</p>
+
+  <ol>
+    <li><strong>单次 \(\AllReduce\) 的单卡通信量</strong>（回顾模块 2）：对一个含 \(M = b \cdot s \cdot h\) 个元素的张量，带宽最优的 Ring All-Reduce 由一次 \(\ReduceScatter\)（收发各 \(\frac{t-1}{t}M\)）和一次 \(\AllGather\)（收发各 \(\frac{t-1}{t}M\)）组成，因此<strong>单次 \(\AllReduce\) 每张卡发出的总元素数</strong>为：
+      \[V_{\text{AR}} = 2 \cdot \frac{t - 1}{t} \cdot bsh \;\text{（元素）}\]</li>
+    <li><strong>单层 Transformer 内的 \(\AllReduce\) 次数</strong>：
+      <ul>
+        <li>前向传播：Attention 结束后的 \(g\)（1 次）+ MLP 结束后的 \(g\)（1 次）= <strong>2 次</strong>；</li>
+        <li>反向传播：MLP 入口处的 \(f\)（1 次）+ Attention 入口处的 \(f\)（1 次）= <strong>2 次</strong>；</li>
+        <li>前反向合计 = <strong>4 次 \(\AllReduce\) / 层</strong>！</li>
+      </ul>
+    </li>
+    <li><strong>乘在一起即得 p.43 精确公式</strong>：</li>
+  </ol>
+
+  <div class="formula">\[V_{\TP, \text{layer}} = 4 \times \left(2 bsh \cdot \frac{t - 1}{t}\right) = \mathbf{8 bsh \left(\frac{t - 1}{t}\right)} \;\text{元素/层} \qquad \xrightarrow{\text{BF16 (2 B/元素)}} \qquad \mathbf{16 bsh \left(\frac{t - 1}{t}\right)} \;\text{字节/层}\]<small>若整个模型有 \(L\) 层，单次前反向迭代中每张卡在 TP 通信上的总流量高达 \(8 L bsh \frac{t-1}{t}\) 元素（BF16 为 \(16 L bsh \frac{t-1}{t}\) 字节）！</small></div>
+
+  <p>拿它和上一章的流水线并行（\(\PP\)）做个正面算术对决，你会瞬间倒吸一口冷气！假设一个 80 层的 70B 模型（\(L=80\)）分布在 8 张 GPU 上：</p>
+  <ul>
+    <li><strong>\(\PP\)（\(p=8\)，每卡 10 层）</strong>：每微批仅在阶段边界发 1 次前向 \(bsh\)、收 1 次反向 \(bsh\)，整张卡处理全部 10 层总计单向通信仅 <strong>\(2 bsh\) 元素</strong>（平均每层仅 \(0.2 bsh\)！），而且是点对点通信，极易隐藏！</li>
+    <li><strong>\(\TP\)（\(t=8\)，每层都同步）</strong>：每层都要做 4 次阻塞式 \(\AllReduce\)，80 层总计高达 \(80 \times 8 \times \frac{7}{8} bsh = \mathbf{560 bsh}\) 元素！</li>
+  </ul>
+  <p><strong>\(560 bsh\) 对 \(2 bsh\)——单卡通信总量相差足足 280 倍！</strong>（即便只按单层看，TP 每层 \(7 bsh\) 也比 PP 跨阶段边界的 \(2 bsh\) 多，更何况 TP 是<strong>每一层、每一次阻塞式同步</strong>，无法靠跨层流水线掩盖延迟！）</p>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-intra-node">6 · 硬件边界：3B 吞吐断崖实证与“节点内 \(\le 8\) 卡”铁律</h2>
+
+  <p>如此庞大的阻塞式通信量，直接决定了张量并行的生死线——<strong>它必须架设在集群里延迟最低、带宽最高的互连域上！</strong>幻灯片 p.42 给出了一张极具冲击力的实测柱状图（<code>Throughput Scaling with TP (3B Model)</code>，纵轴为单卡吞吐 <code>Tokens/sec/GPU</code>，横轴为 \(\TP \in \{2, 4, 8, 16, 32\}\)），把节点边界的物理悬崖暴露无遗：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="3B 模型张量并行吞吐随 TP 规模变化的节点边界断崖图">
+      <rect x="0" y="0" width="840" height="315" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 8-3：3B 模型单卡吞吐随 TP 规模缩放实证（PDF p.42）—— 跨节点（TP=8 → 16）吞吐雪崩</text>
+
+      <!-- Chart area -->
+      <rect x="76" y="46" width="520" height="218" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <!-- Shaded zones: Intra-node (TP 2,4,8) vs Inter-node (TP 16,32) -->
+      <rect x="77" y="47" width="310" height="216" fill="#e9f2ee" opacity="0.45"/>
+      <rect x="387" y="47" width="208" height="216" fill="#fbf0e5" opacity="0.55"/>
+      <line x1="387" y1="47" x2="387" y2="263" stroke="#a1522c" stroke-width="2" stroke-dasharray="5 3"/>
+
+      <text x="232" y="65" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">节点内 NVLink / NVSwitch 高速域（≤ 8 卡）</text>
+      <text x="491" y="65" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#a1522c">跨节点 IB / Ethernet 慢速域</text>
+
+      <!-- Horizontal grid lines (0, 5k, 10k, 14k -> y: 264, 200, 136, 85; scale: 1k = 12.8px) -->
+      <g stroke="#e5dfd0" stroke-width="0.9">
+        <line x1="76" y1="200" x2="596" y2="200"/>
+        <line x1="76" y1="136" x2="596" y2="136"/>
+      </g>
+      <g font-family="sans-serif" font-size="10.5" fill="#78705d" text-anchor="end">
+        <text x="68" y="268">0</text>
+        <text x="68" y="204">5k</text>
+        <text x="68" y="140">10k</text>
+        <text x="68" y="88">14k</text>
+      </g>
+      <text x="24" y="158" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#4d4736" transform="rotate(-90 24 158)">Tokens / sec / GPU</text>
+
+      <!-- Bars:
+           TP=2: ~13.9k -> height 178 -> y=86
+           TP=4: ~12.4k (-10.8%) -> height 159 -> y=105
+           TP=8: ~10.9k (-12.2%) -> height 140 -> y=124
+           TP=16: ~6.25k (-42.7%) -> height 80 -> y=184
+           TP=32: ~2.15k (-65.6%) -> height 28 -> y=236 -->
+      <rect x="108" y="86" width="56" height="178" rx="3" fill="#1f5a4c"/>
+      <text x="136" y="282" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#2a251d">TP = 2</text>
+
+      <rect x="206" y="105" width="56" height="159" rx="3" fill="#2c7564"/>
+      <text x="234" y="282" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#2a251d">TP = 4</text>
+      <!-- Drop bar -10.8% -->
+      <rect x="230" y="86" width="8" height="19" fill="#d97583"/>
+      <text x="262" y="99" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">-10.8%</text>
+
+      <rect x="304" y="124" width="56" height="140" rx="3" fill="#4f8f7e"/>
+      <text x="332" y="282" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#2a251d">TP = 8</text>
+      <!-- Drop bar -12.2% -->
+      <rect x="328" y="105" width="8" height="19" fill="#d97583"/>
+      <text x="360" y="118" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">-12.2%</text>
+
+      <rect x="414" y="184" width="56" height="80" rx="3" fill="#c96b3b"/>
+      <text x="442" y="282" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#a1522c">TP = 16</text>
+      <!-- Drop bar -42.7% -->
+      <rect x="438" y="124" width="8" height="60" fill="#a1522c"/>
+      <text x="476" y="158" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">-42.7%!</text>
+
+      <rect x="514" y="236" width="56" height="28" rx="3" fill="#a1522c"/>
+      <text x="542" y="282" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#a1522c">TP = 32</text>
+      <!-- Drop bar -65.6% -->
+      <rect x="538" y="184" width="8" height="52" fill="#a1522c"/>
+      <text x="572" y="214" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">-65.6%!</text>
+
+      <!-- Right explanation card -->
+      <rect x="612" y="46" width="212" height="218" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="718" y="70" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#2a251d">为什么跨节点立刻雪崩？</text>
+      <text x="626" y="96" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">1. 带宽落差 9×–18×</text>
+      <text x="626" y="113" font-family="sans-serif" font-size="9.8" fill="#4d4736">节点内 NVLink 4.0/5.0 高达</text>
+      <text x="626" y="128" font-family="sans-serif" font-size="9.8" fill="#4d4736">900–1800 GB/s；跨节点 IB</text>
+      <text x="626" y="143" font-family="sans-serif" font-size="9.8" fill="#4d4736">单卡仅 ~50 GB/s，每层 4 次</text>
+      <text x="626" y="158" font-family="sans-serif" font-size="9.8" fill="#4d4736">阻塞 All-Reduce 直接卡死算力。</text>
+
+      <text x="626" y="184" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">2. 矩阵变细导致 GEMM 降效</text>
+      <text x="626" y="201" font-family="sans-serif" font-size="9.8" fill="#4d4736">3B 模型本身隐藏维不大，切成</text>
+      <text x="626" y="216" font-family="sans-serif" font-size="9.8" fill="#4d4736">16/32 份后矩阵太窄，Tensor</text>
+      <text x="626" y="231" font-family="sans-serif" font-size="9.8" fill="#4d4736">Core 算术强度与 Wave 利用率</text>
+      <text x="626" y="246" font-family="sans-serif" font-size="9.8" fill="#4d4736">同步下滑（即便在节点内亦微降）。</text>
+
+      <text x="336" y="304" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">黄金法则：常规 8 卡 GPU 节点上，永远把 TP 限制在单节点内（TP ≤ 8）！</text>
+    </svg>
+    <div class="diagram-cap">图 8-3：精确复现幻灯片 p.42 的 3B 模型张量并行吞吐实测数据。节点内（TP 2→4→8）每倍增仅小幅下降 10.8% 与 12.2%；一旦跨出 8 卡 NVLink 节点边界进入跨机网络（TP 8→16→32），单卡吞吐分别断崖暴跌 <strong>-42.7%</strong> 与 <strong>-65.6%</strong>。</div>
+  </div>
+
+  <div class="insight"><span class="tag">导师拓展 · TP 的隐形算力/通信比定律与新硬件演进</span>
+  为什么 TP 在 3B 模型上即便在节点内（2→4→8）也掉了 10%–12%，但在 175B / 405B 模型上跑 TP=8 却几乎没有掉速？写下单个 Transformer 层的<strong>计算-通信比</strong>就豁然开朗了：
+  <ul>
+    <li>单层每张卡的 FLOPs（前向+反向）正比于 \(\frac{72 b s h^2}{t}\)（每层约 \(12 h^2\) 参数，前向+反向 \(6\times\) FLOPs）；</li>
+    <li>单层每张卡的 TP 通信字节（BF16）为 \(16 b s h \frac{t-1}{t} \approx 16 b s h\)；</li>
+    <li>两式一除，\(b\) 和 \(s\) 全部消掉，剩下：\(\dfrac{\text{Compute}}{\text{Comm}} \propto \mathbf{\dfrac{h}{t}}\)！</li>
+  </ul>
+  看到了吗？<strong>TP 的计算/通信比只取决于每张卡分到的隐藏宽度 \(h / t\)！</strong>3B 模型 \(h \approx 2560\)，切到 \(t=8\) 后每卡只有 320 维，既通信占比高、矩阵又太瘦吃不满 Tensor Core；而 175B/405B 模型 \(h = 12288 \sim 16384\)，切到 \(t=8\) 每卡仍有 1536–2048 维，计算远大于 NVLink 通信！而到了新一代 <strong>NVIDIA GB200/GB300 NVL72</strong>（72 张 GPU 全在同一个 1.8 TB/s NVLink 域内，模块 3 已讲），虽然硬件上“允许”跨托盘跑更大 TP，但因为 \(h/t\) 不能无限制变瘦，大多数稠密模型依然倾向保持 TP=8（或把大 NVLink 域优先留给 MoE 的专家并行 EP）。</div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=42">PDF p.42</a></div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-tp-vs-pp">7 · TP vs. PP 终极对比总表与工程避坑清单</h2>
+
+  <p>对照幻灯片 p.43，把我们已经彻底吃透的两大模型并行支柱——<strong>张量并行（\(\TP\)）</strong>与<strong>流水线并行（\(\PP\)）</strong>——放在同一张决策对照表里，它们恰恰构成了一对完美的硬件互补搭档：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>对比维度</th>
+        <th>张量并行（Tensor Parallel, \(\TP\)）</th>
+        <th>流水线并行（Pipeline Parallel, \(\PP\)）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>模型切分轴</strong></td>
+        <td><strong>宽度轴（Width）</strong>：层内切分矩阵列/行与注意力头</td>
+        <td><strong>深度轴（Depth）</strong>：层间切分连续层（或虚拟阶段）</td>
+      </tr>
+      <tr>
+        <td><strong>流水线气泡</strong></td>
+        <td><strong>零气泡！</strong>所有卡齐步并进，无需互等</td>
+        <td>固有启动/排空气泡 \(\frac{p-1}{m+p-1}\)（需大 \(m\) 或 Interleaved / Zero-Bubble 缓解）</td>
+      </tr>
+      <tr>
+        <td><strong>Batch Size 要求</strong></td>
+        <td><strong>无要求！</strong>即便 \(b=1\)（极小批或在线推理）依然高效</td>
+        <td>高度依赖大微批数（通常 \(m \ge 4p\) 才能掩盖气泡）</td>
+      </tr>
+      <tr>
+        <td><strong>通信模式</strong></td>
+        <td><strong>阻塞式集合通信（\(\AllReduce\)）</strong>，位于每一层关键路径上</td>
+        <td><strong>点对点通信（P2P <code>Send/Recv</code>）</strong>，仅发生在阶段边界，极易异步重叠</td>
+      </tr>
+      <tr>
+        <td><strong>通信总量（元素）</strong></td>
+        <td><strong>每层</strong> \(8 bsh \frac{t-1}{t}\)（4 次 \(\AllReduce\)/层，随 \(L\) 线性暴增）</td>
+        <td><strong>每阶段边界</strong>单向 \(bsh\)（前反向共 \(2bsh\)，与阶段内层数无关）</td>
+      </tr>
+      <tr>
+        <td><strong>计算/通信比缩放</strong></td>
+        <td>\(\propto h / t\)（模型越宽越好，切太细则通信与小矩阵双杀）</td>
+        <td>\(\propto (L/p) \cdot h\)（每阶段层数越多越容易掩盖边界通信）</td>
+      </tr>
+      <tr>
+        <td><strong>工程实现复杂度</strong></td>
+        <td><strong>较低</strong>：替换线性层/注意力封装（插 \(f/g\)），不改训练主循环</td>
+        <td><strong>较高</strong>：重写微批调度器、处理跨阶段 P2P、平衡 Embedding/LM Head</td>
+      </tr>
+      <tr>
+        <td><strong>最佳硬件落点</strong></td>
+        <td><strong>节点内（Intra-node, \(\le 8\) 卡）</strong>，依托 NVLink / NVSwitch</td>
+        <td><strong>跨节点（Inter-node）</strong>，适应低带宽 InfiniBand / Ethernet</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note"><span class="tag">留给下一章的悬念</span>
+  到目前为止，我们一直只盯着“静态参数显存”欢呼：\(\TP\) 把权重矩阵切成了 \(1/t\)，\(\PP\) 把层数切成了 \(1/p\)，好像只要拼在一起就能装下任意大的模型。<strong>真的吗？</strong>再回头看一眼图 8-2 里那些灰白色的 <code>LN（复制）</code> 和粉红色的 <code>Drp</code>——它们虽然几乎没有参数，却要为反向传播存下巨大的<strong>中间激活张量</strong>！当模型迈向 175B、530B、1T 时，这些“被遗忘的激活显存”将反客为主，直接把 80 GB 显存撑爆。下一章（模块 9），我们将用精密的逐字节显存会计学拆穿它，并用<strong>序列并行（\(\SP\)）</strong>完成最后一块拼图！</div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=43">PDF p.43</a></div>
+
+  <!-- ==================== 8 ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+  <p>尝试先不看答案独立完成所有推导和数值核算，再点击展开校验。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [概念辨析] 在 Megatron-LM 的两层 MLP \(Z = \operatorname{Dropout}(\GELU(XA)B)\) 中，如果我们把切分顺序反过来——第一层 \(A\) 用行并行，第二层 \(B\) 用列并行——会发生什么后果？为什么“先列后行”是唯一最优解？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        若第一层 \(A\) 用行并行（把 \(X\) 按列切、\(A\) 按行切），各 GPU 得到的是 \(X_1 A_1\) 和 \(X_2 A_2\) 这两份部分和。由于非线性激活函数 \(\GELU\) 不满足可加性（\(\GELU(X_1 A_1 + X_2 A_2) \neq \GELU(X_1 A_1) + \GELU(X_2 A_2)\)），<strong>必须立刻在 \(\GELU\) 之前插入一次 \(\AllReduce\) 同步</strong>把完整结果还原出来！紧接着第二层 \(B\) 若用列并行，虽然乘完后得到按列分布的 \([Z_1, Z_2]\)，但下一层 LayerNorm 沿隐藏维 \(h\) 求均值和方差又需要完整 \(Z\)，因此末尾还要再来一次 \(\AllGather\)！<br>
+        相比之下，“先列并行、后行并行”利用了 \(\GELU\) 的逐元素独立性，使列并行的切分输出 \([Y_1, Y_2]\) 零通信地直接喂给行并行的输入，把整个双层 MLP（包括中间非线性层）的同步压缩到了仅仅末尾 1 次 \(\AllReduce\)，同步次数直接减半。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [自动微分推导] 设列并行线性层 \(U = [U_1, U_2] = X [A_1, A_2]\)，下游损失函数 \(\mathcal{L}\) 对两张卡输出的分片梯度分别为 \(G_1 = \nabla_{U_1}\mathcal{L}\) 和 \(G_2 = \nabla_{U_2}\mathcal{L}\)。请从矩阵微积分出发，严格证明总输入梯度 \(\nabla_X \mathcal{L} = G_1 A_1^\top + G_2 A_2^\top\)，并据此解释算子 \(f\) 为什么前向是 Identity、反向是 \(\AllReduce\)。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        将完整输出写成 \(U = X A\)，其中 \(A = [A_1,\; A_2]\)，梯度矩阵按对应列分块为 \(G = \nabla_U \mathcal{L} = [G_1,\; G_2]\)。由标准矩阵求导公式 \(\nabla_X \mathcal{L} = (\nabla_U \mathcal{L}) A^\top\)，代入分块矩阵乘法：<br>
+        \[\nabla_X \mathcal{L} = [G_1,\; G_2] \begin{bmatrix} A_1^\top \\ A_2^\top \end{bmatrix} = G_1 A_1^\top + G_2 A_2^\top\]
+        GPU 0 本地只持有 \(G_1\) 和 \(A_1\)，只能算出第一项 \(G_1 A_1^\top\)；GPU 1 本地只持有 \(G_2\) 和 \(A_2\)，只能算出第二项 \(G_2 A_2^\top\)。为了把完整的 \(\nabla_X \mathcal{L}\) 正确传回前面复制执行的 LayerNorm/残差支路，必须在 \(f\) 的反向传播中对这两项做一次 \(\AllReduce_{\text{sum}}\) 求和；而前向时两张卡本来就各自持有完整的输入 \(X\)，无需通信（Identity）。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [通信量定量核算] 训练一个类似 Llama-70B 规模的模型（\(L = 80\) 层，\(h = 8192\)，BF16 精度），微批大小 \(b = 2\)，序列长度 \(s = 4096\)，采用单机 8 卡张量并行（\(t = 8\)）。请计算：(a) 单次前反向迭代中，每张 GPU 的 TP 总通信字节数；(b) 若在节点内 NVLink（有效双向集合通信带宽 400 GB/s）与跨节点 IB（有效带宽 45 GB/s）上分别运行，仅 TP 通信耗时各为多少毫秒？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 单卡 TP 总通信字节数</strong>：<br>
+        • 单次激活张量大小：\(b \cdot s \cdot h \cdot 2\text{ B} = 2 \times 4096 \times 8192 \times 2\text{ B} = 134{,}217{,}728\text{ B} = \mathbf{128\text{ MB}}\)；<br>
+        • 单层 4 次 \(\AllReduce\) 的每卡数据流量（按 \(8bsh\frac{t-1}{t}\) 元素 × 2B = \(16bsh\frac{t-1}{t}\) 字节）：<br>
+        \(4 \times 2 \times \dfrac{7}{8} \times 128\text{ MB} = 7 \times 128\text{ MB} = \mathbf{896\text{ MB/层}}\)；<br>
+        • 全部 \(L = 80\) 层合计：\(80 \times 896\text{ MB} = 71{,}680\text{ MB} = \mathbf{70.0\text{ GB}}\)！<br><br>
+        <strong>(b) 通信耗时对比</strong>：<br>
+        • <strong>节点内 NVLink（400 GB/s 有效带宽）</strong>：\(\dfrac{70.0\text{ GB}}{400\text{ GB/s}} = \mathbf{175\text{ ms}}\)（对比该微批单卡计算量：\(80\text{ 层} \times 6 \times 70\text{B}/8\text{ 参数}?\) 更准确：70B 模型前反向总 FLOPs \(\approx 6 \times 70\times 10^9 \times (2\times 4096) \approx 3.44\times 10^{15}\) FLOPs，8 卡平摊每卡 430 TFLOPs，在 H100 上以 ~600 TFLOP/s 计算需 ~717 ms，通信占总步长约 20%，可通过通信-计算异步切块重叠进一步压缩）。<br>
+        • <strong>若强行跨节点跑 IB（45 GB/s 有效带宽）</strong>：\(\dfrac{70.0\text{ GB}}{45\text{ GB/s}} = \mathbf{1{,}556\text{ ms}}\)（超过 1.5 秒，比纯计算时间高出 2 倍以上，GPU 大部分时间都在干等网卡，吞吐直接腰斩再腰斩！）。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [架构适配] 现代开源大模型（如 Llama 3、Qwen 3）的 MLP 普遍用 SwiGLU 替代了传统 GeLU MLP：\(\operatorname{SwiGLU}(X) = \big(\operatorname{SiLU}(X W_{\text{gate}}) \odot (X W_{\text{up}})\big) W_{\text{down}}\)。请给出 SwiGLU 的精确 TP 切分方案，并判断其每层 \(\AllReduce\) 次数相比传统 GeLU MLP 是否增加？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        • <strong>切分方案</strong>：将 \(W_{\text{gate}}\) 和 \(W_{\text{up}}\) <strong>同时按列并行（Column-Parallel）</strong>切分到 \(t\) 张 GPU 上（实践中常把二者在列维拼接成一个融合大矩阵 \(W_{\text{gate\_up}}\) 一次 GEMM 算完再拆分）；在每张卡本地独立计算逐元素门控乘积 \(Y_i = \operatorname{SiLU}(X W_{\text{gate}, i}) \odot (X W_{\text{up}, i})\)；随后将 \(W_{\text{down}}\) <strong>按行并行（Row-Parallel）</strong>切分，各卡算出部分和 \(Z_i = Y_i W_{\text{down}, i}\)，最后通过算子 \(g\) 做 1 次 \(\AllReduce\)。<br>
+        • <strong>通信次数是否增加？完全不增加！</strong>因为 \(\operatorname{SiLU}\) 和哈达玛积 \(\odot\) 都是严格逐元素运算，只要 \(W_{\text{gate}}\) 与 \(W_{\text{up}}\) 按完全相同的列索引配对切分，中间零通信，整层依然只需前向 1 次 + 反向 1 次 \(\AllReduce\)（整个 Transformer 层仍保持前向 2 次 + 反向 2 次）。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [故障排查] 一位同学自己手写了 Megatron-LM 风格的 TP 层，跑通了前向和反向且没有报错，但训练 500 步后发现：同一个 batch 在 TP=2 和单卡 TP=1 上跑出的 Loss 从第 1 步开始就有微小差异，而且随着训练步数增加差异越来越大甚至发散。已知矩阵乘法的 \(f/g\) 逻辑完全正确，请列出最可能的 2 个隐蔽 Bug 及修复方法。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        1. <strong>Replicated 区域 Dropout 的随机数种子未同步（最常见！）</strong>：在 \(g\) 的 \(\AllReduce\) 之后、残差连接之前的 <code>Dropout</code> 是在每张 TP 卡上复制执行的。如果 GPU 0 和 GPU 1 使用了不同的随机种子，两张卡就会丢弃不同的激活位置，导致下一层输入 \(X\) 在两张卡上不再一致——进而破坏了列并行要求“各卡输入 \(X\) 相同”的核心前提，误差逐层指数放大！<strong>修复</strong>：为 Replicated 区域维护一份所有 TP rank 严格一致的 RNG 种子，仅为 TP 分片内部（如 Attention Dropout）使用随 rank 偏移的独立种子。<br>
+        2. <strong>偏置项（Bias）在行并行层中被重复加了 \(t\) 次，或 LayerNorm 权重梯度未跨 TP 卡同步</strong>：在行并行层 \(Z = \sum_{i=1}^t Y_i B_i + b\) 中，如果每张卡都在 \(\AllReduce\) <em>之前</em>加上了完整偏置 \(b\)，归约后就变成了 \(\sum Y_i B_i + t \cdot b\)（多加了 \(t-1\) 倍偏置！）；正确做法是将偏置 \(b\) 放在 \(\AllReduce\) <em>之后</em>再加。另外，若 LayerNorm 的浮点舍入使各卡权重梯度出现极微弱数值漂移，长时间累积也会导致各卡 Replicated 参数分叉（需定期同步或在开启序列并行后统一对 SP 区域参数做跨 TP 的梯度 \(\AllReduce\)）。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_07.html"><span class="dir">← 上一模块</span>7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a class="next" href="module_09.html"><span class="dir">下一模块 →</span>9 · 动态激活显存与序列并行（SP）</a>
+  </div>
+
+</div></main>
+</body>
+</html>

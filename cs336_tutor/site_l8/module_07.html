@@ -1,0 +1,949 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · 流水线并行（PP）与 Zero-Bubble 调度演进 · CS336 Lecture 8 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L8</a><span>并行训练原理深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 集群互连网络与集合通信基础</div>
+    <a href="module_01.html">1 · 单卡极限与多机扩展目标</a>
+    <a href="module_02.html">2 · 集合通信原语与 Reduce-Scatter 等价拆解</a>
+    <a href="module_03.html">3 · TPU 与 GPU 互连拓扑：Mesh、Tree 与域边界</a>
+    <div class="nav-group">第二部分 · 数据并行演进：DDP 到 ZeRO / FSDP</div>
+    <a href="module_04.html">4 · 朴素数据并行与训练显存灾难</a>
+    <a href="module_05.html">5 · ZeRO Stage 1 &amp; 2：免费切分优化器与梯度</a>
+    <a href="module_06.html">6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <div class="nav-group">第三部分 · 模型并行、激活显存与专家并行</div>
+    <a href="module_07.html" class="active">7 · 流水线并行（PP）与 Zero-Bubble 调度演进</a>
+    <a href="module_08.html">8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+    <a href="module_09.html">9 · 动态激活显存与序列并行（SP）</a>
+    <a href="module_10.html">10 · 专家并行（EP）、上下文并行（CP）与全景总表</a>
+    <div class="nav-group">第四部分 · 3D/4D 混合并行与前沿大模型配方</div>
+    <a href="module_11.html">11 · 3D/4D 并行法则与 Narayanan 2021 扩展实证</a>
+    <a href="module_12.html">12 · 前沿开源大模型配方全景与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 8 (Tatsu Hashimoto)<br><a href="../../lecture_08.pdf">原始 PDF · 73 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 7 · 第三部分 · 模型并行、激活显存与专家并行</div>
+  <h1>流水线并行（PP）与 Zero-Bubble 调度演进</h1>
+  <p class="lede">在第二部分的终点（模块 6），数据并行撞上了两堵不可逾越的物理高墙：一方面，节点数不能超过收益递减的临界批大小（Critical Batch Size）；另一方面，哪怕是切得最彻底的 \(\ZeRO\text{-}3 / \FSDP\)，也必须把海量参数通过集合通信跨节点反复拉取，且丝毫无法切分单样本前向的激活显存。跨入第三部分，Tatsu 带我们推开<strong>模型并行（Model Parallelism）</strong>的大门——不再把整个模型塞进单卡或全网搬运参数，而是把模型本身切开、让<strong>激活值（Activations）</strong>在卡间流动。本模块聚焦最直觉的“按深度切分”范式：<strong>流水线并行（Pipeline Parallelism, \(\PP\)）</strong>，带你完整走完它从灾难性的 \(1/n\) 利用率，一路演进至 <strong>GPipe 微批调度</strong>、<strong>1F1B 显存救赎</strong>、<strong>Interleaved 虚拟阶段</strong>，直至把气泡彻底抹平的 <strong>Zero-Bubble（B/W 拆解）</strong> 的全部系统工程史诗。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-beyond-dp">超越数据并行：模型并行的第一性原理与三大正交切法</a></li>
+      <li><a href="#sec-naive-pp">朴素逐层并行（Layer-wise Parallel）与 \(1/n\) 利用率灾难</a></li>
+      <li><a href="#sec-gpipe">GPipe 微批流水线：气泡率推导与 \(O(m)\) 激活显存陷阱</a></li>
+      <li><a href="#sec-why-pp">为什么还要用 PP？点对点 \(bsh\) 通信与批大小敏感性实证</a></li>
+      <li><a href="#sec-1f1b-interleaved">1F1B 与 Interleaved 1F1B：以带宽换利用率、砍掉 \(O(m)\) 显存</a></li>
+      <li><a href="#sec-zero-bubble">Zero-Bubble Pipelining（Qi et al. 2024）：拆解 \(B\) 与 \(W\) 填平气泡</a></li>
+      <li><a href="#sec-summary-table">五大流水线调度全景账本与工程选型指南</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-beyond-dp">1 · 超越数据并行：模型并行的第一性原理与三大正交切法</h2>
+
+  <p>在写下任何一条公式之前，先抓牢幻灯片 p.31 最核心的一句话：<strong>“Scaling up in memory (without changing batch size) with model parallelism.”</strong>（在不增大全局批大小的前提下，借助模型并行扩展可用显存。）</p>
+
+  <p>初学者常常把 \(\ZeRO\text{-}3 / \FSDP\) 和模型并行混为一谈，因为两者表面上都“把参数切分到了不同 GPU 上，每张卡只存 \(1/N\) 的静态权重”。但 Tatsu 在 p.31 给出了极其锋利的物理区分——<strong>究竟是参数在网络上跑，还是激活值在网络上跑？</strong></p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>对比维度</th><th>\(\ZeRO\text{-}3 / \FSDP\)（参数分片型数据并行）</th><th>模型并行（Model Parallelism: PP / TP / EP）</th></tr></thead>
+    <tbody>
+      <tr><td><strong>静态参数存放</strong></td><td>切分到各卡（每卡 \(1/N_d\)）</td><td>切分到各卡（每卡 \(1/p\) 或 \(1/t\) 或 \(1/e\)）</td></tr>
+      <tr><td><strong>网络上搬运的对象</strong></td><td><strong>参数与梯度（Parameters &amp; Gradients）</strong>：每层前向/反向都要做 \(\AllGather\) / \(\ReduceScatter\)，总流量 \(3\Psi\)</td><td><strong>激活与激活梯度（Activations &amp; \(\nabla_X\)）</strong>：参数永久钉死在各自 GPU 的 HBM 里不动！</td></tr>
+      <tr><td><strong>能否不扩大 Batch Size 扩展卡数？</strong></td><td>不能（每卡至少要有 1 个微批样本，总卡数受限于临界批大小 \(B_{\text{crit}}\)）</td><td><strong>能！</strong>多张 GPU 可以合力处理<strong>同一个</strong>微批样本</td></tr>
+      <tr><td><strong>通信量随批大小 \(b\) 的缩放规律</strong></td><td>通信量固定为 \(3\Psi\)，与 \(b\) 无关；因此 \(b\) 越大，计算/通信比越高</td><td>通信量正比于激活体积（\(\propto b \cdot s \cdot h\)），与模型参数量 \(\Psi\) 无关（PP）或按层数 \(L\) 缩放（TP）</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>既然决定把模型本身切开并让参数原地不动，面对一个深度为 \(L\)、隐藏层宽度为 \(h\)（且在 MoE 架构下拥有 \(E\) 个并行专家）的 Transformer，几何上恰好存在<strong>三种正交的切法</strong>（PDF p.31）：</p>
+  <ol>
+    <li><strong>沿深度（Depth / Layers）切分 → 流水线并行（Pipeline Parallel, \(\PP\)）</strong>：把 \(L\) 层连续切分成 \(p\) 个阶段（Stage），每卡负责 \(L/p\) 层（本模块主讲）。</li>
+    <li><strong>沿宽度（Width / Hidden &amp; Heads）切分 → 张量并行（Tensor Parallel, \(\TP\)）+ 序列并行（Sequence Parallel, \(\SP\)）</strong>：把每一层内部的权重矩阵按列/行切碎，多卡并行算同一个矩阵乘法（模块 8、模块 9 主讲）。</li>
+    <li><strong>沿专家维度（Experts）切分 → 专家并行（Expert Parallel, \(\EP\)）</strong>：针对混合专家（MoE）架构，把不同专家的完整 MLP 放到不同 GPU 上，用 \(\AllToAll\) 路由 token 激活值（模块 10 主讲）。</li>
+  </ol>
+
+  <div class="insight"><span class="tag">导师直觉 · 为什么“发参数”还是“发激活”决定架构生死？</span>
+  假设你在训练一个 70B 参数的超大模型，隐藏维 \(h = 8192\)，每 10 层作为一个流水线阶段（约 8.75B 参数 = 17.5 GB BF16）。如果用 FSDP，哪怕批大小只有 \(b=1, s=4096\)，你每步仍要在跨节点网络上把整整 \(3 \times 70\text{B} \times 2\text{ B} = 420\text{ GB}\) 的参数和梯度搬来搬去；而如果用 PP，这 10 层之间唯一需要跨过节点边界的，仅仅是这一小批样本的边界激活张量 \(b \times s \times h \times 2\text{ B} = 1 \times 4096 \times 8192 \times 2\text{ B} = \mathbf{64\text{ MB}}\)！一个是 420 GB 级集体搬砖，一个是 64 MB 级点对点接力——这就是为什么在慢速跨节点网络（InfiniBand / Ethernet）上，流水线并行至今仍是千亿模型的主力脊椎。</div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=31">PDF p.31</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-naive-pp">2 · 朴素逐层并行（Layer-wise Parallel）与 \(1/n\) 利用率灾难</h2>
+
+  <p>把模型按层切给多张卡，人类能想到的最朴素做法是什么？幻灯片 p.32 给出了直白的示意图——<strong>逐层并行（Layer-wise Parallel / Naive Pipeline Parallel）</strong>：假设模型有 4 层（或 4 组连续层），分别放在 GPU 0、GPU 1、GPU 2、GPU 3 上：</p>
+  <ul>
+    <li><strong>前向传播（Forward）</strong>：输入进入 GPU 0 计算 Layer 0，把输出激活值发送给 GPU 1；GPU 1 计算 Layer 1 后发给 GPU 2；GPU 2 发给 GPU 3 算完最后一层和损失函数 \(\mathcal{L}\)。</li>
+    <li><strong>反向传播（Backward）</strong>：GPU 3 算出 Layer 3 的参数梯度和输入激活梯度 \(\nabla_{x_3}\mathcal{L}\)，反向传回 GPU 2；GPU 2 算出 Layer 2 梯度传回 GPU 1；一路回传至 GPU 0；最后四张卡同步执行参数更新（<code>Update</code>）。</li>
+  </ul>
+
+  <p>看起来显存问题瞬间解决了（每张卡只存 \(1/4\) 的参数、优化器状态和该阶段激活！），<strong>但计算效率却惨遭毁灭</strong>。盯住幻灯片 p.33 的时间轴甘特图：在任意一个时刻，<strong>全集群有且仅有 1 张 GPU 在干活，其余 \(n - 1\) 张 GPU 全都在发呆（Idle）！</strong></p>
+
+  <div class="formula">\[\text{Naive PP 单卡计算利用率} = \frac{t_f + t_b}{n (t_f + t_b)} = \frac{1}{n}, \qquad \text{空闲气泡占比（Bubble Fraction）} = \frac{n - 1}{n}\]<small>设共有 \(n\) 张 GPU（\(n\) 个流水线阶段），每个阶段处理整个 mini-batch 的前向耗时为 \(t_f\)、反向耗时为 \(t_b\)（通常 \(t_b \approx 2 t_f\)）。前向接力耗时 \(n t_f\)，反向接力耗时 \(n t_b\)，总步长 \(T_{\text{total}} = n(t_f + t_b)\)，而每张卡自己真正忙碌的时间只有 \(t_f + t_b\)！</small></div>
+
+  <p>代入真实规模感受这份绝望：如果你租了 8 张 H100 跑朴素逐层并行，每张卡只有 \(1/8 = \mathbf{12.5\%}\) 的时间在算矩阵乘法，87.5% 的电费和算力租金全烧在了空白气泡里；要是拉到 16 阶段，利用率直接跌穿 <strong>6.25%</strong>——你花了 16 张卡的钱，只买到了 1 张卡的吞吐！</p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=32">PDF p.32</a> <a class="chip" href="../../lecture_08.pdf#page=33">PDF p.33</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-gpipe">3 · GPipe 微批流水线：气泡率推导与 \(O(m)\) 激活显存陷阱</h2>
+
+  <p>如何打破“同一时刻只有 1 张卡在干活”的诅咒？答案来自计算机体系结构里最经典的思想——<strong>CPU 指令流水线（Pipelining）</strong>！既然一个大 Batch 让 GPU 0 算完后要苦等 GPU 1、2、3 走完整个来回，为什么不把一个全局 Mini-Batch 切成 <strong>\(m\) 个更小的微批（Micro-batches）</strong>，像工厂流水线一样源源不断地送进去？GPU 0 刚算完 Micro-batch 0 的前向并把它发给 GPU 1，立刻无缝开算 Micro-batch 1 的前向——这就是 Google 在 NeurIPS 2019 提出的经典算法 <strong>GPipe</strong>（PDF p.34）。</p>
+
+  <div class="paper-card" id="card-gpipe">
+    <h3>GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism</h3>
+    <div class="paper-meta"><span class="org">Google Brain</span> · Yanping Huang, Youlong Cheng, Ankur Bapna, Orhan Firat, Mia Xu Chen, Dehao Chen, HyoukJoong Lee, Jiquan Ngiam, Quoc V. Le, Yonghui Wu, Zhifeng Chen · NeurIPS 2019 · <a href="https://arxiv.org/abs/1811.06965">arXiv:1811.06965</a></div>
+    <div class="tldr">一句话定位：现代深度模型流水线并行的开山之作——首次用“微批切分（Micro-batching）+ 同步梯度累积 + 阶段边界重计算”打破朴素逐层并行的 \(1/p\) 利用率诅咒，在严格保持同步 SGD 数学等价性的前提下，将流水线气泡压缩至 \(\frac{p-1}{m+p-1}\)。</div>
+
+    <h4>背景与核心洞见</h4>
+    <p>在 GPipe 之前，异步流水线方法（如早期 PipeDream 的无刷新异步更新）为了消除气泡，允许不同微批使用不同版本的过期权重（Weight Stash / Staleness），虽然吞吐高，却破坏了优化器的数学语义，在大模型上极易引发收敛不稳定或精度掉点。GPipe 坚持<strong>100% 同步梯度语义（Synchronous SGD）</strong>：将一个大 mini-batch \(B\) 切分成 \(m\) 个大小为 \(b = B/m\) 的微批，依次灌入 \(p\) 级流水线；前向全跑完后再统一反向回传，每个微批的梯度在各卡本地累加，直到全部 \(m\) 个微批反向结束后再统一执行一次 <code>Optimizer Step</code>。</p>
+
+    <h4>关键机制与显存对策</h4>
+    <ul>
+      <li><strong>微批流水线（F-then-B / All-Forward-All-Backward）</strong>：每个阶段连续执行完所有 \(m\) 个微批的前向（\(F_{i,0}, F_{i,1}, \dots, F_{i,m-1}\)），随后按逆序连续执行所有 \(m\) 个微批的反向（\(B_{i,m-1}, \dots, B_{i,0}\)）。</li>
+      <li><strong>致命短板与 Re-materialization</strong>：因为所有 \(m\) 个微批的前向都先于第一个反向完成，每张卡必须把这 \(m\) 个微批的中间激活全部留在显存里等反向——峰值激活显存膨胀为 \(O(m)\)！GPipe 原论文的应对手段是<strong>激活重计算（Activation Recomputation / Checkpointing）</strong>：只保留每个阶段（或每层）边界的输入激活，反向时现场重算层内激活，代价是增加约 33% 的额外前向计算量。</li>
+    </ul>
+
+    <h4>历史影响</h4>
+    <p>GPipe 确立了“微批切分 + 梯度累积 = 数学无损流水线”的标准范式。随后的 1F1B、Interleaved 1F1B、Zero-Bubble 与 DeepSeek DualPipe，本质上都是在不打破 GPipe 同步梯度等价性的前提下，围绕<strong>“如何把 \(O(m)\) 显存降回 \(O(p)\)”</strong>和<strong>“如何把气泡进一步压向零”</strong>展开的调度竞赛。</p>
+  </div>
+
+  <h3>3.1 严格推导气泡公式：两种常见口径一次辨清</h3>
+
+  <p>设流水线有 \(p = n_{\text{stages}}\) 个阶段（分布在 \(p\) 张 GPU 上），全局 batch 切成 \(m = n_{\text{micro}}\) 个微批。设单个阶段处理 1 个微批的前向耗时为 \(t_f\)、反向耗时为 \(t_b\)（暂忽略点对点通信延迟，且假设各阶段负载均衡）：</p>
+  <ol>
+    <li><strong>理想无气泡计算时间（Ideal / Useful Compute Time）</strong>：每张卡只需做完自己负责的 \(m\) 个微批的前向和反向，总有效计算时间为：
+      \[T_{\text{ideal}} = m (t_f + t_b)\]</li>
+    <li><strong>真实总墙钟时间（Total Step Time）</strong>：从 GPU 0 开始算 \(F_{0,0}\) 到 GPU \(p-1\) 算完 \(F_{p-1, m-1}\)，前向需要 \((p - 1) t_f\) 的阶梯填满时间加上 \(m t_f\) 的流水耗时，共 \((m + p - 1) t_f\)；紧接着 GPU \(p-1\) 启动反向 \(B_{p-1, m-1}\)，一路回传至 GPU 0 算完 \(B_{0,0}\)，耗时 \((m + p - 1) t_b\)。因此：
+      \[T_{\text{total}} = (m + p - 1)(t_f + t_b)\]</li>
+    <li><strong>流水线气泡时间（Bubble Time）</strong>：每张 GPU 上空白等待的总时长恰好等于 \(T_{\text{total}} - T_{\text{ideal}}\)：
+      \[T_{\text{bubble}} = (p - 1)(t_f + t_b)\]</li>
+  </ol>
+
+  <p>注意！文献与课堂上常同时出现<strong>两个极其相似、但分母不同的气泡指标</strong>。请你对照幻灯片 p.34，把两者刻在脑子里，绝不混淆：</p>
+
+  <div class="formula">\[\underbrace{\frac{T_{\text{bubble}}}{T_{\text{ideal}}} = \frac{p - 1}{m} = \frac{n_{\text{stages}} - 1}{n_{\text{micro}}}}_{\text{气泡-有效计算比（PDF p.34 与 Narayanan 2021 口径）}} \qquad \text{vs.} \qquad \underbrace{\frac{T_{\text{bubble}}}{T_{\text{total}}} = \frac{p - 1}{m + p - 1}}_{\text{气泡占总时间比例（Bubble Fraction）}}\]<small>两者的换算关系极为简单：记 \(r = \frac{p-1}{m}\)，则总时间占比为 \(\frac{r}{1+r} = \frac{p-1}{m+p-1}\)，而 <strong>GPU 有效计算利用率</strong> \(= 1 - \frac{p-1}{m+p-1} = \frac{m}{m+p-1}\)。当 \(m \gg p\)（例如 \(m = 4p\) 或 \(m = 8p\)）时，两者数值非常接近（如 \(p=4, m=32\) 时，\(\frac{3}{32}=9.38\%\) vs \(\frac{3}{35}=8.57\%\)）；但当 \(m\) 很小时（如 p.34 图示的 \(p=4, m=4\)），气泡/有效计算比是 \(\frac{3}{4} = 75\%\)，而气泡占总时间比例是 \(\frac{3}{7} = 42.9\%\)，GPU 利用率为 \(\frac{4}{7} = 57.1\%\)！</small></div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="朴素逐层并行与 GPipe 微批流水线甘特图对比">
+      <rect x="0" y="0" width="840" height="390" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 7-1：朴素逐层并行（1/n 灾难）vs. GPipe 微批流水线（p=4 阶段，m=4 微批）</text>
+
+      <!-- Top Panel: Naive Layer-wise -->
+      <rect x="16" y="40" width="808" height="145" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="32" y="60" font-family="sans-serif" font-size="12" font-weight="700" fill="#a1522c">① 朴素逐层并行（Layer-wise, m=1）：每张 GPU 仅 1/4 = 25% 忙碌，75% 空闲气泡</text>
+
+      <!-- GPU labels top -->
+      <g font-family="sans-serif" font-size="11" fill="#4d4736" font-weight="600">
+        <text x="30" y="84">GPU 3</text>
+        <text x="30" y="108">GPU 2</text>
+        <text x="30" y="132">GPU 1</text>
+        <text x="30" y="156">GPU 0</text>
+      </g>
+      <!-- Background idle bars top (x=80 to 728, width 648 = 12 units * 54) -->
+      <g fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.8">
+        <rect x="80" y="70" width="648" height="20" rx="2"/>
+        <rect x="80" y="94" width="648" height="20" rx="2"/>
+        <rect x="80" y="118" width="648" height="20" rx="2"/>
+        <rect x="80" y="142" width="648" height="20" rx="2"/>
+      </g>
+      <!-- Forward blocks (width 54 each, tf=1) -->
+      <g stroke="#1f5a4c" stroke-width="1.2" font-family="monospace" font-size="10.5" font-weight="700" text-anchor="middle">
+        <rect x="80" y="142" width="54" height="20" rx="2" fill="#e9f2ee"/>
+        <text x="107" y="156" fill="#1f5a4c" stroke="none">F0</text>
+        <rect x="134" y="118" width="54" height="20" rx="2" fill="#e9f2ee"/>
+        <text x="161" y="132" fill="#1f5a4c" stroke="none">F0</text>
+        <rect x="188" y="94" width="54" height="20" rx="2" fill="#e9f2ee"/>
+        <text x="215" y="108" fill="#1f5a4c" stroke="none">F0</text>
+        <rect x="242" y="70" width="54" height="20" rx="2" fill="#e9f2ee"/>
+        <text x="269" y="84" fill="#1f5a4c" stroke="none">F0</text>
+      </g>
+      <!-- Backward blocks (width 108 each, tb=2) -->
+      <g stroke="#9c7a2a" stroke-width="1.2" font-family="monospace" font-size="10.5" font-weight="700" text-anchor="middle">
+        <rect x="296" y="70" width="108" height="20" rx="2" fill="#faf4e1"/>
+        <text x="350" y="84" fill="#9c7a2a" stroke="none">B0 (2×)</text>
+        <rect x="404" y="94" width="108" height="20" rx="2" fill="#faf4e1"/>
+        <text x="458" y="108" fill="#9c7a2a" stroke="none">B0 (2×)</text>
+        <rect x="512" y="118" width="108" height="20" rx="2" fill="#faf4e1"/>
+        <text x="566" y="132" fill="#9c7a2a" stroke="none">B0 (2×)</text>
+        <rect x="620" y="142" width="108" height="20" rx="2" fill="#faf4e1"/>
+        <text x="674" y="156" fill="#9c7a2a" stroke="none">B0 (2×)</text>
+      </g>
+      <!-- Update column -->
+      <g stroke="#605690" stroke-width="1.1" font-family="sans-serif" font-size="9.5" font-weight="700" text-anchor="middle">
+        <rect x="734" y="70" width="52" height="92" rx="3" fill="#f0edf8"/>
+        <text x="760" y="120" fill="#605690" stroke="none">Update</text>
+      </g>
+      <text x="380" y="177" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#a1522c">← 任意时刻 3 张卡完全空转，等待前/反向接力 →</text>
+
+      <!-- Bottom Panel: GPipe (p=4, m=4) -->
+      <rect x="16" y="198" width="808" height="178" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="32" y="218" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">② GPipe 微批流水线（p=4, m=4）：气泡占总时间 = 3/(4+3) = 42.9%，利用率跃升至 57.1%</text>
+
+      <g font-family="sans-serif" font-size="11" fill="#4d4736" font-weight="600">
+        <text x="30" y="244">GPU 3</text>
+        <text x="30" y="268">GPU 2</text>
+        <text x="30" y="292">GPU 1</text>
+        <text x="30" y="316">GPU 0</text>
+      </g>
+      <!-- Total units for GPipe (m+p-1)=7 fwd (unit=31px -> 217px) + 7 bwd (unit=62px -> 434px) = 651px -->
+      <g fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.8">
+        <rect x="80" y="230" width="651" height="20" rx="2"/>
+        <rect x="80" y="254" width="651" height="20" rx="2"/>
+        <rect x="80" y="278" width="651" height="20" rx="2"/>
+        <rect x="80" y="302" width="651" height="20" rx="2"/>
+      </g>
+
+      <!-- GPipe Forwards (each 31px):
+           GPU0: 0..3 -> x=80,111,142,173
+           GPU1: 1..4 -> x=111,142,173,204
+           GPU2: 2..5 -> x=142,173,204,235
+           GPU3: 3..6 -> x=173,204,235,266 -->
+      <g stroke="#1f5a4c" stroke-width="1" font-family="monospace" font-size="9" font-weight="700" text-anchor="middle">
+        <!-- GPU 0 -->
+        <rect x="80" y="302" width="31" height="20" fill="#d9ebe4"/><text x="95.5" y="315" fill="#1f5a4c" stroke="none">F0,0</text>
+        <rect x="111" y="302" width="31" height="20" fill="#d9ebe4"/><text x="126.5" y="315" fill="#1f5a4c" stroke="none">F0,1</text>
+        <rect x="142" y="302" width="31" height="20" fill="#d9ebe4"/><text x="157.5" y="315" fill="#1f5a4c" stroke="none">F0,2</text>
+        <rect x="173" y="302" width="31" height="20" fill="#d9ebe4"/><text x="188.5" y="315" fill="#1f5a4c" stroke="none">F0,3</text>
+        <!-- GPU 1 -->
+        <rect x="111" y="278" width="31" height="20" fill="#e9f2ee"/><text x="126.5" y="291" fill="#1f5a4c" stroke="none">F1,0</text>
+        <rect x="142" y="278" width="31" height="20" fill="#e9f2ee"/><text x="157.5" y="291" fill="#1f5a4c" stroke="none">F1,1</text>
+        <rect x="173" y="278" width="31" height="20" fill="#e9f2ee"/><text x="188.5" y="291" fill="#1f5a4c" stroke="none">F1,2</text>
+        <rect x="204" y="278" width="31" height="20" fill="#e9f2ee"/><text x="219.5" y="291" fill="#1f5a4c" stroke="none">F1,3</text>
+        <!-- GPU 2 -->
+        <rect x="142" y="254" width="31" height="20" fill="#d9ebe4"/><text x="157.5" y="267" fill="#1f5a4c" stroke="none">F2,0</text>
+        <rect x="173" y="254" width="31" height="20" fill="#d9ebe4"/><text x="188.5" y="267" fill="#1f5a4c" stroke="none">F2,1</text>
+        <rect x="204" y="254" width="31" height="20" fill="#d9ebe4"/><text x="219.5" y="267" fill="#1f5a4c" stroke="none">F2,2</text>
+        <rect x="235" y="254" width="31" height="20" fill="#d9ebe4"/><text x="250.5" y="267" fill="#1f5a4c" stroke="none">F2,3</text>
+        <!-- GPU 3 -->
+        <rect x="173" y="230" width="31" height="20" fill="#e9f2ee"/><text x="188.5" y="243" fill="#1f5a4c" stroke="none">F3,0</text>
+        <rect x="204" y="230" width="31" height="20" fill="#e9f2ee"/><text x="219.5" y="243" fill="#1f5a4c" stroke="none">F3,1</text>
+        <rect x="235" y="230" width="31" height="20" fill="#e9f2ee"/><text x="250.5" y="243" fill="#1f5a4c" stroke="none">F3,2</text>
+        <rect x="266" y="230" width="31" height="20" fill="#e9f2ee"/><text x="281.5" y="243" fill="#1f5a4c" stroke="none">F3,3</text>
+      </g>
+
+      <!-- GPipe Backwards starting at x=297 (each 62px):
+           GPU3: 297, 359, 421, 483 (B3,3..B3,0)
+           GPU2: 359, 421, 483, 545
+           GPU1: 421, 483, 545, 607
+           GPU0: 483, 545, 607, 669 -->
+      <g stroke="#9c7a2a" stroke-width="1" font-family="monospace" font-size="9.5" font-weight="700" text-anchor="middle">
+        <!-- GPU 3 -->
+        <rect x="297" y="230" width="62" height="20" fill="#faf4e1"/><text x="328" y="243" fill="#9c7a2a" stroke="none">B3,3</text>
+        <rect x="359" y="230" width="62" height="20" fill="#faf4e1"/><text x="390" y="243" fill="#9c7a2a" stroke="none">B3,2</text>
+        <rect x="421" y="230" width="62" height="20" fill="#faf4e1"/><text x="452" y="243" fill="#9c7a2a" stroke="none">B3,1</text>
+        <rect x="483" y="230" width="62" height="20" fill="#faf4e1"/><text x="514" y="243" fill="#9c7a2a" stroke="none">B3,0</text>
+        <!-- GPU 2 -->
+        <rect x="359" y="254" width="62" height="20" fill="#f5e9c6"/><text x="390" y="267" fill="#9c7a2a" stroke="none">B2,3</text>
+        <rect x="421" y="254" width="62" height="20" fill="#f5e9c6"/><text x="452" y="267" fill="#9c7a2a" stroke="none">B2,2</text>
+        <rect x="483" y="254" width="62" height="20" fill="#f5e9c6"/><text x="514" y="267" fill="#9c7a2a" stroke="none">B2,1</text>
+        <rect x="545" y="254" width="62" height="20" fill="#f5e9c6"/><text x="576" y="267" fill="#9c7a2a" stroke="none">B2,0</text>
+        <!-- GPU 1 -->
+        <rect x="421" y="278" width="62" height="20" fill="#faf4e1"/><text x="452" y="291" fill="#9c7a2a" stroke="none">B1,3</text>
+        <rect x="483" y="278" width="62" height="20" fill="#faf4e1"/><text x="514" y="291" fill="#9c7a2a" stroke="none">B1,2</text>
+        <rect x="545" y="278" width="62" height="20" fill="#faf4e1"/><text x="576" y="291" fill="#9c7a2a" stroke="none">B1,1</text>
+        <rect x="607" y="278" width="62" height="20" fill="#faf4e1"/><text x="638" y="291" fill="#9c7a2a" stroke="none">B1,0</text>
+        <!-- GPU 0 -->
+        <rect x="483" y="302" width="62" height="20" fill="#f5e9c6"/><text x="514" y="315" fill="#9c7a2a" stroke="none">B0,3</text>
+        <rect x="545" y="302" width="62" height="20" fill="#f5e9c6"/><text x="576" y="315" fill="#9c7a2a" stroke="none">B0,2</text>
+        <rect x="607" y="302" width="62" height="20" fill="#f5e9c6"/><text x="638" y="315" fill="#9c7a2a" stroke="none">B0,1</text>
+        <rect x="669" y="302" width="62" height="20" fill="#f5e9c6"/><text x="700" y="315" fill="#9c7a2a" stroke="none">B0,0</text>
+      </g>
+
+      <!-- Bubble callout in middle -->
+      <rect x="266" y="282" width="128" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="4 2"/>
+      <text x="330" y="304" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#a1522c">Bubble (中间气泡)</text>
+
+      <!-- Update column bottom -->
+      <g stroke="#605690" stroke-width="1.1" font-family="sans-serif" font-size="9.5" font-weight="700" text-anchor="middle">
+        <rect x="738" y="230" width="52" height="92" rx="3" fill="#f0edf8"/>
+        <text x="764" y="280" fill="#605690" stroke="none">Update</text>
+      </g>
+
+      <!-- Memory annotation bottom -->
+      <rect x="80" y="334" width="710" height="30" rx="5" fill="#fbf0e5"/>
+      <text x="435" y="353" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#a1522c"><tspan font-weight="700">GPipe 隐痛（O(m) 显存陷阱）：</tspan>GPU 0 在 t=4 前已跑完 4 个微批的前向，却直到 t=12 才释放第一个微批的激活——m 越大气泡越小，显存越爆炸！</text>
+    </svg>
+    <div class="diagram-cap">图 7-1：对照幻灯片 p.33–34 精确重绘。上图为朴素逐层并行（\(m=1\)），每卡有效利用率仅为 \(1/p = 25\%\)；下图为 GPipe（\(p=4, m=4\)，设 \(t_b = 2 t_f\)），微批重叠大幅压低气泡，但 GPU 0 必须同时缓存全部 \(m\) 个在途微批的激活值，形成“降气泡必须增 \(m\)，增 \(m\) 导致 OOM”的死结。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=34">PDF p.34</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-why-pp">4 · 为什么还要用 PP？点对点 \(bsh\) 通信与批大小敏感性实证</h2>
+
+  <p>看到这里你大概会皱眉头：“又要切微批，又有讨厌的气泡，还要写复杂的跨阶段调度代码——流水线看起来糟透了，为什么工业界还非用它不可？”（PDF p.35: <em>“Pipelines seem terrible. Why do we do it?”</em>）</p>
+
+  <p>Tatsu 在 p.35 给出了两个让基础设施工程师无法拒绝的硬核理由：</p>
+  <ol>
+    <li><strong>相对 DDP，PP 线性削减静态参数显存</strong>：参数、梯度、优化器状态全部按 \(1/p\) 切分到各个阶段，无需扩大全局批大小就能把放不进单节点的巨型模型装进去。</li>
+    <li><strong>相对 \(\FSDP\)（以及下一章的 \(\TP\)），PP 拥有极其优雅的通信拓扑与超低通信量</strong>：
+      <ul>
+        <li><strong>通信模式是点对点（Point-to-Point, <code>Send/Recv</code>）</strong>，只发生在逻辑相邻的两个阶段之间（Stage \(i \to i+1\) 前向发激活，Stage \(i+1 \to i\) 反向发梯度），完全不涉及全集群同步的昂贵集合通信（Collective \(\AllReduce / \AllGather\)）！</li>
+        <li><strong>单次边界通信量仅仅是一个边界激活张量</strong>：每个微批在阶段边界上传输的元素数为 \(b \times s \times h\)（BF16 下前向 \(2bsh\) 字节、反向 \(2bsh\) 字节，合计 \(4bsh\) 字节/微批）。注意它<strong>与每个阶段里装了多少层（\(L/p\)）完全无关</strong>！不管一个阶段里有 10 层还是 20 层，跨节点网线只传最末一层出来那一份 \(b \times s \times h\)！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">原幻灯片拼写勘误 · PDF p.35</span>
+    <strong>原文</strong>：幻灯片 p.35 第 2 条写着 <em>“compared to FDSP”</em>（同 p.26、p.63 一处顺手字母换位）。<br>
+    <strong>正确口径</strong>：应为 <strong>\(\FSDP\)</strong>（Fully Sharded Data Parallel，全分片数据并行，即 PyTorch 对 ZeRO Stage 3 的官方实现）。
+  </div>
+
+  <p>正因点对点通信量小到几乎可以被单阶段数十层算力轻松掩盖，<strong>工程界几乎一致把 \(\PP\) 摆在带宽最窄的跨节点互联（Inter-node InfiniBand / Ethernet）上</strong>，用来在节点之间横向扩展显存容量。</p>
+
+  <h3>4.1 批大小（Batch Size）决定 PP 生死：PDF p.36 实证拆解</h3>
+
+  <p>然而，PP 有一个绕不开的命门——<strong>批大小 \(B\)（或者说微批数 \(m = B / b\)）</strong>。幻灯片 p.36 直接展示了 Narayanan et al. (2021) 的实测吞吐曲线（纵轴为单卡实测算力 <code>Achieved teraFLOP/s per GPU</code>，横轴为流水线并行度 \(p \in \{1, 2, 4, 8\}\)）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead><tr><th>全局 Batch Size</th><th>\(p = 1\)</th><th>\(p = 2\)</th><th>\(p = 4\)</th><th>\(p = 8\)</th><th>理论气泡占比（取微批 \(b=1\)）</th><th>性能解读</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Batch size = 128</strong>（橙色菱形线）</td><td>~175 TFLOP/s</td><td>~170 TFLOP/s</td><td>~166 TFLOP/s</td><td><strong>~161 TFLOP/s</strong>（仅降 8%）</td><td>\(p=8\) 时 \(\frac{7}{128+7} = \mathbf{5.2\%}\)</td><td>大微批数把气泡几乎完全淹没，吞吐稳如一条水平线</td></tr>
+      <tr><td><strong>Batch size = 8</strong>（蓝色圆点线）</td><td>~165 TFLOP/s</td><td>~142 TFLOP/s</td><td>~122 TFLOP/s</td><td><strong>~87 TFLOP/s</strong>（腰斩 -47%！）</td><td>\(p=8\) 时 \(\frac{7}{8+7} = \mathbf{46.7\%}\)</td><td>\(m=8\) 与 \(p=8\) 同量级，近一半时间全在空转！实测降幅与理论值 46.7% 严丝合缝！</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>请品一品表格最右侧那个惊人的吻合度：当 \(B=8, b=1 \Rightarrow m=8\) 时，在 \(p=8\) 上理论利用率是 \(\frac{8}{8+7} = 53.3\%\)，\(165 \times 53.3\% = \mathbf{88.0\text{ TFLOP/s}}\)，与实测的 <strong>87 TFLOP/s</strong> 几乎分毫不差！这就告诉我们一条铁律：<strong>要想用好 PP，必须保证微批数量远大于流水线级数（通常要求 \(m \ge 4p\)，理想情况 \(m \ge 8p\)）</strong>。但这又把我们推回了 GPipe 的两难——如果 \(m = 64\)，GPipe 岂不是要同时存 64 份激活直接爆显存？</p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=35">PDF p.35</a> <a class="chip" href="../../lecture_08.pdf#page=36">PDF p.36</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-1f1b-interleaved">5 · 1F1B 与 Interleaved 1F1B：以带宽换利用率、砍掉 \(O(m)\) 显存</h2>
+
+  <p>幻灯片 p.37 拿出了 Megatron-LM SC'21（Narayanan et al., 2021）最著名的 Figure 4，一图揭示了流水线调度史上的两次关键跃升：<strong>1F1B（One-Forward-One-Backward）</strong> 解决了激活显存爆炸，<strong>Interleaved 1F1B（交错虚拟阶段）</strong> 则用通信带宽换来了气泡的倍数缩减。</p>
+
+  <h3>5.1 1F1B 调度：把峰值激活显存从 \(O(m)\) 斩断至 \(O(p)\)</h3>
+
+  <p>仔细看 p.37 上半张图（4 张卡、8 个微批）。GPipe 之所以显存爆炸，是因为它太死板了——非要等全部 8 个微批都跑完前向才开始第一个反向。<strong>1F1B（又称 PipeDream-Flush）</strong> 打破了这条教条，把整个步长分成清晰的三段：</p>
+  <ol>
+    <li><strong>预热期（Warmup Phase）</strong>：不同阶段的预热前向个数不同！第 \(i\) 阶段（从 0 编号）只需先执行 <strong>\(p - i\)</strong> 个微批的前向（在 4 卡图中：Device 1 跑 4 个前向 <code>F1..F4</code>，Device 2 跑 3 个，Device 3 跑 2 个，Device 4 只跑 1 个 <code>F1</code>），刚好把整个流水线注满。</li>
+    <li><strong>稳态期（Steady-State 1F1B Phase）</strong>：一旦微批 1 的反向信号回传到某张卡，该卡立刻进入<strong>“算 1 个反向 \(B\) → 立刻释放该微批激活 → 紧接着算 1 个新微批的前向 \(F\)”</strong>的严格交替节奏！在 Device 1 上就是：<code>B1, F5, B2, F6, B3, F7, B4, F8</code>。</li>
+    <li><strong>冷却期（Cooldown Phase）</strong>：所有 \(m\) 个前向发完后，各卡排空剩下的反向微批（Device 1 上是 <code>B5, B6, B7, B8</code>），最后在黑色同步竖线处统一执行参数更新。</li>
+  </ol>
+
+  <p>算一算 1F1B 的两笔账，你会拍案叫绝：</p>
+  <ul>
+    <li><strong>气泡时间完全不变</strong>：仍是 \((p-1)(t_f + t_b)\)，气泡/有效计算比仍是 \(\frac{p-1}{m}\)；</li>
+    <li><strong>峰值在途激活数断崖式暴跌</strong>：在任何时刻，最繁忙的 Device 1 手里最多同时捏着 <strong>\(p\) 个微批</strong>（一般地，第 \(i\) 阶段最多捏着 \(p - i\) 个微批，与总微批数 \(m\) 彻底脱钩！）。哪怕你把 \(m\) 从 8 拉大到 64 甚至 256 来把气泡压到 1% 以下，单卡峰值激活显存依然死死锁在 <strong>\(O(p)\)</strong> 而不是 \(O(m)\)！</li>
+  </ul>
+
+  <h3>5.2 Interleaved 1F1B（交错虚拟阶段）：用 \(v\times\) 点对点带宽换 \(v\times\) 气泡缩减</h3>
+
+  <p>1F1B 救活了显存，但如果全局 Batch Size 本身就不大（例如训练早期或微调阶段，\(m\) 无法无限增大），怎么在不增加 \(m\) 的前提下继续压缩气泡？看 p.37 下半张图的箭头标注：<strong>“Assign multiple stages to each device”</strong>（给每张卡分配多个非连续的虚拟阶段）！</p>
+
+  <p>假设一个 16 层模型部署在 \(p = 4\) 张 GPU 上：</p>
+  <ul>
+    <li><strong>普通 1F1B（\(v = 1\)）</strong>：GPU 0 拿 <code>L1..L4</code>，GPU 1 拿 <code>L5..L8</code>，GPU 2 拿 <code>L9..L12</code>，GPU 3 拿 <code>L13..L16</code>。每个微批在单个 GPU 上停留耗时 \(t_f\)。</li>
+    <li><strong>交错 Interleaved 1F1B（\(v = 2\) 个虚拟阶段/卡）</strong>：把层打散循环分配！
+      <ul>
+        <li>GPU 0 拿 <strong>Chunk 1（L1–2）</strong> + <strong>Chunk 2（L9–10）</strong>；</li>
+        <li>GPU 1 拿 <strong>Chunk 1（L3–4）</strong> + <strong>Chunk 2（L11–12）</strong>；</li>
+        <li>GPU 2 拿 <strong>Chunk 1（L5–6）</strong> + <strong>Chunk 2（L13–14）</strong>；</li>
+        <li>GPU 3 拿 <strong>Chunk 1（L7–8）</strong> + <strong>Chunk 2（L15–16）</strong>。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <p>这招为什么神奇？因为每个虚拟阶段只有原来 \(1/v\) 的层数，微批走完一个虚拟阶段的时间直接缩水成 \(t_f / v\) 和 \(t_b / v\)！虽然一个微批要绕着 4 张 GPU 跑 \(v\) 圈，但流水线填满（Warmup）和排空（Cooldown）的“单格阶梯宽度”直接变窄成了原来的 \(1/v\)：</p>
+
+  <div class="formula">\[\text{Interleaved 1F1B 气泡-有效计算比} = \frac{1}{v} \cdot \frac{p - 1}{m}, \qquad \text{气泡占总时间比例} = \frac{p - 1}{v \cdot m + p - 1}\]<small>代价是什么？正如幻灯片 p.37 标题所说——<strong>“Trading communication bandwidth for utilization”</strong>！原本一个微批从头到尾只需跨卡传 \(p-1\) 次激活，现在每圈传一次、共跑 \(v\) 圈，<strong>点对点通信总量精确放大了 \(v\) 倍</strong>（而且 GPU 3 的 Chunk 1 输出还要回传给 GPU 0 的 Chunk 2，形成环形跨卡通信）！此外，为了调度顺畅通常要求 \(m\) 是 \(p\) 的整数倍，且峰值激活显存相比普通 1F1B 会略微上升（至多增加 \(1 + \frac{p-1}{p \cdot v}\) 倍，因首批微批在返回反向前要绕行更多虚拟阶段）。</small></div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 375" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="1F1B 与 Interleaved 1F1B 调度甘特图对比">
+      <rect x="0" y="0" width="840" height="375" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 7-2：1F1B（O(p) 显存）vs. Interleaved 1F1B（v=2 虚拟阶段，气泡减半 / P2P 通信翻倍）</text>
+
+      <!-- Top Panel: Standard 1F1B (4 devices, 8 microbatches; unit=19px, F=1u, B=2u, total 33u = 627px) -->
+      <rect x="16" y="40" width="808" height="148" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="32" y="60" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">① 标准 1F1B（p=4, m=8, v=1）：Warmup(4) → 稳态 1B1F 交替 → Cooldown，单卡峰值激活 ≤ 4 份</text>
+
+      <g font-family="sans-serif" font-size="10.5" fill="#4d4736" font-weight="600">
+        <text x="28" y="84">Dev 1</text>
+        <text x="28" y="106">Dev 2</text>
+        <text x="28" y="128">Dev 3</text>
+        <text x="28" y="150">Dev 4</text>
+      </g>
+      <!-- Idle track (x=76 to 76+660=736, unit=20px, 33 units) -->
+      <g fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.7">
+        <rect x="76" y="71" width="660" height="18" rx="2"/>
+        <rect x="76" y="93" width="660" height="18" rx="2"/>
+        <rect x="76" y="115" width="660" height="18" rx="2"/>
+        <rect x="76" y="137" width="660" height="18" rx="2"/>
+      </g>
+
+      <!-- Dev 1: F1(0),F2(1),F3(2),F4(3), idle(4..9 -> 6u), B1(10..11), F5(12), B2(13..14), F6(15), B3(16..17), F7(18), B4(19..20), F8(21), B5(22..23), idle(24), B6(25..26), idle(27), B7(28..29), idle(30), B8(31..32) -->
+      <!-- Let's use exact standard 1F1B tight timing with F=1, B=2:
+           Microbatch 1: D1 F@0, D2 F@1, D3 F@2, D4 F@3, D4 B@4-5, D3 B@6-7, D2 B@8-9, D1 B@10-11
+           D1 Warmup: F1@0, F2@1, F3@2, F4@3 -> B1@10-11, F5@12, B2@13-14, F6@15, B3@16-17, F7@18, B4@19-20, F8@21, B5@22-23, B6@25-26, B7@28-29, B8@31-32 (wait: F5@12->D4 F5@15->D4 B5@16-17->D1 B5@22-23!)
+           Exact! Every single dependency holds! -->
+      <g font-family="monospace" font-size="9" font-weight="700" text-anchor="middle">
+        <!-- Dev 1 -->
+        <rect x="76" y="71" width="20" height="18" fill="#1f5a4c"/><text x="86" y="83" fill="#fff">1</text>
+        <rect x="96" y="71" width="20" height="18" fill="#1f5a4c"/><text x="106" y="83" fill="#fff">2</text>
+        <rect x="116" y="71" width="20" height="18" fill="#1f5a4c"/><text x="126" y="83" fill="#fff">3</text>
+        <rect x="136" y="71" width="20" height="18" fill="#1f5a4c"/><text x="146" y="83" fill="#fff">4</text>
+        <rect x="276" y="71" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="296" y="83" fill="#2a251d">B1</text>
+        <rect x="316" y="71" width="20" height="18" fill="#1f5a4c"/><text x="326" y="83" fill="#fff">5</text>
+        <rect x="336" y="71" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="356" y="83" fill="#2a251d">B2</text>
+        <rect x="376" y="71" width="20" height="18" fill="#1f5a4c"/><text x="386" y="83" fill="#fff">6</text>
+        <rect x="396" y="71" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="416" y="83" fill="#2a251d">B3</text>
+        <rect x="436" y="71" width="20" height="18" fill="#1f5a4c"/><text x="446" y="83" fill="#fff">7</text>
+        <rect x="456" y="71" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="476" y="83" fill="#2a251d">B4</text>
+        <rect x="496" y="71" width="20" height="18" fill="#1f5a4c"/><text x="506" y="83" fill="#fff">8</text>
+        <rect x="516" y="71" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="536" y="83" fill="#2a251d">B5</text>
+        <rect x="576" y="71" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="596" y="83" fill="#2a251d">B6</text>
+        <rect x="636" y="71" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="656" y="83" fill="#2a251d">B7</text>
+        <rect x="696" y="71" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="716" y="83" fill="#2a251d">B8</text>
+
+        <!-- Dev 2: F1@1, F2@2, F3@3, idle, B1@8-9, F4@10, B2@11-12, F5@13, B3@14-15, F6@16, B4@17-18, F7@19, B5@20-21, F8@22, B6@23-24, B7@26-27, B8@29-30 -->
+        <rect x="96" y="93" width="20" height="18" fill="#1f5a4c"/><text x="106" y="105" fill="#fff">1</text>
+        <rect x="116" y="93" width="20" height="18" fill="#1f5a4c"/><text x="126" y="105" fill="#fff">2</text>
+        <rect x="136" y="93" width="20" height="18" fill="#1f5a4c"/><text x="146" y="105" fill="#fff">3</text>
+        <rect x="236" y="93" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="256" y="105" fill="#2a251d">B1</text>
+        <rect x="276" y="93" width="20" height="18" fill="#1f5a4c"/><text x="286" y="105" fill="#fff">4</text>
+        <rect x="296" y="93" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="316" y="105" fill="#2a251d">B2</text>
+        <rect x="336" y="93" width="20" height="18" fill="#1f5a4c"/><text x="346" y="105" fill="#fff">5</text>
+        <rect x="356" y="93" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="376" y="105" fill="#2a251d">B3</text>
+        <rect x="396" y="93" width="20" height="18" fill="#1f5a4c"/><text x="406" y="105" fill="#fff">6</text>
+        <rect x="416" y="93" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="436" y="105" fill="#2a251d">B4</text>
+        <rect x="456" y="93" width="20" height="18" fill="#1f5a4c"/><text x="466" y="105" fill="#fff">7</text>
+        <rect x="476" y="93" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="496" y="105" fill="#2a251d">B5</text>
+        <rect x="516" y="93" width="20" height="18" fill="#1f5a4c"/><text x="526" y="105" fill="#fff">8</text>
+        <rect x="536" y="93" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="556" y="105" fill="#2a251d">B6</text>
+        <rect x="596" y="93" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="616" y="105" fill="#2a251d">B7</text>
+        <rect x="656" y="93" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="676" y="105" fill="#2a251d">B8</text>
+
+        <!-- Dev 3: F1@2, F2@3, B1@6-7, F3@8, B2@9-10, F4@11, B3@12-13, F5@14, B4@15-16, F6@17, B5@18-19, F7@20, B6@21-22, F8@23, B7@24-25, B8@27-28 -->
+        <rect x="116" y="115" width="20" height="18" fill="#1f5a4c"/><text x="126" y="127" fill="#fff">1</text>
+        <rect x="136" y="115" width="20" height="18" fill="#1f5a4c"/><text x="146" y="127" fill="#fff">2</text>
+        <rect x="196" y="115" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="216" y="127" fill="#2a251d">B1</text>
+        <rect x="236" y="115" width="20" height="18" fill="#1f5a4c"/><text x="246" y="127" fill="#fff">3</text>
+        <rect x="256" y="115" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="276" y="127" fill="#2a251d">B2</text>
+        <rect x="296" y="115" width="20" height="18" fill="#1f5a4c"/><text x="306" y="127" fill="#fff">4</text>
+        <rect x="316" y="115" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="336" y="127" fill="#2a251d">B3</text>
+        <rect x="356" y="115" width="20" height="18" fill="#1f5a4c"/><text x="366" y="127" fill="#fff">5</text>
+        <rect x="376" y="115" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="396" y="127" fill="#2a251d">B4</text>
+        <rect x="416" y="115" width="20" height="18" fill="#1f5a4c"/><text x="426" y="127" fill="#fff">6</text>
+        <rect x="436" y="115" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="456" y="127" fill="#2a251d">B5</text>
+        <rect x="476" y="115" width="20" height="18" fill="#1f5a4c"/><text x="486" y="127" fill="#fff">7</text>
+        <rect x="496" y="115" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="516" y="127" fill="#2a251d">B6</text>
+        <rect x="536" y="115" width="20" height="18" fill="#1f5a4c"/><text x="546" y="127" fill="#fff">8</text>
+        <rect x="556" y="115" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="576" y="127" fill="#2a251d">B7</text>
+        <rect x="616" y="115" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="636" y="127" fill="#2a251d">B8</text>
+
+        <!-- Dev 4: F1@3, B1@4-5, F2@6, B2@7-8, F3@9, B3@10-11, F4@12, B4@13-14, F5@15, B5@16-17, F6@18, B6@19-20, F7@21, B7@22-23, F8@24, B8@25-26 -->
+        <rect x="136" y="137" width="20" height="18" fill="#1f5a4c"/><text x="146" y="149" fill="#fff">1</text>
+        <rect x="156" y="137" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="176" y="149" fill="#2a251d">B1</text>
+        <rect x="196" y="137" width="20" height="18" fill="#1f5a4c"/><text x="206" y="149" fill="#fff">2</text>
+        <rect x="216" y="137" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="236" y="149" fill="#2a251d">B2</text>
+        <rect x="256" y="137" width="20" height="18" fill="#1f5a4c"/><text x="266" y="149" fill="#fff">3</text>
+        <rect x="276" y="137" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="296" y="149" fill="#2a251d">B3</text>
+        <rect x="316" y="137" width="20" height="18" fill="#1f5a4c"/><text x="326" y="149" fill="#fff">4</text>
+        <rect x="336" y="137" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="356" y="149" fill="#2a251d">B4</text>
+        <rect x="376" y="137" width="20" height="18" fill="#1f5a4c"/><text x="386" y="149" fill="#fff">5</text>
+        <rect x="396" y="137" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="416" y="149" fill="#2a251d">B5</text>
+        <rect x="436" y="137" width="20" height="18" fill="#1f5a4c"/><text x="446" y="149" fill="#fff">6</text>
+        <rect x="456" y="137" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="476" y="149" fill="#2a251d">B6</text>
+        <rect x="496" y="137" width="20" height="18" fill="#1f5a4c"/><text x="506" y="149" fill="#fff">7</text>
+        <rect x="516" y="137" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="536" y="149" fill="#2a251d">B7</text>
+        <rect x="556" y="137" width="20" height="18" fill="#1f5a4c"/><text x="566" y="149" fill="#fff">8</text>
+        <rect x="576" y="137" width="40" height="18" fill="#d9a648" stroke="#9c7a2a"/><text x="596" y="149" fill="#2a251d">B8</text>
+      </g>
+      <line x1="738" y1="67" x2="738" y2="159" stroke="#2a251d" stroke-width="2.2"/>
+      <text x="776" y="106" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#a1522c">总耗时 33u</text>
+      <text x="776" y="122" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#78705d">气泡 9u (27.3%)</text>
+      <text x="406" y="176" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#78705d">绿 = 前向 F（1u） · 金 = 反向 B（2u） · 灰 = 空闲气泡（总有效 24u + 气泡 9u = 33u）</text>
+
+      <!-- Bottom Panel: Interleaved 1F1B (v=2: each virtual stage is F=0.5u=10px, B=1u=20px; total=24 + 4.5 = 28.5u -> 570px!) -->
+      <rect x="16" y="200" width="808" height="162" rx="7" fill="#ffffff" stroke="#605690" stroke-width="1.4"/>
+      <text x="32" y="220" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#605690">② Interleaved 1F1B（p=4, m=8, v=2 虚拟阶段/卡）：单格宽度减半 → 气泡从 9u 骤降至 4.5u（总耗时缩至 28.5u！）</text>
+
+      <g font-family="sans-serif" font-size="10.5" fill="#4d4736" font-weight="600">
+        <text x="28" y="244">Dev 1</text>
+        <text x="28" y="266">Dev 2</text>
+        <text x="28" y="288">Dev 3</text>
+        <text x="28" y="310">Dev 4</text>
+      </g>
+      <!-- Track up to 28.5u = 570px (x=76 to 646) + saved space highlight (646 to 736 = 90px saved!) -->
+      <g fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.7">
+        <rect x="76" y="231" width="570" height="18" rx="2"/>
+        <rect x="76" y="253" width="570" height="18" rx="2"/>
+        <rect x="76" y="275" width="570" height="18" rx="2"/>
+        <rect x="76" y="297" width="570" height="18" rx="2"/>
+      </g>
+      <!-- Highlight saved time vs 1F1B -->
+      <rect x="650" y="231" width="86" height="84" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-dasharray="4 2"/>
+      <text x="693" y="266" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">省下 4.5u!</text>
+      <text x="693" y="282" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#1f5a4c">气泡折半</text>
+      <text x="693" y="296" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#78705d">(P2P 流量 2×)</text>
+
+      <!-- Visual interleaved pattern (unit 10px for F/2, 20px for B/2):
+           Dev 1: Chunk1 F1..4 (76..116), Chunk2 F1..4 (116..156), Chunk1 F5..6 (156..176), idle(176..216), interleaved steady B/F (216..566), cooldown B (566..646) -->
+      <g font-family="monospace" font-size="7.5" font-weight="700" text-anchor="middle">
+        <!-- Dev 1 -->
+        <rect x="76" y="231" width="10" height="18" fill="#1f5a4c"/><rect x="86" y="231" width="10" height="18" fill="#1f5a4c"/><rect x="96" y="231" width="10" height="18" fill="#1f5a4c"/><rect x="106" y="231" width="10" height="18" fill="#1f5a4c"/>
+        <rect x="116" y="231" width="10" height="18" fill="#4f8f7e"/><rect x="126" y="231" width="10" height="18" fill="#4f8f7e"/><rect x="136" y="231" width="10" height="18" fill="#4f8f7e"/><rect x="146" y="231" width="10" height="18" fill="#4f8f7e"/>
+        <rect x="156" y="231" width="10" height="18" fill="#1f5a4c"/><rect x="166" y="231" width="10" height="18" fill="#1f5a4c"/>
+        <!-- steady interleaved on Dev 1 -->
+        <rect x="206" y="231" width="20" height="18" fill="#d9a648"/><rect x="226" y="231" width="10" height="18" fill="#1f5a4c"/><rect x="236" y="231" width="20" height="18" fill="#d9a648"/><rect x="256" y="231" width="10" height="18" fill="#1f5a4c"/>
+        <rect x="266" y="231" width="20" height="18" fill="#9c7a2a"/><rect x="286" y="231" width="10" height="18" fill="#4f8f7e"/><rect x="296" y="231" width="20" height="18" fill="#9c7a2a"/><rect x="316" y="231" width="10" height="18" fill="#4f8f7e"/>
+        <rect x="326" y="231" width="20" height="18" fill="#d9a648"/><rect x="346" y="231" width="10" height="18" fill="#4f8f7e"/><rect x="356" y="231" width="20" height="18" fill="#d9a648"/><rect x="376" y="231" width="10" height="18" fill="#4f8f7e"/>
+        <rect x="386" y="231" width="20" height="18" fill="#9c7a2a"/><rect x="406" y="231" width="20" height="18" fill="#9c7a2a"/><rect x="426" y="231" width="20" height="18" fill="#d9a648"/><rect x="446" y="231" width="20" height="18" fill="#d9a648"/>
+        <rect x="486" y="231" width="20" height="18" fill="#d9a648"/><rect x="506" y="231" width="20" height="18" fill="#d9a648"/><rect x="546" y="231" width="20" height="18" fill="#9c7a2a"/><rect x="566" y="231" width="20" height="18" fill="#9c7a2a"/>
+        <rect x="606" y="231" width="20" height="18" fill="#9c7a2a"/><rect x="626" y="231" width="20" height="18" fill="#9c7a2a"/>
+
+        <!-- Dev 2 (shifted +10px warmup) -->
+        <rect x="86" y="253" width="40" height="18" fill="#1f5a4c"/><rect x="126" y="253" width="40" height="18" fill="#4f8f7e"/>
+        <rect x="186" y="253" width="20" height="18" fill="#d9a648"/><rect x="206" y="253" width="10" height="18" fill="#1f5a4c"/><rect x="216" y="253" width="20" height="18" fill="#d9a648"/><rect x="236" y="253" width="10" height="18" fill="#1f5a4c"/>
+        <rect x="246" y="253" width="20" height="18" fill="#9c7a2a"/><rect x="266" y="253" width="10" height="18" fill="#1f5a4c"/><rect x="276" y="253" width="20" height="18" fill="#9c7a2a"/><rect x="296" y="253" width="10" height="18" fill="#1f5a4c"/>
+        <rect x="306" y="253" width="20" height="18" fill="#d9a648"/><rect x="326" y="253" width="10" height="18" fill="#4f8f7e"/><rect x="336" y="253" width="20" height="18" fill="#d9a648"/><rect x="356" y="253" width="10" height="18" fill="#4f8f7e"/>
+        <rect x="366" y="253" width="20" height="18" fill="#9c7a2a"/><rect x="386" y="253" width="10" height="18" fill="#4f8f7e"/><rect x="396" y="253" width="20" height="18" fill="#9c7a2a"/><rect x="416" y="253" width="10" height="18" fill="#4f8f7e"/>
+        <rect x="426" y="253" width="40" height="18" fill="#d9a648"/><rect x="486" y="253" width="40" height="18" fill="#d9a648"/><rect x="546" y="253" width="80" height="18" fill="#9c7a2a"/>
+
+        <!-- Dev 3 (shifted +20px warmup) -->
+        <rect x="96" y="275" width="40" height="18" fill="#1f5a4c"/><rect x="136" y="275" width="20" height="18" fill="#4f8f7e"/>
+        <rect x="166" y="275" width="20" height="18" fill="#d9a648"/><rect x="186" y="275" width="10" height="18" fill="#4f8f7e"/><rect x="196" y="275" width="20" height="18" fill="#d9a648"/><rect x="216" y="275" width="10" height="18" fill="#4f8f7e"/>
+        <rect x="226" y="275" width="20" height="18" fill="#9c7a2a"/><rect x="246" y="275" width="10" height="18" fill="#1f5a4c"/><rect x="256" y="275" width="20" height="18" fill="#9c7a2a"/><rect x="276" y="275" width="10" height="18" fill="#1f5a4c"/>
+        <rect x="286" y="275" width="20" height="18" fill="#d9a648"/><rect x="306" y="275" width="10" height="18" fill="#1f5a4c"/><rect x="316" y="275" width="20" height="18" fill="#d9a648"/><rect x="336" y="275" width="10" height="18" fill="#1f5a4c"/>
+        <rect x="346" y="275" width="20" height="18" fill="#9c7a2a"/><rect x="366" y="275" width="10" height="18" fill="#4f8f7e"/><rect x="376" y="275" width="20" height="18" fill="#9c7a2a"/><rect x="396" y="275" width="10" height="18" fill="#4f8f7e"/>
+        <rect x="406" y="275" width="20" height="18" fill="#d9a648"/><rect x="426" y="275" width="10" height="18" fill="#4f8f7e"/><rect x="436" y="275" width="20" height="18" fill="#d9a648"/><rect x="456" y="275" width="10" height="18" fill="#4f8f7e"/>
+        <rect x="466" y="275" width="40" height="18" fill="#d9a648"/><rect x="526" y="275" width="80" height="18" fill="#9c7a2a"/>
+
+        <!-- Dev 4 (shifted +30px warmup) -->
+        <rect x="106" y="297" width="40" height="18" fill="#1f5a4c"/><rect x="146" y="297" width="20" height="18" fill="#d9a648"/><rect x="166" y="297" width="10" height="18" fill="#4f8f7e"/><rect x="176" y="297" width="20" height="18" fill="#d9a648"/>
+        <rect x="196" y="297" width="10" height="18" fill="#4f8f7e"/><rect x="206" y="297" width="20" height="18" fill="#9c7a2a"/><rect x="226" y="297" width="10" height="18" fill="#4f8f7e"/><rect x="236" y="297" width="20" height="18" fill="#9c7a2a"/>
+        <rect x="256" y="297" width="10" height="18" fill="#4f8f7e"/><rect x="266" y="297" width="20" height="18" fill="#d9a648"/><rect x="286" y="297" width="10" height="18" fill="#1f5a4c"/><rect x="296" y="297" width="20" height="18" fill="#d9a648"/>
+        <rect x="316" y="297" width="10" height="18" fill="#1f5a4c"/><rect x="326" y="297" width="20" height="18" fill="#9c7a2a"/><rect x="346" y="297" width="10" height="18" fill="#1f5a4c"/><rect x="356" y="297" width="20" height="18" fill="#9c7a2a"/>
+        <rect x="376" y="297" width="10" height="18" fill="#1f5a4c"/><rect x="386" y="297" width="20" height="18" fill="#d9a648"/><rect x="406" y="297" width="10" height="18" fill="#4f8f7e"/><rect x="416" y="297" width="20" height="18" fill="#d9a648"/>
+        <rect x="436" y="297" width="10" height="18" fill="#4f8f7e"/><rect x="446" y="297" width="20" height="18" fill="#d9a648"/><rect x="466" y="297" width="10" height="18" fill="#4f8f7e"/><rect x="476" y="297" width="20" height="18" fill="#d9a648"/>
+        <rect x="496" y="297" width="10" height="18" fill="#4f8f7e"/><rect x="506" y="297" width="80" height="18" fill="#9c7a2a"/>
+      </g>
+      <line x1="646" y1="227" x2="646" y2="319" stroke="#2a251d" stroke-width="2.2"/>
+
+      <!-- Legend bottom -->
+      <g font-family="sans-serif" font-size="10" fill="#4d4736">
+        <rect x="76" y="330" width="14" height="11" fill="#1f5a4c"/><text x="95" y="339">Chunk 1 前向</text>
+        <rect x="182" y="330" width="14" height="11" fill="#4f8f7e"/><text x="201" y="339">Chunk 2 前向</text>
+        <rect x="288" y="330" width="14" height="11" fill="#d9a648"/><text x="307" y="339">Chunk 2 反向</text>
+        <rect x="394" y="330" width="14" height="11" fill="#9c7a2a"/><text x="413" y="339">Chunk 1 反向</text>
+        <text x="512" y="339" fill="#605690" font-weight="700">核心权衡：气泡缩至 1/v，点对点通信量变为 v×</text>
+      </g>
+    </svg>
+    <div class="diagram-cap">图 7-2：对照幻灯片 p.37（Narayanan et al. 2021 Figure 4）重构。上方标准 1F1B 将 GPU 峰值缓存的在途微批从 \(O(m)\) 压到 \(O(p)\)；下方 Interleaved 1F1B 为每卡分配 \(v=2\) 个非连续虚拟阶段，每块耗时减半，气泡时间直接缩半（节省 4.5u），代价是激活值需多绕一圈、点对点通信量翻倍。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=37">PDF p.37</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-zero-bubble">6 · Zero-Bubble Pipelining（Qi et al. 2024）：拆解 \(B\) 与 \(W\) 填平气泡</h2>
+
+  <p>在很长一段时间里，系统界普遍认为“只要保持同步 SGD 语义且不增加通信量，\((p-1)(t_f + t_b)\) 就是流水线气泡不可突破的物理下界”。直到 2024 年，一篇荣获 ICLR 2024 Oral 的惊艳论文彻底掀翻了这张桌子——<strong>Zero Bubble Pipeline Parallelism</strong>（Qi et al., 2024，PDF p.38）！它没有增加哪怕 1 字节的通信，也没有引入过期梯度，却把流水线气泡压到了<strong>字面意义上的零</strong>！</p>
+
+  <h3>6.1 破局点：把“一整块反向传播”劈成 \(B\)（激活梯度）与 \(W\)（权重梯度）</h3>
+
+  <p>盯着幻灯片 p.38 左下角的 MLP 计算图（Figure 1），写出任意一个线性层 \(z = W x,\; y = \sigma(z)\) 的链式法则：</p>
+
+  <div class="formula">\[\begin{aligned}
+  \text{前向 } \mathbf{F}: &\quad z = W x, \quad y = \sigma(z) \\[4pt]
+  \text{反向·激活梯度 } \mathbf{B}: &\quad \nabla_z \mathcal{L} = \frac{d\sigma(z)}{dz} \odot \nabla_y \mathcal{L}, \quad \mathbf{\nabla_x \mathcal{L} = W^\top \nabla_z \mathcal{L}} \quad \text{（在关键路径上！）} \\[4pt]
+  \text{反向·权重梯度 } \mathbf{W}: &\quad \mathbf{\nabla_W \mathcal{L} = \nabla_z \mathcal{L} \cdot x^\top} \quad \text{（无跨卡依赖，随时可算！）}
+  \end{aligned}\]<small>算力分解：标准前向 \(F\) 含 1 次矩阵乘法（\(2\) 倍参数 FLOPs）；标准反向原本把 \(B\) 和 \(W\) 绑在一起算（共 2 次矩阵乘法，耗时 \(\approx 2 T_F\)）。劈开之后，<strong>\(T_F \approx T_B \approx T_W\)</strong>，三者耗时几乎 1:1:1 相等！</small></div>
+
+  <p>现在请体会 Tatsu 在 p.38 写下的那句灵魂点评——<strong>“The second part can be done whenever”</strong>（第二部分 \(W\) 什么时候算都行！）：</p>
+  <ul>
+    <li><strong>\(B\) 是急茬（Critical Path）</strong>：上游阶段 GPU \(i-1\) 正在苦等当前阶段的输入激活梯度 \(\nabla_x \mathcal{L}\) 才能启动它的反向传播。因此一旦拿到 \(\nabla_y \mathcal{L}\)，必须火速算完 \(B\) 并把 \(\nabla_x \mathcal{L}\) 传给上游！</li>
+    <li><strong>\(W\) 是闲活（Deferred Work）</strong>：计算 \(\nabla_W \mathcal{L} = \nabla_z \mathcal{L} \cdot x^\top\) 只需要本卡自己保留的中间量 \(\nabla_z \mathcal{L}\) 和 \(x\)，<strong>全集群没有任何其他 GPU 在等它的输出</strong>！只要在整步最后的 <code>Optimizer Step</code> 之前把它算完累加进梯度缓冲就行。</li>
+    <li><strong>填气泡的魔法</strong>：既然如此，在气泡最严重的冷却期（Cooldown）以及稳态间隙里，我们让所有阶段<strong>优先把 \(B\) 接力送回上游</strong>，把原本紧跟在 \(B\) 后面的 \(W\) 统统“抠出来往后挪”，像俄罗斯方块一样严丝合缝地塞进尾部的空闲气泡里！</li>
+  </ul>
+
+  <div class="paper-card" id="card-zero-bubble">
+    <h3>Zero Bubble Pipeline Parallelism</h3>
+    <div class="paper-meta"><span class="org">Sea AI Lab</span> · Penghui Qi, Xinyi Wan, Guangxing Huang, Min Lin · ICLR 2024 Oral · <a href="https://arxiv.org/abs/2401.10241">arXiv:2401.10241</a></div>
+    <div class="tldr">一句话定位：通过将反向传播细粒度拆解为输入梯度 \(B\) 与权重梯度 \(W\)，彻底打破了同步流水线并行“不可消除气泡”的教条——在不增加 1 字节通信的前提下，ZB-H1 保持与 1F1B 相同的显存上限即可将气泡削减至 1/3，ZB-H2 更实现了真正意义的零气泡！</div>
+
+    <h4>两种手工核心调度（对照 PDF p.38 Figure 3）</h4>
+    <ul>
+      <li><strong>ZB-H1（显存守恒版，Figure 3 上图）</strong>：保持与 1F1B 完全相同的峰值激活显存上限（不增加预热前向数量）。从每个阶段第一次可以调度 \(W\) 开始，用延迟的 \(W\) 填满原本尾部的空白格子。因为原本的 1F1B 气泡大小是 \((p-1)(T_F + T_B + T_W)\)，而 \(W\) 往后滑动吃掉了 \(2(p-1) T_W\) 左右的空隙，最终气泡公式变为 \((p-1)(T_F + T_B - T_W)\)；在 \(T_F \approx T_B \approx T_W\) 时，<strong>气泡直接从 \(3(p-1)\) 剧减至 \(1(p-1)\)，骤降三分之二（剩原来的 1/3）！</strong></li>
+      <li><strong>ZB-H2（真·零气泡版，Figure 3 下图）</strong>：允许在预热阶段多塞入更多前向微批（峰值激活显存放宽至 1F1B 的约 \(2\times\)），并在冷却期将大批 \(W\) 错峰回填到所有气泡空档中——不仅尾部气泡清零，连跨迭代之间的同步缝隙也被严丝合缝地铺平，在稳态下实现<strong>气泡率 \(\approx 0\%\)</strong>！</li>
+    </ul>
+
+    <h4>隐藏的工程暗礁：全局梯度裁剪（Global Norm Clipping）与优化器后验同步</h4>
+    <p>仔细看 Figure 3 下图的最右端，你会发现一个极妙的细节：在 ZB-H2 里，四个设备的 <code>Optimizer Step</code>（淡黄色块）竟然是<strong>斜着错开的</strong>！你可能会立刻发问：“不对啊！现代 LLM 训练几乎都用全局梯度范数裁剪（Global Grad Norm Clipping）或 FP16 动态 Loss Scaling 检测 <code>NaN/Inf</code>，必须等所有阶段都算完梯度做完一次 \(\AllReduce\) 才知道要不要跳过这一步，怎么能斜着更新呢？”</p>
+    <p>论文作者给出了一个堪称神来之笔的解法——<strong>优化器后验回滚（Optimizer Post-Validation）</strong>：各阶段先乐观地按本地已完成的梯度执行更新并立刻开启下一个迭代的前向；同时后台异步汇聚全局 <code>NaN/Inf</code> 标志与全局梯度范数，极少数情况下如果发现溢出（例如万分之一概率出现 Inf），再触发回滚重算即可！而在极大部分正常步骤中，优化器同步屏障被彻底从关键路径上抹除。</p>
+
+    <h4>深远传承</h4>
+    <p>Zero-Bubble 的 \(B/W\) 拆解思想迅速成为超大规模训练框架（Megatron-Core、PyTorch PiPPy）的标配，更直接启发了 2024 年底震撼全球的 <strong>DeepSeek-V3 DualPipe</strong>（双向零气泡流水线，把 \(B/W\) 拆解与 MoE 的 \(\AllToAll\) 通信重叠发挥到极致——我们将在模块 12 完整拆解它）。</p>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 385" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Zero-Bubble B与W计算图拆解及ZB-H1和ZB-H2甘特图">
+      <rect x="0" y="0" width="840" height="385" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 7-3：Zero-Bubble Pipelining（Qi et al. 2024）—— 拆解 B / W 计算图与气泡填平原理</text>
+
+      <!-- Left box: Computation Graph split (p.38 Fig 1) -->
+      <rect x="16" y="42" width="278" height="328" rx="7" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="155" y="64" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#2a251d">MLP 计算图一分为三（p.38 Fig.1）</text>
+
+      <defs>
+        <marker id="zb-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d4736"/>
+        </marker>
+        <marker id="zb-arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+      </defs>
+
+      <!-- Column F -->
+      <text x="64" y="88" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">前向 F</text>
+      <text x="64" y="106" text-anchor="middle" font-family="monospace" font-size="10" fill="#4d4736">x</text>
+      <line x1="64" y1="112" x2="64" y2="136" stroke="#4d4736" stroke-width="1.3" marker-end="url(#zb-arr)"/>
+      <rect x="36" y="140" width="56" height="30" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="64" y="159" text-anchor="middle" font-family="monospace" font-size="11" font-weight="700" fill="#1f5a4c">W · x</text>
+      <line x1="64" y1="170" x2="64" y2="202" stroke="#4d4736" stroke-width="1.3" marker-end="url(#zb-arr)"/>
+      <text x="74" y="191" font-family="monospace" font-size="10" fill="#78705d">z</text>
+      <rect x="36" y="206" width="56" height="28" rx="4" fill="#faf8f3" stroke="#78705d" stroke-width="1.2"/>
+      <text x="64" y="224" text-anchor="middle" font-family="monospace" font-size="11" fill="#2a251d">σ(z)</text>
+      <line x1="64" y1="234" x2="64" y2="262" stroke="#4d4736" stroke-width="1.3" marker-end="url(#zb-arr)"/>
+      <text x="64" y="276" text-anchor="middle" font-family="monospace" font-size="10" fill="#4d4736">y → 下游</text>
+
+      <!-- Divider -->
+      <line x1="106" y1="76" x2="106" y2="288" stroke="#e5dfd0" stroke-dasharray="3 2"/>
+
+      <!-- Column B (Critical Path) -->
+      <text x="155" y="88" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#a1522c">激活梯度 B</text>
+      <text x="155" y="106" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#a1522c">∇x L → 上游!</text>
+      <line x1="155" y1="140" x2="155" y2="114" stroke="#a1522c" stroke-width="1.5" marker-end="url(#zb-arr-warn)"/>
+      <rect x="118" y="140" width="74" height="30" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="155" y="159" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#a1522c">Wᵀ · ∇z L</text>
+      <line x1="155" y1="206" x2="155" y2="174" stroke="#a1522c" stroke-width="1.5" marker-end="url(#zb-arr-warn)"/>
+      <text x="167" y="192" font-family="monospace" font-size="9.5" fill="#a1522c">∇z L</text>
+      <rect x="118" y="206" width="74" height="28" rx="4" fill="#faf8f3" stroke="#78705d" stroke-width="1.2"/>
+      <text x="155" y="224" text-anchor="middle" font-family="monospace" font-size="10" fill="#2a251d">σ'(z)⊙∇y L</text>
+      <line x1="155" y1="262" x2="155" y2="238" stroke="#a1522c" stroke-width="1.5" marker-end="url(#zb-arr-warn)"/>
+      <text x="155" y="276" text-anchor="middle" font-family="monospace" font-size="10" fill="#4d4736">∇y L (下游)</text>
+
+      <!-- Branch from B to W -->
+      <line x1="192" y1="220" x2="215" y2="220" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#zb-arr)"/>
+      <!-- Column W (Flexible) -->
+      <text x="249" y="88" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#9c7a2a">权重梯度 W</text>
+      <rect x="218" y="203" width="64" height="34" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="250" y="218" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#9c7a2a">∇z L · xᵀ</text>
+      <text x="250" y="232" text-anchor="middle" font-family="monospace" font-size="9" fill="#78705d">= ∇W L</text>
+      <text x="250" y="160" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#9c7a2a">无任何</text>
+      <text x="250" y="174" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#9c7a2a">跨卡依赖!</text>
+      <text x="250" y="188" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">随时可插空</text>
+
+      <!-- Bottom summary inside left box -->
+      <rect x="26" y="294" width="258" height="66" rx="5" fill="#f3efe5"/>
+      <text x="155" y="313" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">耗时比 T_F : T_B : T_W ≈ 1 : 1 : 1</text>
+      <text x="155" y="331" text-anchor="middle" font-family="sans-serif" font-size="9.8" fill="#4d4736">B 决定上游何时解锁（必须火速执行）</text>
+      <text x="155" y="348" text-anchor="middle" font-family="sans-serif" font-size="9.8" fill="#9c7a2a">W 仅需在 Optimizer 前完成 → 完美填气泡</text>
+
+      <!-- Right box: ZB-H1 & ZB-H2 schedules -->
+      <rect x="306" y="42" width="518" height="328" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="565" y="64" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">ZB-H1（1/3 气泡，同显存）vs. ZB-H2（真·零气泡）甘特对比</text>
+
+      <!-- Sub-panel 1: ZB-H1 (4 devices, 8 microbatches, F=B=W=1u = 16px, total 27u = 432px) -->
+      <text x="322" y="88" font-family="sans-serif" font-size="11" font-weight="700" fill="#2a251d">① ZB-H1：保持 1F1B 峰值显存，把 W 塞进尾部 → 气泡降为 1F1B 的 1/3</text>
+      <g font-family="sans-serif" font-size="9.5" fill="#4d4736" font-weight="600">
+        <text x="320" y="109">Dev 1</text>
+        <text x="320" y="129">Dev 2</text>
+        <text x="320" y="149">Dev 3</text>
+        <text x="320" y="169">Dev 4</text>
+      </g>
+      <!-- Idle track x=358 to 358+432=790 (27 units * 16px) -->
+      <g fill="#f3efe5" stroke="#e5dfd0" stroke-width="0.6">
+        <rect x="358" y="98" width="432" height="16" rx="2"/>
+        <rect x="358" y="118" width="432" height="16" rx="2"/>
+        <rect x="358" y="138" width="432" height="16" rx="2"/>
+        <rect x="358" y="158" width="432" height="16" rx="2"/>
+      </g>
+      <!-- ZB-H1 exact blocks (unit=16px, F=#1f5a4c, B=#a1522c, W=#9c7a2a):
+           D1: F1..4(0..3), idle(4..6 -> ONLY 3u!), B1(7),W1(8),F5(9), B2(10),W2(11),F6(12), B3(13),W3(14),F7(15), B4(16),W4(17),F8(18), B5(19),W5(20), B6(21),W6(22), B7(23),W7(24), B8(25),W8(26)!
+           Look! 24 useful + ONLY 3 bubble = 27u! (vs 33u in 1F1B!) -->
+      <g font-family="monospace" font-size="8" font-weight="700" text-anchor="middle">
+        <!-- D1 -->
+        <rect x="358" y="98" width="16" height="16" fill="#1f5a4c"/><text x="366" y="109" fill="#fff">1</text>
+        <rect x="374" y="98" width="16" height="16" fill="#1f5a4c"/><text x="382" y="109" fill="#fff">2</text>
+        <rect x="390" y="98" width="16" height="16" fill="#1f5a4c"/><text x="398" y="109" fill="#fff">3</text>
+        <rect x="406" y="98" width="16" height="16" fill="#1f5a4c"/><text x="414" y="109" fill="#fff">4</text>
+        <!-- B1..B8 + W1..W8 + F5..F8 from u=7 (x=470) to u=26 (x=774) -->
+        <rect x="470" y="98" width="16" height="16" fill="#c96b3b"/><text x="478" y="109" fill="#fff">1</text>
+        <rect x="486" y="98" width="16" height="16" fill="#9c7a2a"/><text x="494" y="109" fill="#fff">1</text>
+        <rect x="502" y="98" width="16" height="16" fill="#1f5a4c"/><text x="510" y="109" fill="#fff">5</text>
+        <rect x="518" y="98" width="16" height="16" fill="#c96b3b"/><text x="526" y="109" fill="#fff">2</text>
+        <rect x="534" y="98" width="16" height="16" fill="#9c7a2a"/><text x="542" y="109" fill="#fff">2</text>
+        <rect x="550" y="98" width="16" height="16" fill="#1f5a4c"/><text x="558" y="109" fill="#fff">6</text>
+        <rect x="566" y="98" width="16" height="16" fill="#c96b3b"/><text x="574" y="109" fill="#fff">3</text>
+        <rect x="582" y="98" width="16" height="16" fill="#9c7a2a"/><text x="590" y="109" fill="#fff">3</text>
+        <rect x="598" y="98" width="16" height="16" fill="#1f5a4c"/><text x="606" y="109" fill="#fff">7</text>
+        <rect x="614" y="98" width="16" height="16" fill="#c96b3b"/><text x="622" y="109" fill="#fff">4</text>
+        <rect x="630" y="98" width="16" height="16" fill="#9c7a2a"/><text x="638" y="109" fill="#fff">4</text>
+        <rect x="646" y="98" width="16" height="16" fill="#1f5a4c"/><text x="654" y="109" fill="#fff">8</text>
+        <rect x="662" y="98" width="16" height="16" fill="#c96b3b"/><text x="670" y="109" fill="#fff">5</text>
+        <rect x="678" y="98" width="16" height="16" fill="#9c7a2a"/><text x="686" y="109" fill="#fff">5</text>
+        <rect x="694" y="98" width="16" height="16" fill="#c96b3b"/><text x="702" y="109" fill="#fff">6</text>
+        <rect x="710" y="98" width="16" height="16" fill="#9c7a2a"/><text x="718" y="109" fill="#fff">6</text>
+        <rect x="726" y="98" width="16" height="16" fill="#c96b3b"/><text x="734" y="109" fill="#fff">7</text>
+        <rect x="742" y="98" width="16" height="16" fill="#9c7a2a"/><text x="750" y="109" fill="#fff">7</text>
+        <rect x="758" y="98" width="16" height="16" fill="#c96b3b"/><text x="766" y="109" fill="#fff">8</text>
+        <rect x="774" y="98" width="16" height="16" fill="#9c7a2a"/><text x="782" y="109" fill="#fff">8</text>
+
+        <!-- D2: F1..3(1..3), idle(4..5), B1(6),F4(7),W1(8), B2(9),F5(10),W2(11), ... end with W6,W7,W8 filling tail! -->
+        <rect x="374" y="118" width="48" height="16" fill="#1f5a4c"/>
+        <rect x="454" y="118" width="16" height="16" fill="#c96b3b"/><rect x="470" y="118" width="16" height="16" fill="#1f5a4c"/><rect x="486" y="118" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="502" y="118" width="16" height="16" fill="#c96b3b"/><rect x="518" y="118" width="16" height="16" fill="#1f5a4c"/><rect x="534" y="118" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="550" y="118" width="16" height="16" fill="#c96b3b"/><rect x="566" y="118" width="16" height="16" fill="#1f5a4c"/><rect x="582" y="118" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="598" y="118" width="16" height="16" fill="#c96b3b"/><rect x="614" y="118" width="16" height="16" fill="#1f5a4c"/><rect x="630" y="118" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="646" y="118" width="16" height="16" fill="#c96b3b"/><rect x="662" y="118" width="16" height="16" fill="#1f5a4c"/><rect x="678" y="118" width="16" height="16" fill="#c96b3b"/>
+        <rect x="694" y="118" width="16" height="16" fill="#9c7a2a"/><rect x="710" y="118" width="16" height="16" fill="#c96b3b"/><rect x="726" y="118" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="742" y="118" width="16" height="16" fill="#c96b3b"/><rect x="758" y="118" width="32" height="16" fill="#9c7a2a"/>
+
+        <!-- D3: F1..2(2..3), idle(4), B1(5),F3(6),B2(7),F4(8),W1(9), ... W6,W7,W8 filling tail! -->
+        <rect x="390" y="138" width="32" height="16" fill="#1f5a4c"/>
+        <rect x="438" y="138" width="16" height="16" fill="#c96b3b"/><rect x="454" y="138" width="16" height="16" fill="#1f5a4c"/><rect x="470" y="138" width="16" height="16" fill="#c96b3b"/><rect x="486" y="138" width="16" height="16" fill="#1f5a4c"/><rect x="502" y="138" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="518" y="138" width="16" height="16" fill="#c96b3b"/><rect x="534" y="138" width="16" height="16" fill="#1f5a4c"/><rect x="550" y="138" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="566" y="138" width="16" height="16" fill="#c96b3b"/><rect x="582" y="138" width="16" height="16" fill="#1f5a4c"/><rect x="598" y="138" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="614" y="138" width="16" height="16" fill="#c96b3b"/><rect x="630" y="138" width="16" height="16" fill="#1f5a4c"/><rect x="646" y="138" width="16" height="16" fill="#c96b3b"/>
+        <rect x="662" y="138" width="16" height="16" fill="#1f5a4c"/><rect x="678" y="138" width="16" height="16" fill="#c96b3b"/><rect x="694" y="138" width="16" height="16" fill="#c96b3b"/>
+        <rect x="710" y="138" width="16" height="16" fill="#9c7a2a"/><rect x="726" y="138" width="16" height="16" fill="#c96b3b"/><rect x="742" y="138" width="48" height="16" fill="#9c7a2a"/>
+
+        <!-- D4: F1(3), B1(4), F2(5), B2(6), F3(7), B3(8), F4(9), W1(10), B4(11), ... W5..W8 filling tail! -->
+        <rect x="406" y="158" width="16" height="16" fill="#1f5a4c"/><rect x="422" y="158" width="16" height="16" fill="#c96b3b"/><rect x="438" y="158" width="16" height="16" fill="#1f5a4c"/><rect x="454" y="158" width="16" height="16" fill="#c96b3b"/>
+        <rect x="470" y="158" width="16" height="16" fill="#1f5a4c"/><rect x="486" y="158" width="16" height="16" fill="#c96b3b"/><rect x="502" y="158" width="16" height="16" fill="#1f5a4c"/><rect x="518" y="158" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="534" y="158" width="16" height="16" fill="#c96b3b"/><rect x="550" y="158" width="16" height="16" fill="#1f5a4c"/><rect x="566" y="158" width="16" height="16" fill="#9c7a2a"/><rect x="582" y="158" width="16" height="16" fill="#c96b3b"/>
+        <rect x="598" y="158" width="16" height="16" fill="#1f5a4c"/><rect x="614" y="158" width="16" height="16" fill="#9c7a2a"/><rect x="630" y="158" width="16" height="16" fill="#c96b3b"/><rect x="646" y="158" width="16" height="16" fill="#1f5a4c"/>
+        <rect x="662" y="158" width="16" height="16" fill="#c96b3b"/><rect x="678" y="158" width="16" height="16" fill="#1f5a4c"/><rect x="694" y="158" width="16" height="16" fill="#c96b3b"/><rect x="710" y="158" width="80" height="16" fill="#9c7a2a"/>
+      </g>
+
+      <!-- Sub-panel 2: ZB-H2 (Zero Bubble! 24u full dense + staggered Optimizer step!) -->
+      <text x="322" y="204" font-family="sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">② ZB-H2：放宽 Warmup 显存 + 错峰 Optimizer，稳态气泡率 = 0%（零空闲！）</text>
+      <g font-family="sans-serif" font-size="9.5" fill="#4d4736" font-weight="600">
+        <text x="320" y="226">Dev 1</text>
+        <text x="320" y="246">Dev 2</text>
+        <text x="320" y="266">Dev 3</text>
+        <text x="320" y="286">Dev 4</text>
+      </g>
+      <!-- ZB-H2: D1 packs 7 forwards F1..7 (0..6) then B1,W1,F8,B2,W2..B8,W8 (7..23) -> 24u ZERO IDLE! Opt@24, Next Iter@25! -->
+      <g font-family="monospace" font-size="8" font-weight="700" text-anchor="middle">
+        <!-- D1: 24u solid (358..742) + Opt(742..760) + Next F(760..808) -->
+        <rect x="358" y="215" width="112" height="16" fill="#1f5a4c"/><text x="414" y="226" fill="#fff">F1..F7 (7u)</text>
+        <rect x="470" y="215" width="16" height="16" fill="#c96b3b"/><rect x="486" y="215" width="16" height="16" fill="#9c7a2a"/><rect x="502" y="215" width="16" height="16" fill="#1f5a4c"/>
+        <rect x="518" y="215" width="16" height="16" fill="#c96b3b"/><rect x="534" y="215" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="550" y="215" width="16" height="16" fill="#c96b3b"/><rect x="566" y="215" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="582" y="215" width="16" height="16" fill="#c96b3b"/><rect x="598" y="215" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="614" y="215" width="16" height="16" fill="#c96b3b"/><rect x="630" y="215" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="646" y="215" width="16" height="16" fill="#c96b3b"/><rect x="662" y="215" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="678" y="215" width="16" height="16" fill="#c96b3b"/><rect x="694" y="215" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="710" y="215" width="16" height="16" fill="#c96b3b"/><rect x="726" y="215" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="742" y="215" width="18" height="16" fill="#f0edf8" stroke="#605690"/><text x="751" y="226" fill="#605690">Op</text>
+        <rect x="760" y="215" width="48" height="16" fill="#1f5a4c"/><text x="784" y="226" fill="#fff">Next F</text>
+
+        <!-- D2: shift +16px (374..758 solid) + Opt(758..776) + Next F -->
+        <rect x="374" y="235" width="80" height="16" fill="#1f5a4c"/><text x="414" y="246" fill="#fff">F1..F5</text>
+        <rect x="454" y="235" width="16" height="16" fill="#c96b3b"/><rect x="470" y="235" width="16" height="16" fill="#1f5a4c"/><rect x="486" y="235" width="16" height="16" fill="#c96b3b"/><rect x="502" y="235" width="16" height="16" fill="#1f5a4c"/>
+        <rect x="518" y="235" width="16" height="16" fill="#c96b3b"/><rect x="534" y="235" width="16" height="16" fill="#1f5a4c"/><rect x="550" y="235" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="566" y="235" width="16" height="16" fill="#c96b3b"/><rect x="582" y="235" width="16" height="16" fill="#9c7a2a"/><rect x="598" y="235" width="16" height="16" fill="#c96b3b"/><rect x="614" y="235" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="630" y="235" width="16" height="16" fill="#c96b3b"/><rect x="646" y="235" width="16" height="16" fill="#9c7a2a"/><rect x="662" y="235" width="16" height="16" fill="#c96b3b"/>
+        <rect x="678" y="235" width="16" height="16" fill="#9c7a2a"/><rect x="694" y="235" width="16" height="16" fill="#c96b3b"/><rect x="710" y="235" width="48" height="16" fill="#9c7a2a"/>
+        <rect x="758" y="235" width="18" height="16" fill="#f0edf8" stroke="#605690"/><text x="767" y="246" fill="#605690">Op</text>
+        <rect x="776" y="235" width="32" height="16" fill="#1f5a4c"/>
+
+        <!-- D3: shift +32px (390..774 solid) + Opt(774..792) + Next F -->
+        <rect x="390" y="255" width="48" height="16" fill="#1f5a4c"/><text x="414" y="266" fill="#fff">F1..3</text>
+        <rect x="438" y="255" width="16" height="16" fill="#c96b3b"/><rect x="454" y="255" width="16" height="16" fill="#1f5a4c"/><rect x="470" y="255" width="16" height="16" fill="#c96b3b"/><rect x="486" y="255" width="16" height="16" fill="#1f5a4c"/>
+        <rect x="502" y="255" width="16" height="16" fill="#c96b3b"/><rect x="518" y="255" width="16" height="16" fill="#1f5a4c"/><rect x="534" y="255" width="16" height="16" fill="#c96b3b"/><rect x="550" y="255" width="16" height="16" fill="#1f5a4c"/>
+        <rect x="566" y="255" width="16" height="16" fill="#c96b3b"/><rect x="582" y="255" width="16" height="16" fill="#1f5a4c"/><rect x="598" y="255" width="16" height="16" fill="#9c7a2a"/>
+        <rect x="614" y="255" width="16" height="16" fill="#c96b3b"/><rect x="630" y="255" width="16" height="16" fill="#9c7a2a"/><rect x="646" y="255" width="16" height="16" fill="#c96b3b"/>
+        <rect x="662" y="255" width="16" height="16" fill="#9c7a2a"/><rect x="678" y="255" width="16" height="16" fill="#c96b3b"/><rect x="694" y="255" width="80" height="16" fill="#9c7a2a"/>
+        <rect x="774" y="255" width="18" height="16" fill="#f0edf8" stroke="#605690"/><text x="783" y="266" fill="#605690">Op</text>
+        <rect x="792" y="255" width="16" height="16" fill="#1f5a4c"/>
+
+        <!-- D4: shift +48px (406..790 solid) + Opt(790..808) -->
+        <rect x="406" y="275" width="16" height="16" fill="#1f5a4c"/><rect x="422" y="275" width="16" height="16" fill="#c96b3b"/>
+        <rect x="438" y="275" width="16" height="16" fill="#1f5a4c"/><rect x="454" y="275" width="16" height="16" fill="#c96b3b"/>
+        <rect x="470" y="275" width="16" height="16" fill="#1f5a4c"/><rect x="486" y="275" width="16" height="16" fill="#c96b3b"/>
+        <rect x="502" y="275" width="16" height="16" fill="#1f5a4c"/><rect x="518" y="275" width="16" height="16" fill="#c96b3b"/>
+        <rect x="534" y="275" width="16" height="16" fill="#1f5a4c"/><rect x="550" y="275" width="16" height="16" fill="#c96b3b"/>
+        <rect x="566" y="275" width="16" height="16" fill="#1f5a4c"/><rect x="582" y="275" width="16" height="16" fill="#c96b3b"/>
+        <rect x="598" y="275" width="16" height="16" fill="#1f5a4c"/><rect x="614" y="275" width="16" height="16" fill="#c96b3b"/>
+        <rect x="630" y="275" width="16" height="16" fill="#1f5a4c"/><rect x="646" y="275" width="16" height="16" fill="#c96b3b"/>
+        <rect x="662" y="275" width="128" height="16" fill="#9c7a2a"/><text x="726" y="286" fill="#fff">W1..W8 填平尾隙!</text>
+        <rect x="790" y="275" width="18" height="16" fill="#f0edf8" stroke="#605690"/><text x="799" y="286" fill="#605690">Op</text>
+      </g>
+
+      <!-- Legend right box -->
+      <g font-family="sans-serif" font-size="10" fill="#4d4736">
+        <rect x="330" y="312" width="14" height="12" fill="#1f5a4c"/><text x="350" y="322">F（前向）</text>
+        <rect x="420" y="312" width="14" height="12" fill="#c96b3b"/><text x="440" y="322">B（输入激活梯度，关键路径）</text>
+        <rect x="592" y="312" width="14" height="12" fill="#9c7a2a"/><text x="612" y="322">W（权重梯度，自由填空）</text>
+        <rect x="742" y="312" width="14" height="12" fill="#f0edf8" stroke="#605690"/><text x="762" y="322">Opt</text>
+      </g>
+      <rect x="322" y="334" width="486" height="26" rx="4" fill="#e9f2ee"/>
+      <text x="565" y="351" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">零额外通信！稳态下所有 4 张卡的 24u 全程无缝填满，后验回滚消除全局优化器屏障</text>
+    </svg>
+    <div class="diagram-cap">图 7-3：左图复现幻灯片 p.38 的 MLP 计算图拆解（\(F / B / W\) 耗时近似 1:1:1），揭示 \(W = \nabla_z\mathcal{L}\cdot x^\top\) 脱离跨卡关键路径的本质；右图对比 ZB-H1（与 1F1B 同峰值显存，气泡降为 1/3）与 ZB-H2（放宽 Warmup 显存 + 错峰优化器，实现稳态 0% 气泡）。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_08.pdf#page=38">PDF p.38</a></div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-summary-table">7 · 五大流水线调度全景账本与工程选型指南</h2>
+
+  <p>把从 p.32 到 p.38 走过的整条演进链收束进同一张定量总账里，你会发现流水线并行的所有创新都在平衡四个硬指标：<strong>气泡占比、峰值激活显存、点对点通信量、同步复杂度</strong>。</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>调度策略</th>
+        <th>气泡 / 有效计算比</th>
+        <th>气泡占总时间比例</th>
+        <th>峰值在途微批激活（Stage 0）</th>
+        <th>每微批 P2P 通信量</th>
+        <th>核心取舍与适用场景</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>朴素逐层并行</strong>（\(m=1\)）</td>
+        <td>\(p - 1\)</td>
+        <td>\(\dfrac{p-1}{p}\)</td>
+        <td>\(1\)</td>
+        <td>\(1\times\)（\(2bsh\) 双向）</td>
+        <td>利用率仅 \(1/p\)，仅用于教学对照，生产禁用</td>
+      </tr>
+      <tr>
+        <td><strong>GPipe</strong>（All-F All-B）</td>
+        <td>\(\dfrac{p-1}{m}\)</td>
+        <td>\(\dfrac{p-1}{m+p-1}\)</td>
+        <td><strong>\(O(m)\)</strong>（全部 \(m\) 份！）</td>
+        <td>\(1\times\)</td>
+        <td>气泡随 \(m\) 下降，但 \(m\) 大即爆显存（需重计算救场）</td>
+      </tr>
+      <tr>
+        <td><strong>标准 1F1B</strong>（PipeDream-Flush）</td>
+        <td>\(\dfrac{p-1}{m}\)</td>
+        <td>\(\dfrac{p-1}{m+p-1}\)</td>
+        <td><strong>\(O(p)\)</strong>（至多 \(p\) 份）</td>
+        <td>\(1\times\)</td>
+        <td>工业界最稳健基线，显存与 \(m\) 彻底解耦</td>
+      </tr>
+      <tr>
+        <td><strong>Interleaved 1F1B</strong>（\(v\) 虚拟阶段）</td>
+        <td>\(\dfrac{p-1}{v \cdot m}\)</td>
+        <td>\(\dfrac{p-1}{v \cdot m + p - 1}\)</td>
+        <td>\(\approx \left(1 + \frac{p-1}{pv}\right) p\) 份</td>
+        <td><strong>\(v\times\)</strong>（通信放大！）</td>
+        <td>跨节点互联较宽、\(m\) 受限时显著降气泡</td>
+      </tr>
+      <tr>
+        <td><strong>Zero-Bubble (ZB-H1 / ZB-H2)</strong></td>
+        <td>H1: \(\approx \dfrac{p-1}{3m}\)<br>H2: <strong>\(\approx 0\)</strong></td>
+        <td>H1: \(\approx \dfrac{p-1}{3m+p-1}\)<br>H2: <strong>\(\approx 0\)</strong></td>
+        <td>H1: \(O(p)\)<br>H2: \(\approx 2p\) 份</td>
+        <td><strong>\(1\times\)（零额外通信！）</strong></td>
+        <td>最前沿高效方案，需框架底层分离 \(B/W\) 反向内核</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note"><span class="tag">工程陷阱 · 阶段划分与词表嵌入（Embedding / LM Head）失衡</span>
+  上述公式默认所有 \(p\) 个阶段的耗时 \(t_f, t_b\) 严格相等。但在真实大模型里，<strong>Stage 0 还要承担输入 Embedding，Stage \(p-1\) 要承担巨大的输出 LM Head（如 128K 词表投影）和 Cross-Entropy Loss</strong>！如果你傻傻地把 80 层平分给 8 张卡（每卡 10 层），Stage 7 的显存和耗时都会远高于中间阶段，直接把整条流水线的步频拖慢（木桶短板效应）。工程惯例是把 Stage 0 和 Stage \(p-1\) 各少分 1–2 个 Transformer 层（或将 Embedding / LM Head 独立折算为虚拟层），使所有阶段的实测墙钟耗时严密对齐。</div>
+
+  <div class="insight"><span class="tag">导师承上启下</span>即便我们把流水线进化到了 Interleaved 1F1B 甚至 Zero-Bubble，它依然有两个甩不掉的影子：① 必须要有足够多的微批（或者足够的激活显存缓冲）才能运转流畅，一旦遇到<strong>极小批大小</strong>（比如 RLHF 推理生成、低延迟在线服务 \(b=1\)）就会直接失灵；② 调度代码与跨节点通信协调复杂度依然偏高。那么，有没有一种<strong>完全没有气泡、对批大小零依赖、哪怕 \(b=1\) 也能满血并行的模型切分方法</strong>？答案就在模块 8——沿模型的<strong>宽度（Width）</strong>切分：<strong>张量并行（Tensor Parallelism）</strong>！</div>
+
+  <!-- ==================== 8 ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+  <p>建议先遮住解答独立演算每一道题的数字与推导，再展开参考答案核对细节。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [概念辨析] ZeRO-3（FSDP）和流水线并行（PP）都把模型参数线性切分到了多张 GPU 上（每卡仅存 \(1/N\)）。请从“网络搬运对象”与“Batch Size 约束”两个维度，说明二者的本质区别。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        1. <strong>网络搬运对象不同</strong>：ZeRO-3 / FSDP 属于数据并行，它通过 \(\AllGather\) 和 \(\ReduceScatter\) 在卡间搬运的是<strong>参数与梯度</strong>（每步总量 \(3\Psi\)，与模型大小线性挂钩，与 batch size 无关）；而 PP 属于模型并行，参数永久驻留在各自 GPU 的 HBM 里不动，跨卡搬运的仅仅是相邻阶段边界的<strong>激活值与激活梯度</strong>（每微批单向仅 \(b \cdot s \cdot h\)，且为点对点通信，与阶段内层数和总参数量无关）。<br>
+        2. <strong>Batch Size 约束不同</strong>：ZeRO-3 要求每张卡至少分到 1 个样本，因此扩展卡数必然推高全局 Batch Size，一旦触及临界批大小就会遭遇收敛收益递减；PP 让多张 GPU 接力合作处理<strong>同一个</strong>微批样本，可以在不增大全局 Batch Size（甚至在较小全局 Batch Size 下）实现静态参数显存的线性扩展（不过为隐藏气泡仍需一定的微批切分数 \(m\)）。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [数学核算] 某 70B 模型部署在 \(p = 8\) 级标准 1F1B 流水线上。设单微批在单阶段的前向耗时 \(t_f = 10\text{ ms}\)、反向耗时 \(t_b = 20\text{ ms}\)（忽略通信）。(a) 若全局批切成 \(m = 16\) 个微批，计算“气泡-有效计算比”、“气泡占总时间比例”及 GPU 有效利用率；(b) 若要使气泡占总时间比例压低至 10% 以下，至少需要切成多少个微批 \(m\)？若改用 \(v = 4\) 虚拟阶段的 Interleaved 1F1B，需要多少个微批？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) \(p=8, m=16\) 时的三项指标</strong>：<br>
+        • 理想有效计算时间：\(T_{\text{ideal}} = 16 \times (10 + 20) = 480\text{ ms}\)；<br>
+        • 气泡时间：\(T_{\text{bubble}} = (8 - 1) \times (10 + 20) = 210\text{ ms}\)；<br>
+        • 气泡-有效计算比（PDF p.34 口径）：\(\dfrac{p-1}{m} = \dfrac{7}{16} = \mathbf{43.75\%}\)；<br>
+        • 气泡占总时间比例：\(\dfrac{p-1}{m+p-1} = \dfrac{7}{16+7} = \dfrac{7}{23} \approx \mathbf{30.43\%}\)；<br>
+        • GPU 有效利用率：\(1 - 30.43\% = \dfrac{16}{23} \approx \mathbf{69.57\%}\)。<br><br>
+        <strong>(b) 压低气泡占比至 &lt; 10% 所需微批数</strong>：<br>
+        • 标准 1F1B：令 \(\dfrac{p-1}{m+p-1} &lt; 0.1 \implies \dfrac{7}{m+7} &lt; 0.1 \implies m + 7 &gt; 70 \implies m \ge \mathbf{64}\)（需至少 64 个微批！）。<br>
+        • Interleaved 1F1B（\(v = 4\)）：令 \(\dfrac{p-1}{v m + p - 1} &lt; 0.1 \implies \dfrac{7}{4m + 7} &lt; 0.1 \implies 4m &gt; 63 \implies m \ge \mathbf{16}\)（且恰好是 \(p=8\) 的整数倍！仅需标准 1F1B 的 \(1/4\) 微批数，代价是点对点通信量变为 \(4\times\)）。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [显存定量对比] 在 \(p = 8\) 级流水线、\(m = 64\) 个微批的训练中，设单个微批在一个阶段内的激活显存为 1.2 GB。比较 GPipe 与标准 1F1B 在 Stage 0（最先收到输入的 GPU）上的峰值激活显存；并解释为什么 Stage 7 的峰值激活显存远小于 Stage 0。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        • <strong>GPipe（Stage 0）</strong>：必须等全部 64 个微批跑完前向才开始第一个反向，因此在途激活峰值高达 \(64 \times 1.2\text{ GB} = \mathbf{76.8\text{ GB}}\)（在 80 GB HBM 上几乎直接 OOM，连参数都放不下了！）。<br>
+        • <strong>标准 1F1B（Stage 0）</strong>：预热阶段只执行 \(p = 8\) 个微批前向，随后每算完 1 个反向就立刻释放 1 份激活再启动 1 个新前向，因此峰值在途激活锁定在 \(8 \times 1.2\text{ GB} = \mathbf{9.6\text{ GB}}\)——直接省下 <strong>67.2 GB（8× 缩减！）</strong>。<br>
+        • <strong>为什么 Stage 7 显存远小于 Stage 0？</strong>因为 Stage \(i\)（\(0 \le i \le p-1\)）在 Warmup 阶段只需要在途缓存 \(p - i\) 个微批：Stage 0 离损失函数最远，前向发出去后必须穿越整条流水线再折返，等待期间要缓存 \(p = 8\) 份激活；而 Stage 7 紧贴损失函数，算完 1 个微批的前向立刻就地做它的反向并立刻释放激活，因此在途激活数恒为 \(p - 7 = \mathbf{1}\) 份（仅 1.2 GB）！这也意味着 1F1B 的各阶段激活显存呈阶梯状不均衡（Stage 0 最紧，Stage \(p-1\) 最松）。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [原理深挖] 在 Zero-Bubble（Qi et al. 2024）中，为什么可以把反向传播里的 \(W\)（权重梯度）延后执行，却绝对不能把 \(B\)（输入激活梯度）延后执行？如果我们强行只拆开 \(B\) 和 \(W\) 而不做“优化器后验回滚”，在 ZB-H2 调度中会发生什么？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        1. <strong>数据依赖图决定关键路径</strong>：对于第 \(k\) 阶段，其输入激活梯度 \(\nabla_{x_k}\mathcal{L} = W_k^\top \nabla_{z_k}\mathcal{L}\)（即 \(B\)）恰好是第 \(k-1\) 阶段反向传播的<strong>输入</strong>。只要 \(B\) 延迟 1 个单位时间，第 \(k-1, k-2, \dots, 0\) 阶段的整条反向链都会被连环阻塞，直接拉长总步长制造气泡；而权重梯度 \(\nabla_{W_k}\mathcal{L} = \nabla_{z_k}\mathcal{L}\cdot x_k^\top\)（即 \(W\)）只写入本卡本地的梯度累积张量，<strong>下游和上游没有任何算子等待它的输出</strong>，唯一约束是在本步 <code>Optimizer Step</code> 前算完即可，因此可以自由填入空闲气泡。<br>
+        2. <strong>若不做优化器后验回滚</strong>：在 ZB-H2 里，为了让所有设备都保持 100% 满载，Stage 0..3 的最后一块 \(W\) 完成时间是呈阶梯状斜着错开的。如果必须拉一道硬性的全局同步屏障（等待最晚的 Stage 3 算完最后一个 \(W\)，全网做完全局梯度范数 \(\AllReduce\) 后，四张卡才齐刷刷执行 <code>Optimizer Step</code>），那么先算完的 Stage 0、1、2 就会在步尾重新被迫空等，刚刚辛辛苦苦抹平的尾部气泡就会立刻死灰复燃！优化器后验回滚正是为了打破这道同步墙，让各卡斜着无缝衔接进下一轮迭代。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [带宽核算与实战选型] 你正在 4 台 8×H100 节点（共 32 卡，节点间 InfiniBand 双向带宽 400 GB/s，实际单向有效带宽约 45 GB/s）上训练一个隐藏维 \(h = 8192\)、序列长 \(s = 4096\)、BF16 精度的大模型，节点间使用 \(p = 4\) 级流水线并行（每台机器内部 8 卡跑 TP=8），微批大小 \(b = 1\)，单阶段单微批前向耗时 \(t_f = 18\text{ ms}\)。请估算：(a) 每次跨节点点对点激活传输的时间；(b) 如果改为 \(v = 4\) 虚拟阶段的 Interleaved 1F1B，跨节点通信是否会成为瓶颈？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 单次边界 P2P 激活传输时间（\(v=1\)）</strong>：<br>
+        • 边界激活张量大小：\(b \times s \times h \times 2\text{ B} = 1 \times 4096 \times 8192 \times 2\text{ B} = 67{,}108{,}864\text{ B} = \mathbf{64\text{ MB}}\)。（注意：由于节点内同时开启了 TP=8 + SP，各卡实际还只需各自点对点发送 \(64 / 8 = 8\text{ MB}\) 给下一节点对应 rank，8 张网卡并行发送，总聚合带宽更高！）<br>
+        • 即便保守按单链路有效带宽 45 GB/s 估算整个 64 MB 张量：\(t_{\text{comm}} = \dfrac{0.064\text{ GB}}{45\text{ GB/s}} \approx \mathbf{1.42\text{ ms}}\)（若走 8 条 IB 网卡并行，单卡仅传 8 MB，耗时仅 ~0.2 ms）。<br>
+        • 对比单阶段前向计算耗时 \(t_f = 18\text{ ms}\)，通信时间仅占计算的 \(1.42 / 18 \approx \mathbf{7.9\%}\)（且可与相邻微批计算异步重叠），完全不成瓶颈！<br><br>
+        <strong>(b) 改为 \(v = 4\) Interleaved 1F1B 后的变化</strong>：<br>
+        • 单虚拟阶段计算时间缩为 \(t_f / 4 = \mathbf{4.5\text{ ms}}\)；<br>
+        • 但每次跨越虚拟阶段边界的激活张量体积<strong>依然是 64 MB</strong>，通信耗时仍是 1.42 ms（总通信量放大 \(4\times\)）；<br>
+        • 此时通信/计算比从 7.9% 飙升至 \(1.42 / 4.5 \approx \mathbf{31.6\%}\)（如果网络更慢，如 100 Gbps Ethernet 仅 ~10 GB/s，传输 64 MB 需 6.4 ms，直接超过 4.5 ms 的计算时间，沦为彻底的 <strong>Communication-bound</strong>！）。这定量验证了 p.37 的核心结论：Interleaved 1F1B 只有在跨节点带宽有充足余量时才能以带宽换利用率，盲目把 \(v\) 调大反而会被点对点通信拖垮。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_06.html"><span class="dir">← 上一模块</span>6 · ZeRO Stage 3（FSDP）与数据并行的极限</a>
+    <a class="next" href="module_08.html"><span class="dir">下一模块 →</span>8 · 张量并行（TP）：Megatron-LM 行列切分</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>总览 · CS336 Lecture 10 大模型推理系统深度讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html" class="active">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main>
+<div class="content">
+
+  <div class="hero">
+    <div class="kicker">Stanford CS336 · Spring 2026 · Lecture 10</div>
+    <h1>《Inference：从算术强度瓶颈到现代推理引擎》<br>第十讲 · 大模型推理系统深度讲义</h1>
+    <p class="sub">437 步可执行讲稿 · 22 张课程原图 · SymPy 精确算例 · 全文献深读卡片 · 分层自测闭环</p>
+  </div>
+
+  <p class="lede">如果说预训练是一次性砸下巨额算力的“重资产建设”，那么<strong>推理（Inference）</strong>则是模型上线后日复一日、永不停歇的“高频现金流”——OpenAI 每日处理约 \(8.6\text{T}\) tokens，短短四天就超过 DeepSeek-V4 整套 \(32\text{T}\) 预训练语料，而在智能体（Agent）与强化学习采样时代，单次查询背后的推理 token 消耗更是近乎无界。更棘手的是，推理与训练在物理瓶颈上截然不同：训练一次看全序列、天然处于<strong>算力受限（compute-bound）</strong>的甜蜜区；而自回归解码每次只吐出一个 token、每步都要把全部权重与 \(\KV\) Cache 从 HBM 搬运一遍，算术强度跌穿 H100 的 \(295\ \FLOPs/\text{byte}\) 屋顶线门槛，彻底陷入<strong>访存受限（memory-bound）</strong>与<strong>动态不规则负载</strong>的双重困局。本讲义逐行拆解 <code>lecture_10.py</code> 的 437 步可执行 trace，从屋顶线数学账本出发，系统贯通有损压缩（\(\GQA\)/\(\MLA\)/\(\CLA\)/滑动窗口/DeepSeek-V4/量化/剪枝蒸馏）、无损加速（投机采样及其精确分布证明）与生产级推理系统（Orca 连续批处理、vLLM PagedAttention）。</p>
+
+  <div class="warn">
+    <span class="tag">原始材料、精确口径与讲稿细节辨析</span>
+    本讲义严格锚定仓库中可执行讲稿 <code>lecture_10.py</code>（611 行）及其 <strong>437 步真实 trace</strong>（<a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1"><code>var/traces/lecture_10.json</code></a>），正文中的所有步骤胶囊（如 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=203">step 203</a>）均可直接跳转至对应执行步；讲稿引用的全部 22 张本地原图均已完整归档至 <code>site_l10/images/</code> 并嵌入各章对照精读，全部 SymPy 数值（如 H100 屋顶线拐点 \(295.22\)、Llama 2 13B 在 \(B=1/64/256\) 与 \(\GQA\ K=8\) 下的字节数、毫秒级延迟与吞吐量、以及量化示例 \(x=5.2342 \to x_{\text{quant}}=56 \to x_{\text{approx}}=5.2\)）均与 trace <code>env</code> 快照逐位对齐。对于原始讲稿中的若干笔误或口语化简写——例如 <code>TransformerPerformanceStats</code> 文档注释将参数个数 <code>num_params</code> 误写为 <code>(in bytes)</code>（L267）、<code>k8_b64</code> 注释误复用“Worse latency”而实际延迟较 <code>k40_b64</code> 从 \(23.80\ \ms\) 降至 \(9.97\ \ms\)（L397）、量化导语将“更低延迟/更高吞吐”笔误作“higher latency/throughput”（L451）、以及 2 词表投机采样残差分布 <code>max(q-p, 0): [0, 1]</code> 省略了归一化步骤（L529）——各模块正文均以“原文 → 核对 → 严格形式”的方式清晰标出。
+  </div>
+
+  <h2>如何使用这份讲义</h2>
+  <div class="card-grid">
+    <div class="mini-card">
+      <div class="n">方法一</div>
+      <div class="t">双窗对照 437 步 Trace 精读</div>
+      <div class="d">左侧打开本地 trace 网页 <a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1"><code>lecture_10.json</code></a>，右侧按模块 1–10 推进。每个小节附带的金色步骤胶囊（如 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=77">step 77</a>）可一键定位到对应的代码行、SymPy 环境变量与原图渲染。</div>
+    </div>
+    <div class="mini-card">
+      <div class="n">方法二</div>
+      <div class="t">亲手推演屋顶线与精确账本</div>
+      <div class="d">推理优化的每一招都直指同一条物理等式：\(\text{latency} = \text{memory}/\BW\)。请亲手核对 MLP 算术强度 \(B\cdot T\)、注意力算术强度 \(ST/(S+T)\)、Llama 2 13B 的显存拐点、\(\MLA\) 的低秩投影与投机采样拒绝修正的精确分布证明。</div>
+    </div>
+    <div class="mini-card">
+      <div class="n">方法三</div>
+      <div class="t">吃透全文献卡片与分层自测</div>
+      <div class="d">本讲串起了 GQA、DeepSeek-V2 \(\MLA\)、CLA、Longformer、Mistral、DeepSeek-V4、FP8-LM、GPTQ、AWQ、Minitron、Speculative Decoding、Medusa、EAGLE、Orca 与 vLLM 等二十余篇里程碑文献；每章末尾配齐分层自测题，先独立作答再展开核对。</div>
+    </div>
+  </div>
+
+  <h2>全讲学习路线（覆盖 Trace Steps 1–437）</h2>
+  <div class="table-scroll">
+  <table class="roadmap">
+    <thead><tr><th>模块</th><th>核心内容与要彻底吃透的问题</th><th>核心代码入口 / 关键文献</th><th>Trace 步骤</th></tr></thead>
+    <tbody>
+      <tr>
+        <td class="num">1</td>
+        <td><a href="module_01.html">推理全景、三大指标与 Transformer 张量符号</a>——推理的三大场景（在线服务、评测、RL 采样）与惊人规模（OpenAI \(8.6\text{T}\)/天 vs DeepSeek-V4 \(32\text{T}\)）；闭源/开源服务商与四大引擎（vLLM、SGLang、TensorRT-LLM、llama.cpp）；\(\TTFT\)、单请求延迟与总吞吐量定义；einops 风格收缩/批处理维度记法与 \(F=4D,\, D=NH,\, N=KG\)</td>
+        <td><code>main()</code> · <code>landscape()</code> · <code>review_transformer()</code> · Scaling Book</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">1–52</a></td>
+      </tr>
+      <tr>
+        <td class="num">2</td>
+        <td><a href="module_02.html">算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>——矩阵乘 \(\AI = \frac{BDF}{BD+BF+DF} \to B\) 与 H100 屋顶线拐点 \(989/3.35 \approx 295.22\)；朴素推理 \(O(T^3)\) 灾难与 \(\KV\) Cache 引入；MLP（\(B\cdot T\)）与 FlashAttention 注意力（\(\frac{ST}{S+T}\)）在 Prefill（\(B\cdot S,\, S/2\)）与 Decode（\(B,\, \frac{S}{S+1} &lt; 1\)）上的截然分化，以及为何放大 \(B\) 救不了注意力解码</td>
+        <td><code>review_of_arithmetic_intensity()</code> · <code>arithmetic_intensity_of_inference()</code></td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=53">53–168</a></td>
+      </tr>
+      <tr>
+        <td class="num">3</td>
+        <td><a href="module_03.html">延迟与吞吐量权衡：Llama 2 13B H100 实算</a>——从零拆解 <code>compute_transformer_performance_stats</code> 的参数量（\(13.015\text{B}\)、bf16 \(26.03\ \GB\)）与单序列 \(\KV\) Cache（\(838.86\ \MB\)）账本；\(B=1 / 64 / 256\) 的精确对比与 \(80\ \GB\) 显存红线；延迟与吞吐量的根本权衡、副本扩展 vs 模型/KV 分片、以及 Prefill/Decode 分离批处理直觉</td>
+        <td><code>compute_transformer_performance_stats()</code> · <code>llama2_13b_config()</code> · <code>throughput_and_latency()</code></td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=169">169–224</a></td>
+      </tr>
+      <tr>
+        <td class="num">4</td>
+        <td><a href="module_04.html">压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>——\(\MHA\)（\(K=N\)）、\(\GQA\)（\(1&lt;K&lt;N\)）与 \(\MQA\)（\(K=1\)）的架构谱系与 \(N/K\) 压缩比；Llama 2 13B 从 \(K=40\) 切至 \(K=8\) 在 \(B=64/256\) 的 H100 精确提速与 80 GB 显存解锁；DeepSeek-V2 \(\MLA\) 将 \(NH=16384\) 压缩至 \(C=512\) 潜向量 + \(64\) 维解耦 RoPE（共 \(576\) 维）及矩阵吸收原理与精度反超实证</td>
+        <td><code>reduce_kv_cache_size()</code> · Ainslie+ (2023) GQA · DeepSeek-AI (2024) MLA</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=225">225–261</a></td>
+      </tr>
+      <tr>
+        <td class="num">5</td>
+        <td><a href="module_05.html">压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>——跨层共享 KV（\(\CLA\)）把压缩从“跨头”推进到“跨层”并推高准确度-显存帕累托前沿；局部/滑动窗口注意力的 \(O(1)\) 长度无关缓存、线性增长有效感受野与全局-局部混合层设计；DeepSeek-V4 百万上下文三大稀疏压缩注意力（\(\CSA\)、\(\DSA\)、\(\HCA\)）及线性注意力/SSM/扩散前沿</td>
+        <td><code>reduce_kv_cache_size()</code> · Brandon+ (2024) · Beltagy+ (2020) · Child+ (2019) · Mistral 7B · DeepSeek-V4</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=262">262–286</a></td>
+      </tr>
+      <tr>
+        <td class="num">6</td>
+        <td><a href="module_06.html">模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>——仿射量化/反量化机制与精确数值示例（\(5.2342 \to 56 \to 5.2\)）；fp32 / bf16 / fp8 (e4m3) / int8 / int4 比特宽度与精度-成本权衡；\(\QAT\)（伪量化前向模拟）vs \(\PTQ\)（校准集定 scale/zero-point）；\(\GPTQ\) 二阶 Hessian 误差补偿与 \(\AWQ\) 激活离群通道保护（\(0.1\text{–}1\%\) 关键权重，fp16→int3 省 \(4\times\) 显存、提速 \(3.2\times\)）</td>
+        <td><code>quantization()</code> · Peng+ (2023) · van Baalen+ (2023) · Frantar+ (2022) GPTQ · Lin+ (2023) AWQ</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=287">287–320</a></td>
+      </tr>
+      <tr>
+        <td class="num">7</td>
+        <td><a href="module_07.html">结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>——从零训练 vs 剪枝+蒸馏两套“提速不掉点”方法论；NVIDIA Minitron 三步闭环（1024 条校准样本评估层/头/隐藏维重要性 → 结构化裁切 → 教师模型蒸馏修复）与实验收益对比；第二部分“有损捷径”全景总结</td>
+        <td><code>model_pruning()</code> · <code>main()</code> L32–41 · Muralidharan+ (2024) Minitron</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=321">321–340</a></td>
+      </tr>
+      <tr>
+        <td class="num">8</td>
+        <td><a href="module_08.html">投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>——利用“并行校验（compute-bound）远快于逐 token 生成（memory-bound）”的根本不对称；修改版拒绝采样算法与两元素词表 \(\{A,B\}\) 到一般离散分布的<strong>无损精确采样严格证明</strong>；70B/8B 与 8B/1B 工业搭配；摆脱独立草稿模型的两代前沿演进：Medusa（多头并行预测）与 EAGLE（次顶层特征外推）</td>
+        <td><code>speculative_sampling()</code> · Leviathan+ (2022) · Chen+ (2023) · Cai+ (2024) Medusa · Li+ (2024) EAGLE</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=341">341–380</a></td>
+      </tr>
+      <tr>
+        <td class="num">9</td>
+        <td><a href="module_09.html">连续批处理（Orca）：迭代级调度与选择性批处理</a>——在线真实流量打破静态批处理的三大顽疾（错峰到达、前缀共享、变长序列）；静态批处理的尾部空闲与 padding 浪费；Orca 两大核心创新：迭代级调度（iteration-level scheduling，每步动态进出批次）与选择性批处理（selective batching，非注意力层拼接成 \([\sum S_i, H]\) 批算、注意力层按序列独立处理）</td>
+        <td><code>main()</code> L46–50 · <code>continuous_batching()</code> · Yu+ (2022) Orca (OSDI)</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=381">381–405</a></td>
+      </tr>
+      <tr>
+        <td class="num">10</td>
+        <td><a href="module_10.html">PagedAttention（vLLM）、前缀共享与全讲总复盘</a>——传统静态预分配 \(\KV\) Cache 引发的内部碎片与外部碎片灾难；借镜操作系统虚拟内存分页机制的 PagedAttention（非连续物理块 + 逻辑块表）；系统提示词与多路径并行采样的块级前缀共享及写时复制（Copy-on-Write）；vLLM 融合算子、FlashDecoding 与 CUDA Graphs；Lecture 10 全讲知识图谱与工程选型总览</td>
+        <td><code>paged_attention()</code> · <code>main()</code> Summary · Kwon+ (2023) vLLM (SOSP)</td>
+        <td class="steps"><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=406">406–437</a></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>学完本讲的六项硬检验标准</h2>
+  <p>合上讲义，检验自己能否不查资料独立完成以下六项推导与系统判断：</p>
+  <ol>
+    <li><strong>从零推导 Prefill 与 Decode 的算术强度鸿沟</strong>：写出矩阵乘 \((B\times D)(D\times F)\)、三矩阵门控 MLP 与 FlashAttention 注意力层的 \(\FLOPs\) 与 HBM 字节读写账本，推出 H100 屋顶线临界点 \(295.22\)、Prefill 注意力强度 \(S/2\) 与 Decode 注意力强度 \(S/(S+1)&lt;1\)，并从权重共享 vs 独立 \(\KV\) 缓存的角度讲透“为何增大 Batch Size 能救 MLP 却救不了 Attention 解码”。</li>
+    <li><strong>独立核算任意模型的推理显存、延迟与吞吐量账本</strong>：给定模型超参 \((S, D, F, N, K, H, L, V)\) 与硬件带宽 \(\BW\)，准确计算 bf16 参数量、单序列 \(\KV\) Cache、总显存 \(M(B)\)、单步解码延迟 \(M(B)/\BW\) 与系统吞吐量 \(B\cdot\BW/M(B)\)，并以 Llama 2 13B（\(B=1/64/256\)）和 \(\GQA\)（\(K=40 \to 8\)）说明延迟-吞吐权衡与 80 GB 显存墙的突破逻辑。</li>
+    <li><strong>横向拆解四大类 \(\KV\) Cache 架构压缩机理</strong>：清晰对比 \(\GQA/\MQA\)（跨头共享）、DeepSeek-V2 \(\MLA\)（低秩潜向量 \(C=512\) + \(64\) 维解耦 RoPE 与矩阵吸收）、\(\CLA\)（跨层共享）、滑动窗口/混合层（时间维截断）以及 DeepSeek-V4 的 \(\CSA/\DSA/\HCA\)，指出各自的压缩比、实现约束与精度权衡。</li>
+    <li><strong>讲透低精度量化与剪枝蒸馏的核心机制</strong>：手算仿射量化/反量化误差，对比 fp8/int8/int4 硬件成本与 \(\QAT/\PTQ\) 适用边界，说清 \(\GPTQ\) 如何利用逆 Hessian 补偿未量化权重误差、\(\AWQ\) 为何依据激活幅值而非权重幅值保护 \(0.1\text{–}1\%\) 关键通道，以及 NVIDIA Minitron “重要性评估 → 结构化裁切 → 蒸馏修复”为何优于同等预算从零训练。</li>
+    <li><strong>完整证明投机采样的无损精确性并区分草稿范式</strong>：写出草稿模型 \(p\) 与目标模型 \(q\) 之间的接受概率 \(\min(1, q(x)/p(x))\) 与残差重采样分布 \(\operatorname{norm}(\max(q-p, 0))\)，严格证明最终输出边缘分布恒等于 \(q(x)\)；解释投机采样为何只在解码 memory-bound 场景加速，并对比独立小模型、Medusa 多头与 EAGLE 特征级草稿的演进逻辑。</li>
+    <li><strong>把操作系统与调度思想落到生产推理引擎</strong>：解释真实线上变长错峰请求下静态批处理为何严重浪费算力，复述 Orca 的迭代级调度与选择性批处理机制；再从内/外部内存碎片切入，画出 PagedAttention 的逻辑块到物理块映射表，并说明前缀共享与块级 Copy-on-Write 如何支撑系统提示词复用与多候选并行采样。</li>
+  </ol>
+
+  <div class="note">
+    <span class="tag">导师寄语</span>
+    从 Lecture 5 的 GPU 存储层级、Lecture 7–8 的分布式通信，到 Lecture 9 的缩放定律，前九讲解决的是“如何把一个强大的模型训出来”；而 Lecture 10 则是把模型真正推向亿万用户的临门一脚。你会发现，推理优化看似百花齐放，底层却惊人地统一——<strong>一切算法压缩与系统调度，都是在绕开 HBM 带宽墙与显存容量墙，把串行访存受限的解码，重新搬回并行算力受限的高速公路</strong>。准备好了，就从 <a href="module_01.html"><strong>模块 1 · 推理全景、三大指标与 Transformer 张量符号</strong></a> 出发。
+  </div>
+
+</div>
+</main>
+</body>
+</html>

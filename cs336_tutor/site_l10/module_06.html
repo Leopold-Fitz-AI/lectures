@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ · CS336 Lecture 10</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html" class="active">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 6 · 第二部分 · 有损捷径：模型量化</div>
+  <h1>模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</h1>
+  <p class="lede">在模块 4 与模块 5 中，我们用 \(\GQA\)、\(\MLA\)、\(\CLA\)、滑动窗口与 DeepSeek-V4 狠狠挤压了总显存公式 \(\text{Memory} = \text{ParamSize} + B \cdot \text{KV}_{\text{seq}}\) 中的第二项 \(\KV\) Cache。可当你把 \(\KV\) 压小之后，或者在中小批量（\(B = 1\text{–}16\)）交互式服务和 70B/405B 旗舰模型部署中，第一项<strong>静态模型权重 <code>ParamSize</code></strong> 会立刻重新成为绝对主角——一个 70B 模型光 BF16 权重就要 \(140\ \GB\)，单张 \(80\ \GB\) H100 连装都装不下，更别提每吐一个 token 都要把这 \(140\ \GB\) 从 HBM 搬运一遍！<strong>模型量化（Quantization）</strong>给出的破局之道简单粗暴却威力无穷：<strong>降低每个数字的比特精度（从 16 bit 降到 8 bit、4 bit 甚至 3 bit），同时对静态权重与 \(\KV\) Cache 实现近乎线性的显存瘦身与带宽翻倍！</strong>本模块将逐行剖析 <code>lecture_10.py</code> 中的仿射量化机制、五大数值格式阶梯、\(\QAT\) vs \(\PTQ\) 范式分叉，并深度精读两大现代大模型量化里程碑——<strong>\(\GPTQ\)（Frantar et al. 2022）</strong>与 <strong>\(\AWQ\)（Lin et al. 2023）</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-quant-motivation">访存受限视角下的量化动机与讲稿 L451 笔误辨析</a></li>
+      <li><a href="#sec-affine-mechanics">仿射量化数学原理、<code>lecture_10.py</code> 逐步算例与量化粒度</a></li>
+      <li><a href="#sec-precision-ladder">数值格式精度阶梯：FP32、BF16、FP8 E4M3、INT8 与 INT4</a></li>
+      <li><a href="#sec-qat-ptq">训练中 vs 训练后：QAT（STE）与 PTQ 的两条技术路线</a></li>
+      <li><a href="#paper-gptq">论文深读 · GPTQ（Frantar et al., 2022）：逆海森二阶误差补偿</a></li>
+      <li><a href="#paper-awq">论文深读 · AWQ（Lin et al., 2023）：激活感知显著通道缩放</a></li>
+      <li><a href="#sec-misconceptions">三个高频误区与现代 LLM 量化工程选型表</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-quant-motivation">1 · 访存受限视角下的量化动机与讲稿 L451 笔误辨析</h2>
+
+  <p>为什么量化在 LLM 推理中的地位如此不可替代？再看一眼我们在模块 2–3 建立的访存受限屋顶线公式：假设每参数存储字节数为 \(b\)（BF16 取 \(b=2\)，FP8/INT8 取 \(b=1\)，INT4 取 \(b=0.5\)），在小批量解码（如单用户对话 \(B=1\)）中，单步延迟几乎完全等于“把全部模型权重从 HBM 搬进 SRAM 的耗时”：</p>
+
+  <div class="formula">
+    \[\text{Latency}_{B=1} \approx \frac{b \cdot N_{\text{params}}}{\BW} \;\propto\; b, \qquad \text{Speedup} \approx \frac{b_{\text{orig}}}{b_{\text{quant}}}\]
+    <small>以 Llama 2 13B 在 H100（\(\BW = 3.35\ \TB/\text{s}\)）上 \(B=1\) 为例：BF16（\(2\ \text{B}\)）单步读权重 \(26.03\ \GB\)，延迟 \(7.77\ \ms\)；若权重压至 INT4（\(0.5\ \text{B}\)），权重瞬间缩水至 <strong>\(6.51\ \GB\)</strong>，理论读取耗时骤降至 <strong>\(1.94\ \ms\)（近 4× 加速！）</strong>——而且 70B 旗舰模型从 \(140\ \GB\) 压到 \(35\ \GB\) 后，甚至直接从“2–4 卡集群”降维到“<strong>单卡可跑</strong>”，连跨卡张量并行的 NVLink 通信延迟都省了！</small>
+  </div>
+
+  <div class="warn">
+    <span class="tag">原始讲稿勘正 · 温和澄清 <code>lecture_10.py</code> L451 的“higher latency/throughput”笔误</span>
+    阅读 <code>lecture_10.py</code> 第 451 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=289">step 289</a>）时，你会看到原文写了一句：<br>
+    <code>text("Less memory means higher latency/throughput (since inference is memory-bound).")</code><br>
+    这里显然是一处顺口合写导致的笔误：延迟（latency，秒/token）是<strong>越低越好</strong>，吞吐量（throughput，token/秒）是<strong>越高越好</strong>！减少显存搬运量意味着<strong>更低（更好）的延迟（lower / better latency）与更高的吞吐量（higher throughput）</strong>，而不是“更高的延迟”。请务必在脑中清晰区分这两个指标的优化方向！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=287">step 287</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=288">step 288</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=289">step 289</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=290">step 290</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-affine-mechanics">2 · 仿射量化数学原理、<code>lecture_10.py</code> 逐步算例与量化粒度</h2>
+
+  <p>量化的数学本质并不神秘：就是把连续（或高精度浮点）实数区间 \([\alpha, \beta]\) 通过一个<strong>仿射映射（Affine Mapping）</strong>对齐到有限个离散整数格点 \([q_{\min}, q_{\max}]\)（例如 \(b\)-bit 有符号整数 \([-2^{b-1}, 2^{b-1}-1]\) 或无符号整数 \([0, 2^b - 1]\)）。它完全由两个标量参数决定——<strong>缩放因子（Scale, \(s\)）</strong>与<strong>整数零点（Zero-Point, \(z\)）</strong>：</p>
+
+  <div class="formula">
+    \[\text{量化（Quantize）：}\quad x_{\text{quant}} = \clip\!\left(\operatorname{round}\!\left(\frac{x}{s}\right) + z,\; q_{\min},\; q_{\max}\right)\]
+    \[\text{反量化（Dequantize）：}\quad x_{\text{approx}} = (x_{\text{quant}} - z) \cdot s\]
+    <small>其中步长 \(s = \dfrac{\beta - \alpha}{q_{\max} - q_{\min}}\) 决定了相邻两个整数格点在实数轴上的物理间距，零点 \(z = \operatorname{round}\!\left(q_{\min} - \dfrac{\alpha}{s}\right)\) 保证了实数 \(0.0\) 能精确落在一个整数格点上（避免填充零或 ReLU 零值引入系统偏置）。</small>
+  </div>
+
+  <h3>2.1 逐行复盘 <code>lecture_10.py</code> 数值演示（step 291–295）</h3>
+  <p>在 <code>lecture_10.py</code> 第 455–459 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=291">step 291</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=295">step 295</a>），讲稿用 5 行 Python 把一次完整的量化-反量化闭环跑了一遍：</p>
+
+  <pre class="code-block"><code>x = 5.2342                                # step 291: 原始高精度实数
+scale = 0.1                               # step 292: 量化步长 s = 0.1
+zero_point = 4                            # step 293: 零点偏移 z = 4
+x_quant = round(x / scale) + zero_point   # step 294: round(52.342) + 4 = 52 + 4 = 56
+x_approx = (x_quant - zero_point) * scale # step 295: (56 - 4) * 0.1 = 5.2</code></pre>
+
+  <ul>
+    <li><strong>步骤 1（缩放对齐）</strong>：\(x / s = 5.2342 / 0.1 = 52.342\)；</li>
+    <li><strong>步骤 2（四舍五入与零点平移）</strong>：\(\operatorname{round}(52.342) = 52\)，加上 <code>zero_point = 4</code> 得到存储整数 <strong><code>x_quant = 56</code></strong>；</li>
+    <li><strong>步骤 3（反量化重建）</strong>：\((56 - 4) \times 0.1 = \mathbf{5.2}\)（<code>x_approx = 5.2</code>）；</li>
+    <li><strong>步骤 4（舍入误差核验）</strong>：绝对量化误差 \(|x - x_{\text{approx}}| = |5.2342 - 5.2| = \mathbf{0.0342}\)，严格小于等于半个格距 \(s / 2 = 0.05\)（只要未发生越界截断 <code>clip</code>，所有值的舍入误差均被锁死在 \([-s/2, +s/2]\) 区间内！）。</li>
+  </ul>
+
+  <h3>2.2 对称 vs 非对称，以及量化粒度（Granularity）的三级阶梯</h3>
+  <p>在真实大模型矩阵 \(W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}\) 上部署上述公式时，立刻会面临两个决定精度的关键工程选型：</p>
+  <ol>
+    <li><strong>对称量化（Symmetric, \(z = 0\)）vs 非对称量化（Asymmetric, \(z \ne 0\)）</strong>：
+      <ul>
+        <li><strong>对称量化</strong>强制取 \(z = 0\)、\(s = \max(|x|) / q_{\max}\)。优点是反量化乘加时没有零点交叉项（\((W_q s_w)(X_q s_x) = (s_w s_x)(W_q X_q)\)，硬件最爽！）；缺点是若数据分布高度偏斜（如非负激活），一半的整数编码空间被直接浪费。</li>
+        <li><strong>非对称量化</strong>（即上述 <code>lecture_10.py</code> 演示形式）充分利用全部编码位宽，但在 INT4/INT3 权重量化反量化时只需多做一次减 \(z\)，几乎不增加额外瓶颈，因此在 <strong>Group-Wise 低比特权重量化（GPTQ / AWQ）</strong> 中极为常见。</li>
+      </ul>
+    </li>
+    <li><strong>量化粒度（共享同一套 \((s, z)\) 的范围）</strong>：
+      <div class="table-scroll">
+        <table class="kv">
+          <thead>
+            <tr>
+              <th>量化粒度</th>
+              <th>共享 \((s, z)\) 范围</th>
+              <th>额外元数据开销</th>
+              <th>抗离群值（Outlier）能力与实战定位</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>逐张量（Per-Tensor）</strong></td>
+              <td>整个权重矩阵共享 1 个 \(s\)</td>
+              <td>几乎为 0</td>
+              <td><strong>最脆弱</strong>：只要矩阵里冒出 1 个绝对值巨大的离群值，就会把整张矩阵的 \(s\) 拉大十倍，其余 99.9% 的正常权重全被压坍到 0 附近！</td>
+            </tr>
+            <tr>
+              <td><strong>逐通道 / 逐 Token（Per-Channel / Per-Token）</strong></td>
+              <td>权重每行（输出通道）或激活每 token 独立 1 个 \(s\)</td>
+              <td>极低（&lt; 0.5%）</td>
+              <td><strong>INT8 / FP8 标配</strong>：隔离了不同神经元通道间的尺度差异，可在 GEMM 输出端直接做逐行/逐列缩放，硬件极高效。</td>
+            </tr>
+            <tr>
+              <td><strong>分组量化（Group-Wise / Sub-Channel）</strong></td>
+              <td>每 \(g\) 个连续权重（典型 \(g = 128\)）共享 1 套 \((s, z)\)</td>
+              <td>极小（若 \(s\) 用 FP16、\(z\) 用 INT4，每权重仅多 \(\frac{16+4}{128} = 0.156\ \text{bit}\)！）</td>
+              <td><strong>INT4 / INT3（GPTQ / AWQ）黄金标准！</strong> 用不到 \(0.25\ \text{bit}\) 的极低元数据成本，把离群值的杀伤范围死死锁在 128 个元素的小隔间里，精度暴涨！</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </li>
+  </ol>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=291">step 291</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=292">step 292</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=293">step 293</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=294">step 294</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=295">step 295</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-precision-ladder">3 · 数值格式精度阶梯：FP32、BF16、FP8 E4M3、INT8 与 INT4</h2>
+
+  <p>在 <code>lecture_10.py</code> 第 461–466 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=296">step 296</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=301">step 301</a>），讲稿沿着比特数递减的阶梯系统盘点了大模型训练与推理中的五大核心数值格式。先用一张矢量图把它们的底层比特排布与仿射网格一次看透：</p>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 405" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="五大数值格式位布局与 lecture_10.py 仿射量化网格全图">
+  <defs>
+    <marker id="arr-q-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+    <marker id="arr-q-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="405" rx="8" fill="#faf8f3"/>
+  <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">大模型数值格式比特布局阶梯（32 → 4 bit）与仿射量化网格演练</text>
+
+  <!-- Top panel: Bit layouts -->
+  <g transform="translate(20, 42)">
+    <rect width="780" height="202" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="16" y="21" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">① 精度阶梯位布局（蓝=符号位 S，橙=指数位 E，绿=尾数位 M，紫=整数补码位）</text>
+
+    <!-- Legend -->
+    <g transform="translate(508, 10)">
+      <rect x="0" y="0" width="12" height="12" rx="2" fill="#2d6396"/><text x="16" y="10" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">S 符号</text>
+      <rect x="60" y="0" width="12" height="12" rx="2" fill="#a1522c"/><text x="76" y="10" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">E 指数</text>
+      <rect x="120" y="0" width="12" height="12" rx="2" fill="#1f5a4c"/><text x="136" y="10" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">M 尾数</text>
+      <rect x="180" y="0" width="12" height="12" rx="2" fill="#605690"/><text x="196" y="10" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">整数值</text>
+    </g>
+
+    <!-- Row 1: FP32 (32 bits -> width 384, 12px/bit) -->
+    <text x="16" y="54" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#2a251d">FP32 (4 B)</text>
+    <rect x="120" y="38" width="12" height="22" rx="2" fill="#2d6396"/>
+    <rect x="133" y="38" width="96" height="22" rx="2" fill="#a1522c"/>
+    <rect x="230" y="38" width="276" height="22" rx="2" fill="#1f5a4c"/>
+    <text x="126" y="53" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#fff">1</text>
+    <text x="181" y="53" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#fff">E: 8 bits</text>
+    <text x="368" y="53" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#fff">M: 23 bits（高精度，主权重/优化器状态）</text>
+    <text x="518" y="53" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">约 ±3.4×10³⁸ · 70B 占 280 GB</text>
+
+    <!-- Row 2: BF16 (16 bits -> width 192) -->
+    <text x="16" y="88" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#2a251d">BF16 (2 B)</text>
+    <rect x="120" y="72" width="12" height="22" rx="2" fill="#2d6396"/>
+    <rect x="133" y="72" width="96" height="22" rx="2" fill="#a1522c"/>
+    <rect x="230" y="72" width="84" height="22" rx="2" fill="#1f5a4c"/>
+    <text x="126" y="87" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#fff">1</text>
+    <text x="181" y="87" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#fff">E: 8 bits</text>
+    <text x="272" y="87" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#fff">M: 7 bits</text>
+    <text x="328" y="87" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">与 FP32 同动态范围！当前推理默认基准（70B 占 140 GB）</text>
+
+    <!-- Row 3: FP8 E4M3 (8 bits -> width 96) -->
+    <text x="16" y="122" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#1f5a4c">FP8 E4M3 (1 B)</text>
+    <rect x="120" y="106" width="12" height="22" rx="2" fill="#2d6396"/>
+    <rect x="133" y="106" width="48" height="22" rx="2" fill="#a1522c"/>
+    <rect x="182" y="106" width="36" height="22" rx="2" fill="#1f5a4c"/>
+    <text x="126" y="121" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#fff">1</text>
+    <text x="157" y="121" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#fff">E:4</text>
+    <text x="200" y="121" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#fff">M:3</text>
+    <text x="232" y="121" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c" font-weight="700">H100 原生加速 [-240, 240]（非均匀对数网格，甚至可用于训练！）</text>
+
+    <!-- Row 4: INT8 (8 bits) -->
+    <text x="16" y="156" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#605690">INT8 (1 B)</text>
+    <rect x="120" y="140" width="12" height="22" rx="2" fill="#2d6396"/>
+    <rect x="133" y="140" width="84" height="22" rx="2" fill="#605690"/>
+    <text x="126" y="155" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#fff">1</text>
+    <text x="175" y="155" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#fff">7 bits 补码</text>
+    <text x="232" y="155" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#4d4736">范围 [-128, 127] · 均匀网格，硬件极省面积，专用于推理（70B 占 70 GB）</text>
+
+    <!-- Row 5: INT4 (4 bits) -->
+    <text x="16" y="190" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#a1522c">INT4 (0.5 B)</text>
+    <rect x="120" y="174" width="12" height="22" rx="2" fill="#2d6396"/>
+    <rect x="133" y="174" width="36" height="22" rx="2" fill="#605690"/>
+    <text x="126" y="189" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#fff">1</text>
+    <text x="151" y="189" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#fff">3b</text>
+    <text x="184" y="189" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#a1522c" font-weight="700">仅 16 个格点 [-8, 7]！需配合分组 + GPTQ/AWQ（70B 压至 35 GB，单卡装下！）</text>
+  </g>
+
+  <!-- Bottom panel: Affine Quantization Grid walkthrough -->
+  <g transform="translate(20, 258)">
+    <rect width="780" height="134" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="16" y="21" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">② lecture_10.py 仿射量化实测网格（scale = 0.1, zero_point = 4）</text>
+
+    <!-- Real axis -->
+    <line x1="60" y1="68" x2="720" y2="68" stroke="#2a251d" stroke-width="1.5"/>
+    <!-- Ticks: 5.0(120), 5.1(240), 5.2(360), 5.3(480), 5.4(600) -->
+    <g stroke="#2a251d" stroke-width="1.3">
+      <line x1="120" y1="62" x2="120" y2="74"/><line x1="240" y1="62" x2="240" y2="74"/>
+      <line x1="360" y1="62" x2="360" y2="74"/><line x1="480" y1="62" x2="480" y2="74"/>
+      <line x1="600" y1="62" x2="600" y2="74"/>
+    </g>
+    <!-- Real labels above -->
+    <text x="120" y="54" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">5.0</text>
+    <text x="240" y="54" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">5.1</text>
+    <text x="360" y="54" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">5.2 (x_approx)</text>
+    <text x="480" y="54" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">5.3</text>
+    <text x="600" y="54" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">5.4</text>
+
+    <!-- Integer grid labels below -->
+    <text x="120" y="90" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#605690">q=54</text>
+    <text x="240" y="90" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#605690">q=55</text>
+    <rect x="330" y="78" width="60" height="18" rx="3" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="360" y="91" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1f5a4c">q=56</text>
+    <text x="480" y="90" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#605690">q=57</text>
+    <text x="600" y="90" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#605690">q=58</text>
+
+    <!-- Exact x = 5.2342 dot at x = 360 + 0.342*120 = 401 -->
+    <circle cx="401" cy="68" r="5.5" fill="#a1522c" stroke="#fff" stroke-width="1.2"/>
+    <text x="412" y="39" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#a1522c">x = 5.2342</text>
+    <line x1="406" y1="43" x2="401" y2="61" stroke="#a1522c" stroke-width="1.2"/>
+
+    <!-- Rounding snap arrow from 401 back to 360 -->
+    <path d="M 398 76 Q 380 86 365 75" fill="none" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr-q-r)"/>
+    <text x="530" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">舍入误差 e = |5.2342 - 5.2| = 0.0342 ≤ scale/2 = 0.05</text>
+    <text x="195" y="114" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">x_quant = round(5.2342/0.1)+4 = 56</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 6-1：大模型数值格式比特布局阶梯（上）与 <code>lecture_10.py</code> 仿射量化实数网格映射示意图（下，对照 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=291">step 291</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=301">step 301</a>）。</div>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>格式</th>
+          <th>字节 / 比特</th>
+          <th>位排布与讲稿标注范围</th>
+          <th>主要用途与文献依据</th>
+          <th>核心优缺点</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>FP32</strong></td>
+          <td>\(4\ \text{B}\) (32b)</td>
+          <td>1S + 8E + 23M</td>
+          <td>训练主权重副本、Adam 优化器一/二阶矩状态（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=297">step 297</a>）</td>
+          <td>数值最稳，但显存与带宽开销为推理默认值的 2×，生产推理极少使用</td>
+        </tr>
+        <tr>
+          <td><strong>BF16</strong></td>
+          <td>\(2\ \text{B}\) (16b)</td>
+          <td>1S + 8E + 7M</td>
+          <td><strong>当前大模型推理与混合精度训练默认基准</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=298">step 298</a>）</td>
+          <td>保留与 FP32 完全相同的 8 位指数，几乎不溢出；单精度省一半</td>
+        </tr>
+        <tr>
+          <td><strong>FP8 (E4M3)</strong></td>
+          <td>\(1\ \text{B}\) (8b)</td>
+          <td>1S + 4E + 3M<br>H100 标称范围 <code>[-240, 240]</code>（注：OCP 扩展版可达 ±448）</td>
+          <td>推理主力 + <strong>甚至可用于大规模预训练</strong>（Peng et al. 2023 <a href="https://arxiv.org/pdf/2310.18313"><em>FP8-LM</em></a>，DeepSeek-V3/V4 原生 FP8 训推；<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=299">step 299</a>）</td>
+          <td><strong>浮点非均匀网格</strong>在零点附近极密、在离群尾端极宽，天然贴合神经网络类高斯分布！H100 FP8 Tensor Core 峰值算力达 BF16 的 2×（~1979 TFLOPs）</td>
+        </tr>
+        <tr>
+          <td><strong>INT8</strong></td>
+          <td>\(1\ \text{B}\) (8b)</td>
+          <td>有符号整数 <code>[-128, 127]</code></td>
+          <td><strong>仅限推理</strong>（van Baalen et al. 2023 <a href="https://arxiv.org/pdf/2303.17951"><em>FP8 vs INT8</em></a>；<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=300">step 300</a>）</td>
+          <td>芯片乘法器面积与功耗比 FP8 更廉价，但均匀网格极怕激活离群值，精度逊于 FP8</td>
+        </tr>
+        <tr>
+          <td><strong>INT4</strong></td>
+          <td>\(0.5\ \text{B}\) (4b)</td>
+          <td>有符号整数 <code>[-8, 7]</code>（仅 16 档）</td>
+          <td><strong>端侧与大显存压缩推理主力</strong>（W4A16，配合 GPTQ / AWQ；<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=301">step 301</a>）</td>
+          <td>较 BF16 暴省 4× 显存与带宽；直接舍入精度掉得厉害，必须配合分组 + 先进 PTQ</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师点拨 · FP8 为何打赢 INT8？理解“均匀网格 vs 对数网格”</span>
+    同样是 8 个比特（256 个可表示的数），为什么 van Baalen et al. (2023) 与 H100/B200 时代的大厂越来越偏爱 <strong>FP8 E4M3</strong> 而非 INT8？答案在于权重与激活服从<strong>尖峰厚尾的类高斯分布</strong>：95% 的数值挤在 \([-1, +1]\) 附近，却偶尔夹杂着绝对值 20–100 的离群值。INT8 把 256 个格点<strong>等距平铺</strong>，一旦拉大 <code>scale</code> 包住离群值，零点附近的大量精细权重就全部挤进寥寥几个整数里！而 FP8 的指数位让格点呈<strong>对数疏密排布</strong>——零附近极密（保住主体精度）、尾部极宽（从容兜住离群值），这正是 FP8 几乎可以零痛点替代 BF16、甚至直接拿来训练 DeepSeek-V3/V4 的数学根源！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=296">step 296</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=297">step 297</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=298">step 298</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=299">step 299</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=300">step 300</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=301">step 301</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=302">step 302</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-qat-ptq">4 · 训练中 vs 训练后：QAT（STE）与 PTQ 的两条技术路线</h2>
+
+  <p>选定了低比特格式后，如何把一个大模型真正压缩成低精度而不崩盘？讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=303">step 303</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=310">step 310</a> 划分了两大阵营：</p>
+
+  <h3>4.1 量化感知训练（Quantization-Aware Training, \(\QAT\)）</h3>
+  <p>\(\QAT\) 的思想非常直白：“既然推理时会有量化舍入噪声，那就<strong>在训练的前向传播里提前把量化误差注入进去</strong>，让梯度下降自己学会适应噪声！”具体做法是在前向中插入<strong>伪量化（Fake Quantize–Dequantize）</strong>算子 \(\hat{w} = \text{dequant}(\text{quant}(w))\)。</p>
+  <p>可这里立刻蹦出一个微积分障碍：量化里的取整函数 \(\operatorname{round}(\cdot)\) 是阶梯函数，<strong>它的导数几乎处处为 \(0\)（在半整数点不可导）</strong>，梯度根本传不回去！工业界用了一个简洁而神奇的技巧——<strong>直通估计器（Straight-Through Estimator, STE）</strong>：</p>
+  <div class="formula">
+    \[\text{前向：}\quad \hat{w} = s \cdot \clip\!\left(\operatorname{round}\!\left(\frac{w}{s}\right) + z,\, q_{\min},\, q_{\max}\right) - s z \qquad\qquad \text{反向（STE）：}\quad \frac{\partial \mathcal{L}}{\partial w} \approx \frac{\partial \mathcal{L}}{\partial \hat{w}} \cdot \mathbb{I}\!\left(q_{\min} \le \frac{w}{s} + z \le q_{\max}\right)\]
+    <small>前向老老实实体验离散量化误差；反向假装取整函数是恒等映射（在截断范围内直接把梯度透传给全精度主权重 \(w\)）！</small>
+  </div>
+  <ul>
+    <li><strong>优点（Pro）</strong>：权重在训练期就被迫避开对舍入敏感的尖锐极小值、落入宽阔平坦盆地，因此是所有量化方法里<strong>精度上限最高</strong>的（尤其在极低位宽如 INT4 / 2-bit / BitNet 1.58-bit 上优势巨大）；</li>
+    <li><strong>缺点（Con）</strong>：需要访问海量训练语料与大规模算力（尽管现代实战常用“最后 1%–5% token 做 QAT 续训”来降本，但对已经发布的开源权重或下游用户来说依然过于昂贵）。</li>
+  </ul>
+
+  <h3>4.2 训练后量化（Post-Training Quantization, \(\PTQ\)）</h3>
+  <p>与 \(\QAT\) 相对，<strong>\(\PTQ\)</strong> 在模型完全训练好之后执行，<strong>完全不需要反向传播和大集群训练</strong>——只需拿一小批（如 128 条）代表性校准数据（Calibration Data）做前向推理，统计激活与权重的分布、确定最优缩放因子与补偿权重，单卡几分钟到几小时即可完工！</p>
+  <p>然而，最朴素的 PTQ 方法——<strong>直接最近舍入（Round-to-Nearest, RTN）</strong>——在 INT8 下尚可勉强运行，一旦压到 INT4 尤其是 INT3，模型困惑度立刻飙升乃至彻底胡言乱语（见图 6-2a：PPL 直接炸到 43.2！）。为了在低比特 PTQ 上保住旗舰级精度，学界与工业界诞生的两座丰碑正是下面要精读的 <strong>\(\GPTQ\)</strong> 与 <strong>\(\AWQ\)</strong>！</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=303">step 303</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=304">step 304</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=305">step 305</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=306">step 306</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=307">step 307</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=308">step 308</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=309">step 309</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="paper-gptq">5 · 论文深读 · GPTQ（Frantar et al., 2022）：逆海森二阶误差补偿</h2>
+
+  <div class="paper-card">
+    <h3>GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers</h3>
+    <div class="paper-meta"><span class="org">IST Austria · ETH Zurich</span> · Elias Frantar, Saleh Ashkboos, Torsten Hoefler, Dan Alistarh · ICLR 2023 (2022-10-31) · <a href="https://arxiv.org/abs/2210.17323">arXiv:2210.17323</a></div>
+    <div class="tldr">一句话定位：首次实现将 175B 超大语言模型（OPT-175B / BLOOM-176B）在单张 A100 GPU 上约 4 小时内无痛训练后量化至 3–4 bit 的里程碑工作——核心武器是利用逐层输出重构误差的逆海森矩阵 \(H^{-1}\)，在量化每一列权重后动态更新尚未量化的权重以精确抵消舍入误差。</div>
+
+    <h4>核心数学原理：从逐层重构目标到逆海森误差补偿</h4>
+    <p>为什么朴素 RTN（仅最小化 \(\|W - \widehat{W}\|_2^2\)）会崩？因为不同权重对<strong>线性层实际输出 \(Y = W X\)</strong> 的影响千差万别！\(\GPTQ\) 转而最小化逐层输出的重构误差（\(X\) 来自一小批校准文本的输入激活）：</p>
+    <div class="formula">
+      \[\min_{\widehat{W}} \| W X - \widehat{W} X \|_2^2 \qquad\Longrightarrow\qquad \text{二阶海森矩阵：}\quad H = 2 X X^\top \in \mathbb{R}^{d_{\text{in}} \times d_{\text{in}}}\]
+      <small>由于每一行 \(w\) 的重构误差完全解耦且共享同一个 \(H = 2 X X^\top\)，当我们将第 \(q\) 个权重 \(w_q\) 舍入为 \(\text{quant}(w_q)\) 引入微小误差后，根据拉格朗日乘子法（Optimal Brain Quantization, OBQ），对<strong>剩余未量化权重集合 \(F\)</strong> 的最优补偿修正量具有闭式解：</small>
+    </div>
+    <div class="formula">
+      \[\delta_F = -\frac{w_q - \operatorname{quant}(w_q)}{[H_F^{-1}]_{qq}} \cdot \big(H_F^{-1}\big)_{:, q}\]
+      <small>直觉解读：如果列 \(q\) 与某未量化列 \(j\) 的输入激活高度正相关，那么当你被迫把 \(w_q\) 向上舍入多加了 \(+0.03\) 时，\(\GPTQ\) 立刻利用逆海森矩阵把相邻还没量化的 \(w_j\) 微微向下调低一点——<strong>拆东墙补西墙，让最终内积输出 \(W X\) 几乎纹丝不动！</strong></small>
+    </div>
+
+    <h4>让 175B 模型从“数周”压缩到“4 小时”的三大系统工程突破</h4>
+    <ul>
+      <li><strong>突破一：任意固定列顺序（Arbitrary Order Insight）</strong>——前代 OBQ 算法每步都要费力寻找误差最小的列，导致不同行量化顺序不同、每行要单独维护一个 \(H^{-1}\)。\(\GPTQ\) 发现对于超大模型，直接按固定从左到右的列顺序量化精度几乎无损，所有 \(d_{\text{out}}\) 行立刻共享唯一一个 \(H^{-1}\)，复杂度狂降 \(d_{\text{out}}\) 倍！</li>
+      <li><strong>突破二：懒惰批量更新（Lazy Batch Updates）</strong>——每量化 1 列就全局改写整张大矩阵会陷入极低算术强度的显存读写瓶颈。\(\GPTQ\) 每次先在 128 列小块内部逐列量化并局部补偿，攒够 128 列后用一次高度并行的矩阵乘法（BLAS3 GEMM）批量更新右侧全部剩余列！</li>
+      <li><strong>突破三：Cholesky 数值稳定重构</strong>——反复做矩阵求逆更新会迅速累积浮点舍入误差甚至导致 \(H^{-1}\) 失去正定性发散。\(\GPTQ\) 预先对阻尼后的 \(H^{-1}\) 做一次 <strong>Cholesky 分解</strong>，后续全部更新只需读取上三角因子矩阵，数值极其稳健！</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=310">step 310</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="paper-awq">6 · 论文深读 · AWQ（Lin et al., 2023）：激活感知显著通道缩放</h2>
+
+  <p>虽然 \(\GPTQ\) 威力惊人，但它依赖在校准集上做二阶海森反演与权重重塑，有时容易过拟合到特定校准数据分布（在跨领域或指令微调/多模态任务上泛化略受损）。紧接着在 2023 年 6 月，MIT Song Han 团队提出了另一座更加简洁优雅、且斩获 MLSys 2024 最佳论文的量化丰碑——<strong>激活感知权重量化（Activation-aware Weight Quantization, \(\AWQ\)）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=311">step 311</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=318">step 318</a>）。</p>
+
+  <p>先精读讲稿在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=318">step 318</a> 展示的 \(\AWQ\) 灵魂三联图 <code>images/awq-schema.png</code>：</p>
+
+  <div class="diagram-box">
+    <img src="images/awq-schema.png" alt="Lin et al. (2023) AWQ Figure 2：RTN (PPL 43.2) vs 保留 1% 显著权重在 FP16 (PPL 13.0) vs 量化前按激活缩放权重 (PPL 13.0)">
+    <div class="diagram-cap">图 6-2：原图 <code>images/awq-schema.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=318">step 318</a>，Lin et al. 2023 Figure 2，INT3 权重量化对比）。<strong>(a)</strong> 朴素 RTN 量化将困惑度炸到 <strong>PPL 43.2</strong>；<strong>(b)</strong> 依据输入激活矩阵 \(X\) 的幅值（亮红列）挑出 1% 显著权重通道保留为 <code>FP16 channel</code>，PPL 立刻暴跌回 <strong>13.0</strong>，但导致 <strong>bad hardware efficiency</strong>；<strong>(c)</strong> \(\AWQ\) 根据激活通道平均幅值求出缩放因子 \(s = s_X^\alpha\)，在量化前把显著权重通道放大（深蓝行）再统一压成纯 INT3，<strong>同样达到 PPL 13.0，却 100% 保持规整均匀低比特硬件效率！</strong></div>
+  </div>
+
+  <h3>6.1 两大颠覆直觉的核心发现与等价缩放推导</h3>
+  <ol>
+    <li><strong>发现一：决定权重“生死重要性”的不是权重大小，而是激活通道幅值！</strong><br>
+      在大语言模型中，输入激活张量 \(X\) 里总有极少数（\(0.1\%\text{–}1\%\)）特定通道经常涌现比其他通道大 10–100 倍的<strong>系统性激活离群值（Activation Outliers）</strong>。在线性层 \(y = W x\) 中，任何一个微小权重误差 \(\Delta w\) 都会被对应的激活值 \(x\) 直接放大成 \(\Delta w \cdot x\)！实验证明：如果按权重自身幅值挑 1% 保护为 FP16，PPL 几乎毫无起色；但只要<strong>按输入激活幅值挑出对应的 0.1%–1% 显著权重通道保留在 FP16</strong>（图 6-2b），INT3 量化下灾难性的 <strong>PPL 43.2 瞬间断崖暴跌至 13.0</strong>（几乎追平全精度！）。</li>
+    <li><strong>发现二：为什么绝不能真的搞“INT3 + 1% FP16 混合精度存储”？</strong><br>
+      看图 6-2b 顶部的红色警示 <code>bad hardware efficiency</code>！GPU 的 Warp 向量化读写与反量化内核要求内存里连续排布的权重位宽完全一致。哪怕只有 1% 的权重零散夹杂着 FP16，就会把规整的矩阵访存切得支离破碎、分支预测与寄存器排布全面降速！</li>
+    <li><strong>绝妙破局：数学等价的逐通道缩放（Per-Channel Scaling）</strong><br>
+      \(\AWQ\) 不再保留任何 FP16 权重，而是对显著通道执行一组<strong>数学恒等变换</strong>：给权重通道 \(w\) 乘上一个缩放因子 \(s &gt; 1\)，同时把对应输入激活通道 \(x\) 除以 \(s\)：
+      <div class="formula">
+        \[Q(w \cdot s) \cdot \frac{x}{s} = \Delta' \cdot \operatorname{Round}\!\left(\frac{w \cdot s}{\Delta'}\right) \cdot \frac{x}{s} \quad\Longrightarrow\quad \operatorname{Err}\!\big(Q(w\cdot s)\tfrac{x}{s}\big) = \frac{\Delta'}{s} \cdot \operatorname{Err}_{\text{round}} \cdot x\]
+        <small>将它与不缩放时的原始误差 \(\operatorname{Err}(Q(w)x) = \Delta \cdot \operatorname{Err}_{\text{round}} \cdot x\) 相比，相对误差倍率恰好为 <strong>\(\dfrac{\Delta'}{\Delta \cdot s}\)</strong>！由于显著通道只占 \(0.1\%\text{–}1\%\)，只要 \(s\) 适中，整组权重的最大值（从而步长 \(\Delta'\)）几乎不变（\(\Delta' \approx \Delta\)），于是<strong>显著通道的相对量化误差被硬生生压缩了 \(s\) 倍！</strong></small>
+      </div>
+    </li>
+    <li><strong>零推理额外开销的离线融合 + 一维快速网格搜索</strong><br>
+      激活侧的“除以 \(s\)”不需要在线多算一遍乘法——直接离线融合进前一层 LayerNorm / RMSNorm 的缩放参数 \(\gamma\) 或上一层线性投影权重里即可！而缩放向量取幂律形式 \(s = s_X^\alpha\)（\(s_X\) 为校准集上各输入通道的平均激活绝对值），只需在区间 \(\alpha \in [0, 1]\) 上用极快的一维网格搜索（如 20 个点）最小化 \(\| Q(W \cdot \operatorname{diag}(s)) (\operatorname{diag}(s)^{-1} X) - W X \|_2\)，即可找到既充分保护显著通道、又不会把 \(\Delta'\) 撑爆伤及普通通道的最优 \(\alpha^*\)！</li>
+  </ol>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 318" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AWQ 显著激活通道缩放与离线融合原理图">
+  <defs>
+    <marker id="arr-awq-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+    <marker id="arr-awq-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+    <marker id="arr-awq-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+    </marker>
+  </defs>
+  <rect width="820" height="318" rx="8" fill="#faf8f3"/>
+  <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">AWQ 激活感知逐通道缩放：用 100% 统一低比特内核，换取 FP16 级保护精度</text>
+
+  <!-- Step 1: Preceding LayerNorm + Outlier Activation X -->
+  <g transform="translate(20, 46)">
+    <rect width="218" height="252" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="109" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">① 发现激活离群通道（0.1%–1%）</text>
+
+    <!-- Preceding RMSNorm -->
+    <rect x="28" y="36" width="162" height="36" rx="4" fill="#f0edf8" stroke="#605690"/>
+    <text x="109" y="51" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">前一层 RMSNorm (γ)</text>
+    <text x="109" y="65" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">离线融合：γ' = γ / s（零开销！）</text>
+
+    <line x1="109" y1="72" x2="109" y2="96" stroke="#605690" stroke-width="1.4" marker-end="url(#arr-awq-v)"/>
+
+    <!-- Activation bars -->
+    <text x="109" y="112" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#78705d">输入激活各通道平均幅值 |X_i|</text>
+    <g transform="translate(22, 120)">
+      <rect x="0" y="56" width="20" height="24" rx="2" fill="#d5cbb6"/>
+      <rect x="26" y="4" width="20" height="76" rx="2" fill="#a1522c"/>
+      <rect x="52" y="60" width="20" height="20" rx="2" fill="#d5cbb6"/>
+      <rect x="78" y="48" width="20" height="32" rx="2" fill="#d5cbb6"/>
+      <rect x="104" y="26" width="20" height="54" rx="2" fill="#d48a63"/>
+      <rect x="130" y="62" width="20" height="18" rx="2" fill="#d5cbb6"/>
+      <rect x="156" y="54" width="20" height="26" rx="2" fill="#d5cbb6"/>
+      <line x1="-4" y1="80" x2="180" y2="80" stroke="#2a251d" stroke-width="1"/>
+      <text x="36" y="94" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" font-weight="700" fill="#a1522c">离群通道 c*</text>
+    </g>
+
+    <rect x="14" y="220" width="190" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8"/>
+    <text x="109" y="236" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#a1522c">s = (s_X)ᵅ（离线网格搜最优 α）</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="242" y1="172" x2="270" y2="172" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-awq-g)"/>
+
+  <!-- Step 2: Scaling before uniform quantization -->
+  <g transform="translate(274, 46)">
+    <rect width="268" height="252" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="134" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#1f5a4c">② 量化前放大显著权重，再统一低比特量化</text>
+
+    <!-- Weight matrix rows -->
+    <text x="134" y="42" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#4d4736">W' = diag(s) · W  →  Q(W') [INT3 / INT4]</text>
+
+    <g transform="translate(24, 52)">
+      <!-- Normal row -->
+      <rect x="0" y="0" width="220" height="20" rx="3" fill="#e9f2ee" stroke="#c7e2d9"/>
+      <text x="110" y="14" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">普通通道：s ≈ 1.0 → 正常 INT3</text>
+      <!-- Salient row (highlighted dark teal) -->
+      <rect x="0" y="26" width="220" height="28" rx="3" fill="#1f5a4c"/>
+      <text x="110" y="38" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">显著通道 c*：先乘 s &gt; 1 放大动态范围</text>
+      <text x="110" y="50" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#e9f2ee">跨过更多离散格点 → 相对舍入误差 ÷ s！</text>
+      <!-- Normal rows -->
+      <rect x="0" y="60" width="220" height="20" rx="3" fill="#e9f2ee" stroke="#c7e2d9"/>
+      <text x="110" y="74" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">普通通道：s ≈ 1.0 → 正常 INT3</text>
+      <rect x="0" y="86" width="220" height="20" rx="3" fill="#e9f2ee" stroke="#c7e2d9"/>
+      <text x="110" y="100" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#4d4736">次显著通道：微调 s &gt; 1 → 均匀 INT3</text>
+    </g>
+
+    <!-- Key Equation Box -->
+    <rect x="16" y="170" width="236" height="72" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+    <text x="134" y="187" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="700" fill="#9c7a2a">数学保精度机理（几乎不增大组步长 Δ'）</text>
+    <text x="134" y="204" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">Err(Q(w·s)·x/s) / Err(Q(w)·x) = Δ' / (Δ·s)</text>
+    <text x="134" y="220" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#4d4736">当 Δ' ≈ Δ 且 s &gt; 1 → 显著通道误差立降 1/s 倍！</text>
+    <text x="134" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#1f5a4c" font-weight="700">✓ 全张量 100% 纯 INT3/INT4，无混精分支！</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="546" y1="172" x2="574" y2="172" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-awq-g)"/>
+
+  <!-- Step 3: Hardware & Accuracy Outcome -->
+  <g transform="translate(578, 46)">
+    <rect width="222" height="252" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="111" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">③ 硬件与精度双赢结果</text>
+
+    <rect x="16" y="38" width="190" height="58" rx="5" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="111" y="56" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">精度救赎（INT3 示例）</text>
+    <text x="111" y="73" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" font-weight="700" fill="#1f5a4c">PPL 43.2 → 13.0</text>
+    <text x="111" y="88" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#4d4736">追平 1% FP16 混合精度方案</text>
+
+    <rect x="16" y="108" width="190" height="62" rx="5" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="111" y="126" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#9c7a2a">端到端系统收益（FP16→INT3）</text>
+    <text x="111" y="144" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="12" font-weight="700" fill="#9c7a2a">4× 更低显存 · 3.2× 加速</text>
+    <text x="111" y="160" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#4d4736">配合 TinyChat 融合反量化内核</text>
+
+    <rect x="16" y="182" width="190" height="58" rx="5" fill="#f0edf8" stroke="#605690"/>
+    <text x="111" y="200" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">超强泛化优势（对比 GPTQ）</text>
+    <text x="111" y="216" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#4d4736">不做逆海森重构 → 极难过拟合校准集</text>
+    <text x="111" y="231" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#4d4736">指令微调 / 代码 / 多模态模型表现优异</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 6-3：\(\AWQ\) 的激活感知逐通道等价缩放工作流：把显著激活通道的缩放因子 \(1/s\) 离线吸收进前一层 RMSNorm，把权重侧乘以 \(s\) 后再执行 100% 均匀 INT3/INT4 量化，在零混合精度硬件损耗的前提下将显著通道相对误差缩小 \(s\) 倍。</div>
+  </div>
+
+  <div class="paper-card">
+    <h3>AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration</h3>
+    <div class="paper-meta"><span class="org">MIT Han Lab · NVIDIA</span> · Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, Song Han · MLSys 2024 Best Paper (2023-06-01) · <a href="https://arxiv.org/abs/2306.00978">arXiv:2306.00978</a></div>
+    <div class="tldr">一句话定位：揭示 LLM 中 0.1%–1% 与高幅值激活通道相连的“显著权重”主导了量化困惑度，通过数学等价的逐通道缩放彻底消除低效的混合精度存储，在 FP16→INT3/INT4 上实现 4× 显存削减与 3.2× 实测推理加速，并避免了逆海森重构对校准集的过拟合。</div>
+    <h4>GPTQ vs AWQ：两大 PTQ 霸主的深层对比</h4>
+    <ul>
+      <li><strong>核心机理不同</strong>：\(\GPTQ\) 在量化过程中<strong>直接修改未量化权重数值</strong>（利用二阶 \(H^{-1}\) 补偿校准集上的输出误差）；\(\AWQ\) <strong>完全不篡改权重之间的相对结构</strong>，只通过等价逐通道缩放调整各通道在均匀量化格点上的相对分辨率。</li>
+      <li><strong>泛化性与生态</strong>：因为 \(\AWQ\) 不依赖逆海森拟合校准集输出，它只需要更小的校准集，且在分布外任务（指令遵循、数学推理、多模态视觉语言模型）上更加稳健；同时两者如今均被 vLLM、TensorRT-LLM、SGLang、AutoAWQ / AutoGPTQ 原生高速支持（搭配融合的 W4A16 Marlin / TinyChat GEMV CUDA 内核）。</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=311">step 311</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=312">step 312</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=313">step 313</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=314">step 314</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=315">step 315</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=316">step 316</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=317">step 317</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=318">step 318</a></div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-misconceptions">7 · 三个高频误区与现代 LLM 量化工程选型表</h2>
+
+  <div class="warn">
+    <span class="tag">误区一：“用了 W4A16（权重 INT4、激活 FP16）量化，不管批量多大、不管是 Prefill 还是 Decode，都能提速 3–4 倍！”</span>
+    <strong>屋顶线定律立刻证伪！</strong> W4A16 是在 GPU 寄存器里把 INT4 权重<strong>即时反量化成 FP16</strong> 后再用 FP16 Tensor Core 计算，所以它<strong>只砍掉了 4× 的权重 HBM 搬运字节数，并没有提升 Tensor Core 算力峰值</strong>！因此：在<strong>访存受限的小批量 Decode</strong>（\(B \le 32\text{–}64\)）里，W4A16 确实能狂飙 \(2.5\times\text{–}3.5\times\)；但一旦进入<strong>算力受限的长 Prefill 或超大批量 Decode</strong>（\(B &gt; 295\)），反量化指令本身反而成了轻微开销，此时要想同时加速算力，必须采用硬件原生支持低精度乘加的 <strong>FP8（W8A8）或 INT8（W8A8）</strong>（H100 FP8 Tensor Core 算力翻倍至 \(1979\ \text{TFLOPs}\)！）。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“AWQ 把显著权重乘以一个缩放因子 s，那我把 s 设成 1000 岂不是把显著通道的误差压成零了？”</span>
+    <strong>忘了检查分子上的 \(\Delta'\)！</strong> 回看第 6 节的精确误差倍率 \(\dfrac{\Delta'}{\Delta \cdot s}\)：当 \(s\) 较小（例如 \(s = 2\text{–}4\)）时，被放大的显著权重还没超过同组 128 个权重原本的最大绝对值，所以 \(\Delta' \approx \Delta\)，显著通道误差净赚 \(1/s\) 倍缩小且普通通道完全不受伤；可一旦你把 \(s\) 猛拉到 1000，显著权重会瞬间成为全组绝对最大值，把整组步长 \(\Delta'\) 一起撑大 1000 倍——<strong>显著通道自己根本没赚到额外精度（\(\Delta'/s\) 抵消了！），反倒把同组另外 99% 的普通权重步长撑爆 1000 倍、全部压成零！</strong> 这正是 \(\AWQ\) 必须用网格搜索寻找黄金平衡点 \(\alpha^* \in [0, 1]\) 的数学原因！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“既然模型权重已经量化成 INT4 了，我的长上下文高并发推理一定不会 OOM！”</span>
+    <strong>别忘了 \(\KV\) Cache 才是高并发长上下文的显存吞金兽！</strong> 权重 W4A16 只压缩了公式 \(\text{ParamSize} + B \cdot \text{KV}_{\text{seq}}\) 中的第一项；在 \(B = 128, S = 32\text{K}\) 时，第二项 \(\KV\) Cache 依然可能是静态权重的数倍。因此生产级推理引擎（vLLM、SGLang、TensorRT-LLM）通常会把模块 4–5 的架构压缩与模块 6 的量化<strong>双管齐下</strong>：例如<strong>权重 FP8/W4A16 + FP8 KV Cache</strong>（将 \(\KV\) 字节数再直接砍半，几乎无损精度！）。
+  </div>
+
+  <h3>现代 LLM 生产量化方案工程选型速查表</h3>
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>量化方案</th>
+          <th>压缩对象</th>
+          <th>主要加速场景</th>
+          <th>精度保持</th>
+          <th>典型代表与适用硬件</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>FP8（W8A8）</strong></td>
+          <td>权重 8b + 激活 8b（+ 可选 FP8 KV）</td>
+          <td><strong>Prefill 与 Decode 双加速</strong>（2× 显存 + 2× 算力！）</td>
+          <td><strong>极高（几乎无损）</strong></td>
+          <td>NVIDIA H100 / H200 / B200 首选标配（DeepSeek-V3/V4、Llama 3/4 生产部署）</td>
+        </tr>
+        <tr>
+          <td><strong>W4A16（AWQ / GPTQ）</strong></td>
+          <td>仅权重 4b/3b（Group=128），激活保持 FP16</td>
+          <td><strong>小中批量 Decode 极速（2.5×–3.2×）</strong> + 4× 显存降容</td>
+          <td>高（AWQ/GPTQ 损失极微）</td>
+          <td>单卡/端侧部署、A100/RTX 4090/Mac 跑 70B 大模型（Marlin / llama.cpp）</td>
+        </tr>
+        <tr>
+          <td><strong>W8A8（INT8 SmoothQuant）</strong></td>
+          <td>权重 8b + 激活 8b（先平滑激活离群值）</td>
+          <td>老一代无 FP8 硬件的 Prefill + Decode 双加速</td>
+          <td>中高（需离群值迁移）</td>
+          <td>NVIDIA A100 / L4 / CPU 推理场景</td>
+        </tr>
+        <tr>
+          <td><strong>FP8 / INT8 KV Cache</strong></td>
+          <td>仅压缩动态 \(\KV\) Cache</td>
+          <td><strong>超高并发、超长上下文</strong>（并发上限直接翻倍！）</td>
+          <td>极高（FP8 KV 几乎零掉点）</td>
+          <td>与任何权重方案正交叠加（vLLM <code>--kv-cache-dtype fp8</code>）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- ==================== 8 Quiz ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【基础手算 · 仿射量化与截断】参照 <code>lecture_10.py</code> 的仿射量化公式，设目标格式为 <strong>4-bit 无符号整数</strong>（\(q \in [0, 15]\)），某权重组的真实取值范围为 \([\alpha, \beta] = [-0.6, +0.9]\)。(a) 请计算该组精确的缩放因子 \(s\) 与整数零点 \(z\)；(b) 将 \(x_1 = 0.23\) 与 \(x_2 = -0.58\) 分别量化为整数 \(x_{\text{quant}}\)，再反量化求 \(x_{\text{approx}}\) 与绝对误差；(c) 验证实数 \(x = 0.0\) 经量化-反量化后误差是否为零。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>计算 \(s\) 与 \(z\)</strong>：<br>
+        • \(s = \dfrac{\beta - \alpha}{q_{\max} - q_{\min}} = \dfrac{0.9 - (-0.6)}{15 - 0} = \dfrac{1.5}{15} = \mathbf{0.1}\)；<br>
+        • \(z = \operatorname{round}\!\left(0 - \dfrac{-0.6}{0.1}\right) = \operatorname{round}(6.0) = \mathbf{6}\)。<br>
+        (b) <strong>量化与反量化</strong>：<br>
+        • 对 \(x_1 = 0.23\)：\(x_{\text{quant},1} = \operatorname{round}(0.23 / 0.1) + 6 = 2 + 6 = \mathbf{8}\)，\(x_{\text{approx},1} = (8 - 6) \times 0.1 = \mathbf{0.2}\)，误差 \(|0.23 - 0.2| = \mathbf{0.03} \le 0.05\)；<br>
+        • 对 \(x_2 = -0.58\)：\(x_{\text{quant},2} = \operatorname{round}(-0.58 / 0.1) + 6 = -6 + 6 = \mathbf{0}\)，\(x_{\text{approx},2} = (0 - 6) \times 0.1 = \mathbf{-0.6}\)，误差 \(|-0.58 - (-0.6)| = \mathbf{0.02} \le 0.05\)。<br>
+        (c) <strong>零值检验</strong>：对 \(x = 0.0\)，\(x_{\text{quant}} = \operatorname{round}(0) + 6 = 6\)，\(x_{\text{approx}} = (6 - 6) \times 0.1 = \mathbf{0.0}\)，误差严格为 <strong>0</strong>！这正是非对称量化引入整数 <code>zero_point</code> 的核心意义。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【有效位宽精算 · Group-Wise 量化元数据成本】在生产级 AWQ/GPTQ 4-bit 权重量化中，常采用分组大小 \(g = 128\)，每组额外存储 1 个 FP16 的缩放因子 \(s\)（16 bits）和 1 个 INT4 的零点 \(z\)（4 bits）。请计算：(a) 考虑元数据后的<strong>真实平均每权重比特数（Effective Bits per Weight）</strong>；(b) 若把分组缩小到超细粒度 \(g = 16\)，平均比特数会涨到多少？(c) 对一个 70B 参数模型，\(g = 128\) 时的实际权重总显存是多少 GB（与理论纯 4-bit 的 \(35\ \GB\) 相比多出多少）？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>\(g = 128\) 的真实平均位宽</strong>：每 128 个权重需要 \(128 \times 4 + 16 + 4 = 532\ \text{bits}\)，平均每个权重占：
+        \[b_{\text{eff}}(128) = 4 + \frac{16 + 4}{128} = 4 + 0.15625 = \mathbf{4.15625\ \text{bits/weight}}\]
+        （仅比理想 4-bit 多出 3.9% 的微小体积，换来巨大精度跃升！）。<br>
+        (b) <strong>\(g = 16\) 的真实平均位宽</strong>：
+        \[b_{\text{eff}}(16) = 4 + \frac{20}{16} = \mathbf{5.25\ \text{bits/weight}}\]
+        （元数据激增超过 31%，显存优势大打折扣！这解释了为什么 \(g = 128\) 或 \(64\) 是业界最常用的甜蜜点）。<br>
+        (c) <strong>70B 模型实际显存（\(g = 128\)）</strong>：\(70 \times 10^9 \times 4.15625 / 8 \approx \mathbf{36.37\ \GB}\)，仅比纯 4-bit 理论值 \(35.0\ \GB\) 多出 \(1.37\ \GB\)！
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【屋顶线量化加速预测】回到 Llama 2 13B（\(N_{\text{params}} = 13.0154\text{B}\)，\(\KV_{\text{seq}} = 0.8389\ \GB\) @ \(S=1024\), BF16）在 H100（\(\BW = 3.35\ \TB/\text{s}\)）上的单步 Decode 延迟模型。假设我们采用 <strong>W4A16 权重量化</strong>（有效权重字节 \(b_w = 0.52\ \text{B/param}\)，对应 \(g=128\) 分组），而 \(\KV\) Cache 仍保持 BF16 不变。请计算在 (a) \(B = 1\) 与 (b) \(B = 64\) 两种并发下的单步理论延迟与相对 BF16 基线的真实加速比，并解释为什么在 \(B = 64\) 时 W4A16 的加速比远达不到 4×！</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        W4A16 静态权重显存：\(13.0154 \times 10^9 \times 0.52 \approx \mathbf{6.768\ \GB}\)（原 BF16 为 \(26.031\ \GB\)，缩小 \(3.85\times\)）。<br>
+        (a) <strong>小批量 \(B = 1\)</strong>：<br>
+        • 原 BF16 总访存 \(26.031 + 0.839 = 26.870\ \GB\)，延迟 \(8.021\ \ms\)；<br>
+        • W4A16 总访存 \(6.768 + 0.839 = \mathbf{7.607\ \GB}\)，延迟 \(7.607 / 3350 \approx \mathbf{2.271\ \ms}\)，加速比高达 \(8.021 / 2.271 \approx \mathbf{3.53\times}\)！<br>
+        (b) <strong>高并发 \(B = 64\)</strong>（总 \(\KV = 64 \times 0.8389 = 53.687\ \GB\)）：<br>
+        • 原 BF16 总访存 \(26.031 + 53.687 = 79.718\ \GB\)，延迟 \(23.796\ \ms\)；<br>
+        • W4A16 总访存 \(6.768 + 53.687 = \mathbf{60.455\ \GB}\)，延迟 \(60.455 / 3350 \approx \mathbf{18.046\ \ms}\)，加速比暴跌至仅 \(23.796 / 18.046 \approx \mathbf{1.32\times}\)！<br>
+        <strong>深刻启示</strong>：当 \(B = 64\) 且未压缩 \(\KV\) 时，\(\KV\) Cache 已经占了总访存的 67%，阿姆达尔定律决定了光量化权重天花板只有 \(1/(1-0.33) \approx 1.5\times\)！必须把<strong>权重量化（W4A16）+ \(\GQA/\MLA\) + FP8 KV Cache</strong> 组合起来，才能在高并发下拿到真正的 3×–5× 全链路加速！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【算法核心 · GPTQ 误差补偿直觉与 Cholesky】假设一个两输入线性层 \(y = w_1 x_1 + w_2 x_2\)，在校准集上输入特征高度相关（例如始终满足 \(x_2 \approx x_1\)），原始权重为 \(w_1 = 1.4, w_2 = 1.4\)。若量化网格只允许整数，现先将第 1 列权重舍入为 \(\hat{w}_1 = 1\)（误差 \(+0.4\)）。(a) 朴素 RTN 会把 \(w_2\) 量化为多少？此时输出 \(y\) 的误差是多少？(b) \(\GPTQ\) 在量化完 \(w_1\) 后，会如何补偿更新未量化的 \(w_2\)，最终将 \(\hat{w}_2\) 量化为多少？此时输出误差变成了多少？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        原始精确输出为 \(y = 1.4 x_1 + 1.4 x_2 \approx 2.8 x_1\)。<br>
+        (a) <strong>朴素 RTN</strong>：独立地把 \(w_1 = 1.4 \to 1\)、\(w_2 = 1.4 \to 1\)，输出变为 \(\hat{y}_{\text{RTN}} = 1 x_1 + 1 x_2 \approx 2.0 x_1\)，<strong>两个正向误差同向叠加，总输出误差高达 \(0.8 x_1\)！</strong><br>
+        (b) <strong>\(\GPTQ\) 误差补偿</strong>：量化完 \(w_1 \to 1\) 丢失了 \(0.4 x_1\) 后，利用海森矩阵捕获到 \(x_1\) 与 \(x_2\) 强正相关，立刻把未量化的 \(w_2\) 向上补偿更新为 \(w_2' = 1.4 + 0.4 = 1.8\)！接下来对更新后的 \(w_2' = 1.8\) 取整得到 \(\hat{w}_2 = \mathbf{2}\)！最终输出为 \(\hat{y}_{\text{GPTQ}} = 1 x_1 + 2 x_2 \approx \mathbf{3.0 x_1}\)，总输出误差从 \(0.8 x_1\) 暴降为仅 <strong>\(0.2 x_1\)（缩小 4 倍！）</strong>。这正是 \(\GPTQ\) 逆海森“拆东墙补西墙”的几何直觉！
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【定量推导 · AWQ 缩放因子为什么不能无限大？】考虑某分组内的两个权重通道：显著通道 1 权重 \(w_1 = 0.25\)（对应大激活 \(x_1 = 50\)），普通通道 2 权重 \(w_2 = 1.00\)（对应小激活 \(x_2 = 1\)）。假设该组采用 4-bit 对称量化（\(q_{\max} = 7\)，步长 \(\Delta = \max(|w|)/7\)）。请分别计算：(a) 不缩放（\(s_1 = 1\)）时通道 1 和通道 2 的最坏输出误差上界 \((\Delta/2) \cdot |x|\)；(b) 取适度缩放 \(s_1 = 4\) 时两者的误差上界；(c) 盲目取超大缩放 \(s_1 = 40\) 时两者的误差上界，并用数字说明为什么 AWQ 必须通过网格搜索选取适中的 \(\alpha^*\)！</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>不缩放（\(s_1 = 1\)）</strong>：\(\max(|w|) = 1.00 \implies \Delta = 1.00 / 7 \approx 0.1429\)，半步长 \(\Delta/2 \approx 0.0714\)：<br>
+        • 显著通道 1 最坏输出误差：\(0.0714 \times 50 = \mathbf{3.571}\)（极其巨大！）；<br>
+        • 普通通道 2 最坏输出误差：\(0.0714 \times 1 = \mathbf{0.071}\)；<br>
+        • 总误差上界之和 \(\approx \mathbf{3.642}\)。<br>
+        (b) <strong>黄金缩放（\(s_1 = 4\)）</strong>：缩放后 \(w_1' = 0.25 \times 4 = 1.00\)，\(w_2' = 1.00\)——<strong>奇迹发生：\(\max(|w'|)\) 依然是 \(1.00\)，组步长 \(\Delta' = 0.1429\) 丝毫未变！</strong><br>
+        • 显著通道 1 输出误差（激活除以 4 得 \(x_1' = 12.5\)）：\(0.0714 \times 12.5 = \mathbf{0.893}\)（立降 4×！）；<br>
+        • 普通通道 2 输出误差：依然是 \(\mathbf{0.071}\)（零伤害！）；<br>
+        • 总误差上界之和暴跌至 <strong>\(0.964\)（几乎白赚 3.8× 误差削减！）</strong>。<br>
+        (c) <strong>过度缩放（\(s_1 = 40\)）</strong>：缩放后 \(w_1' = 10.0\) 瞬间主导全组最大值，把步长撑爆 10 倍至 \(\Delta' = 10.0 / 7 \approx 1.429\)（半步长 \(0.714\)）：<br>
+        • 显著通道 1 输出误差（\(x_1' = 50 / 40 = 1.25\)）：\(0.714 \times 1.25 = \mathbf{0.893}\)（<strong>相比 \(s_1=4\) 零额外收益！</strong>）；<br>
+        • 普通通道 2 输出误差：\(0.714 \times 1 = \mathbf{0.714}\)（<strong>暴涨整整 10 倍！</strong>）；<br>
+        • 总误差上界反而反弹回 \(1.607\)（若组内有 127 个普通通道，误差总和会灾难性爆炸！）。由此完美证明：缩放因子存在精确的凸谷最优值 \(\alpha^*\)！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_05.html"><span class="dir">← 上一模块</span>模块 5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>模块 7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+  </div>
+</div></main>
+</body>
+</html>

@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力 · CS336 Lecture 10</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html" class="active">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 5 · 第二部分 · 有损捷径：KV Cache 压缩（下）</div>
+  <h1>压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</h1>
+  <p class="lede">在模块 4 中，我们沿着“头维度 \(K \cdot H\)”把单层 \(\KV\) Cache 榨干到了极致：\(\GQA\) 把 \(K\) 缩小到 8 组，\(\MLA\) 更借助低秩矩阵吸收把每层缓存压低到区区 \(576\) 维。但别忘了 \(\KV\) Cache 的四因子账本 \(\text{KV}_{\text{seq}} = 4 \cdot S \cdot L \cdot K \cdot H\) 里还剩下两座大山没有动——<strong>网络深度 \(L\)</strong> 与 <strong>上下文长度 \(S\)</strong>！一旦把上下文推向 \(128\text{K}\) 乃至 \(1\text{M}\)（百万 token），哪怕用了 \(\GQA\) 或 \(\MLA\)，随 \(S\) 线性暴涨的 \(\KV\) 缓存仍会吞噬整台集群的显存与带宽。本模块我们将向这两座大山发起总攻：先沿着深度轴 \(L\) 解剖 <strong>跨层注意力（\(\CLA\)，Brandon et al. 2024）</strong> 如何与 \(\GQA/\MQA\) 正交叠加、重塑帕累托前沿；再沿着序列轴 \(S\) 剖析 <strong>局部滑动窗口（Sliding Window）与混合交错层（Hybrid Local+Global）</strong>；接着直击 2026 年百万上下文前沿——<strong>DeepSeek-V4 多级稀疏压缩注意力（\(\CSA/\DSA/\HCA\) + Lightning Indexer）</strong>；最后放眼超越 Softmax Attention 的未来版图（Mamba 2、GatedDeltaNet 与扩散语言模型）。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-cla">跨层注意力（CLA）：沿着深度轴 L 的正交压缩（Brandon et al. 2024）</a></li>
+      <li><a href="#sec-sliding-window">局部滑动窗口注意力与混合交错层：打破序列长度 S 的线性诅咒</a></li>
+      <li><a href="#sec-deepseek-v4">百万上下文前沿：DeepSeek-V4 多级注意力（CSA / DSA / HCA）</a></li>
+      <li><a href="#sec-beyond-attention">超越 Softmax 注意力：线性注意力 / SSM 与扩散语言模型</a></li>
+      <li><a href="#sec-summary-matrix">全谱系 KV Cache 压缩方法全景对比与三大高频误区</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-cla">1 · 跨层注意力（CLA）：沿着深度轴 L 的正交压缩</h2>
+
+  <p>回顾模块 4：\(\GQA\) 和 \(\MQA\) 都是在<strong>同一层内部</strong>沿着注意力头轴做共享——当把 \(\KV\) 头数砍到 \(K = 1\)（\(\MQA\)）时，头轴已经压无可压了。如果此时还想继续把 \(\KV\) Cache 砍半，传统做法只能硬着头皮把头维度 \(H\) 从 \(128\) 砍到 \(64\) 甚至 \(32\)——结果表达力立刻崩盘。那么，还有没有一条与“跨头共享”完全垂直的新维度？</p>
+
+  <p>MIT 团队的 <strong>Brandon et al. (2024)</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=262">step 262</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=266">step 266</a>）给出了一个极其干净的答案——<strong>跨层注意力（Cross-Layer Attention, \(\CLA\)）</strong>：<strong>既然相邻 Query 头可以共用一份 \(K, V\)，那相邻的 Transformer 层为什么不能共用同一份 \(K, V\)？</strong></p>
+
+  <div class="diagram-box">
+    <img src="images/cla-diagram.png" alt="Brandon et al. (2024) Cross-Layer Attention 结构对比图">
+    <div class="diagram-cap">图 5-1：原图 <code>images/cla-diagram.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=263">step 263</a>，Brandon et al. 2024）。左栏为传统 Transformer：第 \(\ell\) 层与第 \(\ell+1\) 层各自拥有独立的红色 <code>K, V Proj.</code> 并各自缓存一份 \(\KV\)；右栏为 <strong>\(\CLA\)（图示为 \(\CLA\text{-}2\)）</strong>：第 \(\ell+1\) 层彻底删去了自己的 <code>K, V Proj.</code>，仅由本层归一化输出算出新 Query（<code>Q Proj.</code>），然后直接复用第 \(\ell\) 层生成的 Key 和 Value（红色跨层连线）！</div>
+  </div>
+
+  <h3>1.1 正交叠加的乘性压缩账本</h3>
+  <p>若每 \(M\) 个连续层共享一组 \(K, V\)（记作 \(\CLA\text{-}M\)，例如 \(\CLA\text{-}2\) 表示每 2 层共享一次，\(\CLA\text{-}3\) 表示每 3 层共享一次），那么全网需要存储 \(\KV\) Cache 的有效层数从 \(L\) 降为 \(L / M\)。更重要的是，<strong>\(\CLA\) 沿着深度轴 \(L\) 压缩，\(\GQA/\MQA\) 沿着头轴 \(K\) 压缩，二者完全正交、压缩倍率直接相乘</strong>：</p>
+
+  <div class="formula">
+    \[\text{KV}_{\text{seq}}(\GQA + \CLA) = 4 \cdot S \cdot \left(\frac{L}{M}\right) \cdot K \cdot H = \frac{1}{(N/K) \cdot M} \cdot \text{KV}_{\text{seq}}(\MHA)\]
+    <small>例如在一个 64 头模型上结合 \(\GQA\text{-}8\)（\(8\times\) 压缩）与 \(\CLA\text{-}2\)（\(2\times\) 压缩），单序列 \(\KV\) Cache 立刻缩小 <strong>\(16\times\)</strong>；若结合 \(\MQA\) 与 \(\CLA\text{-}2\)，总压缩倍率高达 <strong>\(2N\) 倍</strong>！同时被省掉的 <code>K, V Proj.</code> 参数可以重新补回 FFN 或增加头维度 \(H\)。</small>
+  </div>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CLA 跨层共享拓扑与 GQA 正交压缩示意图">
+  <defs>
+    <marker id="arr-cla-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+    <marker id="arr-cla-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="310" rx="8" fill="#faf8f3"/>
+  <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">跨层注意力（CLA）的正交压缩视角：层轴共享 × 头轴共享</text>
+
+  <!-- Left panel: 2D orthogonal grid (Heads x Layers) -->
+  <g transform="translate(20, 44)">
+    <rect width="366" height="248" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="183" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">① 正交二维压缩矩阵（头轴 K × 层轴 L）</text>
+
+    <!-- Axes labels -->
+    <text x="206" y="43" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">头轴压缩（GQA / MQA：减少 K） →</text>
+    <text x="20" y="138" text-anchor="middle" transform="rotate(-90 20 138)" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">层轴压缩（CLA：减少 L） →</text>
+
+    <!-- 4x4 grid representing 4 layers x 4 heads -->
+    <g transform="translate(56, 54)">
+      <!-- Header cols -->
+      <text x="34" y="12" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">H1</text>
+      <text x="102" y="12" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">H2</text>
+      <text x="170" y="12" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">H3</text>
+      <text x="238" y="12" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">H4</text>
+
+      <!-- Layer labels -->
+      <text x="-8" y="38" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">L1</text>
+      <text x="-8" y="76" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">L2</text>
+      <text x="-8" y="114" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">L3</text>
+      <text x="-8" y="152" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">L4</text>
+
+      <!-- Group 1 (L1-L2, H1-H2) -> 1 KV stored at (L1, H1-H2) -->
+      <rect x="4" y="20" width="128" height="30" rx="4" fill="#1f5a4c"/>
+      <text x="68" y="39" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">存 KV #1 (L1, G1)</text>
+      <rect x="4" y="56" width="128" height="30" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-dasharray="3,2"/>
+      <text x="68" y="75" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#1f5a4c">复用 KV #1（省！）</text>
+
+      <!-- Group 2 (L1-L2, H3-H4) -->
+      <rect x="140" y="20" width="128" height="30" rx="4" fill="#9c7a2a"/>
+      <text x="204" y="39" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">存 KV #2 (L1, G2)</text>
+      <rect x="140" y="56" width="128" height="30" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-dasharray="3,2"/>
+      <text x="204" y="75" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#9c7a2a">复用 KV #2（省！）</text>
+
+      <!-- Group 3 (L3-L4, H1-H2) -->
+      <rect x="4" y="96" width="128" height="30" rx="4" fill="#605690"/>
+      <text x="68" y="115" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">存 KV #3 (L3, G1)</text>
+      <rect x="4" y="132" width="128" height="30" rx="4" fill="#f0edf8" stroke="#605690" stroke-dasharray="3,2"/>
+      <text x="68" y="151" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#605690">复用 KV #3（省！）</text>
+
+      <!-- Group 4 (L3-L4, H3-H4) -->
+      <rect x="140" y="96" width="128" height="30" rx="4" fill="#a1522c"/>
+      <text x="204" y="115" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">存 KV #4 (L3, G2)</text>
+      <rect x="140" y="132" width="128" height="30" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/>
+      <text x="204" y="151" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#a1522c">复用 KV #4（省！）</text>
+    </g>
+    <text x="183" y="236" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">原本 4 层 × 4 头 = 16 份 KV → GQA(2×) × CLA2(2×) = 仅 4 份！</text>
+  </g>
+
+  <!-- Right panel: CLA2 vs CLA3 Layer Sharing Pipeline -->
+  <g transform="translate(404, 44)">
+    <rect width="396" height="248" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="198" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">② 跨层共享模式对比（每层始终有独立 Q 与 FFN）</text>
+
+    <!-- Standard 6 layers -->
+    <text x="16" y="54" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#78705d">标准 (1×)</text>
+    <g transform="translate(88, 38)">
+      <rect x="0" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c"/><text x="21" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#a1522c">L1 KV</text>
+      <rect x="50" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c"/><text x="71" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#a1522c">L2 KV</text>
+      <rect x="100" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c"/><text x="121" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#a1522c">L3 KV</text>
+      <rect x="150" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c"/><text x="171" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#a1522c">L4 KV</text>
+      <rect x="200" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c"/><text x="221" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#a1522c">L5 KV</text>
+      <rect x="250" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c"/><text x="271" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#a1522c">L6 KV</text>
+    </g>
+
+    <!-- CLA2 -->
+    <text x="16" y="114" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">CLA2 (2×↓)</text>
+    <g transform="translate(88, 98)">
+      <rect x="0" y="0" width="42" height="24" rx="4" fill="#1f5a4c"/><text x="21" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#ffffff">L1 KV</text>
+      <rect x="50" y="0" width="42" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-dasharray="3,2"/><text x="71" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#1f5a4c">L2 借</text>
+      <path d="M 21 0 Q 46 -16 71 -2" fill="none" stroke="#1f5a4c" stroke-width="1.3" marker-end="url(#arr-cla-g)"/>
+
+      <rect x="100" y="0" width="42" height="24" rx="4" fill="#1f5a4c"/><text x="121" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#ffffff">L3 KV</text>
+      <rect x="150" y="0" width="42" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-dasharray="3,2"/><text x="171" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#1f5a4c">L4 借</text>
+      <path d="M 121 0 Q 146 -16 171 -2" fill="none" stroke="#1f5a4c" stroke-width="1.3" marker-end="url(#arr-cla-g)"/>
+
+      <rect x="200" y="0" width="42" height="24" rx="4" fill="#1f5a4c"/><text x="221" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#ffffff">L5 KV</text>
+      <rect x="250" y="0" width="42" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-dasharray="3,2"/><text x="271" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#1f5a4c">L6 借</text>
+      <path d="M 221 0 Q 246 -16 271 -2" fill="none" stroke="#1f5a4c" stroke-width="1.3" marker-end="url(#arr-cla-g)"/>
+    </g>
+
+    <!-- CLA3 -->
+    <text x="16" y="176" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">CLA3 (3×↓)</text>
+    <g transform="translate(88, 160)">
+      <rect x="0" y="0" width="42" height="24" rx="4" fill="#a1522c"/><text x="21" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#ffffff">L1 KV</text>
+      <rect x="50" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/><text x="71" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#a1522c">L2 借</text>
+      <rect x="100" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/><text x="121" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#a1522c">L3 借</text>
+      <path d="M 21 0 Q 46 -14 71 -2" fill="none" stroke="#a1522c" stroke-width="1.2" marker-end="url(#arr-cla-r)"/>
+      <path d="M 21 0 Q 71 -24 121 -2" fill="none" stroke="#a1522c" stroke-width="1.2" marker-end="url(#arr-cla-r)"/>
+
+      <rect x="150" y="0" width="42" height="24" rx="4" fill="#a1522c"/><text x="171" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#ffffff">L4 KV</text>
+      <rect x="200" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/><text x="221" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#a1522c">L5 借</text>
+      <rect x="250" y="0" width="42" height="24" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/><text x="271" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#a1522c">L6 借</text>
+      <path d="M 171 0 Q 196 -14 221 -2" fill="none" stroke="#a1522c" stroke-width="1.2" marker-end="url(#arr-cla-r)"/>
+      <path d="M 171 0 Q 221 -24 271 -2" fill="none" stroke="#a1522c" stroke-width="1.2" marker-end="url(#arr-cla-r)"/>
+    </g>
+
+    <rect x="16" y="200" width="364" height="36" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.9"/>
+    <text x="198" y="215" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" font-weight="700" fill="#9c7a2a">系统提醒：Pipeline Parallelism（流水线并行）切分边界</text>
+    <text x="198" y="229" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#4d4736">切分 PP Stage 时应保证共享组在同一卡内，否则需跨卡传完整历史 KV！</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 5-2：\(\CLA\) 与 \(\GQA/\MQA\) 的正交二维压缩视角（左）以及 \(\CLA\text{-}2\) / \(\CLA\text{-}3\) 的跨层共享拓扑（右）。注意每一层依然保有完全独立的 Query 投影与 FFN 块，因此上层能用新的语义查询去重新检索下层的键值对。</div>
+  </div>
+
+  <h3>1.2 帕累托前沿的震撼跃迁：逐点精读 <code>cla-results.png</code></h3>
+  <p>只省显存不难，难的是<strong>推动“精度–KV 体积”帕累托前沿（Pareto Frontier）整体向左下方移动</strong>！请仔细端详讲稿在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=266">step 266</a> 展示的 Brandon et al. (2024) 1B 参数模型实测散点图：</p>
+
+  <div class="diagram-box">
+    <img src="images/cla-results.png" alt="Brandon et al. (2024) 1B 模型有无 CLA 的验证困惑度与每 token KV 字节数帕累托前沿">
+    <div class="diagram-cap">图 5-3：原图 <code>images/cla-results.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=266">step 266</a>，Brandon et al. 2024）。横轴为 16-bit 精度下每 token 的 \(\KV\) Cache 字节数（对数坐标，越靠左越省显存），纵轴为验证集困惑度 Validation Perplexity（越低越好）。蓝色圆点为无 \(\CLA\) 方案，红色圆点为叠加 \(\CLA\text{-}2\) 的方案。</div>
+  </div>
+
+  <p>把图 5-3 中全部 12 个实验点按同等 \(\KV\) 预算逐一配对，你会看到一个极其漂亮的架构规律：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>每 token KV 预算（16-bit）</th>
+          <th>无 CLA 方案（蓝点）与 PPL</th>
+          <th>叠加 CLA2 方案（红点）与 PPL</th>
+          <th>同 KV 预算下的 PPL 净收益</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>\(\approx 1.6 \times 10^5\ \text{B}\)</td>
+          <td><code>H128-MHA</code>：\(\approx \mathbf{13.16}\)</td>
+          <td>—（最高开销基线）</td>
+          <td>参考天花板</td>
+        </tr>
+        <tr>
+          <td>\(\approx 4.1 \times 10^4\ \text{B}\)</td>
+          <td><code>H128-GQA4</code>：\(\approx 13.36\)</td>
+          <td>—</td>
+          <td>—</td>
+        </tr>
+        <tr>
+          <td>\(\approx 2.0 \times 10^4\ \text{B}\)</td>
+          <td><code>H128-GQA2</code>：\(\approx 13.52\)</td>
+          <td><strong><code>H512-MQA-CLA2</code></strong>：\(\approx \mathbf{13.49}\)</td>
+          <td>\(-0.03\)（红点小胜！）</td>
+        </tr>
+        <tr>
+          <td>\(\approx 1.0 \times 10^4\ \text{B}\)</td>
+          <td><code>H128-MQA</code>：\(\approx 13.54\)</td>
+          <td><strong><code>H256-MQA-CLA2</code></strong>：\(\approx \mathbf{13.51}\)</td>
+          <td>\(-0.03\)（红点胜！）</td>
+        </tr>
+        <tr>
+          <td>\(\approx 5.1 \times 10^3\ \text{B}\)</td>
+          <td><code>H64-MQA</code>：\(\approx 13.81\)</td>
+          <td><strong><code>H128-MQA-CLA2</code></strong>：\(\approx \mathbf{13.60}\)</td>
+          <td><strong>\(-0.21\)（大幅领先！）</strong></td>
+        </tr>
+        <tr>
+          <td>\(\approx 3.6\text{–}3.7 \times 10^3\ \text{B}\)</td>
+          <td><code>H46-MQA</code>：\(\approx 13.96\)</td>
+          <td><strong><code>H90-MQA-CLA2</code></strong>：\(\approx \mathbf{13.74}\)</td>
+          <td><strong>\(-0.22\)（大幅领先！）</strong></td>
+        </tr>
+        <tr>
+          <td>\(\approx 2.6 \times 10^3\ \text{B}\)</td>
+          <td><code>H32-MQA</code>：\(\approx 14.37\)</td>
+          <td><strong><code>H64-MQA-CLA2</code></strong>：\(\approx \mathbf{13.89}\)</td>
+          <td><strong>\(-0.48\)（压倒性碾压！）</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><strong>看懂背后的深层直觉</strong>：当每 token \(\KV\) 预算被压到 \(10^4\ \text{bytes}\) 以下（已经退到 \(\MQA, K=1\)）时，无 \(\CLA\) 架构只剩下一条死路——把每个头的维度 \(H\) 从 \(128\) 砍到 \(64 \to 46 \to 32\)，导致单个头的表征瓶颈急剧恶化（PPL 从 \(13.54\) 惨跌到 \(14.37\)！）。而 \(\CLA\text{-}2\) <strong>把层数折半，把省出来的 \(2\times\) \(\KV\) 预算全部返还给头维度 \(H\)</strong>（例如用 <code>H128-MQA-CLA2</code> 对打 <code>H64-MQA</code>，用 <code>H64-MQA-CLA2</code> 对打 <code>H32-MQA</code>），结果在同等显存下把 PPL 狠狠拉低 \(0.21\text{–}0.48\)！</p>
+
+  <div class="paper-card" id="paper-cla">
+    <h3>Reducing Transformer Key-Value Cache Size with Cross-Layer Attention</h3>
+    <div class="paper-meta"><span class="org">MIT CSAIL · Databricks</span> · William Brandon, Mayank Mishra, Aniruddha Nrusimha, Rameswar Panda, Jonathan Ragan-Kelley · NeurIPS 2024 (2024-05-21) · <a href="https://arxiv.org/abs/2405.12981">arXiv:2405.12981</a></div>
+    <div class="tldr">一句话定位：首次系统性地将 KV 共享从“层内跨头（GQA/MQA）”推广至“跨层共享（CLA）”，证明在极低 KV Cache 预算区间内，CLA2 与 MQA 组合可严格支配原有的精度-显存帕累托前沿。</div>
+    <h4>设计亮点与工业界延伸</h4>
+    <ul>
+      <li><strong>为什么 \(\CLA\text{-}2\) 是甜点？</strong> 论文实验表明，相邻 2 层共享（\(\CLA\text{-}2\)，省 2× \(\KV\)）精度损失极微（<code>H128-MQA-CLA2</code> 相比 <code>H128-MQA</code> 砍半 \(\KV\) 而 PPL 仅微增 \(0.06\)），而拉大到跨 4 层或全网仅 1 层共享（如极端的 YOCO 架构）在复杂任务上掉点会加速放大。</li>
+      <li><strong>前沿采用</strong>：跨层 \(\KV\) 共享已被多项现代高效模型采纳——例如 Google 的 <strong>Gemma 3n / 移动端高效变体</strong>、微软 <strong>YOCO（You Only Cache Once）</strong> 以及 2025–2026 年诸多长上下文混合架构，均在高层复用低层 \(\KV\) 以换取更长上下文窗口。</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=262">step 262</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=263">step 263</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=264">step 264</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=265">step 265</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=266">step 266</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-sliding-window">2 · 局部滑动窗口注意力与混合交错层：打破序列长度 S 的线性诅咒</h2>
+
+  <p>无论是 \(\GQA\)、\(\MLA\) 还是 \(\CLA\)，它们都只是把每 token 的 \(\KV\) Cache 乘上一个更小的常数因子——<strong>总显存与每步读取量仍然随上下文长度 \(S\) 呈线性增长 \(O(S)\)！</strong> 当用户输入一本 50 万 token 的代码库或全套财报时，\(O(S)\) 终究会触顶。想要彻底斩断对 \(S\) 的依赖，就必须直接对<strong>序列轴 \(S\)</strong>动刀——这就是<strong>局部（滑动窗口）注意力（Local / Sliding Window Attention, SWA）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=267">step 267</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=273">step 273</a>）。</p>
+
+  <div class="diagram-box">
+    <img src="images/longformer-attention.png" alt="Longformer Figure 2：Full Attention、Sliding Window、Dilated Sliding Window 与 Global+Sliding Window 注意力掩码对比">
+    <div class="diagram-cap">图 5-4：原图 <code>images/longformer-attention.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=268">step 268</a>，Beltagy et al. 2020 Longformer Figure 2）。四张注意力掩码矩阵依次展示：(a) 完整 \(O(n^2)\) 注意力；(b) 仅关注局部带宽 \(w\) 的滑动窗口注意力；(c) 跳过步长 \(d\) 扩大感受野的空洞（Dilated）滑动窗口；(d) 全局特殊 token 叠加滑动窗口（Global + Sliding Window）。（注：原图为双向编码器掩码，在自回归解码器 LLM 中仅保留下三角部分。）</div>
+  </div>
+
+  <h3>2.1 恒定 \(O(W)\) 环状缓存与线性增长的感受野</h3>
+  <p>在因果滑动窗口注意力中，位置 \(t\) 的 token 只能向前关注最近的 \(W\) 个 token（即区间 \([t - W + 1,\, t]\)）。这一简单改动带来了推理系统梦寐以求的三大性质：</p>
+  <ol>
+    <li><strong>\(\KV\) Cache 彻底与总序列长度 \(S\) 脱钩！</strong> 一旦 token 的距离超过窗口 \(W\)，它的历史 Key/Value 永远不会被后续任何 token 再次读取，可以直接丢弃！在显存中只需分配一个固定长度为 \(W\) 的<strong>环状缓冲区（Rolling Buffer Cache）</strong>，位置 \(t\) 直接覆写槽位 <code>t mod W</code>：
+      <div class="formula">
+        \[\text{KV}_{\text{seq}}(\text{SWA}) = 4 \cdot \min(S, W) \cdot L \cdot K \cdot H = O(W) \quad (\text{当 } S \ge W \text{ 时为严格常数！})\]
+      </div>
+    </li>
+    <li><strong>单步 Decode 访存与计算封顶为 \(O(W)\)</strong>：即使对话长达 100 万 token，滑动窗口层的单步延迟也不会比 \(W = 4096\) 时慢一毫秒！</li>
+    <li><strong>多层叠加仍能获得线性扩张的“理论感受野”</strong>：第 1 层每个位置看前 \(W\) 个 token，第 2 层看第 1 层的前 \(W\) 个位置（它们各自又携带了再往前 \(W\) 个 token 的信息）……堆叠 \(L\) 层后，顶层 token 的理论感受野为：
+      <div class="formula">
+        \[R_{\text{eff}} = L \cdot W\]
+        <small>例如 <strong>Mistral 7B (2023)</strong> 拥有 \(L = 32\) 层、窗口 \(W = 4096\)，仅凭每层 \(4096\) 的恒定缓存，顶层理论感受野就达到 \(32 \times 4096 = \mathbf{131{,}072}\)（128K tokens）！</small>
+      </div>
+    </li>
+  </ol>
+
+  <h3>2.2 致命缺陷与工业界救赎：为什么纯滑动窗口会失效？混合交错层（Hybrid Layers）</h3>
+  <p>既然理论感受野有 \(L \cdot W = 131\text{K}\)，为什么现代长上下文旗舰模型<strong>几乎没有一个敢把全部层都做成纯滑动窗口</strong>（连 Mistral 后续版本都在 7B v0.2 中移除了全层 SWA）？讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=272">step 272</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=273">step 273</a> 一针见血地道出了痛点：<strong>“Problem: this can still hurt accuracy. Solution: interleave local attention with global attention (hybrid layers).”</strong></p>
+
+  <p>纯滑动窗口虽然“理论”感受野可达 \(L \cdot W\)，但在真实任务上遭遇惨烈的<strong>“传话筒衰减（Information Dilution）”</strong>——要在第 100,000 个 token 处精确提取第 500 个 token 里的一串 16 位密码或函数签名（经典的 <em>Needle-in-a-Haystack</em> 大海捞针检索），信息必须经过二十几层的残差流逐跳接力搬运，每跳都被压缩和混噪，到顶层早就面目全非！</p>
+
+  <p>于是现代 LLM 架构师（源自 GPT-3 的稀疏-稠密交替，发展到 <strong>Gemma 2 / Gemma 3、Llama 4、Character.AI、Cohere Command A</strong>）确立了极其优雅的<strong>混合交错层范式（Hybrid Local + Global Interleaving）</strong>：例如每 4 层或每 6 层安排 <strong>3–5 层局部滑动窗口注意力 + 1 层全序列全局注意力</strong>（如 <code>3 Local : 1 Global</code> 或 <code>5 Local : 1 Global</code>）。来看下面这张对比图：</p>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 336" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="纯滑动窗口线性感受野衰减 vs 混合交错层全局直达对比图">
+  <defs>
+    <marker id="arr-sw-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+    <marker id="arr-sw-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+  <rect width="820" height="336" rx="8" fill="#faf8f3"/>
+  <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">纯滑动窗口感受野（L × W）的信息衰减陷阱 vs 混合交错层（Local + Global）破局</text>
+
+  <!-- Left panel: Pure Sliding Window (W=3) -->
+  <g transform="translate(20, 44)">
+    <rect width="380" height="274" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="190" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">① 纯滑动窗口（全层 SWA，窗口 W=3）</text>
+
+    <!-- 4 layers x 8 tokens -->
+    <text x="14" y="56" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">L4</text>
+    <text x="14" y="104" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">L3</text>
+    <text x="14" y="152" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">L2</text>
+    <text x="14" y="200" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">L1</text>
+
+    <!-- Receptive field cone shading -->
+    <polygon points="334,52 246,100 158,148 70,196 334,196" fill="#fbf0e5" opacity="0.7"/>
+
+    <!-- Layer 1 nodes -->
+    <g transform="translate(46, 184)">
+      <circle cx="24" cy="12" r="10" fill="#a1522c"/><text x="24" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#fff">t1</text>
+      <circle cx="68" cy="12" r="9" fill="#f3efe5" stroke="#a49a83"/><text x="68" y="15" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" fill="#4d4736">t2</text>
+      <circle cx="112" cy="12" r="9" fill="#f3efe5" stroke="#a49a83"/><text x="112" y="15" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" fill="#4d4736">t3</text>
+      <circle cx="156" cy="12" r="9" fill="#f3efe5" stroke="#a49a83"/><text x="156" y="15" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" fill="#4d4736">t4</text>
+      <circle cx="200" cy="12" r="9" fill="#f3efe5" stroke="#a49a83"/><text x="200" y="15" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" fill="#4d4736">t5</text>
+      <circle cx="244" cy="12" r="9" fill="#f3efe5" stroke="#a49a83"/><text x="244" y="15" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" fill="#4d4736">t6</text>
+      <circle cx="288" cy="12" r="9" fill="#f3efe5" stroke="#a49a83"/><text x="288" y="15" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" fill="#4d4736">t7</text>
+    </g>
+    <!-- Layer 2 nodes -->
+    <g transform="translate(46, 136)">
+      <circle cx="24" cy="12" r="8" fill="#f3efe5" stroke="#d5cbb6"/>
+      <circle cx="68" cy="12" r="8" fill="#f3efe5" stroke="#d5cbb6"/>
+      <circle cx="112" cy="12" r="9" fill="#f5d9c4" stroke="#a1522c"/>
+      <circle cx="156" cy="12" r="9" fill="#f5d9c4" stroke="#a1522c"/>
+      <circle cx="200" cy="12" r="9" fill="#f5d9c4" stroke="#a1522c"/>
+      <circle cx="244" cy="12" r="9" fill="#f5d9c4" stroke="#a1522c"/>
+      <circle cx="288" cy="12" r="9" fill="#f5d9c4" stroke="#a1522c"/>
+    </g>
+    <!-- Layer 3 nodes -->
+    <g transform="translate(46, 88)">
+      <circle cx="24" cy="12" r="8" fill="#f3efe5" stroke="#d5cbb6"/>
+      <circle cx="68" cy="12" r="8" fill="#f3efe5" stroke="#d5cbb6"/>
+      <circle cx="112" cy="12" r="8" fill="#f3efe5" stroke="#d5cbb6"/>
+      <circle cx="156" cy="12" r="8" fill="#f3efe5" stroke="#d5cbb6"/>
+      <circle cx="200" cy="12" r="9" fill="#f5d9c4" stroke="#a1522c"/>
+      <circle cx="244" cy="12" r="9" fill="#f5d9c4" stroke="#a1522c"/>
+      <circle cx="288" cy="12" r="9" fill="#f5d9c4" stroke="#a1522c"/>
+    </g>
+    <!-- Layer 4 query node -->
+    <g transform="translate(46, 40)">
+      <circle cx="288" cy="12" r="10" fill="#a1522c"/><text x="288" y="16" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#fff">t7</text>
+    </g>
+
+    <!-- Multi-hop relay arrows (t1 -> L2 t3 -> L3 t5 -> L4 t7) -->
+    <line x1="76" y1="188" x2="150" y2="154" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="3,2" marker-end="url(#arr-sw-r)"/>
+    <line x1="166" y1="142" x2="238" y2="106" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="3,2" marker-end="url(#arr-sw-r)"/>
+    <line x1="254" y1="94" x2="326" y2="58" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="3,2" marker-end="url(#arr-sw-r)"/>
+
+    <text x="68" y="220" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" font-weight="700" fill="#a1522c">关键密码 (Needle)</text>
+    <rect x="16" y="232" width="348" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+    <text x="190" y="246" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">缺陷：t1 必须经多层“传话筒”接力才能到达 t7！</text>
+    <text x="190" y="259" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.7" fill="#4d4736">长距精确检索（Needle-in-a-Haystack）严重失真！</text>
+  </g>
+
+  <!-- Right panel: Hybrid Interleaved (3 Local + 1 Global) -->
+  <g transform="translate(420, 44)">
+    <rect width="380" height="274" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="190" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">② 混合交错层（3 层局部 SWA + 1 层全局 Global）</text>
+
+    <!-- Layer bands -->
+    <rect x="34" y="38" width="332" height="34" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="14" y="59" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">L4</text>
+    <text x="98" y="58" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">GLOBAL 层（全上下文直达！）</text>
+
+    <rect x="34" y="84" width="332" height="34" rx="4" fill="#f6f3ea" stroke="#d5cbb6"/>
+    <text x="14" y="105" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">L3</text>
+    <text x="98" y="104" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#78705d">Local SWA 层（O(W) 环状缓存）</text>
+
+    <rect x="34" y="130" width="332" height="34" rx="4" fill="#f6f3ea" stroke="#d5cbb6"/>
+    <text x="14" y="151" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">L2</text>
+    <text x="98" y="150" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#78705d">Local SWA 层（O(W) 环状缓存）</text>
+
+    <rect x="34" y="176" width="332" height="34" rx="4" fill="#f6f3ea" stroke="#d5cbb6"/>
+    <text x="14" y="197" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#78705d">L1</text>
+    <text x="98" y="196" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#78705d">Local SWA 层（O(W) 环状缓存）</text>
+
+    <!-- Needle at t1 and Query at t7 on L4 -->
+    <circle cx="58" cy="55" r="10" fill="#1f5a4c"/><text x="58" y="59" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#fff">t1</text>
+    <circle cx="340" cy="55" r="10" fill="#1f5a4c"/><text x="340" y="59" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" font-weight="700" fill="#fff">t7</text>
+
+    <!-- Direct highway arc from t1 to t7 inside L4 -->
+    <path d="M 68 50 Q 200 22 329 50" fill="none" stroke="#1f5a4c" stroke-width="2.2" marker-end="url(#arr-sw-g)"/>
+    <text x="200" y="34" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">1 跳无损直连检索！</text>
+
+    <rect x="16" y="224" width="348" height="40" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+    <text x="190" y="240" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" font-weight="700" fill="#1f5a4c">长上下文（S ≫ W）KV 账本：直接狂省 75%！</text>
+    <text x="190" y="255" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#2a251d">如 Gemma 2 (1:1)、Llama 4 Scout / Gemma 3 (3:1 ~ 5:1)</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 5-5：纯滑动窗口注意力（左）与混合交错层（右）的长程信息通路对比。在 <code>3 Local : 1 Global</code> 配置下，当 \(S \gg W\) 时，75% 的层仅占用 \(O(W)\) 常量缓存，而每 4 层穿插的 1 层全局注意力提供了“一跳直达”的精确检索高速路，兼顾长上下文精度与显存压缩！</div>
+  </div>
+
+  <div class="paper-card" id="paper-swa">
+    <h3>局部与滑动窗口注意力三部曲：Sparse Transformer (2019) · Longformer (2020) · Mistral 7B (2023)</h3>
+    <div class="paper-meta"><span class="org">OpenAI · AllenAI · Mistral AI</span> · Child et al. (<a href="https://arxiv.org/pdf/1904.10509.pdf">arXiv:1904.10509</a>) · Beltagy et al. (<a href="https://arxiv.org/pdf/2004.05150.pdf">arXiv:2004.05150</a>) · Jiang et al. (<a href="https://arxiv.org/pdf/2310.06825.pdf">arXiv:2310.06825</a>)</div>
+    <div class="tldr">一句话定位：从 2019 年 Sparse Transformer 证明稀疏因式分解注意力的可行性，到 2020 年 Longformer 确立“滑动窗口 + 全局锚点”线性复杂度范式，再到 2023 年 Mistral 7B 将 SWA（W=4096）+ Rolling Buffer Cache + GQA 推向开源 LLM 推理实战，最终演化出当代 Gemma 2/3 与 Llama 4 标配的“局部-全局混合交错层”。</div>
+    <h4>演进脉络速览</h4>
+    <ul>
+      <li><strong>Sparse Transformer（2019）</strong>：将 \(O(n^2)\) 注意力分解为局部步长头与跨步（strided）头，开启稀疏注意力先河，并直接启发了 GPT-3 的稀疏/稠密交替层设计。</li>
+      <li><strong>Longformer（2020）</strong>：把滑动窗口（宽度 \(w\)）、空洞窗口与任务特定全局 token 结合，将复杂度降至 \(O(n \cdot w)\)，支撑长达 4K–16K 文档建模。</li>
+      <li><strong>Mistral 7B（2023）</strong>：首次在热门开源 7B 解码器中把 \(\GQA\text{-}8\) 与 \(W=4096\) 滑动窗口、环状缓冲区（Rolling Buffer Cache）打包落地，在 16K 序列上将 \(\KV\) Cache 砍半并实现 2× 推理加速；随后业界进一步吸收教训，将“全层 SWA”升级为更稳健的“混合局部+全局交错层”。</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=267">step 267</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=268">step 268</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=269">step 269</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=270">step 270</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=271">step 271</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=272">step 272</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=273">step 273</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-deepseek-v4">3 · 百万上下文前沿：DeepSeek-V4 多级注意力（CSA / DSA / HCA）</h2>
+
+  <p>如果说混合交错层（如 3 Local + 1 Global）解决了 \(32\text{K}\text{–}128\text{K}\) 窗口的效率难题，那么当上下文长度继续暴涨十倍、直奔 <strong>\(1\text{M}\)（100 万 tokens）</strong> 时，哪怕只保留 25% 的全局注意力层，单步 Decode 依然要把几十万个历史 token 的 \(\KV\) 全部从 HBM 扫一遍——带宽再次锁死！</p>
+
+  <p>在 2026 年 4 月发布的 <strong>DeepSeek-V4</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=274">step 274</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=279">step 279</a>）中，DeepSeek 团队给出了一套极具前瞻性的<strong>分层稀疏压缩注意力引擎</strong>，完美融合了“近处精读、远处压缩、闪电索引按需挑块”三大思想。先逐模块拆解原图 <code>images/deepseek-v4-attention.png</code>：</p>
+
+  <div class="diagram-box">
+    <img src="images/deepseek-v4-attention.png" alt="DeepSeek-V4 1M 上下文多级稀疏压缩注意力与 Lightning Indexer 架构图">
+    <div class="diagram-cap">图 5-6：原图 <code>images/deepseek-v4-attention.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=276">step 276</a>，DeepSeek-V4, 2026）。完整展示了百万上下文注意力如何由三条并行数据流汇入顶部的 <strong>Shared Key-Value Multi-Query Attention</strong>：最左路为近距未压缩的 <strong>Sliding Window KV Entries</strong>；中路经 <strong>Token-Level Compressor</strong> 压缩后交由 <strong>Top-k Selector</strong> 精选；右侧虚线框内的 <strong>Lightning Indexer（闪电索引器）</strong>则用极轻量的压缩键与索引查询算出 <strong>Index Scores</strong>，动态指挥 Top-k 筛选！</div>
+  </div>
+
+  <h3>3.1 逐层解剖 DeepSeek-V4 的三大核心注意力组件</h3>
+  <p>严格对照讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=277">step 277</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=279">step 279</a> 与图 5-6，DeepSeek-V4 针对百万级上下文构建了三层递进的压缩与稀疏选择体系：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>组件简称与全称</th>
+          <th>核心机理（对照图 5-6 与 Trace 步号）</th>
+          <th>解决的百万上下文痛点</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>\(\CSA\)</strong><br>Compressed Sparse Attention<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=277">step 277</a></td>
+          <td>通过图中的 <strong>Token-Level Compressor</strong>，把每 \(m\) 个连续历史 token 的隐状态<strong>压缩合并为 1 个压缩 KV 条目</strong>（\(m\text{-to-}1\) 压缩），大幅缩减长历史序列的条目总数。</td>
+          <td>直接把历史 KV 池的“时间步数”压缩 \(m\) 倍，让索引和全局粗粒度语义扫描的显存与计算成本立降 \(m\times\)！</td>
+        </tr>
+        <tr>
+          <td><strong>\(\DSA\)</strong><br>DeepSeek Sparse Attention<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=278">step 278</a></td>
+          <td>利用右侧虚线框中的超轻量 <strong>Lightning Indexer</strong>：将当前 Query 映射为低维 <code>Indexer Queries</code>，与压缩后的 <code>Compressed Indexer Keys</code> 做极速 <code>Multi-Query Attention</code> 得到相关性柱状图 <code>Index Scores</code>，驱动 <strong>Top-\(k\) Selector</strong> 只抓取分数最高的 \(k\) 个远期压缩 KV 条目！</td>
+          <td>打破“看 1M 上下文就要搬运 1M 个 KV”的宿命！每步 Decode 主注意力只计算 <strong>滑动窗口 + Top-\(k\) 精选远期条目</strong>（经 <code>Concatenation</code> 拼接后送入顶部 <code>Shared Key-Value Multi-Query Attention</code>），实现 \(O(W + k)\) 的亚线性访存！</td>
+        </tr>
+        <tr>
+          <td><strong>\(\HCA\)</strong><br>Heavily Compressed Attention<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=279">step 279</a></td>
+          <td>在 \(\CSA\) 基础上采取<strong>更激进的压缩倍率</strong>（<em>compresses even more</em>），对超长远端上下文生成高度浓缩的全局摘要级 KV 表征。</td>
+          <td>以极低显存代价保留百万级全局轮廓与粗粒度上下文信息，与近距精细滑窗、中远距 \(\DSA\) 精确检索形成完整的多分辨率记忆金字塔！</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="paper-card" id="paper-deepseek-v4">
+    <h3>DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence</h3>
+    <div class="paper-meta"><span class="org">DeepSeek</span> · DeepSeek-AI 团队 · 2026-04 · <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/DeepSeek_V4.pdf">DeepSeek_V4.pdf</a></div>
+    <div class="tldr">一句话定位：面向原生 1M（百万 token）上下文设计的下一代高效大模型架构（预训练语料达 32T tokens），将局部滑动窗口、Token 级压缩（CSA/HCA）与基于 Lightning Indexer 的动态 Top-k 稀疏检索（DSA）融为一体，使百万上下文推理不再撞上显存与带宽墙。</div>
+    <h4>为什么它能兼顾“百万长距检索精度”与“极低推理延迟”？</h4>
+    <ul>
+      <li><strong>精准分工的三段式记忆</strong>：① <strong>近处（Sliding Window）</strong>保持 100% 未压缩高保真，确保局部语法连贯、代码局部逻辑与刚生成的思维链零失真；② <strong>远处精准回忆（\(\CSA\) + \(\DSA\) Lightning Indexer）</strong>按当前 Query 语义动态跳抓 Top-\(k\) 关键片段，彻底治愈纯滑动窗口的“大海捞针失忆症”；③ <strong>超远端全局压缩（\(\HCA\)）</strong>用极小带宽覆盖全局主题。</li>
+      <li><strong>与底层 \(\MLA\) / 共享键值多查询注意力的协同</strong>：图 5-6 顶部的 <code>Shared Key-Value Multi-Query Attention</code> 意味着不仅在序列长度轴做了“滑窗 + Top-\(k\) + \(m\)-to-1 压缩”，在特征维度轴也同步压到极窄——<strong>横轴（序列 \(S\)）与纵轴（特征 \(K \cdot H\)）双管齐下</strong>，才是支撑百万上下文商业化落地的终极形态！</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=274">step 274</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=275">step 275</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=276">step 276</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=277">step 277</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=278">step 278</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=279">step 279</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-beyond-attention">4 · 超越 Softmax 注意力：线性注意力 / SSM 与扩散语言模型</h2>
+
+  <p>在 <code>reduce_kv_cache_size()</code> 的收尾总结（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=280">step 280</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=284">step 284</a>）中，Percy 抬高了视野：前面所有方法（\(\GQA\)、\(\MLA\)、\(\CLA\)、滑动窗口、DeepSeek-V4）本质上都还在 <strong>Softmax 自注意力</strong> 的框架内修修补补。如果我们敢于跳出传统自回归 Transformer 框架，还有哪两条极具潜力的前沿技术路线？</p>
+
+  <h3>4.1 线性注意力与状态空间模型（SSM）：Mamba 2 与 GatedDeltaNet</h3>
+  <p>标准 Softmax Attention 之所以必须把历史所有 token 存成 \(\KV\) Cache，是因为非线性函数 \(\exp(q_t^\top k_j)\) 无法把 \(q_t\) 和 \(k_j\) 拆开。一旦去掉 Softmax 或改用核分解 / 状态空间递推，历史上下文就能像 RNN 一样被<strong>在线累加进一个固定尺寸的矩阵状态 \(S_t \in \mathbb{R}^{d_k \times d_v}\)</strong>：</p>
+
+  <div class="formula">
+    \[\text{经典线性注意力：}\quad S_t = S_{t-1} + k_t v_t^\top, \qquad o_t = q_t^\top S_t\]
+    \[\text{现代门控增量更新（GatedDeltaNet）：}\quad S_t = \alpha_t S_{t-1}\big(I - \beta_t k_t k_t^\top\big) + \beta_t v_t k_t^\top\]
+    <small>推理显存彻底变成与序列长度无关的严格 <strong>\(O(1)\) 常数状态</strong>！每生成一个新 token，只需读取固定大小的状态矩阵 \(S_{t-1}\)，做一次递推更新即可，百万上下文下的延迟与第 1 个 token 完全相同！</small>
+  </div>
+
+  <ul>
+    <li><strong>Mamba 2（Dao &amp; Gu, 2024）</strong>：提出<strong>结构化状态空间对偶（Structured State Space Duality, SSD）</strong>，证明带标量衰减的状态空间模型与带半可分掩码的线性注意力在数学上完全等价，从而得以像 FlashAttention 一样在 GPU Tensor Core 上通过分块矩阵乘法高速并行训练，同时在推理时切换为 \(O(1)\) 状态递推！</li>
+    <li><strong>GatedDeltaNet（Yang et al., 2024）</strong>：把 Mamba 2 的“全局遗忘门 \(\alpha_t\)”与 DeltaNet 的“定向擦写纠错律（先擦除旧键值在 \(k_t\) 方向上的投影，再写入新值 \(v_t\)）”合二为一，大幅缓解了纯线性注意力容易发生记忆碰撞的问题。</li>
+    <li><strong>核心局限与“混合 SSM-Transformer”主流化</strong>：由于把无限历史强行塞入有限维度矩阵 \(S_t\)，纯 SSM/线性注意力在<strong>高保真上下文复制与大海捞针检索（Associative Recall）</strong>上天然受信息论容量上限制约。因此 2025–2026 年的工业界共识与滑动窗口异曲同工：<strong>采用混合架构（如多数层用 Mamba 2 / GatedDeltaNet 享有 \(O(1)\) 缓存，穿插少量标准 Full/GQA Attention 层负责精确长程检索）</strong>——例如 NVIDIA <strong>Nemotron 3 Super (2026)</strong>、Qwen 3.5 与 Jamba 系列均采用这一黄金配方！</li>
+  </ul>
+
+  <h3>4.2 扩散语言模型（Diffusion Language Models）</h3>
+  <p>讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=284">step 284</a> 提到的另一条颠覆性路线是<strong>扩散语言模型（Diffusion LMs，如离散掩码扩散模型 MDLM / Mercury / Gemini Diffusion 等）</strong>。回顾模块 2 的屋顶线结论：自回归生成之所以掉进访存受限泥潭，根源在于<strong>每步只能生成 \(T = 1\) 个 token</strong>（MLP 算术强度 \(= B \cdot T = B\)，Attention 算术强度 \(&lt; 1\)）。而扩散语言模型通过在每一步去噪迭代中<strong>同时并行预测并解码一整段（例如 \(T = 32\text{–}128\) 个）掩码 token</strong>，直接把生成阶段的 \(T\) 放大几十倍，从架构根源上把推理重新拉回 GPU 最擅长的<strong>算力受限区</strong>！（代价则是失去了天然因果前缀共享的增量 \(\KV\) Cache 复用，需要专门的块级扩散 Block Diffusion 来折中。）</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=280">step 280</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=281">step 281</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=282">step 282</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=283">step 283</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=284">step 284</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-summary-matrix">5 · 全谱系 KV Cache 压缩方法全景对比与三大高频误区</h2>
+
+  <p>把模块 4 与模块 5 覆盖的全部 7 大 \(\KV\) 压缩与替代路线放在同一张工程坐标纸上，就能一眼看清它们各自作用的压缩轴、复杂度、正交组合方式与代表模型：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>技术路线</th>
+          <th>作用的压缩轴（\(S \cdot L \cdot K \cdot H\)）</th>
+          <th>KV Cache 复杂度</th>
+          <th>典型压缩倍率</th>
+          <th>长程精确检索能力</th>
+          <th>核心工程代价 / 约束</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>\(\GQA\) / \(\MQA\)</strong>（M4）</td>
+          <td>头数轴 \(K\)</td>
+          <td>\(O(S \cdot L \cdot K \cdot H)\)</td>
+          <td>\(4\times\text{–}8\times\)（\(\GQA\)）<br>至 \(N\times\)（\(\MQA\)）</td>
+          <td>中–高（从零训硬基准弱于 \(\MHA\)）</td>
+          <td>实现最简；注意 \(K\) 最好为 \(\text{TP}\) 整数倍</td>
+        </tr>
+        <tr>
+          <td><strong>DeepSeek \(\MLA\)</strong>（M4）</td>
+          <td>头×维联合低秩 \(K \cdot H \to d_c + d_h^R\)</td>
+          <td>\(O(S \cdot L \cdot (d_c + d_h^R))\)</td>
+          <td><strong>\(25\times\text{–}57\times\)</strong>（省 93%–96%）</td>
+          <td><strong>极高（反超 \(\MHA\)！）</strong></td>
+          <td>需 Prefill 展开 / Decode 吸收双态定制内核 + 解耦 RoPE</td>
+        </tr>
+        <tr>
+          <td><strong>\(\CLA\)</strong>（M5）</td>
+          <td>深度轴 \(L \to L/M\)</td>
+          <td>\(O(S \cdot \frac{L}{M} \cdot K \cdot H)\)</td>
+          <td>\(2\times\text{–}3\times\)（与 \(\GQA\) 乘性叠加）</td>
+          <td>高（\(\CLA\text{-}2\) 几乎无损，推进帕累托前沿）</td>
+          <td>Pipeline Parallelism 切分不能拆散共享层组</td>
+        </tr>
+        <tr>
+          <td><strong>纯滑动窗口 SWA</strong>（M5）</td>
+          <td>序列长度轴 \(S \to W\)</td>
+          <td><strong>\(O(W \cdot L \cdot K \cdot H)\)</strong>（常数！）</td>
+          <td>\(S / W\) 倍（随 \(S\) 无限放大）</td>
+          <td><strong>差</strong>（多层传话筒衰减，大海捞针失效）</td>
+          <td>需环状缓存实现；极少单独全层使用</td>
+        </tr>
+        <tr>
+          <td><strong>混合 Local + Global 层</strong>（M5）</td>
+          <td>部分层的 \(S \to W\)</td>
+          <td>\(O((\rho S + (1-\rho)W) L K H)\)</td>
+          <td>长序列下约 \(1/\rho\)（如 \(4\times\text{–}6\times\)）</td>
+          <td><strong>高</strong>（全局层提供 1 跳直达通道）</td>
+          <td>推理框架需同时管理异构层（全长 + 滑窗）的 KV 内存池</td>
+        </tr>
+        <tr>
+          <td><strong>DeepSeek-V4（\(\CSA/\DSA/\HCA\)）</strong>（M5）</td>
+          <td>序列轴压缩 \(S/m\) + Top-\(k\) 稀疏 + 滑窗</td>
+          <td>访存 \(O(W + k)\)，池化压 \(m\times\)</td>
+          <td>百万上下文下达数十至百倍访存削减</td>
+          <td><strong>极高（原生 1M 上下文）</strong></td>
+          <td>需联合训练 Lightning Indexer 与稀疏调度内核</td>
+        </tr>
+        <tr>
+          <td><strong>线性注意力 / SSM（Mamba 2 / GDN）</strong>（M5）</td>
+          <td>消除 \(\KV\) Cache，改用固定矩阵状态</td>
+          <td><strong>严格 \(O(1)\)</strong>（与 \(S\) 完全无关）</td>
+          <td>随 \(S\) 趋于无穷大</td>
+          <td>纯 SSM 受限；<strong>混合 Attention 后极高</strong></td>
+          <td>纯模型精确回忆弱，工业界主流为 Hybrid SSM + Attention</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区一：“Mistral 7B 有 32 层、每层窗口 W=4096，理论感受野高达 131K，所以全层滑动窗口就能完美胜任 128K 长文档问答！”</span>
+    <strong>把“理论图连通性”当成了“有效信息保真度”！</strong> 虽然第 32 层的位置 \(t\) 理论上可以通过 32 跳路径间接接收到 \(t - 131{,}072\) 处的信息，但每一跳都会经过加权平均与非线性变换，远端精确细节（如数字、专有名词、代码变量名）会在几跳之内被迅速稀释。这就是为什么现代长上下文模型（Gemma 2/3、Llama 4、DeepSeek-V4）都放弃了纯全层 SWA，转而采用<strong>混合交错全局层</strong>或<strong>动态 Top-\(k\) 稀疏检索（Lightning Indexer）</strong>。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“CLA 和 GQA/MLA 是互斥的，用了 GQA 就不能再用 CLA。”</span>
+    <strong>恰恰相反！</strong> \(\GQA\) 和 \(\MLA\) 压缩的是“每一层内部”的 \(\KV\) 宽度（\(K \cdot H\)），而 \(\CLA\) 压缩的是“跨层之间”的独立 \(\KV\) 份数（\(L\)），两条轴完全正交！图 5-3 展示的正是 <code>MQA + CLA2</code> 叠加后一举击穿原帕累托前沿的惊艳效果——理论上你甚至可以在 DeepSeek \(\MLA\) 之上叠加 \(\CLA\)（在高层复用低层的潜向量 \(c_t^{\KV}\)）来进一步压榨显存！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“线性注意力 / Mamba 2 已经把推理复杂度做到 O(1) 了，Transformer 注意力很快就会被彻底淘汰。”</span>
+    <strong>忽略了“固定状态容量 vs 非参数动态记忆”的本质差异！</strong> Softmax Attention 的 \(\KV\) Cache 实质上是一个随上下文无限扩容的<strong>非参数外部记忆库</strong>，因此能做到完美的“原样复制”和“精确键值查找”；而 SSM/线性注意力把全部历史压进固定大小的隐藏矩阵 \(S_t\)，一旦输入的信息熵超过状态矩阵容量必然发生遗忘与覆盖。因此真正的演进方向不是“SSM 消灭 Attention”，而是 <strong>Hybrid SSM/线性注意力 + 稀疏/全局 Attention</strong> 的强强联合！
+  </div>
+
+  <!-- ==================== 6 Quiz ==================== -->
+  <h2 id="sec-quiz">6 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【正交压缩算账】某 32 层 Transformer 模型（\(L=32\)），\(N=32\) 个 Query 头，头维度 \(H=128\)，BF16 精度。若输入长度 \(S=32{,}768\)，请计算单条序列的 \(\KV\) Cache 显存大小：(a) 原始 \(\MHA\)；(b) 仅用 \(\GQA\text{-}8\)；(c) 叠加 \(\GQA\text{-}8 + \CLA\text{-}2\)；(d) 再叠加“3 层局部滑动窗口（\(W=4096\)）+ 1 层全局注意力”混合交错层（即每 4 层为 1 组：前 2 层局部共享 1 份 \(W=4096\) 缓存、后 2 层中局部层仍受 \(W=4096\) 限制、但全网仅有 \(1/4\) 的有效 \(\KV\) 组需要存全长 \(32{,}768\)）——请分别算清每一步的压缩比！</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        单元素 2 字节，K+V 共 \(2 \times 2 = 4\) 字节：<br>
+        (a) <strong>原始 \(\MHA\)</strong>：\(4 \times 32768 \times 32 \times 32 \times 128 = 17{,}179{,}869{,}184\ \text{bytes} = \mathbf{16.0\ \text{GiB}}\)（\(1\times\) 基线）；<br>
+        (b) <strong>仅 \(\GQA\text{-}8\)</strong>（\(K=8\)，压缩 \(32/8 = 4\times\)）：\(16.0 / 4 = \mathbf{4.0\ \text{GiB}}\)；<br>
+        (c) <strong>叠加 \(\GQA\text{-}8 + \CLA\text{-}2\)</strong>（再压缩 \(2\times\)，累计 \(8\times\)）：\(4.0 / 2 = \mathbf{2.0\ \text{GiB}}\)（共 16 组有效 KV）；<br>
+        (d) <strong>再叠加 3:1 局部/全局混合</strong>：16 组有效 KV 中，有 4 组为全局全长（\(S=32768\)），占 \(2.0 \times \frac{4}{16} = 0.50\ \text{GiB}\)；其余 12 组为滑动窗口（\(W=4096 = S/8\)），仅占 \(2.0 \times \frac{12}{16} \times \frac{1}{8} = 0.1875\ \text{GiB}\)。合计 <strong>\(0.6875\ \text{GiB}\)</strong>（约 \(704\ \MiB\)），相对原始 \(\MHA\) 的 \(16.0\ \text{GiB}\) 实现惊人的 <strong>\(23.3\times\) 联合压缩</strong>！
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【帕累托前沿解读】在 Brandon et al. (2024) 的图 5-3（<code>cla-results.png</code>）中，请对比 <code>H64-MQA</code> 与 <code>H128-MQA-CLA2</code>、以及 <code>H32-MQA</code> 与 <code>H64-MQA-CLA2</code> 这两组实验点：(a) 为什么每一组内两个模型的每 token \(\KV\) Cache 字节数完全相等？(b) 为什么每组都是 <code>CLA2</code> 版本在验证集困惑度（PPL）上大获全胜？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>字节数完全相等的推导</strong>：单 token \(\KV\) 字节数正比于 \(\text{有效层数} \times K \times H\)。在同样采用 \(\MQA\)（\(K=1\)）的前提下，<code>H128-MQA-CLA2</code> 的有效层数减半（\(L/2\)），而头维度翻倍（\(H=128\) 对 \(64\)），乘积 \((L/2) \times 1 \times 128 = L \times 1 \times 64\)，因此每 token \(\KV\) 字节数精确相等（均为 \(\approx 5.1\ \text{KB}\)）；同理 <code>H64-MQA-CLA2</code> 与 <code>H32-MQA</code> 均为 \(\approx 2.6\ \text{KB}\)。<br>
+        (b) <strong>为什么 CLA2 版本大胜（PPL 分别低 \(0.21\) 与 \(0.48\)）</strong>：当 \(\MQA\) 把头维度硬压到 \(H=64\) 尤其是 \(H=32\) 时，每个单头注意力在极窄子空间里发生严重的表征信息瓶颈，语言建模质量断崖式下跌；而相邻两层 Transformer 的语义表征本身高度相关，跨 2 层共享一份高维（\(H=128\) 或 \(64\)）键值带来的信息损失，远小于把每一层的键值都阉割成 \(H=32\) 的损失！因此把显存预算从“冗余层数”腾挪给“更宽的头维度”，严格推进了帕累托前沿。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【系统设计 · 滑动窗口环状缓存】假设你正在实现一个采用滑动窗口注意力（\(W = 4096\)）的推理引擎。当序列生成到第 \(t = 10{,}000\) 个 token 时：(a) 如果使用 Rolling Buffer Cache，该 token 的 \(K, V\) 应写入物理槽位几号？此时缓冲区里实际存着哪一段原始 token 区间？(b) 在计算注意力点积时，对存储在环状缓冲区里的 \(K\) 施加 RoPE 位置编码有什么极其容易踩坑的细节？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>槽位与区间</strong>（按 0-indexed 记）：第 \(t = 10{,}000\) 个 token 写入物理槽位 \(10000 \bmod 4096 = \mathbf{1808}\) 号（覆写掉早就滑出窗口的第 \(10000 - 4096 = 5904\) 号 token）。此时长度为 4096 的缓冲区内实际保存着原始区间 <strong>\([5905,\, 10000]\)</strong>（共 4096 个最近 token），其中 <code>[0..1808]</code> 存的是最新的 <code>[8192..10000]</code>，而 <code>[1809..4095]</code> 存的是稍早的 <code>[5905..8191]</code>。<br>
+        (b) <strong>RoPE 踩坑警示</strong>：存入 \(\KV\) Cache 时，必须按每个 token 的<strong>真实绝对逻辑位置 \(j\)</strong>（如 \(j = 5905 \dots 10000\)）施加 RoPE，<strong>绝不能按物理槽位索引 \(j \bmod W\) 施加 RoPE</strong>！因为一旦按物理槽位旋转，当 \(t = 10000\) 查询相邻前一个 token \(j = 9999\) 与跨回绕边界的 \(j = 8191\) 时，相对位置差 \(t - j\) 会发生灾难性错乱！只要写入时就存好按真实绝对位置旋转过的 \(R_j k_j\)，查询时用 \(R_t q_t\) 做内积，就能自动精确恢复真实的相对距离 \(t - j \in [0, W-1]\)！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【前沿算账 · DeepSeek-V4 1M 上下文访存对比】设上下文长度 \(S = 1{,}000{,}000\)（1M tokens），对比以下两种单步 Decode 注意力方案每层需从 HBM 扫描的条目数：(a) 标准全序列全局注意力；(b) DeepSeek-V4 风格多级稀疏注意力：局部滑动窗口 \(W = 4096\)，\(\CSA\) 压缩倍率 \(m = 16\)（生成 \(S/m = 62{,}500\) 个压缩条目），Lightning Indexer（假设其压缩索引键维度仅为完整 KV 的 \(1/8\)）扫描全部 \(62{,}500\) 个压缩索引键并由 \(\DSA\) 选出 Top-\(k = 2048\) 个压缩 KV 条目送入主注意力。请估算方案 (b) 相对方案 (a) 的单步 HBM 访存带宽削减倍数！</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        以“1 个标准完整 KV 条目的字节数”为 1 个单位来核算单步 Decode 访存量：<br>
+        • <strong>方案 (a) 全序列全局注意力</strong>：需搬运全部 \(S = \mathbf{1{,}000{,}000}\) 个单位；<br>
+        • <strong>方案 (b) DeepSeek-V4 分层架构</strong>：<br>
+          1. <strong>Lightning Indexer 扫描</strong>：读 \(62{,}500\) 个压缩索引键，每个维度为主 KV 的 \(1/8\)，折合 \(62{,}500 / 8 = \mathbf{7{,}812.5}\) 个单位；<br>
+          2. <strong>主注意力读取</strong>：读滑动窗口 \(W = 4{,}096\) + 精选 Top-\(k = 2{,}048\)，合计 \(4{,}096 + 2{,}048 = \mathbf{6{,}144}\) 个单位；<br>
+          3. <strong>总访存量</strong>：\(7{,}812.5 + 6{,}144 = \mathbf{13{,}956.5}\) 个单位！<br>
+        • <strong>带宽削减倍数</strong>：\(1{,}000{,}000 / 13{,}956.5 \approx \mathbf{71.6\times}\)！不仅在 1M 超长上下文下砍掉了超过 98.6% 的注意力访存，还同时保住了局部无损精读与任意远端位置的动态检索能力！
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【架构思辨 · GatedDeltaNet / Mamba 2 vs Transformer】既然 Mamba 2 与 GatedDeltaNet 都能把推理时的上下文缓存压缩成与序列长度无关的 \(O(1)\) 固定矩阵状态 \(S_t\)，请解释：(a) 为什么纯 SSM 模型在“给一段 50 页合同，精准找出第 17 页的违约金账号”这类任务上依然打不过带全局注意力的模型？(b) 为什么工业界（如 Nemotron 3 Super）选择把大部分层换成 SSM、只保留少量 Attention 层？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>有限状态容量瓶颈</strong>：SSM/线性注意力把全部 \(S\) 个历史 token 压缩进一个固定尺寸的矩阵状态 \(S_t \in \mathbb{R}^{d_k \times d_v}\)（每层仅数 MB 固定容量）。根据鸽巢原理与信息论，当上下文中包含大量不可压缩的高熵细节（如陌生人名、随机账号、长代码变量名）且总信息量超过固定状态维度时，新写入的键值对必然与旧信息发生干涉与覆盖（即便 GatedDeltaNet 的遗忘门和 Delta 律也只能缓解、无法突破有限维秩上限）。而 Softmax Attention 的 \(\KV\) Cache 相当于把所有历史原文原封不动存入外部随机存取内存，可按需实现精确无损的 1 跳键值查找。<br>
+        (b) <strong>混合架构的黄金互补</strong>：语言建模中绝大多数局域语法、风格保持与渐进语义汇总并不需要回查 50 页前的随机字符，交给 \(O(1)\) 状态的 Mamba 2 / GatedDeltaNet 层可以省掉 80%–90% 的 \(\KV\) 显存与带宽；而穿插其中的少数（如 10%–20%）标准全局注意力层，则专门扮演“高精度随机检索器”，负责解决大海捞针与长程精确复制，从而在显存、吞吐与长上下文智能三者间取得近乎完美的平衡！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_04.html"><span class="dir">← 上一模块</span>模块 4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>模块 6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+  </div>
+</div></main>
+</body>
+</html>

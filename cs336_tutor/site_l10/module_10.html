@@ -1,0 +1,782 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 10 · PagedAttention（vLLM）、前缀共享与全讲总复盘 · CS336 Lecture 10</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html" class="active">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 10 · 第四部分 · 动态生产负载与推理系统引擎（收官总复盘）</div>
+  <h1>PagedAttention（vLLM）、前缀共享与全讲总复盘</h1>
+  <p class="lede">模块 9 的 Orca 连续批处理帮我们挤干了时间轴上的计算气泡，却把矛头瞬间推向了推理系统的终极硬约束——<strong>GPU HBM 显存容量</strong>。在模块 3 的 Llama 2 13B 实算中，\(B=64\) 时 \(\KV\) Cache 就吃掉了整整 \(53.7\ \GB\)，几乎顶满 80 GB H100 的天花板——而这还是在假设显存利用率 <strong>100%</strong> 的理想前提下！现实世界里，传统连续分配器因为事前不知道输出长度，只能按 <code>max_seq_len</code> 整块预留显存，导致高达 <strong>60%–80% 的 \(\KV\) 显存被内部碎片、未来预留和外部碎片吞噬</strong>，有效并发批大小 \(B\) 被硬生生砍掉三分之二。在 Lecture 10 的压轴模块里，我们逐行精读 <code>paged_attention()</code> 与 <code>main()</code> 全讲总结（trace steps 405–437），对照全部 5 张课程原图彻底吃透 UC Berkeley 里程碑系统 <strong>vLLM / PagedAttention（SOSP 2023）</strong> 的虚拟内存分页哲学、块级写时复制（Copy-on-Write）、SGLang RadixAttention、FlashDecoding 与 CUDA Graphs；最后站上全讲终点，把 10 个模块熔铸为一张贯穿<strong>屋顶线物理、有损压缩、无损投机与现代推理引擎</strong>的大统一架构总图。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-fragmentation">连续 KV 分配的灾难：三大显存碎片剖析（Steps 405–414）</a></li>
+      <li><a href="#paper-vllm">论文深读 · vLLM 与 PagedAttention（SOSP 2023）</a></li>
+      <li><a href="#sec-paging">操作系统虚拟内存的降维打击：KV Block、Block Table 与不到 4% 浪费（Steps 415–419）</a></li>
+      <li><a href="#sec-cow-sharing">跨请求前缀共享、块级 Copy-on-Write 与 SGLang RadixAttention（Steps 420–425）</a></li>
+      <li><a href="#sec-vllm-opts">生产级系统深水区：融合算子、FlashDecoding 与 CUDA Graphs（Steps 426–430）</a></li>
+      <li><a href="#sec-grand-recap">Lecture 10 全讲大统一总复盘：四大支柱、计算机系统对偶与端到端架构（Steps 431–437）</a></li>
+      <li><a href="#sec-quiz">终极综合自测题（6 题 · 贯通全讲 10 模块）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== SECTION 1 ==================== -->
+  <h2 id="sec-fragmentation">1 · 连续 \(\KV\) 分配的灾难：三大显存碎片剖析</h2>
+
+  <p>在 <code>paged_attention()</code> 开篇（trace steps 408–414），讲师一针见血地复盘了 vLLM 诞生前的行业现状（Previous status quo）：每当一条新请求进入 GPU，传统推理框架（如 FasterTransformer、原始 Orca、HuggingFace Transformers）必须为它在 HBM 中预先申请一整块<strong>物理地址连续</strong>的 \(\KV\) Cache 缓冲区，长度直接按最大上下文限制 <code>max_seq_len</code>（例如 2048 或 4096）顶格拉满——因为 PyTorch / CUDA 的标准注意力核函数默认假设同一条序列的所有 \(K, V\) 向量在内存中必须紧挨着排成一条直线，而且你根本无法提前预知这条请求会在第 10 个 token 还是第 2000 个 token 吐出 <code>&lt;eos&gt;</code>。</p>
+
+  <p>这种粗暴的“静态连续预留”会在 HBM 里制造出触目惊心的三重显存浪费。请逐像素精读课程原图 <code>paged-attention-fragmentation.png</code>（trace step 411）：</p>
+
+  <div class="diagram-box">
+    <img src="images/paged-attention-fragmentation.png" alt="传统连续 KV Cache 分配导致的内部碎片、预留浪费与外部碎片原图">
+    <div class="diagram-cap"><strong>图 10-1（课程原图 · step 411）</strong> · 传统连续 \(\KV\) Cache 分配下的 HBM 内存条剖面图（引自 Kwon et al., SOSP 2023）。请细看图中两条并存请求（Request A 最大长度 2048，Request B 最大长度 512）触目惊心的浪费明细：Request A 仅有 7 个 Prompt 槽位（<em>Four score and seven years ago our</em>）+ 2 个已生成/当前槽位（<em>fathers</em>、<em>brought</em>），却白白锁死了 2 个未来才用的 <strong>reserved</strong> 槽位（<em>forth</em>、<code>&lt;eos&gt;</code>）与高达 <strong>2,038 个永远不会被使用的内部碎片槽位（Internal fragmentation）</strong>；Request B 仅有 3 个 Prompt 槽位（<em>You only live</em>）+ 当前 <em>once</em>，却锁死了 1 个未来 <strong>reserved</strong> 槽位（<code>&lt;eos&gt;</code>）与 <strong>507 个永不使用的内部碎片槽位</strong>；而 Request A 与 Request B 之间还夹着一段因长度不等无法塞入新请求的灰色空隙——<strong>外部碎片（External fragmentation）</strong>！</div>
+  </div>
+
+  <h3>1.1 三大显存黑洞的精确分类与实测占比</h3>
+
+  <p>对照图 10-1，vLLM 论文将连续分配器的显存浪费精确拆解为三大来源——请务必区分其中最容易混淆的“内部碎片”与“预留浪费”：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>浪费类型（图中红字标注）</th>
+          <th>产生根源</th>
+          <th>图 10-1 中的具体对应槽位</th>
+          <th>为什么会直接扼杀系统吞吐量？</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. 内部碎片<br>（Internal Fragmentation）</strong></td>
+          <td>事前不知生成长度，被迫按 <code>max_seq_len</code> 顶格预留；请求提前输出 <code>&lt;eos&gt;</code> 导致尾部巨量空间从头到尾一个字节都没写过</td>
+          <td>Request A 尾部 <strong>2,038 个</strong> <code>&lt;resv&gt;</code> 槽位；Request B 尾部 <strong>507 个</strong> <code>&lt;resv&gt;</code> 槽位</td>
+          <td>占总浪费的最大头！一条只吐 10 个字的短回复，却霸占了 2048 个 token 的显存配额，相当于挤走了 200 条短请求</td>
+        </tr>
+        <tr>
+          <td><strong>2. 预留浪费<br>（Reservation Waste）</strong></td>
+          <td>这些槽位<em>未来确实会被写满</em>，但在当前迭代步尚未生成，却从第 1 步开始就一直白白锁着不让别人用</td>
+          <td>Request A 未来才生成的 2 个槽位（<em>forth</em>、<code>&lt;eos&gt;</code>）；Request B 未来生成的 1 个槽位（<code>&lt;eos&gt;</code>）</td>
+          <td>长生成任务（例如输出 1000 tokens）平均一半的生命周期里，后半段槽位都处于闲置锁定状态，浪费约 50% 动态容量</td>
+        </tr>
+        <tr>
+          <td><strong>3. 外部碎片<br>（External Fragmentation）</strong></td>
+          <td>不同请求的连续预留尺寸各异（例如 2048 与 512 交错申请与释放），在 HBM 地址空间中留下大小不一、零散不可合并的“夹缝”</td>
+          <td>Request A 与 Request B 之间的灰色未分配空隙（类似早期机械硬盘碎片）</td>
+          <td>即便所有夹缝加起来总量很大，却因为物理上不连续而无法拼出一条新请求所需的完整连续段</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="warn">
+    <span class="tag">触目惊心的实测数字 · 回扣模块 3 的 80 GB 显存账本</span>
+    Kwon et al.（SOSP 2023）在真实对话数据集上实测发现：在 FasterTransformer 与 Orca 等基于连续分配的系统里，<strong>仅有约 20.4%–38.2%（大致 20%–40%）的 \(\KV\) Cache 显存真正存储了有效 token 的 Key/Value 向量</strong>，高达 <strong>60%–80% 的宝贵 HBM 全部沦为上述三类碎片</strong>！<br>
+    代入模块 3 的 Llama 2 13B H100 精确账本感受一下后果：权重占 \(26.03\ \GB\)，80 GB H100 留给 \(\KV\) Cache 的空间约 \(53.97\ \GB\)。在 100% 理想利用率下可并发 \(B = 64\)（吞吐 \(2689.5\ \text{tok/s}\)）；但一旦陷入 30% 的碎片泥潭，有效并发立刻暴跌至 \(B \approx \lfloor 64 \times 0.30 \rfloor = \mathbf{19}\)，系统吞吐量瞬间腰斩过半！<strong>解决显存碎片，本质上就是在不改任何模型权重、零精度损失的前提下，把可支撑的并发批大小 \(B\) 硬生生扩大 2×–4×！</strong>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=405">step 405</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=406">step 406</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=407">step 407</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=408">step 408</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=409">step 409</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=410">step 410</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=411">step 411</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=412">step 412</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=413">step 413</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=414">step 414</a></div>
+
+  <!-- ==================== SECTION 2 ==================== -->
+  <h2 id="paper-vllm">2 · 论文深读 · vLLM 与 PagedAttention（SOSP 2023）</h2>
+
+  <div class="paper-card">
+    <h3>Efficient Memory Management for Large Language Model Serving with PagedAttention</h3>
+    <div class="paper-meta"><span class="org">UC Berkeley (Sky Computing Lab)</span> · Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, Ion Stoica · SOSP 2023 · <a href="https://arxiv.org/pdf/2309.06180.pdf">arXiv:2309.06180</a> · <a href="https://github.com/vllm-project/vllm">vLLM GitHub</a></div>
+    <div class="tldr">过去十年计算机系统思想反哺 AI 基础设施最惊艳的典范：把操作系统教科书里诞生于半个世纪前的<strong>虚拟内存分页（Virtual Memory Paging）</strong>与<strong>写时复制（Copy-on-Write）</strong>完整移植到 GPU \(\KV\) Cache 管理中，将显存浪费从 60%–80% 一举打穿至 <strong>&lt;4%</strong>，在同等延迟下较 FasterTransformer 提速高达 24×、较 Orca 提速 2×–4×，并直接催生了当今开源生态的事实标准引擎 <strong>vLLM</strong>。</div>
+
+    <h4>背景与核心洞见</h4>
+    <p>Orca 虽然通过连续批处理解放了调度时间轴，但在 GPU 显存层面依然是一个“无虚拟内存的裸机 DOS 系统”：每个进程（请求）必须一次性申请连续的物理内存段。作者团队敏锐地发现，大模型 \(\KV\) Cache 的动态增长特性（长度未知、逐 token 追加、需要跨进程共享只读前缀）与操作系统的进程地址空间管理<strong>完全同构</strong>！既然操作系统用“定长物理页 + 页表映射”早已彻底根治了内存碎片并实现了 <code>fork()</code> 写时复制，为什么 GPU 注意力算子不能直接读取<strong>非连续的定长 \(\KV\) 内存块（KV Blocks）</strong>？</p>
+
+    <h4>三大核心技术组件</h4>
+    <ul>
+      <li><strong>PagedAttention 算子</strong>：将单条序列的 \(\KV\) Cache 切分为固定大小（每块容纳 \(B_{\text{blk}}\) 个 token，生产默认通常为 \(B_{\text{blk}} = 16\)）的非连续物理块。定制的 GPU 注意力核函数在计算 \(Q \cdot K^\top\) 和加权求和 \(V\) 时，直接按<strong>块表（Block Table）</strong>里的物理块号逐块读取并完成在线 Softmax 归约，彻底打破“逻辑连续必须物理连续”的枷锁。</li>
+      <li><strong>逻辑块到物理块的动态按需分配</strong>：请求进入时不再按 <code>max_seq_len</code> 预留，而是只为当前 Prompt 分配恰好够用的物理块；每生成新 token，往最后一个未满块里追加，只有当该块填满第 \(B_{\text{blk}}\) 个槽位时，才向全局空闲块池申请 1 个新的物理块。由此<strong>外部碎片精确归零，预留浪费彻底消灭，内部碎片仅局限于每条序列最后那 1 个未满块（浪费率 &lt;4%）</strong>！</li>
+      <li><strong>块级前缀共享与写时复制（Block-Level CoW）</strong>：每个物理块附带一个<strong>引用计数（Reference Count）</strong>。多条共享系统提示词、并行采样（Parallel Sampling）或束搜索（Beam Search）的序列，只需让各自的逻辑块表指向<strong>同一批只读物理块</strong>即可实现零拷贝显存共享；仅当某条分支向引用计数 \(&gt; 1\) 的共享块写入新分叉 token 时，才按块触发 Copy-on-Write，复制出新物理块并令旧块引用计数减 1。</li>
+    </ul>
+
+    <h4>实测核心业绩</h4>
+    <table class="kv">
+      <thead><tr><th>对比维度</th><th>FasterTransformer / 静态分配</th><th>Orca（连续批处理 + 连续 KV）</th><th>vLLM（Continuous Batching + PagedAttention）</th></tr></thead>
+      <tbody>
+        <tr><td>有效 \(\KV\) 显存利用率</td><td>~20.4%</td><td>~20%–38%（按预留策略不同）</td><td><strong>&gt;96%（浪费率 &lt;4%）</strong></td></tr>
+        <tr><td>跨请求前缀共享能力</td><td>无</td><td>无（物理连续布局难以共享）</td><td><strong>块级零拷贝共享 + Copy-on-Write</strong>（并行采样/Beam Search 显存再降高达 55%）</td></tr>
+        <tr><td>端到端推理吞吐量（LLaMA 13B/65B 等）</td><td>1.0×（基线）</td><td>显著高于静态批处理</td><td><strong>较 FasterTransformer 高 14×–24×，较 Orca 高 2×–4×</strong></td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>PagedAttention 已经成为几乎所有现代 LLM 推理框架（vLLM、TensorRT-LLM <code>paged_kv_cache</code>、SGLang、TGI、FlashInfer）的底层默认显存布局。更重要的是，它在 Lecture 10 中揭示了一个极具启发性的跨学科研究品味：<strong>最强大的 AI 系统突破往往不是从零发明奇技淫巧，而是把操作系统、计算机体系结构沉淀了五十年的经典抽象（分页、写时复制、投机执行、缓存置换）精准地映射到 GPU 张量计算的新边界上。</strong></p>
+  </div>
+
+  <!-- ==================== SECTION 3 ==================== -->
+  <h2 id="sec-paging">3 · 操作系统虚拟内存的降维打击：\(\KV\) Block、Block Table 与 &lt;4% 浪费</h2>
+
+  <p>在 <code>lecture_10.py</code> 第 587–592 行（trace steps 415–419），讲师用“还记得操作系统里的分页吗？”一句话点题，随即展示了两张极其清晰的课程原图：先看单条序列的<strong>非连续块注意力计算（图 10-2）</strong>，再看多条并发请求共享物理显存池的<strong>逻辑-物理块表映射（图 10-3）</strong>。</p>
+
+  <div class="diagram-box">
+    <img src="images/paged-attention-blocks.png" alt="PagedAttention 非连续物理 KV 块读取与注意力计算原图">
+    <div class="diagram-cap"><strong>图 10-2（课程原图 · step 417）</strong> · PagedAttention 的单步非连续块注意力计算示意（块大小 \(B_{\text{blk}} = 4\) tokens）。左侧绿色框为当前待解码 token <em>forth</em> 的 Query 向量；右侧网格代表物理 HBM 中的 \(\KV\) 块池。逻辑上连续的句子 <em>“Four score and seven | years ago our fathers | brought forth”</em> 被切成 3 个定长块，却<strong>完全乱序、非连续</strong>地散落在物理显存的底部（Block 0）、顶部（Block 1）与中部（Block 2）！PagedAttention 核函数沿三个箭头逐块读取各块的 Key/Value 向量，利用分块在线 Softmax（与 FlashAttention 同源）直接算出与连续布局<strong>数值完全等价</strong>的注意力输出。</div>
+  </div>
+
+  <h3>3.1 操作系统虚拟内存 \(\leftrightarrow\) PagedAttention 精确同构对照</h3>
+
+  <p>如果你修过操作系统课程（如 CS140），下面这张一对一映射表会让你在 30 秒内彻底融会贯通 vLLM 的整个显存引擎：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>经典操作系统虚拟内存（OS Virtual Memory）</th>
+          <th>vLLM PagedAttention 引擎</th>
+          <th>核心工程价值</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>进程（Process）</td><td>单条推理请求 / 序列（Request / Sequence）</td><td>彼此隔离、动态启停、生命周期不可预测</td></tr>
+        <tr><td>字节（Byte）</td><td>单个 Token 的 \(\KV\) 状态向量（全层所有 \(K,V\) 头）</td><td>最小数据增长单元</td></tr>
+        <tr><td>虚拟页（Virtual Page，如 4 KB）</td><td><strong>逻辑 \(\KV\) 块（Logical KV Block）</strong>（每块 \(B_{\text{blk}}\) 个 token，如 16）</td><td>给请求呈现“从 0 到 \(S\) 连续增长”的干净视图</td></tr>
+        <tr><td>物理页帧（Physical Frame）</td><td><strong>物理 \(\KV\) 块（Physical KV Block）</strong>（预分配在 HBM 池中）</td><td>所有物理块严格等大，彻底消灭外部碎片！</td></tr>
+        <tr><td>页表（Page Table）</td><td><strong>块表（Block Table）</strong>（每条请求一张紧凑的整型映射表）</td><td>将逻辑块号 \(j\) 翻译为物理块号 + 已填槽位数</td></tr>
+        <tr><td><code>fork()</code> 写时复制（Copy-on-Write）</td><td><strong>块级前缀共享 + 引用计数 CoW</strong></td><td>多请求/多采样零拷贝共享共同前缀 \(\KV\)</td></tr>
+        <tr><td>磁盘交换分区（Swap Space）</td><td>CPU 主存（Host RAM）Swapping 或 Recomputation</td><td>并发突增显存吃紧时优雅抢占、绝不 OOM 崩溃</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="diagram-box">
+    <img src="images/paged-attention-logical.png" alt="Request A 与 Request B 的逻辑 KV 块通过块表映射到共享物理 KV 块池的原图">
+    <div class="diagram-cap"><strong>图 10-3（课程原图 · step 419）</strong> · 两条并发请求（Request A 黄色、Request B 绿色）的逻辑块与物理块映射全景。Request A 的 3 个逻辑块（<em>Four score and seven</em> / <em>years ago our fathers</em> / <em>brought</em>）经由块表映射到非连续的 <strong>Physical Block 7、1、3</strong>；Request B 的 2 个逻辑块（<em>It was the best</em> / <em>of times</em>）映射到穿插其中的 <strong>Physical Block 5、2</strong>；未使用的 Block 0、4、6、8 留在全局空闲池里随时供任何新请求按需领用！</div>
+  </div>
+
+  <h3>3.2 数学证明：为什么显存浪费率能被锁死在 &lt;4%？</h3>
+
+  <p>在分页机制下，让我们精确核算三类碎片的去向：</p>
+  <ol>
+    <li><strong>外部碎片 = 0</strong>：因为 HBM 里的所有物理块尺寸完全一致，任何 1 个空闲物理块都能分配给任何 1 条需要扩张的请求，彻底不存在“夹缝太小塞不下”的问题！</li>
+    <li><strong>未来预留浪费 = 0</strong>：只在当前最后一个逻辑块填满时，才即时分配下一个物理块，绝不为尚未生成的未来 token 提前占位！</li>
+    <li><strong>内部碎片严格封顶</strong>：对于每条活跃序列 \(i\)（当前总长度 \(S_i\)），它前面 \(\lfloor S_i / B_{\text{blk}} \rfloor\) 个物理块 100% 满载，<strong>唯一可能存在空槽的只有最后 1 个正在写入的物理块</strong>，其浪费槽位数在 \([0,\; B_{\text{blk}} - 1]\) 之间均匀分布，数学期望仅为 \(\frac{B_{\text{blk}} - 1}{2}\) 个 token！因此整个系统的期望显存浪费率为：</li>
+  </ol>
+
+  <div class="formula">\[
+    \text{Expected Waste Ratio}
+    \approx \frac{(B_{\text{blk}} - 1) / 2}{\bar{S}}
+  \]<small>代入生产典型值：块大小 \(B_{\text{blk}} = 16\) tokens，平均序列长度 \(\bar{S} = 300\text{–}500\) tokens，则期望浪费率仅为 \(\frac{7.5}{300} = \mathbf{2.5\%}\) 到 \(\frac{7.5}{500} = \mathbf{1.5\%}\)——即使在较短的 200-token 对话中也不足 <strong>3.75%（&lt; 4%）</strong>！</small></div>
+
+  <div class="note">
+    <span class="tag">工程权衡 · 块大小 \(B_{\text{blk}}\) 为什么选 16 而不是 1 或 256？</span>
+    既然 \(B_{\text{blk}}\) 越小内部碎片越少，为什么不干脆设 \(B_{\text{blk}} = 1\)（按单个 token 彻底零碎片分页）？答案在于 <strong>GPU 访存合并（Memory Coalescing）与块表元数据开销</strong>：
+    <ul>
+      <li>若 \(B_{\text{blk}}\) 过小（如 1 或 2）：每次读取 1 个 token 的 KV 就要查一次块表、发起一次随机非连续 HBM 事务，破坏 GPU 128-byte 缓存行合并访问，且块表本身体积膨胀 16×，严重拖慢注意力核函数；</li>
+      <li>若 \(B_{\text{blk}}\) 过大（如 128 或 256）：虽然读取连续性极佳，但末尾未满块的平均浪费飙升至 64–128 tokens（短序列浪费率回到 30%+），且前缀共享的粒度变粗（必须凑满 128 个完全相同的 token 才能复用 1 块）；</li>
+      <li><strong>甜蜜点 \(B_{\text{blk}} = 16\)（或 32）</strong>：恰好匹配 GPU Warp/Tensor Core 的访存合并粒度，同时将内部碎片稳稳压在 4% 以内，成为 vLLM 的经典默认配置！</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=415">step 415</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=416">step 416</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=417">step 417</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=418">step 418</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=419">step 419</a></div>
+
+  <!-- ==================== SECTION 4 ==================== -->
+  <h2 id="sec-cow-sharing">4 · 跨请求前缀共享、块级 Copy-on-Write 与 SGLang RadixAttention</h2>
+
+  <p>分页带来的惊喜远不止“消除碎片”。一旦逻辑视图与物理存储彻底解耦，<strong>让多条不同序列的逻辑块表指向同一批物理 \(\KV\) 块</strong>就变得易如反掌——这精准回应了模块 9 开篇列出的动态负载第二大特征（<em>Sequences have shared prefixes</em>，trace steps 420–425）！</p>
+
+  <p>在真实 LLM 生产与后训练（RLVR / 代码合成 / 多轮 Agent）中，跨序列前缀共享无处不在：</p>
+  <ol>
+    <li><strong>共享系统提示词与 Few-shot 示例（图 10-4）</strong>：企业级客服、翻译机器人或代码助手往往为所有用户请求挂载一段长达 1,000–10,000 tokens 的 System Prompt、工具定义（Function Calling Schemas）或 Few-shot 样例；</li>
+    <li><strong>并行采样（Parallel Sampling / Best-of-\(n\) / GRPO Rollouts，图 10-5）</strong>：在程序合成（如 Pass@\(k\)）、数学推理验证或强化学习（如 GRPO 对同一道题并发采样 \(n = 16\) 或 \(64\) 条轨迹）中，所有 \(n\) 条输出序列拥有 <strong>100% 相同的输入 Prompt</strong>！传统系统要把同一份 Prompt 的 \(\KV\) Cache 复制 \(n\) 份，而 PagedAttention 只存 <strong>1 份</strong>；</li>
+    <li><strong>束搜索（Beam Search）</strong>：每一步动态派生新候选分支、淘汰低分分支，各候选束不仅共享 Prompt，还高度共享前半段已生成的公共前缀，随树形演化不断动态分叉与释放。</li>
+  </ol>
+
+  <div class="diagram-box">
+    <img src="images/paged-attention-sharing.png" alt="Sequence A 与 Sequence B 共享 Few-shot 翻译前缀的原图">
+    <div class="diagram-cap"><strong>图 10-4（课程原图 · step 421）</strong> · 跨请求公共前缀共享示例：Sequence A 与 Sequence B 的 Prompt 头部拥有完全一致的英译法指令与 3 组 Few-shot 示范（黄色 <em>Shared prefix</em> 区域：<em>Translate English to French: "sea otter" =&gt; "loutre de mer" / "peppermint" =&gt; "menthe poivrée" / "plush girafe" =&gt; "girafe en peluche"</em>），仅在末尾 <em>Task input</em> 分叉为 <code>"cheese" =&gt;</code> 与 <code>"I love you" =&gt;</code>，并分别生成输出 <code>"fromage"</code> 与 <code>"Je t'amie"</code>（注：原论文插图沿用早期示例拼写）。由于前缀完全相同，其对应的 \(\KV\) 块只需算一次、存一份，双双省去重复 Prefill 计算与显存！</div>
+  </div>
+
+  <h3>4.1 块级写时复制（Block-Level Copy-on-Write）逐帧推演</h3>
+
+  <p>当共享前缀的末尾恰好没有对齐块边界时（例如 Prompt 有 7 个 token，块大小 \(B_{\text{blk}} = 4\)，第 0 块满 4 个 token，第 1 块只填了 3 个 token 还空着 1 个槽位），两条并行采样的分支马上都要往第 1 块的第 4 个槽位里写各自不同的新 token——此时如果不加保护，后写者就会把先写者的数据覆盖损坏！vLLM 借用操作系统 <code>fork()</code> 的绝招：<strong>引用计数（Reference Count）+ 块级写时复制（Copy-on-Write, CoW）</strong>。请对照课程原图 <code>paged-attention-parallel.png</code>（图 10-5）与我们的元数据机制剖析图（图 10-6）逐帧追踪：</p>
+
+  <div class="diagram-box">
+    <img src="images/paged-attention-parallel.png" alt="并行采样 Sample A1 与 Sample A2 触发块级写时复制 Copy-on-Write 与引用计数递减的原图">
+    <div class="diagram-cap"><strong>图 10-5（课程原图 · step 425）</strong> · 并行采样中的块级 Copy-on-Write（CoW）实战！<code>Sample A1</code> 与 <code>Sample A2</code> 共享 7-token Prompt <em>“Four score and seven years ago our”</em>：两者的逻辑 Block 0 共同指向只读的 <strong>Physical Block 7</strong>（<code>Ref count = 2</code>，全程零拷贝！）；最初两者的逻辑 Block 1 也都指向 <strong>Physical Block 1</strong>（<code>years | ago | our | [空]</code>，<code>Ref count = 2</code>）。现在，<code>Sample A1</code> 生成了 <em>fathers</em>，<code>Sample A2</code> 生成了 <em>mothers</em>——向引用计数为 2 的共享物理块写入触发 <strong>Copy-on-write</strong>（图中红色弯箭头）：vLLM 立刻分配全新的 <strong>Physical Block 3</strong>，把 <code>years | ago | our</code> 拷贝过去并填入 <em>fathers</em>，将 Sample A1 的逻辑 Block 1 指针改道至 Block 3（旧指针变虚线），同时将 Physical Block 1 的引用计数递减为 <strong><code>Ref count: 2 → 1</code></strong>，于是 Sample A2 便可以安全地原地写入 <em>mothers</em>！</div>
+  </div>
+
+  <!-- 原创高清 SVG 10-1：Logical-to-Physical Block Table & CoW Reference Counting 内部数据结构全景 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="PagedAttention 块表数据结构、物理块引用计数与 Copy-on-Write 状态流转剖析图">
+      <defs>
+        <marker id="arr-m10" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+        <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2b6cb0"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="840" height="370" rx="10" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">PagedAttention 内部数据结构：Block Table 映射、Ref Count 与 Copy-on-Write 机制</text>
+      <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">完整对应图 10-5 的 Sample A1（写入 fathers）与 Sample A2（写入 mothers）分叉瞬间</text>
+
+      <!-- 左栏：Sample A1 Block Table -->
+      <rect x="20" y="58" width="218" height="140" rx="8" fill="#ffffff" stroke="#d97706" stroke-width="1.3"/>
+      <text x="129" y="78" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#b45309">Sample A1 · Block Table</text>
+      <g font-family="ui-monospace,Menlo,monospace" font-size="9.2">
+        <rect x="32" y="88" width="194" height="22" fill="#faf4e1" stroke="#e5dfd0"/>
+        <text x="64" y="103" text-anchor="middle" font-weight="700" fill="#4c4636">Logic#</text>
+        <text x="128" y="103" text-anchor="middle" font-weight="700" fill="#4c4636">Phys#</text>
+        <text x="190" y="103" text-anchor="middle" font-weight="700" fill="#4c4636">Filled</text>
+
+        <rect x="32" y="110" width="194" height="26" fill="#eef5ff" stroke="#e5dfd0"/>
+        <text x="64" y="127" text-anchor="middle" fill="#2a251d">L-Blk 0</text>
+        <text x="128" y="127" text-anchor="middle" font-weight="700" fill="#2b6cb0">P-Blk 7</text>
+        <text x="190" y="127" text-anchor="middle" fill="#4c4636">4 / 4</text>
+
+        <rect x="32" y="136" width="194" height="26" fill="#fef3c7" stroke="#d97706"/>
+        <text x="64" y="153" text-anchor="middle" fill="#2a251d">L-Blk 1</text>
+        <text x="128" y="153" text-anchor="middle" font-weight="700" fill="#a1522c">1 → 3</text>
+        <text x="190" y="153" text-anchor="middle" fill="#4c4636">4 / 4</text>
+
+        <text x="129" y="182" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#b45309">触发 CoW：L-Blk 1 改指 P-Blk 3</text>
+      </g>
+
+      <!-- 左下：Sample A2 Block Table -->
+      <rect x="20" y="212" width="218" height="140" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="129" y="232" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">Sample A2 · Block Table</text>
+      <g font-family="ui-monospace,Menlo,monospace" font-size="9.2">
+        <rect x="32" y="242" width="194" height="22" fill="#e9f2ee" stroke="#e5dfd0"/>
+        <text x="64" y="257" text-anchor="middle" font-weight="700" fill="#4c4636">Logic#</text>
+        <text x="128" y="257" text-anchor="middle" font-weight="700" fill="#4c4636">Phys#</text>
+        <text x="190" y="257" text-anchor="middle" font-weight="700" fill="#4c4636">Filled</text>
+
+        <rect x="32" y="264" width="194" height="26" fill="#eef5ff" stroke="#e5dfd0"/>
+        <text x="64" y="281" text-anchor="middle" fill="#2a251d">L-Blk 0</text>
+        <text x="128" y="281" text-anchor="middle" font-weight="700" fill="#2b6cb0">P-Blk 7</text>
+        <text x="190" y="281" text-anchor="middle" fill="#4c4636">4 / 4</text>
+
+        <rect x="32" y="290" width="194" height="26" fill="#e9f2ee" stroke="#1f5a4c"/>
+        <text x="64" y="307" text-anchor="middle" fill="#2a251d">L-Blk 1</text>
+        <text x="128" y="307" text-anchor="middle" font-weight="700" fill="#1f5a4c">P-Blk 1</text>
+        <text x="190" y="307" text-anchor="middle" fill="#4c4636">4 / 4</text>
+
+        <text x="129" y="336" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#1f5a4c">P-Blk 1 现已独占（ref=1），原地写入</text>
+      </g>
+
+      <!-- 中右栏：GPU HBM Physical KV Block Pool -->
+      <rect x="292" y="58" width="356" height="294" rx="8" fill="#ffffff" stroke="#4c4636" stroke-width="1.3"/>
+      <text x="470" y="78" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">GPU HBM 物理 KV 块池（Physical Block Pool）</text>
+
+      <!-- 物理块 1 -->
+      <rect x="308" y="92" width="234" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="316" y="109" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#1f5a4c">P-Blk 1</text>
+      <text x="372" y="109" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#2a251d">[years | ago | our | </text>
+      <text x="480" y="109" font-family="ui-monospace,Menlo,monospace" font-size="9" font-weight="700" fill="#1f5a4c">mothers]</text>
+      <text x="316" y="127" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">原共享块 → A1 迁出后归 A2 独占</text>
+      <rect x="550" y="98" width="84" height="32" rx="5" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="592" y="112" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" font-weight="700" fill="#a1522c">ref: 2 → 1</text>
+      <text x="592" y="124" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#78705d">已安全可写</text>
+
+      <!-- 物理块 3 (CoW 新副本) -->
+      <rect x="308" y="156" width="234" height="44" rx="5" fill="#fef3c7" stroke="#d97706" stroke-width="1.4"/>
+      <text x="316" y="173" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#b45309">P-Blk 3</text>
+      <text x="372" y="173" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#2a251d">[years | ago | our | </text>
+      <text x="480" y="173" font-family="ui-monospace,Menlo,monospace" font-size="9" font-weight="700" fill="#b45309">fathers]</text>
+      <text x="316" y="191" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#b45309">CoW 从 Free List 新分配并拷贝前 3 槽</text>
+      <rect x="550" y="162" width="84" height="32" rx="5" fill="#faf4e1" stroke="#d97706"/>
+      <text x="592" y="176" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" font-weight="700" fill="#b45309">ref: 0 → 1</text>
+      <text x="592" y="188" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#78705d">A1 独占副本</text>
+
+      <!-- CoW 弯箭头 P-Blk 1 -> P-Blk 3 -->
+      <path d="M 308 122 C 280 132 280 166 306 176" stroke="#a1522c" stroke-width="2" fill="none" marker-end="url(#arr-red)"/>
+      <text x="275" y="152" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.6" font-weight="700" fill="#a1522c">CoW</text>
+
+      <!-- 物理块 7 (只读共享前缀) -->
+      <rect x="308" y="220" width="234" height="44" rx="5" fill="#eef5ff" stroke="#2b6cb0" stroke-width="1.4"/>
+      <text x="316" y="237" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#2b6cb0">P-Blk 7</text>
+      <text x="372" y="237" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#2a251d">[Four | score | and | seven]</text>
+      <text x="316" y="255" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#2b6cb0">已满共享前缀块 · 全程只读零拷贝！</text>
+      <rect x="550" y="226" width="84" height="32" rx="5" fill="#dbeafe" stroke="#2b6cb0"/>
+      <text x="592" y="240" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" font-weight="700" fill="#2b6cb0">ref = 2</text>
+      <text x="592" y="252" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#1e40af">A1 &amp; A2 共享</text>
+
+      <!-- 物理空闲块 -->
+      <rect x="308" y="284" width="326" height="52" rx="5" fill="#faf8f3" stroke="#b5ae9c" stroke-dasharray="4,3"/>
+      <text x="471" y="304" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" font-weight="700" fill="#78705d">Free Block Pool: [P-Blk 0, 2, 4, 5, 6, 8, ...]</text>
+      <text x="471" y="322" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">引用计数归 0（ref == 0）时 O(1) 立刻归还空闲链表 · 零外部碎片</text>
+
+      <!-- 连接箭头：Block Table -> Physical Blocks -->
+      <!-- A1 L-Blk 0 -> P-Blk 7 -->
+      <path d="M 226 123 C 260 123 260 236 306 236" stroke="#2b6cb0" stroke-width="1.3" fill="none" marker-end="url(#arr-blue)"/>
+      <!-- A1 L-Blk 1 -> P-Blk 3 -->
+      <path d="M 226 149 C 254 149 266 170 306 170" stroke="#a1522c" stroke-width="1.6" fill="none" marker-end="url(#arr-red)"/>
+      <!-- A2 L-Blk 0 -> P-Blk 7 -->
+      <path d="M 226 277 C 260 277 265 248 306 248" stroke="#2b6cb0" stroke-width="1.3" fill="none" marker-end="url(#arr-blue)"/>
+      <!-- A2 L-Blk 1 -> P-Blk 1 -->
+      <path d="M 226 303 C 268 303 272 114 306 114" stroke="#1f5a4c" stroke-width="1.4" fill="none" marker-end="url(#arr-m10)"/>
+
+      <!-- 最右栏：CoW 算法规则卡 -->
+      <rect x="664" y="58" width="156" height="294" rx="8" fill="#f3efe5" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="742" y="80" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">块管理器 4 条铁律</text>
+      <text x="676" y="106" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#2b6cb0">1. 只读共享（ref &gt; 1）</text>
+      <text x="676" y="121" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">相同前缀直接递增 ref，</text>
+      <text x="676" y="134" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">不占额外 HBM。</text>
+
+      <text x="676" y="162" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">2. 写时触发 CoW</text>
+      <text x="676" y="177" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">写入前检查 ref &gt; 1？</text>
+      <text x="676" y="190" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">若是：分配新块、拷贝</text>
+      <text x="676" y="203" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">旧块、旧 ref--、改表。</text>
+
+      <text x="676" y="231" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">3. 原地快写（ref == 1）</text>
+      <text x="676" y="246" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">独占块直接追加槽位，</text>
+      <text x="676" y="259" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">零拷贝、零额外开销。</text>
+
+      <text x="676" y="287" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#605690">4. 逐出自动回收</text>
+      <text x="676" y="302" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">请求 EOS 时遍历块表</text>
+      <text x="676" y="315" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">全部 ref--；归 0 即回</text>
+      <text x="676" y="328" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">收（或入前缀缓存池）。</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 10-6</strong> · PagedAttention 块管理器（Block Manager）的底层元数据流转全景。注意每个物理块只需要 1 个整数引用计数 <code>ref</code>，所有共享、分叉与回收操作都在 CPU 端以 \(O(1)\) 字典/链表操作完成，只有真正发生未对齐分叉写入的那唯一 1 个物理块才需执行一次微小块内 GPU 拷贝（例如仅拷贝 16 个 token 的 KV，耗时微秒级）。</div>
+  </div>
+
+  <h3>4.2 从 vLLM 前缀共享到 SGLang RadixAttention：多轮 Agent 时代的持久前缀缓存</h3>
+
+  <p>在模块 1（<code>lecture_10.py</code> L84，trace step 23），讲师特意并列介绍了来自 UC Berkeley 的两位“双子星”开源引擎：<strong>vLLM（开创 PagedAttention）</strong>与 <strong>SGLang（开创 RadixAttention，适合 Agentic 负载）</strong>。它们在前缀共享上的演进关系非常值得放在这里对比收束：</p>
+
+  <ul>
+    <li><strong>vLLM 原始前缀共享与自动前缀缓存（APC）</strong>：vLLM 初版已支持同一批次内或手工指定系统提示词的块级共享；后续版本通过<strong>基于内容哈希的自动前缀缓存（Automatic Prefix Caching, APC）</strong>，以每块前序所有 token 的链式哈希值为 Key，将已逐出请求的物理块保留在空闲链表中作为缓存——新请求到达时若块哈希命中，直接复用 \(\KV\) 并省去重复 Prefill！</li>
+    <li><strong>SGLang RadixAttention（Zheng et al., NeurIPS 2024）</strong>：针对多轮对话、ReAct 工具调用、Tree-of-Thoughts 与多 Agent 协作等存在<strong>跨请求、跨时间窗口、树状分叉复用</strong>的场景，SGLang 更进一步：把所有历史未驱逐的 \(\KV\) 块组织成一棵常驻显存的 <strong>基数树（Radix Tree / 压缩前缀树）</strong>，配合 <strong>LRU（最近最少使用）逐出策略</strong>与<strong>缓存感知调度器（Cache-Aware Scheduler）</strong>——调度器优先把命中同一棵前缀子树的新请求聚在一起批处理，避免频繁把热前缀刚算完就换出！在复杂 Agent 工作流上，RadixAttention 可将重复 Prefill 计算削减 80% 以上，端到端吞吐最高再提升 5×。</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=420">step 420</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=421">step 421</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=422">step 422</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=423">step 423</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=424">step 424</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=425">step 425</a></div>
+
+  <!-- ==================== SECTION 5 ==================== -->
+  <h2 id="sec-vllm-opts">5 · 生产级系统深水区：融合算子、FlashDecoding 与 CUDA Graphs</h2>
+
+  <p>写完块管理器只是完成了“逻辑正确”；要想让 vLLM 真正跑出贴近 H100 理论屋顶线的极致延迟与吞吐，还必须扫清 GPU 核函数执行与 CPU 调度开销上的三大硬骨头。在 <code>lecture_10.py</code> 第 602–606 行（trace steps 426–429），讲师精炼地点出了 vLLM 的三项核心底层工程优化：</p>
+
+  <h3>5.1 融合块读取与注意力核函数（Fused Block-Gather + Attention Kernel）</h3>
+  <p>一个天真的 PagedAttention 实现方式是：先启动一个 Gather CUDA Kernel，按 Block Table 把分散的物理块拷贝拼接成一个临时的连续张量，再调标准注意力 Kernel。这种“先拷贝、再计算”会直接让 HBM 访存流量<strong>凭空翻倍</strong>（写一遍临时连续块 + 读一遍临时连续块），在访存受限的解码阶段无异于自杀！vLLM 编写了高度优化的<strong>单核融合 PagedAttention CUDA Kernel</strong>：GPU 线程块直接查片上 Block Table，将分散物理块流式加载进高速寄存器 / Shared Memory，边读边做 \(Q \cdot K^\top\) 点积、在线 Softmax 与 \(V\) 累加，中间<strong>零额外 HBM 拷贝</strong>，同时削减了额外的 Kernel Launch 开销。</p>
+
+  <h3>5.2 紧跟前沿注意力核函数：从 FlashAttention 到 FlashDecoding</h3>
+  <p>我们在模块 2 与 Lecture 6 中熟知的 <strong>FlashAttention-2</strong> 在训练和长序列 Prefill 上威力无穷——它把并行线程块切分在 <code>(batch size B, num heads N, query blocks)</code> 三个维度上。但在<strong>小批量长上下文解码（Decode，\(T = 1\)）</strong>场景下，FlashAttention-2 却会突然“瘸腿”：</p>
+
+  <div class="formula">\[
+    \text{FlashAttention-2 解码并行度} = B \times N_{\text{kv}}
+    \qquad\text{vs}\qquad
+    \text{H100 拥有 } \mathbf{132\text{ 个 SM（流式多处理器）}}
+  \]<small>举个致命算例：当 \(B = 1\)（低延迟单用户）、Llama 3 8B / 70B 采用 \(\GQA\ K = 8\) 个 KV 头、上下文长达 \(S = 64\text{K}\) 时，原始 FlashAttention-2 只派发出极少线程块（甚至仅 8–32 个），超过 <strong>75%–90% 的 H100 SM 在原地晒太阳</strong>，实测 HBM 带宽利用率跌破 20%！</small></div>
+
+  <p><strong>FlashDecoding（Dao et al., 2023；及其继任者 FlashAttention-3 / FlashInfer）</strong>给出了极为干脆的解法：<strong>沿着长长的 \(\KV\) 序列长度维度 \(S\) 做切分（Split-K / Split-KV）</strong>！</p>
+  <ol>
+    <li><strong>阶段一（并行局部注意力）</strong>：把长度为 \(S\) 的历史 \(\KV\) Cache 切成 \(M\) 段（例如每段 2048 tokens，分摊到全部 132 个 SM 上并行读取），每个 SM 独立计算自己负责那一段的局部加权输出 \(O_m\) 与局部 Log-Sum-Exp 归一化因子 \(\ell_m\)；</li>
+    <li><strong>阶段二（轻量全局归约）</strong>：启动一个极小的归约 Kernel，用精确的 Online Softmax 合并公式将 \(M\) 份 \((O_m, \ell_m)\) 合并成最终精确输出 \(O\)。</li>
+  </ol>
+  <p>结果：即便在 \(B = 1\) 的超长上下文解码下，全卡 132 个 SM 也能同步全速拉满 \(3.35\ \TB/\text{s}\) HBM 带宽，将长上下文 Decode 注意力提速高达 <strong>8×</strong>！</p>
+
+  <h3>5.3 CUDA Graphs：彻底消灭 Python / CPU 核函数启动开销</h3>
+  <p>在模块 3 的实算中，Llama 2 13B（GQA \(K=8, B=1\)）每生成 1 个 token 的理论 GPU 计算时间仅有区区 <strong>\(7\text{–}8\ \ms\)</strong>，摊到 40 层 Transformer 上，<strong>每一层耗时不到 \(200\ \us\)</strong>，而像 <code>RMSNorm</code>、<code>RoPE</code>、<code>Residual Add</code>、<code>SwiGLU</code> 这种小算子每个只需 <strong>\(3\text{–}10\ \us\)</strong>！然而，在 Python + PyTorch 默认的 Eager 模式下，CPU 每通过驱动向 GPU 提交一次 CUDA Kernel Launch，就会产生约 <strong>\(10\text{–}20\ \us\)</strong> 的调度延迟——当几十层 × 每层十余个小算子（共 400–600 次 Kernel Launch）串行发射时，<strong>CPU 发射指令的速度竟然追不上 GPU 算完的速度</strong>，GPU 沦为“算 5 微秒、等 CPU 15 微秒”的停顿状态（CPU-bound）！</p>
+
+  <p><strong>CUDA Graphs</strong> 的解法堪称“把几百张散装支票打包成一张一次性本票”：</p>
+  <ul>
+    <li><strong>预录制（Capture）</strong>：服务启动预热时，在 GPU 上试跑一遍完整的前向图，CUDA 驱动将全部 500 多个算子的依赖关系、指针与参数录制为一张静态的 GPU 执行有向无环图（DAG）；</li>
+    <li><strong>单次重放（Replay）</strong>：线上每一步解码只需向 GPU 拷贝更新后的输入张量与 Block Table 元数据，然后 CPU 仅发出<strong>1 次</strong> <code>cudaGraphLaunch()</code> 调用，GPU 便自主一口气跑完所有 40 层算子，将 CPU 启动开销从几毫秒直降至数十微秒！</li>
+    <li><strong>动态批大小的巧妙适配</strong>：由于 CUDA Graphs 要求张量形状静态固定，而连续批处理的实时并发度 \(B\) 随时在变，vLLM 在启动时会预先录制一串<strong>离散阶梯批大小</strong>（例如 \(B \in \{1, 2, 4, 8, 16, 24, 32, \dots, 256\}\)）的 CUDA Graphs；运行时若当前 Decode 批次为 \(B = 19\)，只需补 5 个轻量虚拟占位槽对齐到 \(B = 24\) 的已录制图直接重放即可，既享受零 CPU 开销，又保持连续批处理的动态灵活性！</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=426">step 426</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=427">step 427</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=428">step 428</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=429">step 429</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=430">step 430</a></div>
+
+  <!-- ==================== SECTION 6: GRAND RECAP ==================== -->
+  <h2 id="sec-grand-recap">6 · Lecture 10 全讲大统一总复盘：四大支柱、系统对偶与端到端架构</h2>
+
+  <p>走完 437 步可执行讲稿，回望 <code>lecture_10.py</code> 最后 6 行收官总结（trace steps 431–437）：</p>
+  <ol>
+    <li><strong>推理至关重要</strong>（实际产品服务、模型评测、强化学习大规模采样）；</li>
+    <li><strong>物理特征与训练截然不同</strong>（访存受限 memory-bound + 流量高度动态 dynamic）；</li>
+    <li><strong>核心优化工具箱</strong>（新架构压缩 KV、低比特量化、剪枝与蒸馏、投机采样）；</li>
+    <li><strong>来自经典计算机系统的灵感</strong>（投机执行 Speculative Execution、虚拟内存分页 Paging）；</li>
+    <li><strong>新架构蕴含巨大的未来潜力</strong>（打破自回归逐 token 串行与线性增长 KV Cache 的新范式）。</li>
+  </ol>
+
+  <p>现在，让我们把从模块 1 到模块 10 的全部数学公式、SymPy 精确算例、核心论文与系统机制熔铸为一幅全景蓝图（图 10-7）和两张首席架构师随身速查总表！</p>
+
+  <!-- 原创高清 SVG 10-2：现代端到端大模型推理引擎四层全景架构与 Lecture 10 全讲大统一图 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 445" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="现代端到端大模型推理系统四层全景架构图，贯通 Lecture 10 全部 10 个模块">
+      <defs>
+        <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4c4636"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="840" height="445" rx="10" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">现代大模型推理系统端到端全景栈 · Lecture 10 四大支柱大统一</text>
+      <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">所有技术共同围攻同一条屋顶线瓶颈：latency = (参数字节 + B × 单序列 KV) / HBM 带宽</text>
+
+      <!-- 第一层：请求接入与动态调度层 (M9 + M10) -->
+      <rect x="20" y="56" width="800" height="74" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <rect x="20" y="56" width="136" height="74" rx="8" fill="#1f5a4c"/>
+      <text x="88" y="88" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#fff">第四支柱 · 动态调度</text>
+      <text x="88" y="106" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#d1fae5">Module 9 &amp; 10</text>
+
+      <rect x="170" y="68" width="186" height="50" rx="6" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="263" y="87" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Orca 连续批处理</text>
+      <text x="263" y="104" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">迭代级即插即走 + [17, H] 零填充</text>
+
+      <rect x="372" y="68" width="210" height="50" rx="6" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="477" y="87" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Chunked Prefill / P-D 分离</text>
+      <text x="477" y="104" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">消除长 Prefill 卡顿 · 隔离 TTFT/ITL</text>
+
+      <rect x="598" y="68" width="208" height="50" rx="6" fill="#e9f2ee" stroke="#1f5a4c"/>
+      <text x="702" y="87" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">RadixAttention / APC 路由</text>
+      <text x="702" y="104" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">LRU 前缀树复用 · 缓存感知调度</text>
+
+      <!-- 向下箭头 -->
+      <line x1="420" y1="130" x2="420" y2="146" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr-g)"/>
+
+      <!-- 第二层：无损解码加速层 (M8) -->
+      <rect x="20" y="148" width="800" height="66" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.4"/>
+      <rect x="20" y="148" width="136" height="66" rx="8" fill="#605690"/>
+      <text x="88" y="177" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#fff">第三支柱 · 无损投机</text>
+      <text x="88" y="195" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#e9e5f8">Module 8</text>
+
+      <rect x="170" y="159" width="308" height="44" rx="6" fill="#f0edf8" stroke="#605690"/>
+      <text x="324" y="177" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#605690">投机采样（Speculative Sampling）</text>
+      <text x="324" y="193" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">小模型猜 K 步 + 大模型一次并行验证 + 拒绝修正精确保真</text>
+
+      <rect x="494" y="159" width="312" height="44" rx="6" fill="#f0edf8" stroke="#605690"/>
+      <text x="650" y="177" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#605690">现代草稿演进：Medusa &amp; EAGLE</text>
+      <text x="650" y="193" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">多头并行预测 / 复用目标特征层，打破单步 T=1 访存宿命</text>
+
+      <!-- 向下箭头 -->
+      <line x1="420" y1="214" x2="420" y2="230" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr-g)"/>
+
+      <!-- 第三层：模型与表示有损压缩层 (M4–M7) -->
+      <rect x="20" y="232" width="800" height="74" rx="8" fill="#ffffff" stroke="#d97706" stroke-width="1.4"/>
+      <rect x="20" y="232" width="136" height="74" rx="8" fill="#b45309"/>
+      <text x="88" y="264" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#fff">第二支柱 · 有损瘦身</text>
+      <text x="88" y="282" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#fef3c7">Module 4–7</text>
+
+      <rect x="170" y="244" width="212" height="50" rx="6" fill="#faf4e1" stroke="#d97706"/>
+      <text x="276" y="263" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#b45309">KV 架构压缩（砍单序列 KV）</text>
+      <text x="276" y="280" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.7" fill="#4c4636">GQA · MLA (16384→576) · CLA · 滑窗 · DS-v4</text>
+
+      <rect x="396" y="244" width="198" height="50" rx="6" fill="#faf4e1" stroke="#d97706"/>
+      <text x="495" y="263" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#b45309">低比特量化（砍每参数字节）</text>
+      <text x="495" y="280" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.7" fill="#4c4636">FP8 / INT8 / INT4 · GPTQ · AWQ (4×省存)</text>
+
+      <rect x="608" y="244" width="198" height="50" rx="6" fill="#faf4e1" stroke="#d97706"/>
+      <text x="707" y="263" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#b45309">剪枝与蒸馏（砍总参数量）</text>
+      <text x="707" y="280" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.7" fill="#4c4636">NVIDIA Minitron（1024 校准 + KD 修复）</text>
+
+      <!-- 向下箭头 -->
+      <line x1="420" y1="306" x2="420" y2="322" stroke="#4c4636" stroke-width="1.6" marker-end="url(#arr-g)"/>
+
+      <!-- 第四层：底层显存、核函数与硬件屋顶线底座 (M1–M3 + M10) -->
+      <rect x="20" y="324" width="800" height="106" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.4"/>
+      <rect x="20" y="324" width="136" height="106" rx="8" fill="#a1522c"/>
+      <text x="88" y="368" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#fff">第一支柱 + 底层引擎</text>
+      <text x="88" y="386" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#fde6d8">M1–M3 &amp; M10 底座</text>
+
+      <rect x="170" y="336" width="204" height="44" rx="6" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="272" y="354" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">PagedAttention 块池</text>
+      <text x="272" y="370" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">非连续 16-tok 块 · 浪费 &lt;4% · CoW</text>
+
+      <rect x="388" y="336" width="204" height="44" rx="6" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="490" y="354" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">FlashDecoding &amp; 融合核</text>
+      <text x="490" y="370" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">沿序列 S 切分喂饱 132 SM · 零拷贝</text>
+
+      <rect x="606" y="336" width="200" height="44" rx="6" fill="#fbf0e5" stroke="#a1522c"/>
+      <text x="706" y="354" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">CUDA Graphs 静态图重放</text>
+      <text x="706" y="370" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#4c4636">消除 Python/CPU 发射延迟瓶颈</text>
+
+      <!-- 最底硬件屋顶线标尺 -->
+      <rect x="170" y="390" width="636" height="30" rx="5" fill="#2a251d"/>
+      <text x="488" y="409" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.6" font-weight="700" fill="#faf8f3">硬件物理底座（NVIDIA H100）：989 TFLOP/s BF16 · 3.35 TB/s HBM3 · 80 GB 显存 · 屋顶线拐点 AI = 295 FLOP/byte</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 10-7</strong> · 现代大模型推理系统四层端到端全景栈，将 Lecture 10 全部 10 个模块严密编织成一台统一运转的机器：底层硬件屋顶线定义物理规则（M1–M3），有损瘦身直接压缩权重与 \(\KV\) 字节（M4–M7），投机采样无损倍增每步产出（M8），连续批处理 + PagedAttention + FlashDecoding + CUDA Graphs 榨干动态并发下的每一字节 HBM 带宽（M9–M10）。</div>
+  </div>
+
+  <h3>6.1 Lecture 10 全讲 10 模块四大支柱总览表</h3>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>支柱 / 模块</th>
+          <th>Trace 步骤</th>
+          <th>核心公式 / 精确数值（已与 <code>lecture_10.json</code> 对齐）</th>
+          <th>代表方法与文献</th>
+          <th>直击的物理瓶颈</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>支柱一 · 物理账本</strong><br>M1–M3</td>
+          <td><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">1–224</a></td>
+          <td>H100 拐点 \(989/3.35 \approx \mathbf{295.22}\)；\(\MLP\ \AI = B T\)，\(\Attn\ \AI = \frac{ST}{S+T}\)（Decode \(&lt; 1\)）；Llama 2 13B：\(b_1\ 26.87\ \GB / 8.02\ \ms / 124.7\ \text{tok/s}\)，\(b_{64}\ 79.72\ \GB / 23.80\ \ms / 2689.5\ \text{tok/s}\)，\(b_{256}\ 240.78\ \GB\) OOM</td>
+          <td>Scaling Book · vLLM / SGLang / TRT-LLM / llama.cpp</td>
+          <td>确立推理核心矛盾：Prefill 算力受限 vs Decode 访存受限，以及 \(B\) 决定的延迟-吞吐权衡</td>
+        </tr>
+        <tr>
+          <td><strong>支柱二 · 有损捷径（KV）</strong><br>M4–M5</td>
+          <td><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=225">225–286</a></td>
+          <td>\(\GQA\ K=8\) 令 13B 单序列 \(\KV\) 降 5×（\(838.9 \to 167.8\ \MB\)），\(b_{256}\) 降为 \(65.63\ \GB\) 塞入单卡且吞吐达 \(\mathbf{13068.2\ \text{tok/s}}\)；\(\MLA\) 将 \(16384 \to 512 + 64 = \mathbf{576}\)（降 96.5% 维）；滑窗缓存 \(O(1)\)</td>
+          <td>GQA (2023) · DeepSeek-V2 MLA (2024) · CLA (2024) · Mistral/Longformer · DeepSeek-V4 (\(\CSA/\DSA/\HCA\))</td>
+          <td>直接削减公式中 \(B \cdot \KV_{\text{seq}}\) 项，释放显存以扩大并发 \(B\) 并压低单步读 KV 耗时</td>
+        </tr>
+        <tr>
+          <td><strong>支柱二 · 有损捷径（权重）</strong><br>M6–M7</td>
+          <td><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=287">287–340</a></td>
+          <td>量化算例 \(x=5.2342 \to x_{\text{quant}}=\mathbf{56} \to x_{\text{approx}}=\mathbf{5.2}\)；\(\AWQ\) 保护 0.1–1% 显著权重，fp16\(\to\)int3 省 <strong>4× 显存、3.2× 提速</strong>；Minitron <strong>1024</strong> 样本评估剪枝 + 蒸馏修复</td>
+          <td>FP8-LM (2023) · GPTQ (2022) · AWQ (2023) · NVIDIA Minitron (2024)</td>
+          <td>直接削减公式中模型参数体积 \(P_{\text{bytes}}\)（降低每参数字节或总参数量），降低 \(B=1\) 延迟下界</td>
+        </tr>
+        <tr>
+          <td><strong>支柱三 · 无损捷径</strong><br>M8</td>
+          <td><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=341">341–379</a></td>
+          <td>\(\{A,B\}\) 构造与一般分布证明：接收率 \(\min(1, q/p)\) + 残差 \(\operatorname{norm}(\max(q-p, 0))\) 严格保真 \(P(\text{sample}=x) \equiv q(x)\)；70B/8B 与 8B/1B 经典配对</td>
+          <td>Leviathan+ (2022) · Chen+ (2023) · Medusa (2024) · EAGLE (2024)</td>
+          <td>把单步 \(T=1\) 串行生成转化为单步 \(T=K+1\) 并行验证，零精度损失打破访存延迟天花板</td>
+        </tr>
+        <tr>
+          <td><strong>支柱四 · 动态系统</strong><br>M9–M10</td>
+          <td><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=380">380–437</a></td>
+          <td>Orca 打包 \([3,H],[9,H],[5,H] \to \mathbf{[17, H]}\) 零填充（吞吐最高 36.9×）；PagedAttention 将 \(\KV\) 浪费从 60%–80% 砍至 <strong>&lt;4%</strong>，CoW 前缀共享省存最高 55%</td>
+          <td>Orca (OSDI 2022) · vLLM (SOSP 2023) · Sarathi-Serve · DistServe · SGLang · FlashDecoding · CUDA Graphs</td>
+          <td>在真实动态流量中消除时间气泡、补零浪费、显存碎片与 CPU 发射开销，让理论并发真正落地</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>6.2 计算机系统与大模型推理的五大经典对偶（Systems Dualities）</h3>
+
+  <p>讲稿倒数第二句（<code>lecture_10.py</code> L59，step 436）特意点出：<strong>“Ideas from systems (speculative execution, paging)”</strong>。回望全讲，你会惊讶地发现，现代 LLM 推理引擎几乎把半个世纪操作系统与体系结构教材里的镇馆之宝悉数重演了一遍：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>经典计算机系统 / 体系结构思想</th>
+          <th>在大模型推理引擎中的精准映射</th>
+          <th>共同解决的本质矛盾</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>OS 虚拟内存分页与 <code>fork()</code> CoW</strong></td>
+          <td><strong>vLLM PagedAttention &amp; 块级写时复制（M10）</strong></td>
+          <td>对象大小动态未知 + 物理连续分配导致严重碎片 + 跨进程只读数据共享</td>
+        </tr>
+        <tr>
+          <td><strong>CPU 分支预测与投机执行（Speculative Execution）</strong></td>
+          <td><strong>Speculative Sampling / Medusa / EAGLE（M8）</strong></td>
+          <td>串行数据依赖阻塞流水线，用高命中率的廉价猜测换取批量并行验证 + 精确回滚</td>
+        </tr>
+        <tr>
+          <td><strong>OS 时间片抢占式进程调度（Time-Sharing）</strong></td>
+          <td><strong>Orca 迭代级调度 &amp; Sarathi Chunked Prefill（M9）</strong></td>
+          <td>长任务独占执行单元阻塞短交互任务，下沉调度粒度兼顾吞吐与响应延迟</td>
+        </tr>
+        <tr>
+          <td><strong>文件系统页缓存与 LRU 置换（Page Cache）</strong></td>
+          <td><strong>KV Cache、vLLM APC 与 SGLang RadixAttention（M2, M10）</strong></td>
+          <td>局部性原理：用高速存储空间换取重复昂贵计算的彻底豁免</td>
+        </tr>
+        <tr>
+          <td><strong>SIMD 向量打包与指令流编译优化</strong></td>
+          <td><strong>Orca Selective Batching &amp; CUDA Graphs（M9, M10）</strong></td>
+          <td>消除不规则数据的无效掩码浪费与高频细粒度控制流发射开销</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">收官寄语 · 新架构与 Test-Time Compute 的星辰大海（step 437）</span>
+    讲稿最后一行写着：<em>“New architectures have huge potential for improvement.”</em> 在今天（2026 年）回看这句话，意义尤为深远：当我们把常规 Dense Transformer 的系统优化（GQA/MLA + FP8/AWQ + EAGLE + Continuous Batching + Chunked Prefill + P/D Disaggregation + PagedAttention + FlashDecoding + CUDA Graphs）几乎推向 HBM 带宽的物理极限之后，下一轮数量级跃迁必然来自<strong>架构与范式层面的重塑</strong>——例如把 \(\KV\) Cache 压缩为固定大小循环状态的<strong>混合线性注意力 / SSM（Mamba 2、GatedDeltaNet）</strong>、用超高稀疏度打破参数容量与激活带宽绑定的 <strong>MoE 架构</strong>、以及打破单 token 串行瓶颈的<strong>离散扩散语言模型（Diffusion LMs）</strong>。但无论未来架构如何演进，你在 Lecture 10 亲手建立的<strong>屋顶线第一性原理思维（算术强度 \(\AI\)、延迟-吞吐权衡、系统对偶直觉）</strong>，将永远是你穿透一切新论文与新硬件的 X 光眼。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=431">step 431</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=432">step 432</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=433">step 433</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=434">step 434</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=435">step 435</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=436">step 436</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=437">step 437</a></div>
+
+  <!-- ==================== SECTION 7: 6 CAPSTONE QUIZZES ==================== -->
+  <h2 id="sec-quiz">7 · 终极综合自测题（6 题 · 贯通全讲 10 模块）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [PagedAttention 精确账本 · 碎片对比与块大小权衡] 设某服务部署 Llama 2 13B（回顾模块 3：MHA \(K=40\) 权重 \(26.03\ \GB\)，单 token \(\KV\) Cache 为 \(838.86\ \MB / 1024 = 0.8192\ \MB/\text{tok}\)），运行在 80 GB H100 上（可用 \(\KV\) 池约 \(53.97\ \GB\)）。线上请求平均最终长度为 \(\bar{S} = 400\) tokens，但最大上下文上限设为 <code>max_seq_len = 2048</code>。(1) 传统静态连续预留最多能同时容纳多少条请求？有效 \(\KV\) 利用率是多少？(2) 换用 PagedAttention（块大小 \(B_{\text{blk}} = 16\) tokens），平均每条请求浪费多少个槽位？理论上能将并发批大小 \(B\) 提升至多少条？(3) 如果有人把 \(B_{\text{blk}}\) 从 16 改为 128，会带来哪两个负面后果？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>传统静态连续预留</strong>：
+            <ul>
+              <li>每条请求必须按 2048 tokens 预留：\(2048 \times 0.8192\ \MB = \mathbf{1.6777\ \GB/\text{req}}\)；</li>
+              <li>最大并发数：\(\lfloor 53.97 / 1.6777 \rfloor = \mathbf{32\text{ 条请求}}\)（尚未计入外部碎片）；</li>
+              <li>有效 \(\KV\) 利用率：实际平均仅用 400 tokens，占比仅 \(400 / 2048 = \mathbf{19.5\%}\)（超过 80% 沦为内部碎片与预留浪费！）。</li>
+            </ul>
+          </li>
+          <li><strong>PagedAttention（\(B_{\text{blk}} = 16\)）</strong>：
+            <ul>
+              <li>每条序列仅最后一个未满块产生内部碎片，期望浪费 \(\frac{16 - 1}{2} = \mathbf{7.5\text{ tokens}}\)，浪费率仅 \(7.5 / 407.5 \approx \mathbf{1.84\%}\)（远低于 4%）；</li>
+              <li>平均每条请求占用显存 \((400 + 7.5) \times 0.8192\ \MB \approx \mathbf{0.3338\ \GB/\text{req}}\)；</li>
+              <li>最大并发数飙升至 \(\lfloor 53.97 / 0.3338 \rfloor = \mathbf{161\text{ 条请求}}\)——在不改任何模型权重的前提下，有效并发容量暴涨 <strong>5.0 倍</strong>！</li>
+            </ul>
+          </li>
+          <li><strong>\(B_{\text{blk}} = 128\) 的两大负面后果</strong>：① 末尾未满块平均浪费飙升至 \(63.5\) tokens（在 400-token 序列中浪费率暴涨至 \(13.7\%\)，在 100-token 短回复中甚至逼近 40%）；② 前缀共享与 CoW 粒度变粗——两条序列必须凑满整整 128 个完全相同的 token 才能共享 1 个块，且触发 CoW 时单次拷贝数据量暴增 8×。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [CoW 追踪实战 · 并行采样与引用计数演进] 假设块大小 \(B_{\text{blk}} = 4\)，一条 10-token 的 Prompt 被用于 <strong>Parallel Sampling（并行采样 \(n = 4\) 条候选回复：S1, S2, S3, S4）</strong>。(1) Prefill 刚完成、尚未解码时，共占用了几个物理块？每个物理块的初始 <code>ref</code> 是多少？(2) 第 1 步解码中，S1 与 S2 碰巧采样出相同的 token <code>A</code>，S3 采样出 <code>B</code>，S4 采样出 <code>C</code>（假设不合并解码期相同分支，各自独立写入自己的逻辑块表）。请精确追踪这 4 条分支依次执行写入后，物理块总数、每个物理块的 <code>ref</code> 值以及触发了几次 Copy-on-Write！</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>Prefill 完成后（10 tokens，\(B_{\text{blk}} = 4\)）</strong>：
+            <ul>
+              <li>需要 \(\lceil 10 / 4 \rceil = \mathbf{3\text{ 个物理块}}\)：P0（满 4 槽）、P1（满 4 槽）、P2（已填 2 槽，余 2 空槽）；</li>
+              <li>4 条分支 S1–S4 的逻辑块表 <code>[L0, L1, L2]</code> 全部指向 <code>[P0, P1, P2]</code>，因此 <strong><code>ref(P0) = 4,\; ref(P1) = 4,\; ref(P2) = 4</code></strong>（相比朴素复制 12 块，节省了 75% 显存！）。</li>
+            </ul>
+          </li>
+          <li><strong>第 1 步解码依次写入（目标槽位 = L2 的第 3 槽）</strong>：
+            <ul>
+              <li><strong>S1 写入</strong>：查 L2 \(\to\) P2，发现 <code>ref(P2) = 4 &gt; 1</code> \(\implies\) <strong>触发第 1 次 CoW</strong>！分配新物理块 P3，拷贝 P2 的前 2 槽并写入 <code>A</code>；<code>ref(P2): 4 → 3</code>，<code>ref(P3) = 1</code>，S1 改指 P3；</li>
+              <li><strong>S2 写入</strong>：查 L2 \(\to\) P2，发现 <code>ref(P2) = 3 &gt; 1</code> \(\implies\) <strong>触发第 2 次 CoW</strong>！分配新物理块 P4，拷贝 P2 的前 2 槽并写入 <code>A</code>；<code>ref(P2): 3 → 2</code>，<code>ref(P4) = 1</code>，S2 改指 P4；</li>
+              <li><strong>S3 写入</strong>：查 L2 \(\to\) P2，发现 <code>ref(P2) = 2 &gt; 1</code> \(\implies\) <strong>触发第 3 次 CoW</strong>！分配新物理块 P5，拷贝 P2 的前 2 槽并写入 <code>B</code>；<code>ref(P2): 2 → 1</code>，<code>ref(P5) = 1</code>，S3 改指 P5；</li>
+              <li><strong>S4 写入</strong>：查 L2 \(\to\) P2，此时 <strong><code>ref(P2) == 1</code></strong>！已由 S4 独占，<strong>无需 CoW</strong>，直接原地将 <code>C</code> 写入 P2 的第 3 槽！</li>
+            </ul>
+            <strong>最终状态汇总</strong>：共触发 <strong>3 次 CoW</strong>；物理块总数从 3 增至 <strong>6 个</strong>（P0、P1 仍以 <code>ref = 4</code> 只读共享；P2、P3、P4、P5 各自 <code>ref = 1</code> 分别归 S4、S1、S2、S3 独占）。注意：只读前缀 P0、P1 全程纹丝不动！</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [核函数底层 · FlashDecoding 与 CUDA Graphs 分别消灭了哪两类“隐形瓶颈”？] 在 H100（132 SMs）上以 \(B = 2\) 运行 GQA（\(K = 8\) 个 KV 头）模型的长上下文（\(S = 32\text{K}\)）解码时，即便已经启用了 FlashAttention-2 和 PagedAttention，监控显示 GPU 的 HBM 带宽利用率只有 18%，且时间轴上充满微小空隙。(1) 用并行度算术解释为什么 FlashAttention-2 吃不满 132 个 SM，以及 <strong>FlashDecoding</strong> 如何破局；(2) 当上下文很短（\(S = 128\)）、\(B = 1\) 时，瓶颈从 SM 并行度变成了什么？<strong>CUDA Graphs</strong> 如何与动态连续批处理协同工作？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>长上下文小批量下的 SM 饥饿与 FlashDecoding 破局</strong>：
+            <ul>
+              <li>标准 FlashAttention-2 在解码（\(T = 1\)）时仅沿 \((B, K)\) 维派发线程块，本例中总并行线程块数仅为 \(B \times K = 2 \times 8 = \mathbf{16\text{ 个}}\)（即便按 Query 头数 \(N\) 算也常不足 132），在 132 个 SM 的 H100 上有将近 <strong>88% 的 SM 完全闲置</strong>，根本发不出足够的并发内存请求去打满 \(3.35\ \TB/\text{s}\) HBM 带宽！</li>
+              <li><strong>FlashDecoding</strong> 引入第三条并行轴——沿 \(\KV\) 序列长度 \(S = 32\text{K}\) 切分（例如切 16 段，每段 2K tokens），瞬间将并发线程块从 16 拉升至 \(16 \times 16 = \mathbf{256 &gt; 132}\)，让所有 SM 同时饱和读取各自负责的 \(\KV\) 片段并输出局部 \((O_m, \ell_m)\)，最后经一个微秒级归约 Kernel 用 Online Softmax 合并，直接吃满 HBM 带宽！</li>
+            </ul>
+          </li>
+          <li><strong>短上下文小批量下的 CPU Launch 瓶颈与 CUDA Graphs 协同</strong>：
+            <ul>
+              <li>短上下文 \(B = 1\) 时，每个小算子（Norm、RoPE、残差加等）在 GPU 上仅执行 3–8 \(\us\)，远低于 Python/PyTorch 单次 Kernel Launch 的 ~15 \(\us\) CPU 开销，系统退化为 <strong>CPU-bound</strong>；</li>
+              <li><strong>CUDA Graphs</strong> 在启动时为一组离散阶梯批大小（如 \(B = 1, 2, 4, 8, 16, \dots, 256\)）预录制完整的静态 GPU 执行图；在线解码时把动态连续批处理选出的当前批大小向上凑齐到最近一档已录制图（Pad 少量虚拟槽位），CPU 只需 1 次 <code>cudaGraphLaunch()</code> 即可一口气跑完所有层，彻底抹平 CPU 发射空隙。</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [跨模块联立实算 · GQA + INT4 量化 + PagedAttention 的叠加红利] 回到模块 3 与模块 4 的 Llama 2 13B H100（\(80\ \GB,\; \BW = 3.35\ \TB/\text{s}\)）精确模型。已知 GQA \(K=8\) 时参数量为 \(11.338\text{B}\)，在 BF16 下权重占 \(22.68\ \GB\)，单序列 \(S = 1024\) 的 \(\KV\) Cache 为 \(167.77\ \MB\)。(1) 如果我们叠加模块 6 的 <strong>AWQ INT4 权重量化</strong>（每参数从 2 bytes 降至 0.5 bytes，\(\KV\) 仍保持 BF16）以及本模块的 <strong>PagedAttention</strong>（假设块浪费率 3%），请估算单张 80 GB H100 最多能并发支持多大的批大小 \(B_{\max}\)（留 4 GB 给激活与系统开销）？(2) 在 \(B = 256\) 时，对比未量化 BF16 GQA（\(65.63\ \GB,\; 19.59\ \ms,\; 13068\ \text{tok/s}\)），叠加 AWQ INT4 后的理论单步延迟与总吞吐量分别是多少？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>叠加 INT4 权重 + PagedAttention 后的最大并发 \(B_{\max}\)</strong>：
+            <ul>
+              <li>INT4 权重显存：\(11.338\text{B} \times 0.5\ \text{B} = \mathbf{5.669\ \GB}\)（较 BF16 整整省出 \(17.01\ \GB\)！）；</li>
+              <li>可用于 \(\KV\) Cache 的净 HBM 空间：\(80 - 5.669 - 4.0 = \mathbf{70.33\ \GB}\)；</li>
+              <li>计入 PagedAttention 3% 块尾浪费，每条 \(S=1024\) 序列占显存 \(0.16777 \times 1.03 = \mathbf{0.1728\ \GB}\)；</li>
+              <li>最大并发批大小：\(B_{\max} = \lfloor 70.33 / 0.1728 \rfloor = \mathbf{407\text{ 条并发序列}}\)（突破 295 屋顶线拐点，连纯解码的 \(\MLP\) 都能逼近算力受限区！）。</li>
+            </ul>
+          </li>
+          <li><strong>\(B = 256\) 时的理论延迟与吞吐对比</strong>：
+            <ul>
+              <li>总访存字节（权重 INT4 + 256 条 BF16 KV）：\(5.669\ \GB + 256 \times 0.16777\ \GB = 5.669 + 42.949 = \mathbf{48.62\ \GB}\)；</li>
+              <li>理论单步延迟：\(\text{latency} = \frac{48.62 \times 10^9}{3.35 \times 10^{12}} \approx \mathbf{14.51\ \ms/\text{tok}}\)（较 BF16 的 \(19.59\ \ms\) 再降 26%！）；</li>
+              <li>理论吞吐量：\(\text{throughput} = \frac{256}{0.01451} \approx \mathbf{17,640\ \text{tok/s}}\)（相比最原始模块 3 的 MHA \(B=1\) 的 \(124.7\ \text{tok/s}\)，三招叠加带来了超过 <strong>141 倍</strong> 的吞吐跃升！）。</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [全讲概念辨析 · 有损压缩 vs 无损加速 vs 动态系统的正交组合与互斥陷阱] 请回答以下三个极易在面试与工程评审中踩坑的深度辨析题：(1) <strong>投机采样（M8）</strong>与<strong>高并发连续批处理（M9）</strong>在什么时候会互相“打架”？为什么生产引擎常常在高并发（大 \(B\)）时动态关闭投机采样？(2) <strong>DeepSeek \(\MLA\)（M4）</strong>与 <strong>PagedAttention（M10）</strong>能否完美叠加？叠加后每页（16 tokens）存储的是什么向量？(3) <strong>SGLang RadixAttention</strong> 比朴素 PagedAttention 多做了哪一件关键的事？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>投机采样与高并发的屋顶线冲突</strong>：投机采样的本质是利用 Decode 在小批量（\(B \ll 295\)）下<strong>闲置的 Tensor Core 算力</strong>来免费并行验证 \(K+1\) 个草稿 token。当线上流量极大、连续批处理已经把并发推到 \(B = 128\text{–}256\) 甚至叠了 Chunked Prefill 时，单步总 token 数已经逼近或跨过 295 算力屋顶线——此时再乘以 \((K+1)\) 倍验证 token，GPU 会彻底变成 <strong>Compute-bound</strong>，验证步耗时直接膨胀 \((K+1)\) 倍，不仅不再加速，被拒绝的草稿 token 还会净亏算力！因此生产系统（如 vLLM/TensorRT-LLM）会基于当前实时批大小 \(B\) 自适应调节草稿长度 \(K\)，在高并发时优雅降级或关闭投机采样。</li>
+          <li><strong>\(\MLA\) 与 PagedAttention 的黄金叠加</strong>：<strong>完全正交且堪称天作之合！</strong>在 DeepSeek-V2/V3 引擎中，PagedAttention 的每个 16-token 物理块里不再存庞大的分离 \(K, V\) 矩阵（16,384 维），而是直接分页存储压缩后的 <strong>576 维联合潜在向量 \([c_t^{KV};\; k_t^R]\)</strong>！两者红利相乘：\(\MLA\) 把每个物理块的字节数压缩 93%+，PagedAttention 再把物理块的碎片浪费压到 &lt;4% 并赋予前缀共享与 CoW 能力。</li>
+          <li><strong>RadixAttention 的核心增量</strong>：原始 PagedAttention 在单条请求结束后就立刻释放其独享物理块（仅保留同批内或显式声明的系统前缀）；而 SGLang <strong>RadixAttention</strong> 在请求结束后<strong>并不急着销毁其物理块</strong>，而是将所有历史块的映射关系以压缩前缀树（Radix Tree）形态保留在 HBM 中，仅在显存不足时按 LRU 淘汰最冷的叶节点，并配合“缓存感知调度”优先合并共享同一前缀树路径的新请求，专为多轮对话与 Agent 循环而生。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>6. [首席推理架构师终极压轴题 · 端到端生产部署方案设计] 你接手了一家 AI 创业公司的核心推理平台，需要在 <strong>8 卡 H100（80 GB/卡，NVLink 全互联）</strong>上同时部署一个 <strong>70B 参数（采用 GQA 8:64）的推理型代码 Agent 模型</strong>。业务画像如下：① 所有请求共享一段长达 <strong>4,096 tokens 的工具链 + 仓库规则 System Prompt</strong>；② 单次任务常触发 <strong>5–10 轮多步工具调用循环</strong>（每轮都在上一轮轨迹后追加少量新观察结果）；③ 晚间离线阶段还要对该模型跑 <strong>GRPO 强化学习采样（每道编程题并行采样 \(n = 16\) 条轨迹）</strong>；④ 白天在线互动要求严格满足 \(\TTFT &lt; 800\ \ms\)、\(\text{ITL} &lt; 30\ \ms\)。请综合运用 Lecture 10 全部 10 个模块的知识，写出一份完整的 5 层推理系统架构方案，明确每一层选用的技术组合、选型理由与参数取舍！</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>端到端 5 层生产架构设计蓝图（8× H100 · 70B 代码 Agent 模型）</strong>：</p>
+        <ol>
+          <li><strong>第一层 · 模型表示与并行拓扑（M3, M4, M6）</strong>：
+            <ul>
+              <li>70B BF16 权重占 \(140\ \GB\)，单卡放不下；首先启用 <strong>FP8（E4M3）权重 + 激活量化</strong>（回扣 M6：H100 原生 FP8 Tensor Core 支持，权重骤降至 \(70\ \GB\)，精度几乎无损且吞吐近乎翻倍；若显存仍紧张可对权重用 AWQ INT4 压至 \(35\ \GB\)）；</li>
+              <li>采用 <strong>TP = 4（张量并行跨 4 卡）× 2 副本</strong>（或晚间离线 RL 采用 <strong>TP = 2 × 4 副本</strong>）：在 TP=4 下，每卡权重仅占 \(17.5\ \GB\)，留出高达 <strong>\(~58\ \GB/\text{卡}\)</strong> 的巨量 \(\KV\) 池，既借 NVLink 压低单步延迟确保 \(\text{ITL} &lt; 30\ \ms\)，又通过 2 副本实现水平吞吐翻倍（呼应 M3 的 easy vs hard parallelism！）。</li>
+            </ul>
+          </li>
+          <li><strong>第二层 · 显存管理与前缀树缓存（M10）</strong>：
+            <ul>
+              <li>核心引擎选用 <strong>vLLM（开启 PagedAttention + APC）或 SGLang（开启 RadixAttention）</strong>，物理块大小设 \(B_{\text{blk}} = 16\)；</li>
+              <li><strong>白天多轮 Agent 红利</strong>：4,096-token System Prompt 永久驻留于 Radix Tree 根节点（<code>ref &gt; 0</code>），且 5–10 轮循环中前 \(k-1\) 轮的完整轨迹直接命中前缀树缓存，每轮只需增量 Prefill 几十到几百个新观察 token，\(\TTFT\) 从数秒直降至 <strong>&lt;200 ms</strong>！</li>
+              <li><strong>晚间 GRPO 采样红利</strong>：每道题 \(n=16\) 条并行轨迹共享 100% 题目 Prompt 物理块并按块级 CoW 分叉，单题 Prompt 显存直降 15/16（93.75%），允许同时并发数十道题拉满 H100 吞吐。</li>
+            </ul>
+          </li>
+          <li><strong>第三层 · 动态批处理与防卡顿调度（M9）</strong>：
+            <ul>
+              <li>启用 <strong>Continuous Batching + Selective Batching</strong>（零 Padding 打包）与 <strong>Chunked Prefill</strong>（单步 token 预算 <code>max_num_batched_tokens = 2048</code>），防止新到达的仓库级长代码上下文一次性塞入批次造成老用户 \(\text{ITL}\) 突破 30 ms；</li>
+              <li>若未来集群扩容至 32+ 卡，进一步演进为 <strong>Prefill-Decode 物理分离（DistServe）</strong>，彻底解耦长代码库 Prefill 与流式交互 Decode。</li>
+            </ul>
+          </li>
+          <li><strong>第四层 · 低并发无损加速（M8）</strong>：
+            <ul>
+              <li>为白天低并发时段（如深夜或 VIP 专线 \(B \le 8\)）挂载轻量化 <strong>EAGLE 草稿头</strong>（复用 70B 顶层特征，参数极小且接受率极高），在保证与 70B 目标分布<strong>数学严格等价</strong>的前提下，将代码生成 \(\text{ITL}\) 进一步压缩 2×–2.5×（代码语法结构高度可预测，正是投机采样的黄金场景！）；</li>
+              <li>当晚间 GRPO 采样或白天高峰期并发 \(B &gt; 32\) 时，调度器自动降低草稿步数或动态关闭投机采样，避免算力反噬。</li>
+            </ul>
+          </li>
+          <li><strong>第五层 · 底层核函数与图优化（M10）</strong>：
+            <ul>
+              <li>全面开启 <strong>融合 PagedAttention + FlashAttention-3 / FlashDecoding</strong>（保障长代码上下文在低 \(B\) 下依然吃满全部 132 SM），并预录制阶梯批大小的 <strong>CUDA Graphs</strong> 抹平 80 层 70B 模型的 Python/CPU Kernel Launch 开销，最终在 8 卡 H100 上同时兑现极低交互延迟与极致离线 RL 采样吞吐！</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_09.html"><span class="dir">← 上一模块</span>模块 9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a class="next" href="index.html"><span class="dir">下一模块 →</span>⌂ 返回总览与路线</a>
+  </div>
+
+</div></main>
+</body>
+</html>

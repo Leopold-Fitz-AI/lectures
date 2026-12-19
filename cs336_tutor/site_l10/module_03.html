@@ -1,0 +1,681 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算 · CS336 Lecture 10</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html" class="active">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 3 · 第一部分 · 推理工作负载与屋顶线数学账本</div>
+  <h1>延迟与吞吐量权衡：Llama 2 13B 在 NVIDIA H100 上的精确字节实算</h1>
+  <p class="lede">对应 <code>lecture_10.py</code> 第 263–370 行与 <code>var/traces/lecture_10.json</code> 的 <code>step 169–221</code>。模块 2 用屋顶线铁证了“自回归解码全面受限于显存带宽”。既然每生成一个新 token 的墙钟时间几乎完全由 HBM 字节搬运量决定，我们就能用短短 6 行解析公式，直接算出任意大模型在任意 GPU 上的<strong>理论延迟下界与吞吐量上界</strong>！本模块逐行剖析讲稿核心性能模拟器 <code>compute_transformer_performance_stats()</code>，在单张 80 GB NVIDIA H100 上完成 <strong>Llama 2 13B</strong> 在 \(B=1, 64, 256\) 下的逐字节实算审计——亲眼见证 \(B=256\) 如何猛撞 \(80\,\GB\) 显存墙发生 OOM、为何吞吐量函数 \(\frac{B\cdot\BW}{P + B\cdot\KV_1}\) 存在不可逾越的收益递减渐近线 \(\BW/\KV_1\)，并由此引出<strong>简单并行（副本复制）vs 困难并行（张量/KV 分片）</strong>以及现代推理架构的皇冠明珠——<strong>Prefill-Decode 分离部署</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-model">访存受限解析性能模型：<code>TransformerPerformanceStats</code> 逐项推导</a></li>
+      <li><a href="#sec-llama13b">Llama 2 13B on H100 完整数值审计（\(B=1, 31, 64, 256\) 与显存墙）</a></li>
+      <li><a href="#sec-pareto">延迟–吞吐量帕累托前沿、特征拐点 \(B^*\) 与收益递减律</a></li>
+      <li><a href="#sec-parallel">多卡推理扩展：简单并行（多副本复制） vs 困难并行（模型与 KV 分片）</a></li>
+      <li><a href="#sec-disagg">Prefill 与 Decode 的批量撕裂：迈向 Prefill-Decode 分离架构与 Part 2 预告</a></li>
+      <li><a href="#sec-misconceptions">常见系统估算误区辨析</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-model">1 · 访存受限解析性能模型：<code>TransformerPerformanceStats</code> 逐项推导</h2>
+
+  <p>在 <code>throughput_and_latency()</code>（<code>lecture_10.py:332-335</code>，<code>step 169–172</code>）开篇，讲师先亮明了推导<strong>理论最优性能包络</strong>所依据的两条理想化假设：</p>
+  <ol>
+    <li><strong>解码阶段全面受限于 HBM 带宽</strong>（模块 2 已证明：只要 \(B &lt; 295\)，MLP 与 Attention 皆处于屋顶线斜坡区）；</li>
+    <li><strong>计算与访存完美重叠，且忽略框架调度与内核启动开销</strong>（真实系统受 Python 调度、FlashDecoding 带宽利用率及 CUDA Launch 拖累，通常只能达到该理论天花板的 \(60\%\text{–}85\%\)）。</li>
+  </ol>
+
+  <p>在此前提下，<code>lecture_10.py:263-329</code> 用极其优雅的 SymPy 符号计算写出了整个性能模拟器：</p>
+
+<pre class="code-block"><code>@dataclass(frozen=True)
+class TransformerPerformanceStats:
+    num_params: int     # 参数总个数（注：原脚本 L267 docstring 笔误写作 "(in bytes)"）
+    memory: int         # 总显存占用（权重 + KV Cache，单位：bytes）
+    latency: float      # 单步生成 1 个 token 的耗时（seconds/token，即 TPOT）
+    throughput: float   # 整卡系统总吞吐量（tokens/second）
+
+def compute_transformer_performance_stats(config) -&gt; TransformerPerformanceStats:
+    # 1. 参数总个数：词表输入输出嵌入 + L 层三矩阵 SwiGLU MLP + L 层 Q/O/K/V 投影
+    num_params = 2*V*D + D*F*3*L + (2*D*N*H + 2*D*K*H)*L
+
+    # 2. 权重显存占用（BF16 = 2 bytes/param；对比训练混合精度 AdamW 需 16 bytes/param）
+    parameter_size = 2*num_params
+
+    # 3. 单条序列的 KV Cache 占用（S tokens × K 头 × H 维 × L 层 × 2 [K+V] × 2 [BF16]）
+    kv_cache_size_per_seq = S * (K*H) * L * 2 * 2
+
+    # 4. 并发 B 条请求的总显存占用（也是每个 Decode 步需从 HBM 读取的总字节量）
+    memory = B * kv_cache_size_per_seq + parameter_size
+
+    # 5. 理论单步延迟与系统总吞吐量
+    latency = memory / memory_bandwidth
+    throughput = B / latency
+    ...</code></pre>
+
+  <div class="note">
+    <span class="tag">源码勘误提示 · <code>lecture_10.py:267</code> 文档注释小笔误</span>
+    细读源码第 267 行注释会发现一行无伤大雅的小笔误：<code>- num_params: number of parameters (in bytes)</code>。核对第 291 与 294 行代码可知，<code>num_params</code> 其实是<strong>无量纲的参数总个数</strong>（对 Llama 2 13B 精确等于 \(13{,}015{,}449{,}600\) 个参数），紧接着第 294 行 <code>parameter_size = 2 * num_params</code> 才乘以 2 字节（BF16）换算成以字节为单位的权重显存（\(26{,}030{,}899{,}200\) bytes）。实际计算逻辑完全正确！
+  </div>
+
+  <h3>1.1 六大核心公式的逐项物理拆解</h3>
+
+  <p>让我们把 <code>compute_transformer_performance_stats()</code> 里的每一项都还原为清晰的数学账本，确保你闭着眼睛也能在白板上默写推导：</p>
+
+  <div class="formula">
+    \[\begin{aligned}
+    N_{\text{params}} &amp;= \underbrace{2 V D}_{\text{输入词嵌入 + 输出 LM Head}} + \underbrace{3 D F L}_{L\text{ 层 SwiGLU } (W_{\text{up}}, W_{\text{gate}}, W_{\text{down}})} + \underbrace{(2 D N H + 2 D K H) L}_{L\text{ 层注意 } (W_Q, W_O \text{ 与 } W_K, W_V)} \\[6pt]
+    P &amp;= 2\,N_{\text{params}}\;\text{bytes}\quad (\text{BF16 权重体积}), \qquad \KV_1 = 4\,S\,K\,H\,L\;\text{bytes}\quad (\text{单序列 BF16 KV 体积}) \\[6pt]
+    M(B) &amp;= P + B \cdot \KV_1, \qquad \text{Latency}(B) = \frac{M(B)}{\BW} = \frac{P + B \cdot \KV_1}{\BW}, \qquad \text{Throughput}(B) = \frac{B}{\text{Latency}(B)} = \frac{B \cdot \BW}{P + B \cdot \KV_1}
+    \end{aligned}\]
+    <small>细节注记：(1) 这里假设输入 Embedding 与输出 LM Head <strong>不共享权重（untied）</strong>，故为 \(2VD\)（Llama 2 13B 确实 untied）；(2) 省略了每层 2 个 RMSNorm 缩放向量（\(2DL = 409{,}600\) 参数，仅占 \(13\text{B}\) 的 \(0.003\%\)）与少量瞬时激活显存；(3) 为什么用 \((2DNH + 2DKH)L\) 而不是简写 \(4D^2 L\)？因为当模型采用 \(\GQA\)（\(K &lt; N\)，见模块 4！）时，\(W_K\) 和 \(W_V\) 的尺寸同步缩小为 \(D \times KH\)，这个公式能直接无缝兼容 \(\MHA\)、\(\GQA\) 与 \(\MQA\)！</small>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=169">step 169</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=172">step 172</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=190">step 190</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=197">step 197</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=198">step 198</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=199">step 199</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=200">step 200</a></div>
+
+  <h2 id="sec-llama13b">2 · Llama 2 13B on H100 完整数值审计（\(B=1, 31, 64, 256\) 与显存墙）</h2>
+
+  <p>在 <code>llama2_13b_config()</code>（<code>lecture_10.py:317-329</code>，<code>step 175–187</code>）中，讲师代入了经典的 <strong>Llama 2 13B（标准 \(\MHA\)，\(K=N=40\)）</strong> 真实架构参数，并把上下文长度固定为中等长度 \(S = 1{,}024\)、目标硬件设为单张 NVIDIA H100 SXM5（HBM3 带宽 \(\BW = 3.35 \times 10^{12}\;\text{B/s} = 3.35\;\TB/\mathrm{s}\)，显存容量 \(80 \times 10^9\;\text{B} = 80\;\GB\)）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>模型与硬件配置项</th>
+          <th>符号与取值</th>
+          <th>分项参数量 / 字节精确核算（对照 <code>step 197–200</code>）</th>
+          <th>占比 / 说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>词表与隐藏维</strong></td>
+          <td>\(V = 32{,}000,\; D = 5{,}120\)</td>
+          <td>词嵌入 \(2VD = 2 \times 32{,}000 \times 5{,}120 = \mathbf{327{,}680{,}000}\)</td>
+          <td>\(2.52\%\) 总参数</td>
+        </tr>
+        <tr>
+          <td><strong>SwiGLU MLP 层</strong></td>
+          <td>\(F = 13{,}824,\; L = 40\)</td>
+          <td>MLP \(3DFL = 3 \times 5{,}120 \times 13{,}824 \times 40 = \mathbf{8{,}493{,}465{,}600}\)</td>
+          <td>\(65.26\%\) 总参数（约 \(2/3\)）</td>
+        </tr>
+        <tr>
+          <td><strong>MHA 注意力层</strong></td>
+          <td>\(N = K = 40,\; H = 128,\; L = 40\)</td>
+          <td>Attention \((2DNH+2DKH)L = 4 \times 5{,}120^2 \times 40 = \mathbf{4{,}194{,}304{,}000}\)</td>
+          <td>\(32.23\%\) 总参数（约 \(1/3\)）</td>
+        </tr>
+        <tr>
+          <td><strong>总参数与权重体积</strong></td>
+          <td>BF16（2 字节/参数）</td>
+          <td>\(N_{\text{params}} = \mathbf{13{,}015{,}449{,}600}\)；权重 \(P = \mathbf{26{,}030{,}899{,}200}\;\text{B}\)</td>
+          <td><strong>\(26.0309\;\GB\)</strong>（二进制 \(24.24\;\text{GiB}\)）</td>
+        </tr>
+        <tr>
+          <td><strong>单序列 KV Cache</strong></td>
+          <td>\(S = 1{,}024,\; K=40, H=128, L=40\)</td>
+          <td>\(\KV_1 = 1{,}024 \times 40 \times 128 \times 40 \times 4 = \mathbf{838{,}860{,}800}\;\text{B}\)</td>
+          <td><strong>\(838.86\;\MB\)</strong>（精确等于 \(800.0\;\MiB\)！）</td>
+        </tr>
+        <tr>
+          <td><strong>SymPy 符号化结果</strong></td>
+          <td>H100 \(\BW = 3.35 \times 10^{12}\;\text{B/s}\)</td>
+          <td><code>memory = 838860800*B + 26030899200</code>（<code>step 198</code>）<br><code>latency = 0.000250406*B + 0.00777042</code> s（<code>step 199</code>）<br><code>throughput = 127792.358*B / (32*B + 993)</code>（<code>step 200</code>）</td>
+          <td>空载底噪延迟 \(7.770\,\ms\)；<br>每增 1 请求延迟 \(+0.2504\,\ms\)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>把 \(B = 1\)（<code>step 203</code>）、特征平衡点 \(B = 31\)（导师增补）、\(B = 64\)（<code>step 204</code>）、\(B = 256\)（<code>step 206</code>）以及理论极限 \(B \to \infty\) 全部代入上式，得到一份精确到最后一位有效数字的<strong>H100 全景实算审计表</strong>：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>并发批大小 \(B\)</th>
+          <th>权重 \(P\)</th>
+          <th>总 \(\KV\) Cache (\(B\cdot\KV_1\))</th>
+          <th>总显存 \(M(B)\)（占 H100 80 GB）</th>
+          <th>单请求延迟 \(\TPOT\)（\(\ms/\text{tok}\)）</th>
+          <th>单用户速度（\(\text{tok/s}\)）</th>
+          <th>整卡总吞吐量（\(\text{tok/s}\)）</th>
+          <th>占极限吞吐比例</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>\(B = 1\)</strong>（<code>step 203</code>）</td>
+          <td>\(26.03\;\GB\)</td>
+          <td>\(0.84\;\GB\)</td>
+          <td><strong>\(26.87\;\GB\)</strong>（\(33.6\%\) ✓）</td>
+          <td><strong>\(8.021\;\ms\)</strong></td>
+          <td>\(124.68\)</td>
+          <td><strong>\(124.68\)</strong></td>
+          <td>\(3.1\%\)</td>
+        </tr>
+        <tr>
+          <td><strong>\(B = 31\)</strong>（特征点 \(B^*\)）</td>
+          <td>\(26.03\;\GB\)</td>
+          <td>\(26.00\;\GB\)</td>
+          <td><strong>\(52.04\;\GB\)</strong>（\(65.0\%\) ✓）</td>
+          <td><strong>\(15.533\;\ms\)</strong>（\(1.94\times\)）</td>
+          <td>\(64.38\)</td>
+          <td><strong>\(1{,}995.75\)</strong>（\(16.0\times\)）</td>
+          <td>\(50.0\%\)</td>
+        </tr>
+        <tr>
+          <td><strong>\(B = 64\)</strong>（<code>step 204</code>）</td>
+          <td>\(26.03\;\GB\)</td>
+          <td>\(53.69\;\GB\)</td>
+          <td><strong>\(79.72\;\GB\)</strong>（<strong>\(99.6\%\)</strong> 擦边 ✓）</td>
+          <td><strong>\(23.796\;\ms\)</strong>（\(2.97\times\)）</td>
+          <td>\(42.02\)</td>
+          <td><strong>\(2{,}689.48\)</strong>（\(21.6\times\)）</td>
+          <td>\(67.3\%\)</td>
+        </tr>
+        <tr>
+          <td><strong>\(B = 256\)</strong>（<code>step 206</code>）</td>
+          <td>\(26.03\;\GB\)</td>
+          <td>\(214.75\;\GB\)</td>
+          <td><strong style="color:#a1522c;">\(240.78\;\GB\)（\(301.0\%\) ✗ OOM!）</strong></td>
+          <td><strong>\(71.874\;\ms\)</strong>（\(8.96\times\)）</td>
+          <td>\(13.91\)</td>
+          <td><strong>\(3{,}561.77\)</strong>（\(28.6\times\)）</td>
+          <td>\(89.2\%\)</td>
+        </tr>
+        <tr>
+          <td><strong>\(B \to \infty\)</strong>（理论渐近线）</td>
+          <td>\(26.03\;\GB\)</td>
+          <td>\(\to \infty\)</td>
+          <td>\(\to \infty\)（无法实现）</td>
+          <td>\(\sim 0.2504 B\;\ms\)</td>
+          <td>\(\to 0\)</td>
+          <td><strong>\(\BW/\KV_1 = 3{,}993.51\)</strong></td>
+          <td>\(100.0\%\)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>盯着 \(B=64\) 和 \(B=256\) 这两行数据，你会瞬间理解为什么推理系统工程师每天都在和 \(\KV\) Cache 搏命！我们用一张堆叠柱状图把这堵 <strong>80 GB H100 显存墙</strong>刻进视觉记忆：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 315" width="820" height="315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Llama 2 13B 在 H100 80GB 上的显存堆叠柱状图：模型权重 vs KV Cache">
+      <rect x="0" y="0" width="820" height="315" rx="10" fill="#faf8f3"/>
+      <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">H100 80 GB 显存墙实算：Llama 2 13B (S=1024, MHA) 权重 vs KV Cache 随批大小 B 暴涨</text>
+
+      <!-- 水平柱状图，X 轴 0..260 GB 映射到 x=120..760 (2.4615 px/GB) -->
+      <!-- 网格线 -->
+      <line x1="120" y1="50" x2="120" y2="246" stroke="#2a251d" stroke-width="1.4"/>
+      <line x1="243" y1="50" x2="243" y2="246" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="366" y1="50" x2="366" y2="246" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="489" y1="50" x2="489" y2="246" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="612" y1="50" x2="612" y2="246" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="735" y1="50" x2="735" y2="246" stroke="#e5dfd0" stroke-width="1" stroke-dasharray="3,3"/>
+
+      <!-- H100 80 GB 红色警戒墙: x = 120 + 80 * 2.4615 = 316.9 ≈ 317 -->
+      <line x1="317" y1="44" x2="317" y2="252" stroke="#c0392b" stroke-width="2.4" stroke-dasharray="6,4"/>
+      <rect x="256" y="42" width="122" height="22" rx="4" fill="#c0392b"/>
+      <text x="317" y="57" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#ffffff">H100 显存墙 80 GB</text>
+
+      <!-- Row 1: B=1 -> P=26.03 (64px) + KV=0.84 (2px) = 26.87 (66px) -->
+      <text x="110" y="96" text-anchor="end" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#2a251d">B = 1</text>
+      <rect x="120" y="76" width="64" height="30" rx="2" fill="#1f5a4c"/>
+      <rect x="184" y="76" width="3" height="30" fill="#9c7a2a"/>
+      <text x="195" y="95" font-family="ui-monospace, monospace" font-size="11" fill="#1f5a4c" font-weight="700">26.87 GB (权重 26.03 + KV 0.84) · 8.02 ms · 125 tok/s</text>
+
+      <!-- Row 2: B=31 -> P=26.03 (64px) + KV=26.00 (64px) = 52.04 (128px) -->
+      <text x="110" y="140" text-anchor="end" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#2a251d">B = 31 (B*)</text>
+      <rect x="120" y="120" width="64" height="30" rx="2" fill="#1f5a4c"/>
+      <text x="152" y="139" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#ffffff">26.0G</text>
+      <rect x="184" y="120" width="64" height="30" rx="2" fill="#9c7a2a"/>
+      <text x="216" y="139" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#ffffff">26.0G</text>
+      <text x="256" y="139" font-family="ui-monospace, monospace" font-size="11" fill="#5c4d22" font-weight="700">52.04 GB (KV 刚好追平权重!) · 15.53 ms · 1,996 tok/s</text>
+
+      <!-- Row 3: B=64 -> P=26.03 (64px) + KV=53.69 (132px) = 79.72 (196px) -->
+      <text x="110" y="184" text-anchor="end" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#2a251d">B = 64</text>
+      <rect x="120" y="164" width="64" height="30" rx="2" fill="#1f5a4c"/>
+      <text x="152" y="183" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#ffffff">26.0G</text>
+      <rect x="184" y="164" width="132" height="30" rx="2" fill="#9c7a2a"/>
+      <text x="250" y="183" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#ffffff">KV Cache 53.69 GB</text>
+      <text x="326" y="183" font-family="ui-monospace, monospace" font-size="11" fill="#9c7a2a" font-weight="700">79.72 GB (99.6% 极限!) · 23.80 ms · 2,689 tok/s</text>
+
+      <!-- Row 4: B=256 -> P=26.03 (64px) + KV=214.75 (529px) = 240.78 (593px) -> x=120+593=713 -->
+      <text x="110" y="228" text-anchor="end" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#c0392b">B = 256</text>
+      <rect x="120" y="208" width="64" height="30" rx="2" fill="#1f5a4c"/>
+      <text x="152" y="227" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#ffffff">26.0G</text>
+      <rect x="184" y="208" width="529" height="30" rx="2" fill="#a1522c"/>
+      <text x="448" y="227" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">KV Cache = 214.75 GB → 总计 240.78 GB (3.01× H100 显存，彻底 OOM！)</text>
+
+      <!-- X 轴刻度 -->
+      <text x="120" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">0 GB</text>
+      <text x="243" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">50 GB</text>
+      <text x="366" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">100 GB</text>
+      <text x="489" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">150 GB</text>
+      <text x="612" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">200 GB</text>
+      <text x="735" y="264" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" fill="#78705d">250 GB</text>
+
+      <!-- 图例 -->
+      <rect x="120" y="282" width="14" height="12" rx="2" fill="#1f5a4c"/>
+      <text x="140" y="292" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">静态 BF16 模型权重 (恒定 26.03 GB)</text>
+      <rect x="368" y="282" width="14" height="12" rx="2" fill="#9c7a2a"/>
+      <text x="388" y="292" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">可行区内 KV Cache (随 B 线性增长)</text>
+      <rect x="598" y="282" width="14" height="12" rx="2" fill="#a1522c"/>
+      <text x="618" y="292" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#c0392b">突破 80 GB 显存墙 (OOM)</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-1 · Llama 2 13B（\(S=1{,}024\)，\(\MHA\)）在 H100 80 GB 上的显存结构演进。</strong>仅在 \(S=1{,}024\) 的短上下文下，\(B=64\) 时 \(\KV\) Cache（\(53.69\,\GB\)）就已经达到模型权重本身（\(26.03\,\GB\)）的两倍以上，把 80 GB H100 塞到 \(99.6\%\)；一旦拉到 \(B=256\)，总显存飙至 \(240.78\,\GB\)，直接触发讲稿第 352 行 <code>assert b256.memory &gt; h100_memory</code>！</div>
+  </div>
+
+  <div class="warn">
+    <span class="tag">长上下文噩梦推演 · 如果把 \(S=1{,}024\) 换成今天的 32K 上下文呢？</span>
+    上面还只是极其保守的 \(S=1{,}024\)！现代代码仓库与 Agent 动辄要求 \(S = 4{,}096\) 甚至 \(S = 32{,}768\)。因为 \(\KV_1 = 4SKHL\) 与 \(S\) 严格成正比：
+    <ul>
+      <li>当 \(S = 4{,}096\) 时，单条序列的 \(\KV_1 = 3.355\;\GB\)，单张 80 GB H100 扣除 \(26.03\,\GB\) 权重后最多只能塞下 \(\lfloor (80 - 26.03)/3.355 \rfloor = \mathbf{16}\) 条并发请求；</li>
+      <li>当 \(S = 32{,}768\) 时，<strong>仅仅 1 条请求的 \(\KV\) Cache 就高达 \(26.84\;\GB\)——比整个 13B 模型自身的权重（\(26.03\;\GB\)）还要重！</strong>整张 H100 最多只能同时服务 <strong>2 条请求</strong>（\(26.03 + 2 \times 26.84 = 79.72\,\GB\)），整卡总吞吐量惨跌至区区 \(84\;\text{tok/s}\)！这正是为什么模块 4 与模块 5 的 \(\GQA / \MLA / \CLA\) 是现代长上下文大模型的救命稻草。</li>
+    </ul>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=175">step 175</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=203">step 203</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=204">step 204</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=206">step 206</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=208">step 208</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=209">step 209</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=210">step 210</a></div>
+
+  <h2 id="sec-pareto">3 · 延迟–吞吐量帕累托前沿、特征拐点 \(B^*\) 与收益递减律</h2>
+
+  <p>在 <code>step 210</code>，讲师留下了一句耐人寻味的总结：<em>“Result: doesn't fit into memory and <strong>throughput gains are diminishing too...</strong>（不仅装不下显存，吞吐量的增益也在急剧递减！）”</em> 让我们把吞吐量与延迟公式做一个极具洞察力的无量纲改写，彻底看穿这背后的数学机理！</p>
+
+  <p>定义<strong>特征批大小（Characteristic / Crossover Batch Size）\(B^*\)</strong>为“总 \(\KV\) Cache 恰好等于模型权重大小”时的并发数：</p>
+
+  <div class="formula">
+    \[B^* \triangleq \frac{P}{\KV_1} = \frac{2\,N_{\text{params}}}{4\,S\,K\,H\,L} \;\overset{\text{Llama 2 13B, } S=1024}{=}\; \frac{26{,}030{,}899{,}200}{838{,}860{,}800} = \frac{993}{32} = \mathbf{31.03125}\]
+    <small>用 \(B^*\) 改写延迟与吞吐量公式，立刻得到像酶动力学 Michaelis-Menten 方程一样优美的双曲律：</small>
+  </div>
+
+  <div class="formula">
+    \[\text{Latency}(B) = \underbrace{\frac{P}{\BW}}_{L_0 = 7.770\,\ms}\!\left(1 + \frac{B}{B^*}\right), \qquad \text{Throughput}(B) = \underbrace{\frac{\BW}{\KV_1}}_{T_{\max} = 3{,}993.51\,\text{tok/s}} \cdot \frac{B}{B + B^*}\]
+    <small>对照 trace <code>step 200</code> 精确输出的 SymPy 分式 <code>127792.358398438*B/(32*B + 993)</code>：分子分母同除以 \(32\)，恰恰就是 \(3993.5112 \cdot \frac{B}{B + 31.03125}\)！</small>
+  </div>
+
+  <p>这个无量纲方程一眼揭示了批大小 \(B\) 调控延迟与吞吐量的<strong>三大物理区段</strong>：</p>
+  <ol>
+    <li><strong>权重主导区（\(B \ll B^* \approx 31\)）</strong>：读字节主要是固定的权重 \(P\)。此时<strong>延迟几乎不随 \(B\) 恶化</strong>（\(B=1 \to 8\) 延迟只从 \(8.02\,\ms\) 涨到 \(9.77\,\ms\)，涨 \(22\%\)），而<strong>吞吐量几乎随 \(B\) 线性飙升</strong>（\(124.7 \to 818.5\;\text{tok/s}\)，涨 \(6.56\times\)！）。这是“近乎免费的吞吐午餐区”！</li>
+    <li><strong>特征膝点区（\(B \approx B^* \approx 31\)）</strong>：\(\KV\) Cache 体积追平权重体积。吞吐量恰好达到渐近天花板 \(T_{\max}\) 的 <strong>\(50\%\)</strong>（\(1{,}996\;\text{tok/s}\)），延迟恰好翻倍至 \(2 L_0 \approx 15.54\,\ms\)。</li>
+    <li><strong>KV 主导与收益递减区（\(B \gg B^*\)）</strong>：读字节被 \(B \cdot \KV_1\) 完全吞没，权重摊薄红利耗尽！每把 \(B\) 翻倍，延迟就老老实实翻倍，但吞吐量却死死撞向硬渐近线 \(T_{\max} = \BW/\KV_1 = 3{,}993.5\;\text{tok/s}\)——例如从 \(B=64\) 硬拉到 \(B=256\)（批大小放大 \(4\times\)），延迟惨烈恶化了 <strong>\(3.02\times\)</strong>（\(23.80\,\ms \to 71.87\,\ms\)），吞吐量却只挤出区区 <strong>\(1.32\times\)</strong>（\(2{,}689 \to 3{,}562\;\text{tok/s}\)），而且早早把显存撑爆了！</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 330" width="820" height="330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Llama 2 13B 延迟吞吐量双曲线与帕累托前沿图">
+      <rect x="0" y="0" width="820" height="330" rx="10" fill="#faf8f3"/>
+      <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">Llama 2 13B (H100, S=1024)：吞吐量收益递减曲线（左）与延迟–吞吐量帕累托前沿（右）</text>
+
+      <!-- ================= 左面板：Throughput & Latency vs B ================= -->
+      <rect x="20" y="38" width="385" height="274" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="212" y="57" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">左图 · 吞吐量 T(B) 的双曲饱和与 80 GB 截断</text>
+
+      <!-- 坐标：x = 68..378 (B=0..260 -> 1.192 px/B); y = 262..82 (T=0..4200 -> 0.04286 px/tok) -->
+      <!-- 可行区 B<=64 (x=68..144) 浅绿底 -->
+      <rect x="68" y="82" width="76" height="180" fill="#e9f2ee" opacity="0.65"/>
+      <rect x="144" y="82" width="234" height="180" fill="#fbf0e5" opacity="0.4"/>
+
+      <!-- 渐近线 T_max = 3993.5 -> y = 262 - 3993.5*0.04286 = 91 -->
+      <line x1="68" y1="91" x2="378" y2="91" stroke="#605690" stroke-width="1.4" stroke-dasharray="5,4"/>
+      <text x="374" y="86" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.8" font-weight="700" fill="#605690">渐近线 BW/KV₁ = 3,993.5 tok/s</text>
+
+      <!-- 80 GB 垂直截断线 B=64 -> x=144 -->
+      <line x1="144" y1="82" x2="144" y2="262" stroke="#c0392b" stroke-width="1.6" stroke-dasharray="4,3"/>
+      <text x="148" y="252" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#c0392b">B=64 (80 GB OOM 墙)</text>
+
+      <!-- 坐标轴 -->
+      <line x1="68" y1="262" x2="380" y2="262" stroke="#2a251d" stroke-width="1.4"/>
+      <line x1="68" y1="262" x2="68" y2="78" stroke="#2a251d" stroke-width="1.4"/>
+
+      <!-- T(B) 曲线点:
+           B=0: (68, 262)
+           B=1: (69, 257)
+           B=8: (78, 227)
+           B=16:(87, 204)
+           B=31:(105, 176)
+           B=64:(144, 147)
+           B=128:(221, 124)
+           B=256:(373, 109) -->
+      <!-- 可行段实线 -->
+      <polyline points="68,262 69,257 78,227 87,204 105,176 144,147" fill="none" stroke="#1f5a4c" stroke-width="2.8"/>
+      <!-- OOM 段虚线 -->
+      <polyline points="144,147 182,133 221,124 297,114 373,109" fill="none" stroke="#a1522c" stroke-width="2.2" stroke-dasharray="5,3"/>
+
+      <!-- 标点 -->
+      <circle cx="69" cy="257" r="4" fill="#1f5a4c"/>
+      <circle cx="105" cy="176" r="4.5" fill="#9c7a2a"/>
+      <circle cx="144" cy="147" r="5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.2"/>
+      <circle cx="373" cy="109" r="5" fill="#c0392b" stroke="#ffffff" stroke-width="1.2"/>
+
+      <text x="110" y="185" font-family="ui-monospace, monospace" font-size="9.5" fill="#5c4d22" font-weight="700">B*=31 (50%)</text>
+      <text x="150" y="143" font-family="ui-monospace, monospace" font-size="9.5" fill="#1f5a4c" font-weight="700">B=64: 2,689</text>
+      <text x="369" y="124" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#c0392b" font-weight="700">B=256: 3,562 (OOM)</text>
+
+      <!-- X/Y 刻度 -->
+      <text x="68" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">0</text>
+      <text x="144" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">64</text>
+      <text x="221" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">128</text>
+      <text x="297" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">192</text>
+      <text x="373" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">256</text>
+      <text x="224" y="296" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">并发批大小 Batch Size (B)</text>
+
+      <text x="62" y="265" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">0</text>
+      <text x="62" y="176" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">2k</text>
+      <text x="62" y="91" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">4k</text>
+      <text x="34" y="172" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d" transform="rotate(-90 34 172)">系统吞吐量 (tok/s)</text>
+
+      <!-- ================= 右面板：Latency vs Throughput Pareto Frontier ================= -->
+      <rect x="415" y="38" width="385" height="274" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="607" y="57" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">右图 · 延迟–吞吐量帕累托前沿（左上角更优）</text>
+
+      <!-- 坐标：X = Latency 0..80 ms -> x=465..775 (3.875 px/ms); Y = Throughput 0..4200 -> y=262..82 (0.04286 px/tok) -->
+      <!-- 理想方向标识 -->
+      <rect x="472" y="84" width="118" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="531" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">↖ 理想区: 低延迟+高吞吐</text>
+
+      <!-- 坐标轴 -->
+      <line x1="465" y1="262" x2="778" y2="262" stroke="#2a251d" stroke-width="1.4"/>
+      <line x1="465" y1="262" x2="465" y2="78" stroke="#2a251d" stroke-width="1.4"/>
+
+      <!-- 渐近线 -->
+      <line x1="465" y1="91" x2="775" y2="91" stroke="#605690" stroke-width="1.3" stroke-dasharray="5,4"/>
+
+      <!-- 底噪延迟 L0 = 7.77 ms -> x = 465 + 7.77*3.875 = 495 -->
+      <line x1="495" y1="112" x2="495" y2="262" stroke="#78705d" stroke-width="1.1" stroke-dasharray="3,3"/>
+      <text x="498" y="253" font-family="ui-monospace, monospace" font-size="9" fill="#78705d">L₀=7.77ms</text>
+
+      <!-- Pareto 曲线点:
+           B=1:   L=8.02 (x=496),  T=125  (y=257)
+           B=8:   L=9.77 (x=503),  T=819  (y=227)
+           B=16:  L=11.78(x=511),  T=1359 (y=204)
+           B=31:  L=15.53(x=525),  T=1996 (y=176)
+           B=64:  L=23.80(x=557),  T=2689 (y=147)
+           B=128: L=39.82(x=619),  T=3214 (y=124)
+           B=256: L=71.87(x=743),  T=3562 (y=109) -->
+      <polyline points="496,257 503,227 511,204 525,176 557,147" fill="none" stroke="#1f5a4c" stroke-width="3"/>
+      <polyline points="557,147 619,124 743,109" fill="none" stroke="#a1522c" stroke-width="2.2" stroke-dasharray="5,3"/>
+
+      <!-- 标点 -->
+      <circle cx="496" cy="257" r="4.5" fill="#1f5a4c"/>
+      <text x="506" y="241" font-family="ui-monospace, monospace" font-size="9.5" fill="#1f5a4c">B=1 (8.0ms)</text>
+
+      <circle cx="525" cy="176" r="4.5" fill="#9c7a2a"/>
+      <text x="533" y="182" font-family="ui-monospace, monospace" font-size="9.5" fill="#5c4d22" font-weight="700">B=31 (15.5ms)</text>
+
+      <circle cx="557" cy="147" r="5.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.3"/>
+      <text x="565" y="152" font-family="ui-monospace, monospace" font-size="9.5" fill="#1f5a4c" font-weight="700">B=64 (23.8ms, 上限)</text>
+
+      <circle cx="743" cy="109" r="5" fill="#c0392b" stroke="#ffffff" stroke-width="1.2"/>
+      <text x="743" y="128" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#c0392b" font-weight="700">B=256 (71.9ms, OOM)</text>
+
+      <!-- 提示：如何把整条帕累托曲线向左上推进？ -->
+      <rect x="572" y="198" width="196" height="46" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="670" y="214" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#5c4d22">仅调 B 只能在曲线上滑行！</text>
+      <text x="670" y="229" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#2a251d">想整条曲线向左上方跃迁 →</text>
+      <text x="670" y="240" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c">必须压小 KV₁(M4-5) 或压小 P(M6-7)!</text>
+
+      <!-- X/Y 刻度 -->
+      <text x="465" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">0</text>
+      <text x="543" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">20</text>
+      <text x="620" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">40</text>
+      <text x="698" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">60</text>
+      <text x="775" y="276" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">80 ms</text>
+      <text x="620" y="296" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">单请求逐字延迟 Latency / TPOT (ms/token)</text>
+
+      <text x="459" y="265" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">0</text>
+      <text x="459" y="176" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">2k</text>
+      <text x="459" y="91" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">4k</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 3-2 · Llama 2 13B 的双曲吞吐饱和曲线与延迟–吞吐量帕累托前沿。</strong>在固定模型和单卡 H100 上，调节批大小 \(B\) 只能让你沿着实线帕累托前沿左右滑动：想快（低延迟）就选小 \(B\)，想省（高吞吐）就选大 \(B\)；同时请核对一个隐秘的自洽性检验——在整个可行区间 \(B \le 64\) 内（甚至到 \(B=256\)），\(B\) 始终小于 H100 脊点 \(295\)，说明我们的<strong>访存受限公式在整条可行帕累托曲线上都是 100% 物理自洽的！</strong></div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=211">step 211</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=212">step 212</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=213">step 213</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=214">step 214</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=215">step 215</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=216">step 216</a></div>
+
+  <h2 id="sec-parallel">4 · 多卡推理扩展：简单并行（多副本复制） vs 困难并行（模型与 KV 分片）</h2>
+
+  <p>当你手里不止 1 张 H100，而是拥有 \(M\) 张 H100 时，该如何用多卡同时对抗“吞吐不足”、“延迟太高”与“单卡装不下（如 70B/405B 模型）”三大挑战？<code>lecture_10.py:363-364</code>（<code>step 217–218</code>）直截了当地把多卡推理划分为两种截然不同的范式：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>并行策略</th>
+          <th>讲稿定位</th>
+          <th>单请求延迟 \(\TPOT\)</th>
+          <th>集群总吞吐量</th>
+          <th>能否突破单卡显存墙？</th>
+          <th>通信代价与最佳场景</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>数据 / 副本并行<br>（\(M\) 个独立副本）</strong></td>
+          <td><strong>简单并行<br>（Easy Parallelism）</strong><br><code>step 217</code></td>
+          <td><strong>不变</strong>（与单卡完全一致）</td>
+          <td><strong>严格线性放大 \(M\times\)</strong></td>
+          <td>✗ 不能（每卡必须装下完整模型）</td>
+          <td><strong>零跨卡通信！</strong>只需前端负载均衡分发请求；只要单卡放得下且单卡延迟达标，永远是性价比最高的扩容方式</td>
+        </tr>
+        <tr>
+          <td><strong>张量并行 + KV 分片<br>（TP Across \(M\) GPUs）</strong></td>
+          <td><strong>困难并行<br>（Harder Parallelism）</strong><br><code>step 218</code></td>
+          <td><strong>显著下降（趋近 \(1/M\)）</strong>：聚合带宽放大至 \(M\cdot\BW\)！</td>
+          <td>放开大显存空间，但单卡效率略低于副本并行（受同步通信拖累）</td>
+          <td>✓ <strong>能！</strong>权重与 \(\KV\) Cache 均分至 \(M\) 卡（70B/405B 必备）</td>
+          <td>每层需做 2 次 <code>All-Reduce</code>（共 \(2L\) 次/token），强依赖单机内高带宽低延迟 <strong>NVLink / NVSwitch</strong>（通常 \(M \le 8\)）</td>
+        </tr>
+        <tr>
+          <td><strong>流水线并行（PP）<br>（导师补充）</strong></td>
+          <td>跨机大模型备选</td>
+          <td><strong>不变甚至略增</strong>（单请求仍需串行流过全部 \(L\) 层 + 跨机传激活）</td>
+          <td>配合微批次连续流可近似随 \(M\) 增长</td>
+          <td>✓ 能（按层切分显存）</td>
+          <td>仅层间点对点传少量激活，适合跨节点 InfiniBand 部署超大模型，但无助于压低单请求延迟</td>
+        </tr>
+        <tr>
+          <td><strong>专家并行（EP）<br>（导师补充，MoE 专属）</strong></td>
+          <td>DeepSeek / Mixtral 主力</td>
+          <td>激活参数少，延迟低；但 All-to-All 路由通信敏感</td>
+          <td>大批量下极高（各卡专家并行吃满带宽）</td>
+          <td>✓ 能（把数百个专家分散到数十张卡）</td>
+          <td>大规模 MoE 推理（如 DeepSeek-V3/V4）常采用<strong>跨机大 EP（如 EP32/EP64）</strong>配 <code>All-to-All</code> 通信</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">直觉点睛 · 为什么 Tensor Parallelism（TP）能打破单卡延迟底线 \(L_0 = 7.77\,\ms\)？</span>
+    回忆单张 H100 上 Llama 2 13B 的最低理论延迟 \(L_0 = P / \BW = 26.03\,\GB / 3.35\,\TB/\mathrm{s} = 7.77\,\ms\)。无论你怎么优化单卡代码、把批量压到 \(B=1\)，在单张卡上物理不可能快于 \(7.77\,\ms/\text{tok}\)。但如果把权重按列/行切分、把 40 个注意力头和 \(\KV\) Cache 均匀切到 <strong>\(M = 4\) 张通过 NVLink 互联的 H100</strong> 上：每张卡只需从自己的 HBM 搬运 \(P/4 = 6.51\,\GB\) 权重与 \(\KV_1/4 = 209.7\,\MB\) 缓存——<strong>4 张卡同时并行读取，等效聚合显存带宽直接暴涨至 \(4 \times 3.35 = 13.4\;\TB/\mathrm{s}\)！</strong>扣除每层 2 次小张量 NVLink <code>All-Reduce</code> 同步延迟（约数十微秒/次，40 层约 \(1\text{–}2\,\ms\)）后，单用户延迟瞬间从 \(8.0\,\ms\) 砸进 <strong>\(3\text{–}4\,\ms/\text{tok}\)（250–330 tok/s）</strong>！这就是“用 NVLink 通信换取聚合 HBM 带宽”的硬核物理逻辑。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=217">step 217</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=218">step 218</a></div>
+
+  <h2 id="sec-disagg">5 · Prefill 与 Decode 的批量撕裂：迈向 Prefill-Decode 分离架构</h2>
+
+  <p>在 Part 1 的最后三行（<code>lecture_10.py:366-368</code>，<code>step 219–221</code>），讲师把模块 1 的三大指标、模块 2 的屋顶线与模块 3 的批量实算拧成了一条极具穿透力的系统架构铁律：</p>
+
+  <div class="formula formula-quote">
+    “Note: time-to-first-token (TTFT) is essentially a function of prefill time.<br>
+    Use <strong>smaller batch sizes during prefill</strong> for faster TTFT.<br>
+    Use <strong>larger batch sizes during generation</strong> to improve throughput.”
+    <small>—— <code>lecture_10.py:366-368</code>（<code>step 219–221</code>）。这两句看似朴素的建议，恰恰暴露了现代大模型推理系统最深层的调度矛盾！</small>
+  </div>
+
+  <p>为什么 Prefill 渴望<strong>小批量</strong>，而 Decode 渴望<strong>大批量</strong>？用我们刚推导完的数学一目了然：</p>
+  <ul>
+    <li><strong>Prefill 阶段早已算力饱和</strong>：只要提示词长度 \(S \ge 512\)，单条请求（\(B=1\)）的 MLP 算术强度就是 \(S \ge 512 &gt; 295\)，GPU 的 \(989\;\mathrm{TFLOP/s}\) 已经几乎吃满！此时你硬把 8 条 Prefill 请求打包成 \(B=8\) 一起跑，GPU 的有效算力<strong>不会增加哪怕 1%</strong>，反而让每一条请求的首字等待时间 \(\TTFT\) 暴涨到近 <strong>\(8\times\)</strong>！</li>
+    <li><strong>Decode 阶段极度饥饿于大批量</strong>：由于 \(T=1\)，单条请求只发挥了极小比例的吞吐能力，必须攒够几十上百条并发请求（例如 \(B=32\text{–}64\)），才能把权重搬运摊薄，换取高系统总吞吐与低廉的单 token 成本。</li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">现代前沿延伸 · Prefill-Decode 分离（PD Disaggregation：DistServe / Splitwise / Mooncake）</span>
+    既然 Prefill 和 Decode 在<strong>最优批大小（小 vs 大）</strong>、<strong>硬件偏好（高算力 vs 高带宽大显存）</strong>以及<strong>最优并行度（小 TP 防冗余 vs 灵活 TP/EP）</strong>上全面相反，把两者硬塞在同一张 GPU 上同生共死（Colocation），就会引发灾难性的 <strong>Prefill-Decode 互相干扰</strong>（新进来的长 Prefill 瞬间卡死正在流畅解码的整批请求）。<br>
+    因此，2024–2026 年所有顶级大规模推理集群（如 DistServe、Mooncake、DeepSeek 线上集群、vLLM/SGLang PD 分离模式）都走向了<strong>Prefill-Decode 分离部署架构</strong>：集群被物理划分为专门的 <strong>Prefill 实例池</strong>（小批量极速计算 Prompt 并生成 \(\KV\) Cache，保障极低 \(\TTFT\)）和 <strong>Decode 实例池</strong>（大批量聚合并发请求持续吐字，保障极高吞吐与丝滑无毛刺的 \(\TPOT\)），Prefill 算完后通过高速 RDMA / NVLink 将生成的 \(\KV\) Cache 毫秒级搬运至 Decode 节点无缝接力！
+  </div>
+
+  <h3>5.1 第一部分大收官：通往 Part 2（模块 4–7）的唯一两条代数破壁路径</h3>
+
+  <p>回到本模块推导出的单卡吞吐极限公式与显存上限公式，现在整个 Lecture 10 剩余七个模块的宏大蓝图在你眼前已经彻底透明：</p>
+
+  <div class="formula">
+    \[B_{\max} = \frac{\text{HBM}_{\text{cap}} - \mathbf{P}}{\mathbf{\KV_1}}, \qquad \text{Latency}(B) = \frac{\mathbf{P} + B \cdot \mathbf{\KV_1}}{\BW}, \qquad T_{\max} = \frac{\BW}{\mathbf{\KV_1}}\]
+    <small>盯住上式里的两个粗体变量——在给定单张 H100（\(\BW\) 与 \(\text{HBM}_{\text{cap}}\) 固定）的前提下，要同时把<strong>显存上限 \(B_{\max}\) 撑大、把延迟底线砸低、把吞吐天花板 \(T_{\max}\) 抬高</strong>，数学上只有两条绝对主干：<br>
+    1. <strong style="color:#a1522c;">狠砍 \(\KV_1\)（单序列 KV Cache 体积）</strong> → 这正是<strong>模块 4（GQA / MLA）</strong>与<strong>模块 5（CLA / 滑动窗口 / DeepSeek-V4）</strong>的主战场！<br>
+    2. <strong style="color:#1f5a4c;">狠砍 \(P\)（模型静态权重体积）</strong> → 这正是<strong>模块 6（FP8 / INT8 / INT4 / GPTQ / AWQ 量化）</strong>与<strong>模块 7（Minitron 结构化剪枝与蒸馏）</strong>的主战场！</small>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=219">step 219</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=220">step 220</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=221">step 221</a></div>
+
+  <h2 id="sec-misconceptions">6 · 常见系统估算误区辨析</h2>
+
+  <div class="warn">
+    <span class="tag">误区 1 · “Llama 2 13B 的 BF16 权重只有 26 GB，一张 80 GB H100 绰绰有余，随便跑几百并发！”</span>
+    <strong>纠偏：</strong>静态权重只是入场券！只要上下文达到 \(S=1{,}024\)，Llama 2 13B（\(\MHA\)）每条并发请求就要额外吃掉 \(838.86\,\MB\) 的 \(\KV\) Cache——\(64\) 条并发就把剩余的 \(54\,\GB\) 显存吃干抹净（总计 \(79.72\,\GB\)，还没算 PyTorch 显存池开销、CUDA 上下文和激活缓存！真实生产里 \(B=64\) 大概率已经 OOM）。到了 \(S=32\text{K}\)，单卡甚至只能服务 2 条并发！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 2 · “吞吐量跟批大小 \(B\) 永远成正比，只要买更大显存的卡（比如 192 GB B200）就能靠超大 \(B\) 无限拉高吞吐！”</span>
+    <strong>纠偏：</strong>双曲律 \(T(B) = \frac{\BW}{\KV_1}\cdot\frac{B}{B+B^*}\) 早已敲响警钟！一旦 \(B\) 超过特征拐点 \(B^* = P/\KV_1\)（本例为 \(31\)），读 \(\KV\) Cache 就成了主导开销，吞吐量迅速逼近硬渐近线 \(\BW/\KV_1\)。就算显存大到能塞下 \(B=256\)，相比 \(B=64\) 吞吐量也只多榨出 \(32\%\)，单请求延迟却恶化了整整 \(3\times\)——想把渐近线本身成倍抬高，必须压缩 \(\KV_1\)（比如模块 4 把 \(K=40\) 换成 GQA \(K=8\)，立刻让渐近线 \(\BW/\KV_1\) 暴涨 \(5\times\) 至 \(19{,}968\;\text{tok/s}\)！）。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 3 · “8 张 H100 上跑 Llama 2 13B，用 8 卡张量并行（TP=8）一定比开 8 个独立副本（DP=8）吞吐量更高！”</span>
+    <strong>纠偏：</strong>反了！如果单卡能装下模型且单卡延迟已经满足业务 SLA，<strong>开 8 个独立副本（Easy Parallelism）零跨卡通信，吞吐量严格达到单卡的 \(8\times\)</strong>；而强行做 <code>TP=8</code> 虽然能把单请求延迟压得极低，但每生成 1 个 token 要同步 \(2L = 80\) 次跨卡 <code>All-Reduce</code>，带来不可忽视的通信开销，同时每卡 GEMM 矩阵切得太薄还会降低内核效率，因此同等硬件下的<strong>总集群吞吐量往往反而不如多副本并行</strong>。工程口诀：<strong>只有在单卡装不下模型、或单卡延迟不满足 SLA 时，才引入最小必要的 TP 度数，其余卡全用来开副本！</strong>
+  </div>
+
+  <h2 id="sec-recap">7 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    访存受限解码解析模型：假设完美重叠与零开销，给出理论性能包络<br>
+    &nbsp;&nbsp;├─ 精确账本公式：<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ N_params = 2VD + 3DFL + (2DNH + 2DKH)L ；权重 P = 2·N_params (BF16)<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 单序列 KV₁ = 4·S·K·H·L bytes ；总显存 M(B) = P + B·KV₁<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ Latency(B) = M(B)/BW = L₀(1 + B/B*) ；Throughput(B) = (BW/KV₁)·B/(B + B*)<br>
+    &nbsp;&nbsp;├─ Llama 2 13B on H100 (S=1024, MHA K=40, BW=3.35 TB/s, 80 GB) 实算审计：<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ P = 26.03 GB (13.015B 参数) · KV₁ = 838.86 MB (800 MiB) · B* = 31.03 · T_max = 3,993.5 tok/s<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ B=1  ：26.87 GB · 8.021 ms ·   124.68 tok/s（延迟极佳，吞吐惨淡）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ B=64 ：79.72 GB · 23.796 ms · 2,689.48 tok/s（贴近 80 GB 显存极限）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ B=256：240.78 GB (OOM!) · 71.874 ms · 3,561.77 tok/s（收益递减且撑爆显存）<br>
+    &nbsp;&nbsp;├─ 多卡扩展双范式：Easy（M 副本：M×吞吐、同延迟、零通信） vs Hard（TP/KV 分片：降延迟、装大模型、需 NVLink）<br>
+    &nbsp;&nbsp;└─ 阶段批量撕裂：Prefill 用小批量（护 TTFT） vs Decode 用大批量（冲吞吐）→ 催生 Prefill-Decode 分离架构！
+    <small>Part 1 物理账本全部封账！从下一模块起，正式进入 Part 2“有损捷径”——先用 GQA 与 DeepSeek MLA 痛砍 80%–93% 的 KV Cache！</small>
+  </div>
+
+  <h2 id="sec-quiz">8 · 自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</h2>
+  <p>完成本模块学习后，建议独立推导并演算以下 5 道分层自测题，再展开核对。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】在单张 GPU 的自回归解码阶段，增大并发批大小 \(B\) 为什么会同时导致“单请求延迟变差”与“系统总吞吐量变好”，且吞吐量增益为什么会呈现收益递减（Diminishing Returns）？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>由总显存搬运量 \(M(B) = P + B \cdot \KV_1\) 与访存受限延迟 \(\text{Latency}(B) = (P + B \cdot \KV_1)/\BW\) 直接看出：</p>
+        <ul>
+          <li><strong>为何单请求延迟变差？</strong>每新增 1 条并发请求，每个 Decode 步都必须额外从 HBM 多读取 1 份私有 \(\KV_1\)，导致单步耗时线性增加 \(\Delta L = \KV_1/\BW\)；</li>
+          <li><strong>为何系统总吞吐量变好？</strong>整个批次 \(B\) 条请求共享搬运一次静态权重 \(P\) 的开销，等效每条请求分摊的权重字节降为 \(P/B\)，因此吞吐量 \(\text{Throughput}(B) = \frac{\BW}{P/B + \KV_1}\) 单调上升；</li>
+          <li><strong>为何呈现收益递减？</strong>当 \(B\) 远大于特征拐点 \(B^* = P/\KV_1\) 后，\(P/B\) 已经趋近于 \(0\)，分母被常数 \(\KV_1\) 锁死，权重摊薄的红利消耗殆尽，吞吐量死死饱和在物理渐近天花板 \(T_{\max} = \BW/\KV_1\)。</li>
+        </ul>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【数学推导】证明：当单序列上下文长度 \(S\) 变为原来的 \(4\times\)（其余模型与硬件参数不变）时：(a) 特征批大小 \(B^* = P/\KV_1\) 与极限吞吐渐近线 \(T_{\max} = \BW/\KV_1\) 分别如何变化？(b) 若我们把架构改为 \(\GQA\)（KV 头数缩小为原来的 \(1/G\)，忽略权重微小的减少），单卡在给定延迟上限 \(L_{\text{SLA}}\)（满足 \(L_{\text{SLA}} &gt; P/\BW\)）下所能支持的最大合法批大小 \(B_{\text{SLA}}\) 会变成原来的多少倍？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) \(S \to 4S\) 的影响</strong>：因为 \(\KV_1 = 4 S K H L \propto S\)，所以 \(\KV_1\) 精确变为 \(4\KV_1\)。于是：
+            \[B^{*\prime} = \frac{P}{4\KV_1} = \frac{1}{4} B^*, \qquad T_{\max}' = \frac{\BW}{4\KV_1} = \frac{1}{4} T_{\max}\]
+            特征拐点与理论吞吐天花板双双<strong>缩水为原来的 \(1/4\)</strong>！</li>
+          <li><strong>(b) 延迟约束下的最大批大小与 GQA 倍增效应</strong>：由延迟约束 \(\frac{P + B \cdot \KV_1}{\BW} \le L_{\text{SLA}}\) 解出最大允许批大小：
+            \[B_{\text{SLA}} = \frac{\BW \cdot L_{\text{SLA}} - P}{\KV_1}\]
+            当采用 \(G\) 倍分组的 \(\GQA\) 时，\(\KV_1' = \KV_1 / G\)（且实际上 \(P\) 还会因 \(W_K, W_V\) 变小而略降，让分子更大！），即使忽略 \(P\) 的减小，分母缩小 \(G\) 倍也直接令<strong>满足同一延迟 SLA 的最大并发批大小 \(B_{\text{SLA}}\) 暴涨至少 \(G\) 倍</strong>，对应整卡总吞吐量同步暴涨至少 \(G\) 倍！</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【手算核算】假设你把 Llama 2 13B（\(P = 26.03\;\GB\)，\(\KV_1 = 0.83886\;\GB\) @ \(S=1024\)）部署到一张更新一代的 <strong>NVIDIA B200（显存 \(192\;\GB\)，HBM3e 带宽 \(8.0\;\TB/\mathrm{s}\)）</strong> 上运行 BF16 推理：(a) 单卡 B200 理论上最多能装下多少条并发请求（\(B_{\max}\)）？(b) 在 \(B=64\) 时，单张 B200 的理论延迟（\(\ms/\text{tok}\)）和整卡总吞吐量（\(\text{tok/s}\)）分别是多少？相比 H100（\(23.796\;\ms\)，\(2{,}689.48\;\text{tok/s}\)）提升了多少倍？(c) 单张 B200 在 \(S=1024\) 下的理论吞吐渐近天花板 \(T_{\max}\) 是多少？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) B200 最大并发数 \(B_{\max}\)</strong>：
+            \[B_{\max} = \left\lfloor \frac{192 - 26.0309}{0.8388608} \right\rfloor = \left\lfloor \frac{165.9691}{0.8388608} \right\rfloor = \lfloor 197.85 \rfloor = \mathbf{197\text{ 条请求}}\]
+            （相比 H100 的 64 条提升了超过 \(3\times\)，但仍装不下 \(B=256\) 的 \(240.78\,\GB\)！）</li>
+          <li><strong>(b) \(B = 64\) 时的理论延迟与吞吐量</strong>：总显存仍为 \(M(64) = 79.718\;\GB\)（注意在 B200 上 BF16 峰值 \(2{,}250\;\mathrm{TFLOP/s}\)，脊点为 \(2250/8 = 281.25\)，故 \(B=64\) 依然完全处于访存受限区！）：
+            \[\text{Latency}_{\text{B200}}(64) = \frac{79.718\times 10^9}{8.0\times 10^{12}} \approx \mathbf{9.965\;\ms/\text{tok}}, \qquad \text{Throughput}_{\text{B200}}(64) = \frac{64}{0.009965} \approx \mathbf{6{,}422.6\;\text{tok/s}}\]
+            提升倍率精确等于 HBM 带宽倍率：\(8.0 / 3.35 \approx \mathbf{2.388\times}\)！</li>
+          <li><strong>(c) B200 吞吐渐近天花板</strong>：
+            \[T_{\max, \text{B200}} = \frac{8.0\times 10^{12}}{838{,}860{,}800} \approx \mathbf{9{,}536.7\;\text{tok/s}}\]</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【并行架构权衡】某团队拥有 1 台 8×H100（NVLink 互联）服务器，计划部署 Llama 2 13B（\(S=1024\)）服务实时编程补全业务。产品提出硬性 SLA：单用户生成速度必须达到至少 \(200\;\text{tok/s}\)（即 \(\TPOT \le 5.0\;\ms/\text{tok}\)）。请你判断：(a) 能否采用 8 个独立副本（Easy Parallelism）满足该 SLA？为什么？(b) 如果改用张量并行（TP），至少需要几卡一组（\(M \in \{2, 4, 8\}\)）才有望跨过 \(5.0\,\ms\) 门槛？整台 8 卡机器应如何组合 TP 与副本数以最大化系统总吞吐量？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) 8 独立副本绝不可行！</strong>由本模块实算，单张 H100 上即便空载（\(B \to 0\)）仅搬运 \(26.03\,\GB\) 权重就需要 \(L_0 = 7.770\,\ms/\text{tok}\)（\(B=1\) 时 \(8.021\,\ms\)，极限速度仅 \(124.7\;\text{tok/s}\)），物理上不可能满足 \(\le 5.0\,\ms\) 的延迟底线！</li>
+          <li><strong>(b) 最小必要 TP 度数 + 其余卡开副本</strong>：
+            <ul>
+              <li>若取 <strong>\(TP = 2\)</strong>：每卡权重减半至 \(13.02\,\GB\)，理论空载访存延迟降至 \(7.77 / 2 = 3.885\,\ms\)；但加上 40 层共 80 次 NVLink <code>All-Reduce</code> 同步开销（约 \(1.0\text{–}1.5\,\ms\)）及少量并发 \(\KV\) Cache 后，极易突破 \(5.0\,\ms\)，并发余量极窄；</li>
+              <li>若取 <strong>\(TP = 4\)</strong>：每卡权重降至 \(6.51\,\GB\)，理论空载访存延迟仅 \(1.94\,\ms\)，扣除通信开销（约 \(1.2\text{–}1.8\,\ms\)）后仍有 \(1.3\text{–}1.8\,\ms\) 的宽松带宽余量可供并发批处理（每组可跑 \(B \approx 16\text{–}24\) 并发而不超 \(5.0\,\ms\)！）；</li>
+              <li><strong>最优 8 卡排布</strong>：采用 <strong>\(TP = 4 \times DP = 2\)（两组 4 卡 TP 独立副本）</strong>，而非盲目拉满 <code>TP=8</code>——既轻松兑现 \(\le 5.0\,\ms\) 的实时延迟 SLA，又避免 8 卡跨全互联同步的边际通信损耗，最大化整机吞吐量。</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】某云端 API 服务把 Prefill 和 Decode 混跑在同一个 8 卡 H100 节点上。最近团队推出了一项“智能合并（Prefill Coalescing）”优化：故意让到达的新用户请求多等 \(200\,\ms\)，凑满 16 条长 Prompt（每条 \(S = 2{,}048\)）后再打成一个大 batch 一次性跑 Prefill，声称“参考 Decode 批处理经验，大批量一定更省算力”。上线后监控大盘却发现：GPU 算力利用率纹丝不动，\(\TTFT\) 中位数暴涨了 5 倍，连带同卡正在 Decode 的请求也频繁超时！请用本模块和模块 2 的数学原理彻底剖析这项“负优化”的病根。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>该团队犯了最典型的“<strong>把 Decode（访存受限）的直觉生搬硬套到 Prefill（算力受限）</strong>”的架构错误：</p>
+        <ol>
+          <li><strong>算力早已饱和，合批零收益</strong>：单条 \(S=2{,}048\) 的 Prompt 在 Prefill 阶段，其 MLP 算术强度已达 \(2{,}048 \gg 295\)、Attention 算术强度已达 \(S/2 = 1{,}024 \gg 295\)——<strong>\(B=1\) 时 H100 的 \(989\;\mathrm{TFLOP/s}\) Tensor Core 早就吃满了！</strong>强行凑成 \(B=16\) 无法再提高任何计算效率（所以 GPU 利用率纹丝不动）。</li>
+          <li><strong>\(\TTFT\) 遭受“排队等待 + 计算线性叠加”双重暴击</strong>：先到达的请求白等了 \(200\,\ms\) 攒批，随后 16 条请求总 token 数高达 \(32{,}768\)，算力受限下 Prefill 执行时间直接拉长近 \(16\times\)，导致所有 16 条请求必须等整批超长 Prefill 全算完才能吐出第 1 个字，\(\TTFT\) 灾难性飙升。</li>
+          <li><strong>严重饥饿同卡 Decode 请求</strong>：一次吞吐 \(32{,}768\) token 的巨型 Prefill 内核会独占 GPU 长达数百毫秒至秒级，期间同卡上原本每 \(20\,\ms\) 就该吐一个字的 Decode 批次全部被迫冻结排队，触发大面积 ITL 超时！</li>
+          <li><strong>正确解法</strong>：遵循讲稿第 367–368 行铁律——<strong>Prefill 采用小批量甚至分块预填充（Chunked Prefill，见模块 9）以极速压低 \(\TTFT\) 并避免阻塞 Decode；高流量集群则直接采用 Prefill-Decode 分离架构（PD Disaggregation）</strong>，让两类负载各得其所。</li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_02.html"><span class="dir">← 上一模块</span>2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+  </div>
+
+</div></main>
+</body>
+</html>

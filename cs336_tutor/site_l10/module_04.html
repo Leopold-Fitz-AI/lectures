@@ -1,0 +1,941 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析 · CS336 Lecture 10</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html" class="active">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 4 · 第二部分 · 有损捷径：KV Cache 压缩（上）</div>
+  <h1>压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</h1>
+  <p class="lede">在第一部分（模块 1–3）中，我们用屋顶线模型算清了一笔冷酷的物理账：在自回归解码（Generation / Decode）阶段，注意力层的算术强度永远被锁死在 \(\AI = \frac{S}{S+1} &lt; 1\)，无论你怎么调大批量 \(B\)，都无法把它拉回算力受限区；而在 Llama 2 13B 上把批量从 \(B=64\) 推到 \(B=256\) 时，光是 \(\KV\) Cache 就吞掉 \(214.75\ \GB\)，直接把单张 \(80\ \GB\) H100 撑爆！现在我们正式迈入 Lecture 10 的第二大部分——<strong>有损捷径（Taking shortcuts: lossy）</strong>：既然显存容量与 HBM 带宽是推理的绝对咽喉，那么最直接的破局之道就是<strong>把 \(\KV\) Cache 的尺寸打下来，同时死守模型精度不塌方</strong>。本模块沿着注意力头维度的演化史，完整拆解两大统治当代大模型的 \(\KV\) 压缩架构：Google 的<strong>分组查询注意力（\(\GQA\)，Ainslie et al. 2023）</strong>与 DeepSeek-V2 震撼业界的<strong>多头潜在注意力（\(\MLA\)，DeepSeek-AI 2024）</strong>，并现场捉出一处原始讲稿 <code>lecture_10.py</code> 第 397 行的经典笔误。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-lossy-motivation">为什么必须压缩 KV Cache：内存墙与吞吐天花板</a></li>
+      <li><a href="#sec-gqa-mechanics">分组查询注意力（GQA）：MHA / GQA / MQA 统一光谱与速度拐点</a></li>
+      <li><a href="#sec-llama2-gqa-math">Llama 2 13B H100 精确数值实算与讲稿 L397 笔误辨析</a></li>
+      <li><a href="#paper-gqa">论文深读 · GQA（Ainslie et al., 2023）与 T5 精度全表</a></li>
+      <li><a href="#sec-mla-mechanics">多头潜在注意力（MLA）：低秩压缩、矩阵吸收与解耦 RoPE</a></li>
+      <li><a href="#paper-mla">论文深读 · DeepSeek-V2 MLA 与 Table 8 / Table 9 实证反转</a></li>
+      <li><a href="#sec-misconceptions">三个高频误区与 GQA vs MLA 工程选型速查表</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-lossy-motivation">1 · 为什么必须压缩 KV Cache：内存墙与吞吐天花板</h2>
+
+  <p>回顾模块 3 中 <code>compute_transformer_performance_stats()</code> 写下的核心显存与吞吐方程（假设推理完全受 HBM 带宽 \(\BW\) 制约）：</p>
+
+  <div class="formula">
+    \[\text{KV}_{\text{seq}} = 4 \cdot S \cdot L \cdot K \cdot H \;\text{bytes} \quad (\text{BF16，因子 } 4 = 2_{\text{K/V}} \times 2_{\text{bytes}})\]
+    \[\text{Memory}(B) = \text{ParamSize} + B \cdot \text{KV}_{\text{seq}}, \qquad \text{Latency}(B) = \frac{\text{Memory}(B)}{\BW}, \qquad \text{Throughput}(B) = \frac{B \cdot \BW}{\text{ParamSize} + B \cdot \text{KV}_{\text{seq}}}\]
+    <small>单卡推理的终极吞吐渐近线（令 \(B \to \infty\)）完全由单序列 \(\KV\) Cache 大小决定：\(\lim_{B \to \infty}\text{Throughput}(B) = \dfrac{\BW}{\text{KV}_{\text{seq}}}\)！参数量只决定起跑线，\(\KV\) Cache 才决定天花板。</small>
+  </div>
+
+  <p>盯着这个分式里的四个因子 \(S \cdot L \cdot K \cdot H\)（序列长度 \(S\)、层数 \(L\)、\(\KV\) 头数 \(K\)、头维度 \(H\)），你会立刻看懂整个 CS336 第十讲 \(\KV\) Cache 压缩技术的全部地图——<strong>每一项主流架构创新，本质上都是冲着拆掉这四个乘数中的某一个去的</strong>：</p>
+  <ul>
+    <li><strong>砍头数 \(K\)（跨头共享）</strong>：<strong>\(\GQA\) / \(\MQA\)</strong>（本模块第 2–4 节）——让多个 Query 头共用同一份 Key/Value 头，直接把 \(K\) 从 \(N\) 压到 \(K \ll N\)；</li>
+    <li><strong>联合低秩压缩 \(K \cdot H\)（跨头跨通道低秩映射）</strong>：<strong>DeepSeek \(\MLA\)</strong>（本模块第 5–6 节）——不再硬砍头数，而是把所有头的 \(K, V\) 压缩进一个共享的极窄潜向量 \(c_t^{\KV} \in \mathbb{R}^{d_c}\)，通过线性代数“矩阵吸收”在不丢失多头表达力的前提下把缓存压低 93%–96%；</li>
+    <li><strong>砍层数 \(L\)（跨层共享）</strong>：<strong>Cross-Layer Attention（\(\CLA\)）</strong>（模块 5）——相邻多层复用同一份 \(\KV\) Cache，与 \(\GQA\) 完全正交；</li>
+    <li><strong>砍序列长度 \(S\)（截断与稀疏检索）</strong>：<strong>滑动窗口局部注意力（Sliding Window）与 DeepSeek-V4 多级稀疏压缩注意力（\(\CSA\)/\(\DSA\)/\(\HCA\)）</strong>（模块 5）——让有效缓存脱离对总上下文长度 \(S\) 的线性依赖；</li>
+    <li><strong>砍单元素字节数（\(2 \to 1 / 0.5\) 字节）</strong>：<strong>量化（Quantization）</strong>（模块 6）——把权重与 \(\KV\) Cache 从 BF16 压缩到 FP8、INT8 甚至 INT4/INT3。</li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">导师视角 · 为什么“有损捷径”能成为工业标准？</span>
+    Lecture 10 把 \(\KV\) 压缩、量化和剪枝统称为 <em>Taking shortcuts (lossy)</em>（有损捷径），因为它们都会改变模型的数学函数映射、理论上可能带来一定精度风险。但正如讲稿开篇点明的铁律：<strong>目标不是“绝对数学等价”，而是“在几乎不损失（甚至借助更高训练效率反而超越）精度的前提下，大幅压低每 token 访存字节数”</strong>。在访存受限的 Decode 世界里，字节数每减半，你就能同时获得更低延迟、更大并发批量与翻倍吞吐量。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=222">step 222</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=223">step 223</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=225">step 225</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=226">step 226</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=227">step 227</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=228">step 228</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-gqa-mechanics">2 · 分组查询注意力（GQA）：MHA / GQA / MQA 统一光谱与速度拐点</h2>
+
+  <p>在原始 2017 年 Transformer 的<strong>多头注意力（Multi-Head Attention, \(\MHA\)）</strong>中，模型共有 \(N\) 个查询头（Query heads），同时配备 \(N\) 个独立的键头（Key heads）与 \(N\) 个独立的值头（Value heads），即 \(K = N\)。但在 2019 年，Noam Shazeer 在《Fast Transformer Decoding》中敏锐地指出：在自回归解码时，每个 Query 头其实都在读取整段历史上下文的 \(K, V\)，如果让所有 \(N\) 个 Query 头<strong>共享唯一一对</strong> \((K, V)\) 头（即 \(K = 1\)，称为<strong>多查询注意力 Multi-Query Attention, \(\MQA\)</strong>），\(\KV\) Cache 瞬间缩小整整 \(N\) 倍！</p>
+
+  <p>然而 \(\MQA\) 走得太极端了——只留 1 组 \(K, V\) 头在超大规模训练中常引发精度下滑与训练不稳定（如 PaLM、Falcon 时代反复观察到的退化）。于是 Google Research 的 <strong>Ainslie et al. (2023)</strong> 提出了连接两个极端的优雅桥梁——<strong>分组查询注意力（Grouped-Query Attention, \(\GQA\)）</strong>：保留全部 \(N\) 个 Query 头，但只设置 \(K\) 组（\(1 &lt; K &lt; N\)，且 \(K \mid N\)）Key/Value 头，每组包含 \(G = N / K\) 个 Query 头共同查询同一对 \((K_g, V_g)\)。用模块 1 的记号写就是：</p>
+
+  <div class="formula">
+    \[D = N \cdot H, \qquad N = K \cdot G, \qquad \text{KV Cache 压缩倍率} = \frac{N}{K} = G\]
+    \[\begin{cases} K = N \; (G = 1) &amp;\Longrightarrow \text{MHA（多头注意力，最大表达力、最大 KV 开销）} \\ 1 &lt; K &lt; N \; (1 &lt; G &lt; N) &amp;\Longrightarrow \text{GQA（分组查询注意力，精度与速度的黄金平衡）} \\ K = 1 \; (G = N) &amp;\Longrightarrow \text{MQA（多查询注意力，极致压缩、但易损精度）} \end{cases}\]
+    <small>注意：\(\GQA\) 不仅把 \(\KV\) Cache 严格缩小 \(N/K\) 倍，还同步把每层 \(W_K, W_V\) 的参数矩阵从 \(D \times (NH)\) 缩小到 \(D \times (KH)\)（实战中常把省下的参数预算重新分配给 FFN 隐藏维 \(F\)，以保持总参数量恒定）。</small>
+  </div>
+
+  <p>下面这张图直观对比了三种注意力机制的头映射拓扑，并把它们直接映射到我们熟悉的 Llama 2 13B（\(N=40, H=128, L=40, S=1024\), BF16）单序列 \(\KV\) Cache 账本上：</p>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="MHA、GQA 与 MQA 头映射拓扑及 Llama 2 13B KV Cache 对比图">
+  <defs>
+    <marker id="arr-gqa-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#78705d"/>
+    </marker>
+  </defs>
+  <rect width="820" height="355" rx="8" fill="#faf8f3"/>
+  <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">MHA vs GQA vs MQA 头映射拓扑与 Llama 2 13B 单序列 KV Cache 账本（S=1024, BF16）</text>
+
+  <!-- Panel 1: MHA -->
+  <g transform="translate(20, 42)">
+    <rect width="248" height="218" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="124" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">MHA（K = N，1:1 独享）</text>
+    <text x="124" y="37" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">例：8 Q 头 ↔ 8 K 头 + 8 V 头</text>
+
+    <!-- V row -->
+    <text x="16" y="64" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">V</text>
+    <g fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2">
+      <rect x="34" y="50" width="18" height="22" rx="3"/><rect x="58" y="50" width="18" height="22" rx="3"/>
+      <rect x="82" y="50" width="18" height="22" rx="3"/><rect x="106" y="50" width="18" height="22" rx="3"/>
+      <rect x="130" y="50" width="18" height="22" rx="3"/><rect x="154" y="50" width="18" height="22" rx="3"/>
+      <rect x="178" y="50" width="18" height="22" rx="3"/><rect x="202" y="50" width="18" height="22" rx="3"/>
+    </g>
+    <!-- K row -->
+    <text x="16" y="102" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">K</text>
+    <g fill="#f5d9c4" stroke="#a1522c" stroke-width="1.2">
+      <rect x="34" y="88" width="18" height="22" rx="3"/><rect x="58" y="88" width="18" height="22" rx="3"/>
+      <rect x="82" y="88" width="18" height="22" rx="3"/><rect x="106" y="88" width="18" height="22" rx="3"/>
+      <rect x="130" y="88" width="18" height="22" rx="3"/><rect x="154" y="88" width="18" height="22" rx="3"/>
+      <rect x="178" y="88" width="18" height="22" rx="3"/><rect x="202" y="88" width="18" height="22" rx="3"/>
+    </g>
+    <!-- Lines K to Q -->
+    <g stroke="#a49a83" stroke-width="1.2" stroke-dasharray="2,2">
+      <line x1="43" y1="110" x2="43" y2="142"/><line x1="67" y1="110" x2="67" y2="142"/>
+      <line x1="91" y1="110" x2="91" y2="142"/><line x1="115" y1="110" x2="115" y2="142"/>
+      <line x1="139" y1="110" x2="139" y2="142"/><line x1="163" y1="110" x2="163" y2="142"/>
+      <line x1="187" y1="110" x2="187" y2="142"/><line x1="211" y1="110" x2="211" y2="142"/>
+    </g>
+    <!-- Q row -->
+    <text x="16" y="156" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#2a251d">Q</text>
+    <g fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2">
+      <rect x="34" y="142" width="18" height="22" rx="3"/><rect x="58" y="142" width="18" height="22" rx="3"/>
+      <rect x="82" y="142" width="18" height="22" rx="3"/><rect x="106" y="142" width="18" height="22" rx="3"/>
+      <rect x="130" y="142" width="18" height="22" rx="3"/><rect x="154" y="142" width="18" height="22" rx="3"/>
+      <rect x="178" y="142" width="18" height="22" rx="3"/><rect x="202" y="142" width="18" height="22" rx="3"/>
+    </g>
+    <rect x="16" y="176" width="216" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.8"/>
+    <text x="124" y="190" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">Llama 2 13B（K=40）KV 体积</text>
+    <text x="124" y="203" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">838.86 MB / seq（1× 基线）</text>
+  </g>
+
+  <!-- Panel 2: GQA -->
+  <g transform="translate(286, 42)">
+    <rect width="248" height="218" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+    <text x="124" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">GQA（1 &lt; K &lt; N，分组共享）</text>
+    <text x="124" y="37" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">例：8 Q 头 ↔ 2 组 K/V（G = 4）</text>
+
+    <!-- V row (2 groups) -->
+    <text x="16" y="64" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">V</text>
+    <rect x="66" y="50" width="26" height="22" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+    <rect x="162" y="50" width="26" height="22" rx="3" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+    <!-- K row (2 groups) -->
+    <text x="16" y="102" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">K</text>
+    <rect x="66" y="88" width="26" height="22" rx="3" fill="#c7e2d9" stroke="#1f5a4c" stroke-width="1.4"/>
+    <rect x="162" y="88" width="26" height="22" rx="3" fill="#f1e2b3" stroke="#9c7a2a" stroke-width="1.4"/>
+    <!-- Fan-out lines -->
+    <g stroke="#1f5a4c" stroke-width="1.2">
+      <line x1="79" y1="110" x2="43" y2="142"/><line x1="79" y1="110" x2="67" y2="142"/>
+      <line x1="79" y1="110" x2="91" y2="142"/><line x1="79" y1="110" x2="115" y2="142"/>
+    </g>
+    <g stroke="#9c7a2a" stroke-width="1.2">
+      <line x1="175" y1="110" x2="139" y2="142"/><line x1="175" y1="110" x2="163" y2="142"/>
+      <line x1="175" y1="110" x2="187" y2="142"/><line x1="175" y1="110" x2="211" y2="142"/>
+    </g>
+    <!-- Q row -->
+    <text x="16" y="156" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#2a251d">Q</text>
+    <g fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2">
+      <rect x="34" y="142" width="18" height="22" rx="3"/><rect x="58" y="142" width="18" height="22" rx="3"/>
+      <rect x="82" y="142" width="18" height="22" rx="3"/><rect x="106" y="142" width="18" height="22" rx="3"/>
+    </g>
+    <g fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2">
+      <rect x="130" y="142" width="18" height="22" rx="3"/><rect x="154" y="142" width="18" height="22" rx="3"/>
+      <rect x="178" y="142" width="18" height="22" rx="3"/><rect x="202" y="142" width="18" height="22" rx="3"/>
+    </g>
+    <rect x="16" y="176" width="216" height="32" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+    <text x="124" y="190" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Llama 2 13B（K=8, 1:5）KV 体积</text>
+    <text x="124" y="203" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">167.77 MB / seq（精确 5× 压缩！）</text>
+  </g>
+
+  <!-- Panel 3: MQA -->
+  <g transform="translate(552, 42)">
+    <rect width="248" height="218" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+    <text x="124" y="21" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">MQA（K = 1，全头单共享）</text>
+    <text x="124" y="37" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#78705d">例：8 Q 头 ↔ 仅 1 组 K/V（G = 8）</text>
+
+    <!-- V row (1 group) -->
+    <text x="16" y="64" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">V</text>
+    <rect x="111" y="50" width="26" height="22" rx="3" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+    <!-- K row (1 group) -->
+    <text x="16" y="102" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">K</text>
+    <rect x="111" y="88" width="26" height="22" rx="3" fill="#d9d1ee" stroke="#605690" stroke-width="1.4"/>
+    <!-- Fan-out lines -->
+    <g stroke="#605690" stroke-width="1.1">
+      <line x1="124" y1="110" x2="43" y2="142"/><line x1="124" y1="110" x2="67" y2="142"/>
+      <line x1="124" y1="110" x2="91" y2="142"/><line x1="124" y1="110" x2="115" y2="142"/>
+      <line x1="124" y1="110" x2="139" y2="142"/><line x1="124" y1="110" x2="163" y2="142"/>
+      <line x1="124" y1="110" x2="187" y2="142"/><line x1="124" y1="110" x2="211" y2="142"/>
+    </g>
+    <!-- Q row -->
+    <text x="16" y="156" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#2a251d">Q</text>
+    <g fill="#f0edf8" stroke="#605690" stroke-width="1.2">
+      <rect x="34" y="142" width="18" height="22" rx="3"/><rect x="58" y="142" width="18" height="22" rx="3"/>
+      <rect x="82" y="142" width="18" height="22" rx="3"/><rect x="106" y="142" width="18" height="22" rx="3"/>
+      <rect x="130" y="142" width="18" height="22" rx="3"/><rect x="154" y="142" width="18" height="22" rx="3"/>
+      <rect x="178" y="142" width="18" height="22" rx="3"/><rect x="202" y="142" width="18" height="22" rx="3"/>
+    </g>
+    <rect x="16" y="176" width="216" height="32" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="0.8"/>
+    <text x="124" y="190" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">Llama 2 13B（K=1）KV 体积</text>
+    <text x="124" y="203" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">20.97 MB / seq（极端 40× 压缩）</text>
+  </g>
+
+  <!-- Bottom comparison bar: B=64 Total Memory on 80GB H100 -->
+  <g transform="translate(20, 274)">
+    <rect width="780" height="68" rx="6" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.1"/>
+    <text x="16" y="21" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">B = 64 并发下 H100 (80 GB) 显存构成对比：</text>
+    <!-- MHA bar -->
+    <text x="16" y="40" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#a1522c" font-weight="700">MHA (K=40)</text>
+    <rect x="105" y="30" width="142" height="13" rx="2" fill="#78705d"/>
+    <rect x="247" y="30" width="292" height="13" rx="2" fill="#a1522c"/>
+    <text x="546" y="40" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#2a251d">权重 26.03 GB + KV 53.69 GB = 79.72 GB（贴着 80 GB 悬崖！）</text>
+    <!-- GQA bar -->
+    <text x="16" y="58" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c" font-weight="700">GQA (K=8) </text>
+    <rect x="105" y="48" width="124" height="13" rx="2" fill="#78705d"/>
+    <rect x="229" y="48" width="58" height="13" rx="2" fill="#1f5a4c"/>
+    <text x="296" y="58" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#1f5a4c" font-weight="700">权重 22.68 GB + KV 10.74 GB = 33.41 GB（狂省 46.3 GB，延迟骤降 2.39×！）</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 4-1：\(\MHA\)（\(K=N\)）、\(\GQA\)（\(1&lt;K&lt;N\)）与 \(\MQA\)（\(K=1\)）的头共享拓扑对比，以及在 Llama 2 13B（\(B=64, S=1024\)）下对 H100 80 GB 显存构成的颠覆性影响。</div>
+  </div>
+
+  <h3>为什么 GQA-8 的延迟曲线几乎贴死 MQA？精读 <code>gqa-speed.png</code></h3>
+  <p>直觉上很多人会以为：“\(\GQA\text{-}8\) 的 \(\KV\) Cache 是 \(\MQA\)（\(K=1\)）的 8 倍，那推理速度岂不是要比 \(\MQA\) 慢很多？”请立刻盯住讲稿在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=236">step 236</a> 展示的 Ainslie et al. (2023) 实测曲线——事实完全出乎直觉！</p>
+
+  <div class="diagram-box">
+    <img src="images/gqa-speed.png" alt="Ainslie et al. (2023) GQA 随分组数变化的单样本推理耗时曲线">
+    <div class="diagram-cap">图 4-2：原图 <code>images/gqa-speed.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=236">step 236</a>，Ainslie et al. 2023，T5-XXL 64 头模型）。横轴为 \(\GQA\) 分组数 \(K \in \{1, 4, 8, 16, 32, 64\}\)（对数间距），纵轴为单样本推理耗时 <em>Time per sample (s)</em>。粉色虚线为 \(\MHA\)（\(K=64\)，约 \(2.45\ \text{s}\)），橙色虚线为 \(\MQA\)（\(K=1\)，约 \(0.52\ \text{s}\)），蓝色实线为 \(\GQA\)。</div>
+  </div>
+
+  <p>仔细拆解图 4-2 中蓝色曲线惊人的<strong>“L 型非线性拐点”</strong>：</p>
+  <ol>
+    <li><strong>从 \(K=64\)（\(\MHA\)）降到 \(K=32\)，再降到 \(K=8\)，耗时断崖式下跌</strong>：当 \(K=64\) 时，单样本耗时高达 \(\approx 2.45\ \text{s}\)；砍半到 \(K=32\) 就骤降至 \(\approx 0.82\ \text{s}\)；降到 \(K=16\) 仅 \(\approx 0.62\ \text{s}\)；到了 <strong>\(K=8\) 时耗时仅 \(\approx 0.54\ \text{s}\)</strong>，比 \(\MHA\) 快了超过 <strong>4.5 倍</strong>！</li>
+    <li><strong>从 \(K=8\) 继续砍到 \(K=4\) 乃至 \(K=1\)（\(\MQA\)），速度几乎不再提升</strong>：\(K=8\)（\(\approx 0.54\ \text{s}\)）、\(K=4\)（\(\approx 0.51\ \text{s}\)）与 \(K=1\)（\(\approx 0.52\ \text{s}\)）几乎紧紧粘在橙色 \(\MQA\) 下界上！</li>
+    <li><strong>物理机制剖析（阿姆达尔定律 + 张量并行约束）</strong>：
+      <ul>
+        <li><strong>访存主导项切换</strong>：回看公式 \(\text{Latency} = (\text{ParamSize} + B \cdot \text{KV}_{\text{seq}}) / \BW\)。当 \(K=64\) 时，\(\KV\) Cache 远远大于模型静态权重（占总访存 70%+），所以砍 \(K\) 立竿见影；一旦 \(K\) 降到 \(8\) 以下，\(\KV\) Cache 在总访存中退居次要地位，<strong>静态权重读取（MLP + \(W_Q/W_O\)）重新成为主要瓶颈</strong>，再把 \(K\) 从 8 压到 1 边际收益微乎其微！</li>
+        <li><strong>多卡张量并行（Tensor Parallelism）的隐藏红利</strong>：在大模型生产部署中（如 70B 模型跨 8 张 GPU 做 \(\text{TP}=8\) 切分），如果采用 \(\MQA\)（\(K=1\)），每张卡都不得不复制一份完整的单头 \(K, V\) Cache——白白丧失了多卡切分 \(\KV\) 的显存红利！而选 <strong>\(K = 8\)（刚好等于单机 8 卡的 \(\text{TP}=8\)！）</strong>，每张 GPU 恰好独享 1 组 \(K/V\) 头，<strong>跨卡通信零增加、单卡 \(\KV\) 占用和 \(\MQA\) 完全一样</strong>，却白赚了 8 倍的全局 \(\KV\) 表达力！这就是为什么 Llama 2 70B、Llama 3 8B/70B/405B、Mistral 7B、Qwen 2.5 几乎全员标配 \(K = 8\)（或 \(4\)）的 \(\GQA\)！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=229">step 229</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=230">step 230</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=231">step 231</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=234">step 234</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=236">step 236</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=237">step 237</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=238">step 238</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-llama2-gqa-math">3 · Llama 2 13B H100 精确数值实算与讲稿 L397 笔误辨析</h2>
+
+  <p>紧接着，<code>lecture_10.py</code>（lines 390–402，对应 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=241">step 241</a>、<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=243">step 243</a>、<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=246">step 246</a>）把模块 3 的 Llama 2 13B 配置（\(S=1024, D=5120, F=13824, N=40, H=128, L=40, V=32000, \BW=3.35\ \TB/\text{s}\)，H100 显存 \(80\ \GB\)）直接拿来，把 \(K\) 从 40 降到 8（即 \(1:5\) 的 \(\GQA\)），用 SymPy 算出了三组决定性的精确数字。我们把它们连同模块 3 的 \(B=1\) 与 \(K=40, B=256\) 基线（以及理论极限 \(\MQA\ K=1\)）并排放入一张总账表：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>实验配置（Trace 步号）</th>
+          <th>参数量 / 权重显存</th>
+          <th>单序列 KV Cache</th>
+          <th>批量总 KV 显存</th>
+          <th>总显存（vs 80 GB）</th>
+          <th>单步延迟 Latency</th>
+          <th>总吞吐 Throughput</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>b1</code>：\(\MHA\ (K=40, B=1)\)<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=203">step 203</a></td>
+          <td>\(13.0154\text{B}\)<br>\(26.0309\ \GB\)</td>
+          <td>\(838.86\ \MB\)<br>（\(800.0\ \MiB\)）</td>
+          <td>\(0.8389\ \GB\)</td>
+          <td>\(26.87\ \GB\)（装得下）</td>
+          <td>\(8.021\ \ms\)</td>
+          <td>\(124.68\ \text{tok/s}\)</td>
+        </tr>
+        <tr>
+          <td><strong><code>k40_b64</code></strong>：\(\MHA\ (K=40, B=64)\)<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=241">step 241</a></td>
+          <td>\(13.0154\text{B}\)<br>\(26.0309\ \GB\)</td>
+          <td>\(838.86\ \MB\)<br>（\(800.0\ \MiB\)）</td>
+          <td>\(53.6871\ \GB\)</td>
+          <td>\(79.72\ \GB\)（擦边 80 GB）</td>
+          <td>\(23.796\ \ms\)</td>
+          <td>\(2{,}689.48\ \text{tok/s}\)</td>
+        </tr>
+        <tr>
+          <td><code>b256</code>：\(\MHA\ (K=40, B=256)\)<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=206">step 206</a></td>
+          <td>\(13.0154\text{B}\)<br>\(26.0309\ \GB\)</td>
+          <td>\(838.86\ \MB\)<br>（\(800.0\ \MiB\)）</td>
+          <td>\(214.7484\ \GB\)</td>
+          <td><strong>\(240.78\ \GB\)（严重 OOM！）</strong></td>
+          <td>\(71.874\ \ms\)</td>
+          <td>\(3{,}561.77\ \text{tok/s}\)</td>
+        </tr>
+        <tr>
+          <td><strong><code>k8_b64</code></strong>：\(\GQA\ (K=8, B=64)\)<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=243">step 243</a></td>
+          <td>\(11.3377\text{B}\)<br>\(22.6755\ \GB\)</td>
+          <td><strong>\(167.77\ \MB\)</strong><br>（\(160.0\ \MiB\)，精确 5×↓）</td>
+          <td>\(10.7374\ \GB\)</td>
+          <td><strong>\(33.41\ \GB\)（省 58.1%！）</strong></td>
+          <td><strong>\(9.974\ \ms\)（2.39× 更快！）</strong></td>
+          <td><strong>\(6{,}416.69\ \text{tok/s}\)（2.39×↑）</strong></td>
+        </tr>
+        <tr>
+          <td><strong><code>k8_b256</code></strong>：\(\GQA\ (K=8, B=256)\)<br><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=246">step 246</a></td>
+          <td>\(11.3377\text{B}\)<br>\(22.6755\ \GB\)</td>
+          <td>\(167.77\ \MB\)<br>（\(160.0\ \MiB\)）</td>
+          <td>\(42.9497\ \GB\)</td>
+          <td><strong>\(65.63\ \GB\)（稳装单卡！）</strong></td>
+          <td><strong>\(19.590\ \ms\)（仍快过 MHA B64！）</strong></td>
+          <td><strong>\(13{,}068.16\ \text{tok/s}\)（4.86×↑）</strong></td>
+        </tr>
+        <tr>
+          <td><em>补充对照</em>：\(\MQA\ (K=1, B=64)\)</td>
+          <td>\(10.9707\text{B}\)<br>\(21.9415\ \GB\)</td>
+          <td>\(20.97\ \MB\)<br>（\(20.0\ \MiB\)，40×↓）</td>
+          <td>\(1.3422\ \GB\)</td>
+          <td>\(23.28\ \GB\)</td>
+          <td>\(6.950\ \ms\)</td>
+          <td>\(9{,}208.19\ \text{tok/s}\)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="warn">
+    <span class="tag">原始讲稿勘正 · 精准捕获 <code>lecture_10.py</code> L397 的“Worse latency”笔误</span>
+    如果你对照阅读原始代码 <code>lecture_10.py</code> 第 395–397 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=243">step 243</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=244">step 244</a>），会发现 Percy 在算完 <code>k8_b64</code> 后紧跟着写了一行文字：<br>
+    <code>text("Result: Worse latency, but better throughput (and it fits in memory now!)")</code><br>
+    <strong>这是一处明显的复制粘贴笔误！</strong> 请核对上面的精确 SymPy <code>env</code> 数值：<br>
+    1. 与同批量的 <code>k40_b64</code>（\(\MHA, B=64\)）相比，<code>k8_b64</code>（\(\GQA, B=64\)）<strong>根本没有“Worse latency”</strong>——它的单步延迟反而从 \(23.796\ \ms\) 骤降到 \(9.974\ \ms\)（<strong>延迟改善 2.39×！</strong>），显存从 \(79.72\ \GB\) 降至 \(33.41\ \GB\)（其实 <code>k40_b64</code> 的 \(79.72\ \GB\) 也刚好勉强装得下 80 GB，但余量仅 0.28 GB），吞吐量从 \(2{,}689.48\ \text{tok/s}\) 暴涨到 \(6{,}416.69\ \text{tok/s}\)（<strong>吞吐暴涨 2.39×！</strong>）。换言之，<strong>在固定批量 \(B\) 下启用 \(\GQA\) 对延迟、吞吐和显存是三线全赢的帕累托改进！</strong><br>
+    2. 真正发生“用延迟换吞吐”的，是紧接着的第 400–402 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=246">step 246</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=247">step 247</a>）：当我们利用 \(\GQA\) 腾出的 46.3 GB 显存，把并发批量从 \(B=64\) 猛增 4 倍到 \(B=256\)（<code>k8_b256</code>）时，延迟相对于 <code>k8_b64</code> 确实升高了（\(9.974\ \ms \to 19.590\ \ms\)），换来了高达 \(13{,}068.16\ \text{tok/s}\) 的翻倍吞吐——<strong>而且最惊人的是，哪怕把批量拉到 \(B=256\)，<code>k8_b256</code> 的延迟（\(19.590\ \ms\)）和显存（\(65.63\ \GB\)）竟然双双击败了只有 \(B=64\) 的原始 \(\MHA\)（\(23.796\ \ms\)，\(79.72\ \GB\)），同时吞吐飙升了整整 4.86 倍！</strong>
+  </div>
+
+  <p>再多算一笔细账：为什么 <code>k8_b64</code> 的总参数量从 \(13.0154\text{B}\) 降到了 \(11.3377\text{B}\)（少了 \(1.6777\text{B}\) 参数，即 \(3.3554\ \GB\) BF16 权重）？因为在 <code>compute_transformer_performance_stats()</code> 中，注意力层参数公式为 \((2 D N H + 2 D K H) L\)（分别是 \(W_Q, W_O\) 和 \(W_K, W_V\)）：</p>
+  <div class="formula">
+    \[\Delta N_{\text{params}} = 2 \cdot D \cdot (N - K) \cdot H \cdot L = 2 \times 5120 \times (40 - 8) \times 128 \times 40 = 1{,}677{,}721{,}600 \approx 1.678\text{B}\]
+    <small>即使把这 \(1.68\text{B}\) 省下的参数全部补回 FFN 隐藏维（保持总参数严格等于 \(13.02\text{B}\)），<code>k8_b64</code> 的总显存也仅为 \(26.03 + 10.74 = 36.77\ \GB\)，延迟 \(10.98\ \ms\)（仍快过 \(\MHA\) 2.17×），吞吐 \(5{,}831\ \text{tok/s}\)；可见收益的绝对大头来自 \(\KV\) Cache 的 5× 缩水（\(53.69\ \GB \to 10.74\ \GB\)）！</small>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=239">step 239</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=241">step 241</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=243">step 243</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=244">step 244</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=246">step 246</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=247">step 247</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="paper-gqa">4 · 论文深读 · GQA（Ainslie et al., 2023）与 T5 精度全表</h2>
+
+  <div class="paper-card">
+    <h3>GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints</h3>
+    <div class="paper-meta"><span class="org">Google Research</span> · Joshua Ainslie, James Lee-Thorp, Michiel de Jong, Yury Zemlyanskiy, Federico Lebrón, Sumit Sanghai · EMNLP 2023 (2023-05-22) · <a href="https://arxiv.org/pdf/2305.13245.pdf">arXiv:2305.13245</a></div>
+    <div class="tldr">一句话定位：提出介于 MHA 与 MQA 之间的分组查询注意力（GQA），并首创“均值池化 + 5% 算力继续训练（Uptraining）”配方，证明无需从零重训即可把已有 MHA 旗舰模型转化为兼具 MQA 级速度与 MHA 级精度的 GQA 模型。</div>
+    <h4>核心创新与工程配方</h4>
+    <ul>
+      <li><strong>架构统一（GQA-\(K\)）</strong>：将 \(N\) 个 Query 头均匀划分为 \(K\) 组，每组共享 1 对 Key/Value 头，精准覆盖 \(K=N\)（\(\MHA\)）到 \(K=1\)（\(\MQA\)）的连续设计空间。</li>
+      <li><strong>低成本检查点转换（Uptraining）</strong>：手头已经训好的昂贵 \(\MHA\) 检查点不必扔掉！作者将每组内 \(N/K\) 个原始 \(W_K, W_V\) 投影矩阵做<strong>均值池化（Mean Pooling）</strong>来初始化 \(\GQA\) 的共享 \(W_K, W_V\)（实验表明均值池化显著优于随机初始化或只取首头），然后仅用原预训练算力的 <strong>5%</strong> 在预训练分布上继续微调（uptrain），模型便迅速适应共享 \(\KV\) 结构！</li>
+      <li><strong>硬件与精度甜点</strong>：在 T5-XXL（11B 编码器-解码器，64 头）上，\(K=8\)（即 <code>GQA-8-XXL</code>）位于图 4-2 延迟曲线的黄金拐点——速度紧贴 \(\MQA\)，精度几乎追平 \(\MHA\)。</li>
+    </ul>
+  </div>
+
+  <p>下面我们逐行核对讲稿在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=249">step 249</a> 给出的 Ainslie et al. (2023) 精度实测表（<code>images/gqa-accuracy.png</code>）：</p>
+
+  <div class="diagram-box">
+    <img src="images/gqa-accuracy.png" alt="Ainslie et al. (2023) Table 1：MHA-Large、MHA-XXL、MQA-XXL 与 GQA-8-XXL 在 7 项基准上的推理耗时与精度对比">
+    <div class="diagram-cap">图 4-3：原图 <code>images/gqa-accuracy.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=249">step 249</a>，Ainslie et al. 2023 Table 1）。对比 T5-Large 与 T5-XXL 在 5 项长文本摘要（CNN、arXiv、PubMed、MediaSum、MultiNews，指标 ROUGE-1 \(R_1\)）、机器翻译（WMT，BLEU）与开放问答（TriviaQA，F1）上的实测成绩与单样本推理耗时 \(T_{\text{infer}}\)（秒）。</div>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>Model</th>
+          <th>\(T_{\text{infer}}\) (s)</th>
+          <th>Average</th>
+          <th>CNN (\(R_1\))</th>
+          <th>arXiv (\(R_1\))</th>
+          <th>PubMed (\(R_1\))</th>
+          <th>MediaSum (\(R_1\))</th>
+          <th>MultiNews (\(R_1\))</th>
+          <th>WMT (BLEU)</th>
+          <th>TriviaQA (F1)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>MHA-Large</code></td>
+          <td>\(0.37\)</td>
+          <td>\(46.0\)</td>
+          <td>\(42.9\)</td>
+          <td>\(44.6\)</td>
+          <td>\(46.2\)</td>
+          <td>\(35.5\)</td>
+          <td>\(46.6\)</td>
+          <td>\(27.7\)</td>
+          <td>\(78.2\)</td>
+        </tr>
+        <tr>
+          <td><code>MHA-XXL</code></td>
+          <td>\(1.51\)</td>
+          <td><strong>\(47.2\)</strong></td>
+          <td>\(43.8\)</td>
+          <td>\(45.6\)</td>
+          <td>\(47.5\)</td>
+          <td>\(36.4\)</td>
+          <td>\(46.9\)</td>
+          <td>\(28.4\)</td>
+          <td>\(81.9\)</td>
+        </tr>
+        <tr>
+          <td><code>MQA-XXL</code></td>
+          <td><strong>\(0.24\)</strong></td>
+          <td>\(46.6\)</td>
+          <td>\(43.0\)</td>
+          <td>\(45.0\)</td>
+          <td>\(46.9\)</td>
+          <td>\(36.1\)</td>
+          <td>\(46.5\)</td>
+          <td>\(28.5\)</td>
+          <td>\(81.3\)</td>
+        </tr>
+        <tr>
+          <td><strong><code>GQA-8-XXL</code></strong></td>
+          <td><strong>\(0.28\)</strong></td>
+          <td><strong>\(47.1\)</strong></td>
+          <td>\(43.5\)</td>
+          <td>\(45.4\)</td>
+          <td><strong>\(47.7\)</strong></td>
+          <td>\(36.3\)</td>
+          <td><strong>\(47.2\)</strong></td>
+          <td>\(28.4\)</td>
+          <td>\(81.6\)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>这张表里的三个数字对比极具冲击力：</p>
+  <ol>
+    <li><strong><code>GQA-8-XXL</code> vs <code>MHA-XXL</code></strong>：推理耗时从 \(1.51\ \text{s}\) 暴降到 \(0.28\ \text{s}\)（<strong>提速 5.39×！</strong>），而 7 项平均分仅差 \(0.1\)（\(47.1\) vs \(47.2\)）——在长文档摘要 PubMed（\(47.7 &gt; 47.5\)）和 MultiNews（\(47.2 &gt; 46.9\)）上甚至小幅反超！</li>
+    <li><strong><code>GQA-8-XXL</code> vs <code>MQA-XXL</code></strong>：单样本耗时仅多出区区 \(0.04\ \text{s}\)（\(0.28\ \text{s}\) vs \(0.24\ \text{s}\)），平均分却一口气拉回 \(+0.5\) 分（\(47.1\) vs \(46.6\)），补齐了 \(\MQA\) 丢失的大部分精度。</li>
+    <li><strong>最绝妙的系统降维打击——<code>GQA-8-XXL</code> vs <code>MHA-Large</code></strong>：参数量大得多的 <code>GQA-8-XXL</code> 不仅平均分碾压 <code>MHA-Large</code>（\(47.1\) vs \(46.0\)，TriviaQA 高出 \(+3.4\) 分），<strong>推理速度竟然还比小模型 <code>MHA-Large</code> 快 24%（\(0.28\ \text{s}\) vs \(0.37\ \text{s}\)）！</strong> 这深刻印证了 Lecture 10 的核心哲学：<strong>好的架构压缩让你在同等延迟预算下，能够部署规模大一个量级的模型！</strong></li>
+  </ol>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=248">step 248</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=249">step 249</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-mla-mechanics">5 · 多头潜在注意力（MLA）：低秩压缩、矩阵吸收与解耦 RoPE</h2>
+
+  <p>故事到这里似乎已经很完美了——\(\GQA\) 既简单又好用，迅速成了 2023–2024 年所有开源大模型（Llama 2/3、Mistral、Qwen、Gemma）的标配。但 2024 年 5 月，DeepSeek-AI 在发布 <strong>DeepSeek-V2（236B MoE）</strong>时抛出了一颗深水炸弹：<strong>在从零预训练的高难度知识与推理基准（MMLU、BBH、C-Eval、CMMLU）上，\(\GQA\) 其实存在不可忽视的精度损耗（详见第 6 节 Table 8）！</strong></p>
+
+  <p>于是他们提出了一个堪称线性代数艺术品的全新机制——<strong>多头潜在注意力（Multi-Head Latent Attention, \(\MLA\)）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=250">step 250</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=257">step 257</a>）。先看论文核心架构对比图 <code>images/mla-schema.png</code>：</p>
+
+  <div class="diagram-box">
+    <img src="images/mla-schema.png" alt="DeepSeek-V2 Figure 2：MHA、GQA、MQA 与 MLA 推理阶段 KV Cache 缓存机制对比">
+    <div class="diagram-cap">图 4-4：原图 <code>images/mla-schema.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=251">step 251</a>，DeepSeek-V2 Figure 2）。图中<strong>斜线阴影条</strong>代表推理阶段真正存入 HBM 缓存（<em>Cached During Inference</em>）的张量。注意看最右栏 \(\MLA\)：模型保留了完整的 8 个 Query、8 个 Key 与 8 个 Value 头（表达力不打折），但 HBM 里<strong>根本不存任何展开后的 K 和 V</strong>，而是只缓存右侧唯一一根极纤细的 <strong>Compressed Latent KV</strong> 向量！</div>
+  </div>
+
+  <h3>5.1 低秩联合键值压缩（Low-Rank Key-Value Joint Compression）</h3>
+  <p>标准 \(\MHA\) 对第 \(t\) 个 token 的隐藏状态 \(h_t \in \mathbb{R}^D\) 分别线性投影出 \(k_t = W^K h_t \in \mathbb{R}^{NH}\) 和 \(v_t = W^V h_t \in \mathbb{R}^{NH}\)，然后把整整 \(2NH\) 维向量塞进 \(\KV\) Cache。而 \(\MLA\) 把“压缩存储”与“多头计算”彻底解耦：</p>
+  <div class="formula">
+    \[\underbrace{c_t^{\KV} = W^{D\KV}\, h_t \in \mathbb{R}^{d_c}}_{\text{只缓存这个极低维潜向量！}} \qquad\Longrightarrow\qquad k_t^C = W^{UK}\, c_t^{\KV} \in \mathbb{R}^{NH}, \qquad v_t^C = W^{UV}\, c_t^{\KV} \in \mathbb{R}^{NH}\]
+    <small>其中 \(W^{D\KV} \in \mathbb{R}^{d_c \times D}\) 是联合降维投影矩阵（Down-projection），\(W^{UK}, W^{UV} \in \mathbb{R}^{(NH) \times d_c}\) 分别是键和值的升维投影矩阵（Up-projection）。在 DeepSeek-V2 中，\(N = 128, H = 128 \implies N \cdot H = \mathbf{16{,}384}\)，而潜向量维度被猛压至 \(d_c = \mathbf{512}\)——仅单侧维度就实现了 <strong>\(16{,}384 / 512 = 32\times\)</strong> 的原始低秩压缩（相对完整的 \(K+V = 32{,}768\) 更是高达 \(64\times\)）！</small>
+  </div>
+
+  <p>同理，为了在训练时也节省激活显存，DeepSeek-V2 对 Query 侧也做了低秩压缩：\(c_t^Q = W^{DQ} h_t \in \mathbb{R}^{d_c'}\)（\(d_c' = 1536\)），再升维得 \(q_t^C = W^{UQ} c_t^Q\)。（注：Query 不进入 \(\KV\) Cache，压缩 \(Q\) 主要是为了省训练激活显存。）</p>
+
+  <h3>5.2 真正的魔法：矩阵吸收技巧（Matrix Absorption Trick）</h3>
+  <p>看到上面的上投影公式，警惕的工程师一定会马上发问：“等等！如果 Decode 每生成 1 个新 token，都要把历史 \(S\) 个 token 缓存的 \(c_j^{\KV}\) 全部乘上 \(W^{UK}\) 和 \(W^{UV}\) 重新展开成 \(S \times 16{,}384\) 的巨型 \(K, V\) 矩阵，那虽然省了 HBM 容量，岂不是凭空多出一大堆计算和临时显存读写，把加速全吐回去了？”</p>
+
+  <p><strong>这正是 \(\MLA\) 最令人拍案叫绝的线性代数魔法——矩阵结合律吸收（Matrix Absorption）！</strong> 仔细看第 \(i\) 个注意力头在计算注意力分数和加权输出时的两个矩阵连乘（记第 \(i\) 个头对应的分片投影矩阵为 \(W_i^{UK}, W_i^{UV} \in \mathbb{R}^{H \times d_c}\)）：</p>
+
+  <div class="formula">
+    \[\text{① 键矩阵吸收（Absorb } W_i^{UK} \text{ into } W_i^{Q}\text{）：}\quad (q_{t,i}^C)^\top k_{j,i}^C = (q_{t,i}^C)^\top \big(W_i^{UK}\, c_j^{\KV}\big) = \Big(\underbrace{(W_i^{UK})^\top q_{t,i}^C}_{\tilde{q}_{t,i} \in \mathbb{R}^{d_c}}\Big)^\top c_j^{\KV}\]
+    \[\text{② 值矩阵吸收（Absorb } W_i^{UV} \text{ into } W_i^{O}\text{）：}\quad u_{t,i} = W_i^O \sum_{j=1}^t \alpha_{t,j,i} \big(W_i^{UV}\, c_j^{\KV}\big) = \underbrace{\big(W_i^O W_i^{UV}\big)}_{\tilde{W}_i^O \in \mathbb{R}^{D \times d_c}} \left(\sum_{j=1}^t \alpha_{t,j,i}\, c_j^{\KV}\right)\]
+    <small>奇迹发生了！在 Decode 阶段（仅处理当前 1 个 Query token）：<br>
+    • <strong>绝不需要把任何历史 \(c_j^{\KV}\) 还原成 \(k_{j,i}^C\) 或 \(v_{j,i}^C\)！</strong>只需把当前单个 Query 向量投影到潜空间 \(\tilde{q}_{t,i} \in \mathbb{R}^{d_c}\)（静态权重 \(W_i^{UQ}\) 与 \(W_i^{UK}\) 甚至可以预先相乘融合！），然后直接拿它跟 HBM 里缓存的 \(c_j^{\KV}\) 做点积！<br>
+    • 加权求和直接在 \(d_c = 512\) 维潜空间完成，得到单个聚合潜向量后再乘一次吸收后的输出矩阵 \(\tilde{W}_i^O = W_i^O W_i^{UV}\)！<br>
+    结果：<strong>全过程 HBM 里只需读取一份共享的 \(c_j^{\KV}\)，彻底省掉 \(K, V\) 显式物化，计算量与带宽同步骤降！</strong></small>
+  </div>
+
+  <h3>5.3 致命障碍与天才解法：为什么 RoPE 破坏矩阵吸收？解耦 RoPE（512 + 64 = 576）</h3>
+  <p>就在矩阵吸收看似完美收官之时，讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=255">step 255</a> 抛出了一个关键波折（<em>Wrinkle</em>）：<strong>\(\MLA\) 与标准旋转位置编码（RoPE）不兼容！</strong> 为什么？用一行代数式就能把真相照得一清二楚：</p>
+
+  <div class="formula">
+    \[\text{若直接给 } q_t^C, k_j^C \text{ 加 RoPE：}\quad \big(R_t\, W_i^{UQ} c_t^Q\big)^\top \big(R_j\, W_i^{UK} c_j^{\KV}\big) = (c_t^Q)^\top (W_i^{UQ})^\top \underbrace{R_t^\top R_j}_{R_{j-t}} W_i^{UK}\, c_j^{\KV}\]
+    <small>由于旋转矩阵 \(R_{j-t}\) 夹在 \((W_i^{UQ})^\top\) 与 \(W_i^{UK}\) 中间，且 <strong>\(R_{j-t}\) 依赖于每个历史 token 的相对位置 \(j - t\)</strong>（同时矩阵乘法不可交换），导致 \((W_i^{UQ})^\top R_{j-t} W_i^{UK}\) 随 \(j\) 动态变化——<strong>无法提前合并吸收成一个静态矩阵！</strong> 若硬加 RoPE，Decode 时就必须对所有 \(S\) 个历史 token 重新乘 \(W_i^{UK}\) 再旋转，矩阵吸收彻底破产！</small>
+  </div>
+
+  <p>DeepSeek-V2 给出的破解方案干净利落——<strong>解耦旋转位置编码（Decoupled RoPE）</strong>：把每个注意力头的 Query 和 Key 拆成互不干扰的两段拼接在一起：</p>
+  <ol>
+    <li><strong>内容通道（NoPE，不加 RoPE）</strong>：\(q_{t,i}^C, k_{j,i}^C \in \mathbb{R}^{128}\)，完全走低秩潜向量 \(c_j^{\KV} \in \mathbb{R}^{512}\)，<strong>100% 享受矩阵吸收红利！</strong></li>
+    <li><strong>位置通道（Decoupled RoPE）</strong>：专门额外投影出一组很窄的旋转向量——每个 Query 头配 \(q_{t,i}^R = \operatorname{RoPE}(W_i^{QR} c_t^Q) \in \mathbb{R}^{64}\)，而<strong>所有 \(N=128\) 个头共享唯一一个旋转 Key 向量（\(\MQA\) 风格！）</strong> \(k_t^R = \operatorname{RoPE}(W^{KR} h_t) \in \mathbb{R}^{64}\)！</li>
+    <li><strong>拼接点积，自然加法解耦</strong>：由于向量拼接的内积等于两段内积之和：
+      <div class="formula">
+        \[\text{Score}_{t,j,i} = \frac{1}{\sqrt{d_h + d_h^R}}\Big[\,\underbrace{\tilde{q}_{t,i}^\top c_j^{\KV}}_{\text{NoPE 内容匹配（512 维，吸收！）}} + \underbrace{(q_{t,i}^R)^\top k_j^R}_{\text{RoPE 位置匹配（64 维，共享！）}}\,\Big]\]
+        <small>每个 token 每层真正需要存入 \(\KV\) Cache 的总维度仅有 \(d_c + d_h^R = \mathbf{512 + 64 = 576}\) 维！</small>
+      </div>
+    </li>
+  </ol>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 820 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DeepSeek MLA 矩阵吸收与解耦 RoPE（512 + 64 = 576）Decode 数据流图">
+  <defs>
+    <marker id="arr-mla-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+    <marker id="arr-mla-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+    </marker>
+    <marker id="arr-mla-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+    </marker>
+    <marker id="arr-mla-k" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2a251d"/>
+    </marker>
+  </defs>
+  <rect width="820" height="390" rx="8" fill="#faf8f3"/>
+  <text x="410" y="24" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">DeepSeek MLA Decode 阶段数据流：矩阵吸收（Absorption）+ 解耦 RoPE（512 + 64 = 576）</text>
+
+  <!-- Left: Historical KV Cache in HBM -->
+  <g transform="translate(18, 44)">
+    <rect width="236" height="328" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+    <rect x="0" y="0" width="236" height="30" rx="6" fill="#e9f2ee"/>
+    <text x="118" y="20" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">HBM 中唯一缓存（每 token 每层 576 维）</text>
+
+    <!-- Input h_j -->
+    <rect x="48" y="44" width="140" height="28" rx="4" fill="#f3efe5" stroke="#78705d"/>
+    <text x="118" y="62" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#2a251d">历史隐状态 h_j (D=5120)</text>
+
+    <!-- Down projections -->
+    <line x1="82" y1="72" x2="68" y2="104" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-mla-g)"/>
+    <line x1="154" y1="72" x2="172" y2="104" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#arr-mla-a)"/>
+
+    <rect x="14" y="108" width="108" height="36" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+    <text x="68" y="123" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">W_DKV 降维</text>
+    <text x="68" y="137" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#4d4736">NoPE 内容潜向量</text>
+
+    <rect x="130" y="108" width="94" height="36" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+    <text x="177" y="123" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#9c7a2a">W_KR + RoPE</text>
+    <text x="177" y="137" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#4d4736">跨头共享位置键</text>
+
+    <line x1="68" y1="144" x2="68" y2="174" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-mla-g)"/>
+    <line x1="177" y1="144" x2="177" y2="174" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#arr-mla-a)"/>
+
+    <!-- Cached Box -->
+    <rect x="12" y="178" width="212" height="82" rx="6" fill="#f6f3ea" stroke="#2a251d" stroke-width="1.3" stroke-dasharray="4,2"/>
+    <text x="118" y="195" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#2a251d">KV Cache（S × 576，BF16）</text>
+    <rect x="22" y="204" width="132" height="44" rx="4" fill="#1f5a4c"/>
+    <text x="88" y="223" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#ffffff">c_KV (j) : 512 维</text>
+    <text x="88" y="239" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#e9f2ee">同时充当 K 与 V 底料！</text>
+    <rect x="160" y="204" width="56" height="44" rx="4" fill="#9c7a2a"/>
+    <text x="188" y="223" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" fill="#ffffff">k_R (j)</text>
+    <text x="188" y="239" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#faf4e1">64 维</text>
+
+    <!-- Savings callout -->
+    <rect x="14" y="272" width="208" height="44" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+    <text x="118" y="289" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">对比标准 MHA（N=128, H=128）</text>
+    <text x="118" y="305" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.3" fill="#2a251d">16384→512 (32×) · 512+64=576 (~93.3%↓)</text>
+  </g>
+
+  <!-- Right: Current Token Query + Matrix Absorption Engine -->
+  <g transform="translate(272, 44)">
+    <rect width="530" height="328" rx="7" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.3"/>
+    <rect x="0" y="0" width="530" height="30" rx="6" fill="#f0edf8"/>
+    <text x="265" y="20" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#605690">Decode 当前单步 Query（h_t）：不重建完整 K/V，直接吸收进 W_Q 与 W_O！</text>
+
+    <!-- Current h_t -->
+    <rect x="20" y="46" width="124" height="32" rx="4" fill="#f3efe5" stroke="#78705d"/>
+    <text x="82" y="66" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#2a251d">当前 token h_t</text>
+
+    <!-- Branch 1: Absorbed Q_tilde -->
+    <line x1="144" y1="56" x2="180" y2="56" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-mla-v)"/>
+    <rect x="184" y="38" width="186" height="52" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+    <text x="277" y="55" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#605690">① 吸收 W_UK 到 Query 侧</text>
+    <text x="277" y="70" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">q̃_i = (W_UK,i)ᵀ · q_C,i</text>
+    <text x="277" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#78705d">直接投影到 512 维潜空间！</text>
+
+    <!-- Branch 2: Decoupled RoPE Q_R -->
+    <path d="M 82 78 L 82 118 L 180 118" fill="none" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#arr-mla-a)"/>
+    <rect x="184" y="100" width="186" height="38" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+    <text x="277" y="116" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#9c7a2a">解耦位置 Query（64 维/头）</text>
+    <text x="277" y="131" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">q_R,i = RoPE(W_QR,i · c_Q)</text>
+
+    <!-- Dot products & Softmax -->
+    <line x1="370" y1="64" x2="404" y2="90" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-mla-v)"/>
+    <line x1="370" y1="119" x2="404" y2="104" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#arr-mla-a)"/>
+
+    <rect x="408" y="64" width="108" height="72" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="462" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">注意力权重 α</text>
+    <text x="462" y="99" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#2a251d">q̃ · c_KV (512)</text>
+    <text x="462" y="113" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#9c7a2a">+ q_R · k_R (64)</text>
+    <text x="462" y="128" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9" fill="#1f5a4c">→ softmax</text>
+
+    <!-- Arrows from Left KV Cache across panel boundary -->
+    <path d="M -38 225 L 146 225 L 146 184 L 444 184 L 444 140" fill="none" stroke="#1f5a4c" stroke-width="1.6" stroke-dasharray="5,2" marker-end="url(#arr-mla-g)"/>
+    <text x="275" y="177" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">从 HBM 直接读取 c_KV (512) 与 k_R (64)，零上投影！</text>
+
+    <!-- Step 2: Weighted sum in latent space -->
+    <line x1="462" y1="136" x2="462" y2="212" stroke="#2a251d" stroke-width="1.5" marker-end="url(#arr-mla-k)"/>
+    <rect x="292" y="216" width="224" height="46" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="404" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">在潜空间直接加权聚合 c_KV</text>
+    <text x="404" y="251" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.8" fill="#2a251d">z_i = Σ α_ij · c_KV(j) ∈ ℝ⁵¹²</text>
+
+    <!-- Arrow from c_KV into weighted sum -->
+    <line x1="146" y1="225" x2="288" y2="239" stroke="#1f5a4c" stroke-width="1.5" stroke-dasharray="5,2" marker-end="url(#arr-mla-g)"/>
+
+    <!-- Step 3: Absorb W_UV into W_O -->
+    <line x1="292" y1="248" x2="256" y2="274" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-mla-v)"/>
+    <rect x="24" y="268" width="228" height="48" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+    <text x="138" y="285" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#605690">② 吸收 W_UV 到输出投影 W_O</text>
+    <text x="138" y="300" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" fill="#2a251d">o_t = Σ_i (W_O,i · W_UV,i) · z_i</text>
+    <text x="138" y="312" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.7" fill="#78705d">全程无需物化 S × 16384 的 V 矩阵！</text>
+
+    <!-- Bottom right note -->
+    <rect x="272" y="274" width="244" height="42" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.9"/>
+    <text x="394" y="291" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" font-weight="700" fill="#9c7a2a">Prefill vs Decode 双模式切换</text>
+    <text x="394" y="306" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.8" fill="#4d4736">Prefill 算力充裕可展开算 FlashAttn；Decode 必用吸收态！</text>
+  </g>
+</svg>
+    <div class="diagram-cap">图 4-5：DeepSeek \(\MLA\) 在 Decode 阶段的完整矩阵吸收与解耦 RoPE 数据流。通过把 \(W^{UK}\) 吸收进 Query 投影、把 \(W^{UV}\) 吸收进输出投影 \(W^O\)，再将位置信息剥离至 64 维共享通道 \(k_j^R\)，模型每层每 token 只需在 HBM 中缓存 \(512 + 64 = 576\) 维向量即可无损恢复全部 128 个注意力头的表达能力。</div>
+  </div>
+
+  <div class="note">
+    <span class="tag">维度账本精细核对 · 为什么论文同时出现 32×、93.3% 与 96.0%？</span>
+    不同口径下 \(\MLA\) 的压缩比各有精确对应，切勿混淆：<br>
+    1. <strong>原始内容低秩压缩（讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=254">step 254</a>）</strong>：DeepSeek-V2 单侧注意力总维度 \(N \cdot H = 128 \times 128 = 16{,}384\)，潜向量 \(d_c = 512\)，原始比值为 \(16{,}384 / 512 = \mathbf{32\times}\)；<br>
+    2. <strong>加入解耦 RoPE 后的每层总缓存（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=255">step 255</a>）</strong>：\(512 + 64 = \mathbf{576}\) 个元素/层/token，等效于仅 \(576 / (2 \times 128) = \mathbf{2.25}\) 组标准 \(\GQA\) 头！若与全量 \(\MHA\) 的 \(K+V = 2 \times 16{,}384 = 32{,}768\) 相比，压缩高达 \(56.9\times\)（省 \(98.2\%\)）；<br>
+    3. <strong>DeepSeek-V2（60 层）全局缓存对比</strong>：\(60 \times 576 = \mathbf{34{,}560} \approx 34.6\text{K}\) 元素/token。与下节 Table 9 的 <code>Large MoE w/ MHA</code>（\(860.2\text{K}\) 元素/token）相比，缩小 <strong>\(24.9\times\)（节省 \(96.0\%\)！）</strong>；而在 DeepSeek-V2 论文摘要中，与前代旗舰基线对比实现了标志性的 <strong>\(93.3\%\) \(\KV\) Cache 削减</strong>与 <strong>\(5.76\times\) 最大生成吞吐提升</strong>！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=250">step 250</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=251">step 251</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=252">step 252</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=253">step 253</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=254">step 254</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=255">step 255</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=256">step 256</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="paper-mla">6 · 论文深读 · DeepSeek-V2 MLA 与 Table 8 / Table 9 实证反转</h2>
+
+  <div class="paper-card">
+    <h3>DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model</h3>
+    <div class="paper-meta"><span class="org">DeepSeek-AI</span> · DeepSeek-AI 团队 · 2024-05-07 · <a href="https://arxiv.org/abs/2405.04434">arXiv:2405.04434</a></div>
+    <div class="tldr">一句话定位：在 236B 总参 / 21B 激活参的稀疏 MoE 模型中首创多头潜在注意力（MLA），通过低秩联合 KV 压缩 + 矩阵吸收 + 解耦 RoPE，首次打破“省 KV 必损精度”的宿命——比 MHA 省下 93.3%–96% KV Cache，精度反而全面反超 MHA！</div>
+    <h4>核心贡献与传承影响</h4>
+    <ul>
+      <li><strong>推翻“GQA 无损论”的严苛消融（Table 8）</strong>：在从零预训练的 7B 稠密模型上严格控制参数量，证实在高难度推理与知识问答基准（BBH、MMLU、C-Eval、CMMLU）上，\(\MHA\) 大幅领先 \(\GQA\text{-}8\)（4–5 分以上）和 \(\MQA\)（7–13 分）。</li>
+      <li><strong>MLA 的帕累托碾压（Table 9）</strong>：在 16B Small MoE 与 250B Large MoE 上，\(\MLA\) 在将每 token \(\KV\) 元素数压低 \(7.1\times\)（Small）与 \(24.9\times\)（Large）的同时，性能反而系统性地超越了完整 \(\MHA\)！</li>
+      <li><strong>成为后续前沿旗舰基石</strong>：\(\MLA\) 随后成为 DeepSeek-V3（671B）、DeepSeek-R1 乃至 2026 年 DeepSeek-V4 的核心注意力底座，并迫使全行业推理引擎（vLLM、SGLang、FlashMLA）全面重构支持吸收态潜空间注意力核。</li>
+    </ul>
+  </div>
+
+  <h3>实证一：MHA 真的比 GQA 强很多吗？精读 Table 8（<code>mla-accuracy.png</code>）</h3>
+  <p>先看讲稿 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=258">step 258</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=259">step 259</a> 展示的 DeepSeek-V2 Table 8：</p>
+
+  <div class="diagram-box">
+    <img src="images/mla-accuracy.png" alt="DeepSeek-V2 Table 8：7B 稠密模型下 MQA、GQA-8 与 MHA 的硬核基准对比">
+    <div class="diagram-cap">图 4-6：原图 <code>images/mla-accuracy.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=259">step 259</a>，DeepSeek-V2 Table 8）。在 7B 稠密模型从零预训练条件下，对比 \(\MQA\)（7.1B）、\(\GQA\) 8 组（6.9B）与 \(\MHA\)（6.9B）在四大硬核基准上的表现。</div>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>Benchmark (Metric)</th>
+          <th># Shots</th>
+          <th>Dense 7B w/ MQA（7.1B）</th>
+          <th>Dense 7B w/ GQA 8 Groups（6.9B）</th>
+          <th>Dense 7B w/ MHA（6.9B）</th>
+          <th>MHA 相对 GQA-8 优势</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>BBH (EM)</strong></td>
+          <td>3-shot</td>
+          <td>\(33.2\)</td>
+          <td>\(35.6\)</td>
+          <td><strong>\(37.0\)</strong></td>
+          <td>\(+1.4\)</td>
+        </tr>
+        <tr>
+          <td><strong>MMLU (Acc.)</strong></td>
+          <td>5-shot</td>
+          <td>\(37.9\)</td>
+          <td>\(41.2\)</td>
+          <td><strong>\(45.2\)</strong></td>
+          <td><strong>\(+4.0\)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>C-Eval (Acc.)</strong></td>
+          <td>5-shot</td>
+          <td>\(30.0\)</td>
+          <td>\(37.7\)</td>
+          <td><strong>\(42.9\)</strong></td>
+          <td><strong>\(+5.2\)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>CMMLU (Acc.)</strong></td>
+          <td>5-shot</td>
+          <td>\(34.6\)</td>
+          <td>\(38.4\)</td>
+          <td><strong>\(43.5\)</strong></td>
+          <td><strong>\(+5.1\)</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>为什么同样是 \(\GQA\text{-}8\)，在 Ainslie et al. (2023) 的 T5 表里只比 \(\MHA\) 差 0.1 分，到了 DeepSeek-V2 Table 8 里却在 MMLU/C-Eval/CMMLU 上猛跌 4–5 分？原因非常深刻：Ainslie et al. 的 T5 实验主要在<strong>摘要与翻译</strong>（偏局部对齐和复制，信息冗余大）上通过 <strong>Uptraining</strong> 测试，而 DeepSeek-V2 检验的是<strong>从零预训练的纯解码器模型在密集知识与多步逻辑推理</strong>（BBH/MMLU/C-Eval/CMMLU）上的极限表现——当每组 4–8 个 Query 头被迫挤在同一个 Key/Value 子空间里检索细粒度世界知识时，\(\GQA\) 的表达力瓶颈就暴露无遗了！</p>
+
+  <h3>实证二：MLA 竟然比完整 MHA 还要强！精读 Table 9（<code>mla-accuracy2.png</code>）</h3>
+  <p>紧接着，讲稿在 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=260">step 260</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=261">step 261</a> 亮出了全章最震撼的一张表——DeepSeek-V2 Table 9：</p>
+
+  <div class="diagram-box">
+    <img src="images/mla-accuracy2.png" alt="DeepSeek-V2 Table 9：Small MoE 与 Large MoE 下 MHA vs MLA 的参数、KV Cache 与基准全面对比">
+    <div class="diagram-cap">图 4-7：原图 <code>images/mla-accuracy2.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=261">step 261</a>，DeepSeek-V2 Table 9）。在 Small MoE（~15.7B 总参）与 Large MoE（~250B 总参）两个尺度上，正面对比 \(\MHA\) 与 \(\MLA\) 的激活参数、每 token \(\KV\) Cache 元素数与四大基准成绩。</div>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>指标 / 基准（# Shots）</th>
+          <th>Small MoE w/ MHA</th>
+          <th>Small MoE w/ MLA</th>
+          <th>Large MoE w/ MHA</th>
+          <th>Large MoE w/ MLA</th>
+          <th>Large MoE：MLA vs MHA</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong># Activated Params</strong></td>
+          <td>\(2.5\text{B}\)</td>
+          <td>\(2.4\text{B}\)</td>
+          <td>\(25.0\text{B}\)</td>
+          <td><strong>\(21.5\text{B}\)</strong></td>
+          <td>激活参数还少 \(14\%\)！</td>
+        </tr>
+        <tr>
+          <td><strong># Total Params</strong></td>
+          <td>\(15.8\text{B}\)</td>
+          <td>\(15.7\text{B}\)</td>
+          <td>\(250.8\text{B}\)</td>
+          <td>\(247.4\text{B}\)</td>
+          <td>总参数略少 \(3.4\text{B}\)</td>
+        </tr>
+        <tr>
+          <td><strong>KV Cache / Token（# Element）</strong></td>
+          <td>\(110.6\text{K}\)</td>
+          <td><strong>\(15.6\text{K}\)</strong>（\(7.1\times\downarrow\)）</td>
+          <td>\(860.2\text{K}\)</td>
+          <td><strong>\(34.6\text{K}\)</strong>（\(24.9\times\downarrow\)）</td>
+          <td><strong>暴省 \(96.0\%\) KV Cache！</strong></td>
+        </tr>
+        <tr>
+          <td><strong>BBH (EM, 3-shot)</strong></td>
+          <td>\(37.9\)</td>
+          <td><strong>\(39.0\)</strong></td>
+          <td>\(46.6\)</td>
+          <td><strong>\(50.7\)</strong></td>
+          <td><strong>\(+4.1\)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>MMLU (Acc., 5-shot)</strong></td>
+          <td>\(48.7\)</td>
+          <td><strong>\(50.0\)</strong></td>
+          <td>\(57.5\)</td>
+          <td><strong>\(59.0\)</strong></td>
+          <td><strong>\(+1.5\)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>C-Eval (Acc., 5-shot)</strong></td>
+          <td><strong>\(51.6\)</strong></td>
+          <td>\(50.9\)</td>
+          <td>\(57.9\)</td>
+          <td><strong>\(59.2\)</strong></td>
+          <td><strong>\(+1.3\)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>CMMLU (Acc., 5-shot)</strong></td>
+          <td>\(52.3\)</td>
+          <td><strong>\(53.4\)</strong></td>
+          <td>\(60.7\)</td>
+          <td><strong>\(62.5\)</strong></td>
+          <td><strong>\(+1.8\)</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师深究 · 为什么 MLA 压掉了 96% 的 KV Cache，精度反而能反超完整 MHA？</span>
+    初看 Table 9 简直违背直觉：“低秩瓶颈不是限制了秩吗，凭什么打赢满秩 \(\MHA\)？”背后有三个核心架构红利：<br>
+    1. <strong>更多、更宽的独立注意力头（解除 KV 束缚后的头数解放）</strong>：标准 \(\MHA\) 不敢把 \(N \cdot H\) 做太大（因为 \(\KV\) 会爆炸，通常只能 \(N \cdot H = D = 5120\)）；而 \(\MLA\) 只要管住 \(d_c = 512\)，就可以大胆把 \(N \cdot H\) 扩到 \(128 \times 128 = 16{,}384\)（超过 \(3D\)！）——<strong>每个头各自拥有完全不同的上投影 \(W_i^{UK}, W_i^{UV}\)，在 128 个不同子空间里对潜向量做“各取所需”的软解码</strong>，这比 \(\GQA\) 硬把 16 个头锁死在同一个 \(K/V\) 向量上灵活得多！<br>
+    2. <strong>跨头信息联合共享与正则化</strong>：低秩瓶颈 \(c_t^{\KV} = W^{D\KV} h_t\) 迫使所有头共同提炼紧凑、去噪的语义表征，同时通过矩阵分解引入了更深的线性变换路径；<br>
+    3. <strong>解耦 RoPE（Decoupled RoPE）的意外红利</strong>：把“纯语义内容匹配（NoPE）”和“纯相对位置匹配（RoPE）”分开打分，避免了高维语义特征被旋转相位干扰，这本身就有利于长上下文检索与推理！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=257">step 257</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=258">step 258</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=259">step 259</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=260">step 260</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=261">step 261</a></div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-misconceptions">7 · 三个高频误区与 GQA vs MLA 工程选型速查表</h2>
+
+  <div class="warn">
+    <span class="tag">误区一：“把 MHA 换成 GQA，就像增大 Batch Size 一样，会牺牲单请求延迟来换取吞吐量。”</span>
+    <strong>张冠李戴（也正是原始讲稿 L397 笔误容易诱发的坑）！</strong> 增大 Batch Size 会增加每步要搬运的总字节数，所以延迟变差、吞吐变好；但<strong>固定 Batch Size 下把 \(\MHA\) 换成 \(\GQA\) 是直接削减每步总字节数</strong>（Llama 2 13B \(B=64\) 从 \(79.72\ \GB\) 猛降到 \(33.41\ \GB\)），因此<strong>延迟和吞吐量同时变好 \(2.39\times\)</strong>！只有当你利用省出来的显存进一步把 Batch Size 拉大（\(B=64 \to 256\)）时，才再次进入“用延迟换吞吐”的权衡。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“MLA 只是把 K、V 压缩存储，推理时必须先乘 \(W^{UK}\) 和 \(W^{UV}\) 把 K、V 还原回 16384 维再算注意力。”</span>
+    <strong>如果这么写推理引擎，你就完全白瞎了 MLA！</strong> 在 Decode 阶段（\(T=1\)），对每个历史 token 都显式上投影会产生巨大的 FLOPs 与临时 HBM 带宽开销。正确的 Decode 实现必须启用<strong>吸收态（Absorbed Mode）</strong>：将 \(W_i^{UK}\) 吸收进 Query 投影、将 \(W_i^{UV}\) 吸收进输出投影 \(W_i^O\)，直接用潜空间的 512 维向量 \(c_j^{\KV}\) 完成注意力点积与加权和！而在算力受限的 Prefill 阶段（\(T=S\) 很大），反过来采用“显式上投影 + 标准 FlashAttention”往往算力更省（因为潜空间维 \(d_c = 512 &gt; H = 128\)，长序列 \(S^2 d_c\) 的计算量会大于 \(S^2 H\)）。<strong>工业级推理引擎（如 SGLang / vLLM）正是根据 Prefill 与 Decode 自动切换“展开态 / 吸收态”！</strong>
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“既然 GQA-1（MQA）最省显存，那所有大模型都应该无脑用 MQA，没必要用 GQA-8。”</span>
+    <strong>忽略了阿姆达尔定律、精度崖降与多卡张量并行（TP）三大约束！</strong> 第一，图 4-2 已经证明 \(K\) 从 8 降到 1 的延迟收益微乎其微（静态权重开始主导访存）；第二，Table 8 显示 \(\MQA\) 在硬核知识基准（如 C-Eval \(30.0\) vs \(37.7\)）上掉点惨重；第三，在 \(\text{TP}=8\) 多卡切分时，\(\MQA\) 的单组 \(K/V\) 必须在 8 张卡上冗余复制 8 份，单卡显存占用和 \(\GQA\text{-}8\) 完全相同，纯白丢了 8 倍表达力！
+  </div>
+
+  <h3>MHA vs GQA vs MQA vs MLA 核心维度全景对比</h3>
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>机制</th>
+          <th>每 token 每层 KV 缓存元素数</th>
+          <th>推理 Decode 核复杂度</th>
+          <th>硬核基准精度</th>
+          <th>能否从 MHA 检查点 Uptrain</th>
+          <th>代表模型</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>MHA</strong></td>
+          <td>\(2 N H\)（基线 \(1\times\)）</td>
+          <td>最简单（标准 FlashDecoding）</td>
+          <td>高（基线）</td>
+          <td>原生基线</td>
+          <td>GPT-3、Llama 1、Llama 2 7B/13B</td>
+        </tr>
+        <tr>
+          <td><strong>GQA</strong></td>
+          <td>\(2 K H\)（降 \(N/K\) 倍，通常 \(4\times\text{–}8\times\)）</td>
+          <td>极简单（改头索引即可，天然对齐 \(\text{TP}=K\)）</td>
+          <td>T5 摘要接近 MHA；从零训硬基准弱于 MHA</td>
+          <td><strong>极易</strong>（均值池化 + 5% 算力）</td>
+          <td>Llama 2 70B、Llama 3 全系、Mistral 7B、Qwen 2.5</td>
+        </tr>
+        <tr>
+          <td><strong>MQA</strong></td>
+          <td>\(2 H\)（降 \(N\) 倍，如 \(40\times\text{–}64\times\)）</td>
+          <td>极简单（但 \(\text{TP}&gt;1\) 时需冗余复制）</td>
+          <td>明显退化（C-Eval/MMLU 大跌）</td>
+          <td>可 Uptrain，但掉点较大</td>
+          <td>PaLM、Falcon、StarCoder、Gemma 1</td>
+        </tr>
+        <tr>
+          <td><strong>MLA</strong></td>
+          <td>\(d_c + d_h^R\)（如 \(512+64=576\)，降 \(25\times\text{–}57\times\)）</td>
+          <td><strong>高</strong>（需 Prefill 展开态 + Decode 吸收态定制内核如 FlashMLA）</td>
+          <td><strong>最高</strong>（全面反超完整 MHA！）</td>
+          <td>较难（近年已有 TransMLA 等近似 SVD 转化，但原生从零训效果最佳）</td>
+          <td>DeepSeek-V2 / V3 / R1 / V4、Kimi K2</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- ==================== 8 Quiz ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【基础概念 · 维度计算】某 70B 参数大模型共有 \(L = 80\) 层，\(N = 64\) 个 Query 头，头维度 \(H = 128\)，采用 BF16（2 字节）存储 \(\KV\) Cache。请计算在上下文长度 \(S = 8192\) 时，单条序列的 \(\KV\) Cache 显存占用（以 GB，即 \(10^9\) 字节或 GiB 计均可，请注明口径）：(a) 采用 \(\MHA\)（\(K=64\)）；(b) 采用 \(\GQA\)（\(K=8\)）；(c) 采用 \(\MLA\)（\(d_c=512, d_h^R=64\)）。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        套用 \(\KV_{\text{seq}} = S \cdot L \cdot (\text{每层每 token 缓存元素数}) \times 2\ \text{bytes}\)（这里 \(S \cdot L = 8192 \times 80 = 655{,}360\)）：<br>
+        (a) <strong>\(\MHA\)（\(K=64\)）</strong>：每层每 token 存 \(2 \cdot 64 \cdot 128 = 16{,}384\) 元素 \(\implies 655{,}360 \times 16{,}384 \times 2 = 21{,}474{,}836{,}480\ \text{bytes} = \mathbf{20.0\ \text{GiB}}\)（约 \(21.47\ \GB\)）；<br>
+        (b) <strong>\(\GQA\)（\(K=8\)）</strong>：精确缩小 \(64/8 = 8\times\) \(\implies \mathbf{2.50\ \text{GiB}}\)（约 \(2.68\ \GB\)）；<br>
+        (c) <strong>\(\MLA\)（\(512 + 64 = 576\)）</strong>：每层每 token 仅存 \(576\) 元素 \(\implies 655{,}360 \times 576 \times 2 = 754{,}974{,}720\ \text{bytes} = \mathbf{720\ \MiB} \approx \mathbf{0.703\ \text{GiB}}\)（约 \(0.755\ \GB\)）——比 \(\MHA\) 缩小 <strong>\(28.4\times\)</strong>，甚至比 \(\GQA\text{-}8\) 还再小 <strong>\(3.56\times\)</strong>！
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【讲稿核查 · 屋顶线辨析】在 <code>lecture_10.py</code> 第 397 行，将 Llama 2 13B（\(B=64, S=1024\)）从 \(\MHA\)（<code>k40_b64</code>）切换为 1:5 \(\GQA\)（<code>k8_b64</code>）后，讲稿误写为“Worse latency, but better throughput”。请结合 SymPy 精确数值指出错在哪里，并进一步计算：若把 <code>k8_b64</code> 中省下的 \(1.678\text{B}\) \(W_K, W_V\) 参数全部补回 FFN 隐藏维（使总参数保持 \(13.015\text{B}\) 不变），其 H100 理论延迟与吞吐量分别是多少？仍比 <code>k40_b64</code> 快多少倍？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        1. <strong>勘正</strong>：固定 \(B=64\) 时，<code>k40_b64</code> 总显存为 \(79.72\ \GB\)、延迟 \(23.796\ \ms\)、吞吐 \(2{,}689.48\ \text{tok/s}\)；换为 <code>k8_b64</code> 后总显存骤降至 \(33.41\ \GB\)，延迟降至 <strong>\(9.974\ \ms\)（改善 2.39×，绝非变差！）</strong>，吞吐升至 <strong>\(6{,}416.69\ \text{tok/s}\)（提升 2.39×）</strong>。<br>
+        2. <strong>补回参数后的重算</strong>：保持静态权重为 \(26.0309\ \GB\)，加上 \(B=64\) 的 \(\GQA\) \(\KV\) Cache \(10.7374\ \GB\)，总显存为：
+        \[\text{Memory} = 26.0309 + 10.7374 = \mathbf{36.7683\ \GB}\]
+        在 H100 \(\BW = 3.35\ \TB/\text{s}\) 下：
+        \[\text{Latency} = \frac{36.7683 \times 10^9}{3.35 \times 10^{12}} \approx \mathbf{10.976\ \ms}, \qquad \text{Throughput} = \frac{64}{0.010976} \approx \mathbf{5{,}831.1\ \text{tok/s}}.\]
+        即使总参数一分不少，单步延迟与吞吐依然比 <code>k40_b64</code> 同时领先 <strong>\(2.17\times\)</strong>！
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【系统架构 · TP 与阿姆达尔定律】观察 <code>gqa-speed.png</code>（图 4-2）可以发现，把 \(\GQA\) 分组数从 \(K=8\) 继续砍到 \(K=1\)（\(\MQA\)）几乎带不来任何加速。请从（a）单卡 HBM 访存构成与（b）8 卡张量并行（\(\text{TP}=8\)）两个独立角度，给出严格的工程解释。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>单卡访存构成（阿姆达尔定律）</strong>：总访存为 \(\text{ParamSize} + B \cdot \text{KV}_{\text{seq}}(K)\)。当 \(K=64\) 时 \(\KV\) 项占大头，缩小 \(K\) 带来近线性加速；但当 \(K\) 降至 \(8\) 后，\(\KV\) 项已缩水至总访存的一小部分，剩余耗时由无法随 \(K\) 缩小的静态权重（FFN + \(W_Q/W_O\)）主导，继续从 \(K=8 \to 1\) 只能抠出极少总字节数，收益边际趋零。<br>
+        (b) <strong>8 卡张量并行（\(\text{TP}=8\)）</strong>：在 \(\text{TP}=8\) 部署下，\(N\) 个 Query 头均匀切分到 8 张 GPU 上（每卡 \(N/8\) 个 Query 头）。当 \(K=8\) 时，每张卡恰好只存 1 组本地 \(K/V\) 头，零冗余；若强行改用 \(\MQA\)（\(K=1\)），这唯一的 1 组 \(K/V\) 头无法再切分，必须<strong>在 8 张卡上各存一份完整副本</strong>——结果单卡的 \(\KV\) 显存占用与 HBM 读取量跟 \(\GQA\text{-}8\) <strong>分毫不差</strong>，却白白牺牲了 8 倍的多头表达能力！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【线性代数推导 · MLA 矩阵吸收与 RoPE 冲突】在 \(\MLA\) 中，设某层头维度 \(H=128\)、头数 \(N=128\)、潜向量维 \(d_c=512\)。(a) 请写出 Decode 阶段“展开态（先算 \(k_j = W^{UK} c_j^{\KV}\)）”与“吸收态（先算 \(\tilde{q}_t = (W^{UK})^\top q_t\)）”在计算单个新 token 对长度 \(S=32{,}768\) 历史的 Key 投影与点积时的 FLOPs 数量级对比；(b) 用矩阵表达式严格说明为什么直接对 \(q_t^C, k_j^C\) 施加 RoPE 会彻底破坏吸收态。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>展开态 vs 吸收态 FLOPs 对比</strong>（单层、单新 token、历史长度 \(S = 32{,}768\)，计 \(1\ \text{MAC} = 2\ \FLOPs\)）：<br>
+        • <strong>展开态</strong>：必须先把 \(S\) 个潜向量全部上投影成 \(K \in \mathbb{R}^{S \times NH}\)，仅上投影就要 \(2 \cdot S \cdot d_c \cdot (NH) = 2 \times 32768 \times 512 \times 16384 \approx \mathbf{5.50 \times 10^{11}\ \FLOPs}\)（还要在片外读写巨型 \(K\) 张量！），再加上点积 \(2 \cdot S \cdot NH \approx 1.07 \times 10^9\ \FLOPs\)。<br>
+        • <strong>吸收态</strong>：先把当前 1 个 token 的 \(N\) 个 Query 头分别乘上 \((W_i^{UK})^\top\)，只需 \(2 \cdot 1 \cdot d_c \cdot (NH) \approx 1.68 \times 10^7\ \FLOPs\)（跟 \(S\) 无关！）；再与缓存的 \(c_j^{\KV}\) 做点积，需 \(2 \cdot S \cdot N \cdot d_c = 2 \times 32768 \times 128 \times 512 \approx \mathbf{4.29 \times 10^9\ \FLOPs}\)。<br>
+        两相比较，吸收态不仅<strong>省掉了约 \(128\times\) 的总计算量</strong>，更关键的是<strong>免除了每步把 \(S \times 16384\) 的展开矩阵写回/读出 HBM 的灾难性访存！</strong><br>
+        (b) <strong>RoPE 冲突证明</strong>：RoPE 为位置 \(t\) 乘上分块对角正交旋转矩阵 \(R_t \in \mathbb{R}^{H \times H}\)，满足 \(R_t^\top R_j = R_{j-t}\)。若直接旋转内容通道，第 \(i\) 头打分变为：
+        \[(R_t W_i^{UQ} c_t^Q)^\top (R_j W_i^{UK} c_j^{\KV}) = (c_t^Q)^\top \big((W_i^{UQ})^\top R_{j-t} W_i^{UK}\big) c_j^{\KV}.\]
+        由于中间的旋转矩阵 \(R_{j-t}\) 随历史位置 \(j \in \{1,\dots,t\}\) 逐一变化，无法与两侧静态权重合并为一个与 \(j\) 无关的吸收矩阵，因此必须将位置信息剥离到独立的 64 维解耦 RoPE 通道中！
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【前沿权衡 · 为什么 Prefill 阶段 MLA 反而常切回“展开态”？】在 DeepSeek-V2/V3 的推理引擎实现中，Decode 阶段（\(T=1\)）严格使用矩阵吸收态，但到了长提示词的 Prefill 阶段（\(T=S\) 很大），往往反而选择先显式上投影得到 \(K, V \in \mathbb{R}^{S \times NH}\) 再调用标准 FlashAttention。请比较两种模式在 Prefill 阶段（\(T=S, N=128, H=128, d_c=512\)）下的注意力核心点积计算量（\(Q K^\top\) 与 \(\alpha V\)），揭示为何“展开态”在长 Prefill 时更划算！</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        观察 Prefill 阶段当 \(S\) 极大时，二次项 \(O(S^2)\) 会压倒线性项 \(O(S)\)：<br>
+        • <strong>吸收态在 Prefill 中的 \(O(S^2)\) 项</strong>：吸收后每个 Query 头在潜空间的维度从 \(H = 128\) 暴涨到了 \(d_c = 512\)（扩大 4 倍！）。因此 \(N\) 个头做自注意力打分 \(\tilde{Q} C^{\top}\) 和潜空间加权和 \(\alpha C\) 的计算量为 \(4 \cdot N \cdot S^2 \cdot d_c = 4 \times 128 \times 512 \cdot S^2\)；<br>
+        • <strong>展开态在 Prefill 中的 \(O(S^2)\) 项</strong>：先花线性代价 \(O(S \cdot d_c \cdot NH)\) 把 \(c_j^{\KV}\) 一次性展开成 \(H=128\) 维的 \(K, V\)，然后每个头只在 128 维上做 FlashAttention，二次项仅为 \(4 \cdot N \cdot S^2 \cdot H = 4 \times 128 \times 128 \cdot S^2\)——<strong>二次项计算量直接比吸收态少了整整 4 倍（\(d_c / H = 512 / 128 = 4\)）！</strong><br>
+        而且 Prefill 本身处于<strong>算力受限区</strong>（不缺带宽、缺 FLOPs），且上投影出的 \(K, V\) 在算完当前层后立刻丢弃、绝不写入长期 \(\KV\) Cache（缓存里依然只留 576 维的 \(c^{\KV}\) 与 \(k^R\)）。这就是现代 \(\MLA\) 推理系统“Prefill 展开省算力、Decode 吸收省带宽”的双态切换精髓！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_03.html"><span class="dir">← 上一模块</span>模块 3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>模块 5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+  </div>
+</div></main>
+</body>
+</html>

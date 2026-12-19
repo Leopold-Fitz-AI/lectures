@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 1 · 推理全景、三大指标与 Transformer 张量符号 · CS336 Lecture 10</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html" class="active">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 1 · 第一部分 · 推理工作负载与屋顶线数学账本</div>
+  <h1>推理全景、三大指标与 Transformer 张量符号：从“一次性训练”走向“永不停歇的服务战场”</h1>
+  <p class="lede">对应 <code>lecture_10.py</code> 第 1–116 行与 <code>var/traces/lecture_10.json</code> 的 <code>step 1–52</code>。前面九讲，我们把几乎所有精力都投入在“如何从零造出一个强模型”——分词、架构、CUDA 内核、3D 分布式并行与缩放定律。然而模型训完、权重落盘的那一刻，真正漫长且烧钱的战役才刚刚打响：<strong>预训练是一次性资本支出，而推理（Inference）则是模型全生命周期内日复一日的巨额算力消耗</strong>。本模块带你俯瞰 2026 年的推理工业全景（日处理 \(8.6\text{T}\) tokens 的流量洪峰、Agent 与 RL 采样时代的新负载、闭源与开源推理引擎格局），确立衡量推理“快与省”的三大黄金指标（\(\TTFT\)、单请求延迟 \(\TPOT\)、系统总吞吐量），拆穿训练并行与推理串行之间的根本物理鸿沟，并掌握贯穿全讲数学推导的 <strong>JAX Scaling Book 彩色张量收缩记号</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-intro">什么是推理？整堂 Lecture 10 的四支柱路线图</a></li>
+      <li><a href="#sec-cost">为什么推理效率主宰全生命周期成本？三大工作负载与 Agent 爆发</a></li>
+      <li><a href="#sec-ecosystem">推理产业版图与四大开源引擎深度横评（vLLM / SGLang / TRT-LLM / llama.cpp）</a></li>
+      <li><a href="#sec-metrics">什么叫“快”？TTFT、延迟与吞吐量三大指标，以及训练 vs 推理的物理鸿沟</a></li>
+      <li><a href="#sec-notation">Transformer 张量符号与 einops 彩色收缩记号（JAX Scaling Book 规范）</a></li>
+      <li><a href="#sec-misconceptions">常见概念误区辨析</a></li>
+      <li><a href="#sec-recap">全模块逻辑串联（一页纸回顾）</a></li>
+      <li><a href="#sec-quiz">自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-intro">1 · 什么是推理？整堂 Lecture 10 的四支柱路线图</h2>
+
+  <p>在 CS336 Lecture 10 开篇（<code>lecture_10.py:16-18</code>），Percy Liang 用一张极简却直击本质的示意图定义了本讲的研究对象：<strong>推理（Inference）</strong>就是给定一个已经训练好的语言模型权重（<code>model</code>）与用户输入提示词（<code>prompt</code>），通过系统引擎执行前向计算并自回归生成回复文本（<code>response</code>）的全过程。</p>
+
+  <div class="diagram-box">
+    <img src="images/inference-schema.png" alt="Lecture 10 推理黑盒输入输出示意图：model + prompt -> Inference -> response" style="max-width:600px;width:100%;height:auto;">
+    <div class="diagram-cap"><strong>图 1-1 · 讲稿开篇原图（<code>images/inference-schema.png</code>，对应 <code>step 3</code>）：</strong>表面上，推理只是输入 <code>model</code> 与 <code>prompt</code>、输出 <code>response</code> 的黑盒函数；但撕开蓝色方框内部，它牵涉 GPU 显存带宽墙、\(\KV\) Cache 爆炸、低比特数值量化、无损投机验证、以及高并发动态调度四大系统级难题。</div>
+  </div>
+
+  <p>很多人初次接触大模型推理时，会天真地以为：“推理不就是把训练时的 <code>forward()</code> 拿出来，加上 <code>torch.no_grad()</code>、省掉反向传播和优化器不就行了吗？”——<strong>恰恰相反！</strong>训练与推理在计算图拓扑、硬件瓶颈、内存动态性与优化目标上几乎是两个截然不同的世界。为了把蓝色方框 <code>Inference</code> 彻底拆成透明的白盒，<code>lecture_10.py</code> 的 <code>main()</code> 函数构建了环环相扣的四大部分，对应本讲义的全部 10 个模块：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 310" width="820" height="310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CS336 Lecture 10 全讲四部分 10 模块知识地图">
+      <rect x="0" y="0" width="820" height="310" rx="10" fill="#faf8f3"/>
+      <text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">CS336 Lecture 10 全讲知识地图：如何攻克大模型推理的“访存墙”与“动态性”</text>
+
+      <!-- 顶部主线公理 -->
+      <rect x="20" y="38" width="780" height="30" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="410" y="57" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="600" fill="#5c4d22">核心矛盾：自回归解码每步仅算 1 个 token，却要搬运全部权重与 KV Cache → 极度访存受限（AI 远低于 H100 的 295）</text>
+
+      <!-- 第一部分 -->
+      <rect x="20" y="82" width="184" height="174" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="2"/>
+      <rect x="20" y="82" width="184" height="34" rx="8" fill="#1f5a4c"/>
+      <rect x="20" y="104" width="184" height="12" fill="#1f5a4c"/>
+      <text x="112" y="103" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">Part 1 · 物理诊断 (M1–M3)</text>
+      <text x="30" y="134" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">本模块位于起点（step 1–52）</text>
+      <text x="30" y="154" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M1: 产业全景、三大指标</text>
+      <text x="30" y="170" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">  与 einops 彩色张量符号</text>
+      <text x="30" y="189" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M2: 屋顶线与 MLP/Attn AI</text>
+      <text x="30" y="208" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M3: Llama 2 13B H100</text>
+      <text x="30" y="224" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">  延迟/吞吐量实算与 OOM</text>
+      <text x="30" y="246" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">答案：为什么慢？瓶颈在哪？</text>
+
+      <!-- 箭头 1 -> 2 -->
+      <line x1="205" y1="169" x2="217" y2="169" stroke="#9c7a2a" stroke-width="2"/>
+      <polygon points="215,164 223,169 215,174" fill="#9c7a2a"/>
+
+      <!-- 第二部分 -->
+      <rect x="224" y="82" width="188" height="174" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.8"/>
+      <rect x="224" y="82" width="188" height="34" rx="8" fill="#9c7a2a"/>
+      <rect x="224" y="104" width="188" height="12" fill="#9c7a2a"/>
+      <text x="318" y="103" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">Part 2 · 有损捷径 (M4–M7)</text>
+      <text x="234" y="134" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="600" fill="#9c7a2a">把权重与 KV 体积压小</text>
+      <text x="234" y="154" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M4: 缩 KV（上）GQA / MLA</text>
+      <text x="234" y="173" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M5: 缩 KV（下）CLA / SWA</text>
+      <text x="234" y="189" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">  与 DeepSeek-V4 多级注意</text>
+      <text x="234" y="208" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M6: 量化 QAT/PTQ/GPTQ/AWQ</text>
+      <text x="234" y="227" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M7: Minitron 剪枝与蒸馏</text>
+      <text x="234" y="246" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">思路：减字节、保精度</text>
+
+      <!-- 箭头 2 -> 3 -->
+      <line x1="413" y1="169" x2="425" y2="169" stroke="#605690" stroke-width="2"/>
+      <polygon points="423,164 431,169 423,174" fill="#605690"/>
+
+      <!-- 第三部分 -->
+      <rect x="432" y="82" width="174" height="174" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.8"/>
+      <rect x="432" y="82" width="174" height="34" rx="8" fill="#605690"/>
+      <rect x="432" y="104" width="174" height="12" fill="#605690"/>
+      <text x="519" y="103" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">Part 3 · 无损捷径 (M8)</text>
+      <text x="442" y="134" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="600" fill="#605690">猜 K 步 + 并行验算</text>
+      <text x="442" y="154" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M8: 投机采样算法与</text>
+      <text x="442" y="170" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">  100% 分布无损数学证明</text>
+      <text x="442" y="189" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• 借用验证并行化突破</text>
+      <text x="442" y="205" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">  Decode 的 T=1 枷锁</text>
+      <text x="442" y="224" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• Medusa 与 EAGLE 演进</text>
+      <text x="442" y="246" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">思路：类比 CPU 分支预测</text>
+
+      <!-- 箭头 3 -> 4 -->
+      <line x1="607" y1="169" x2="619" y2="169" stroke="#a1522c" stroke-width="2"/>
+      <polygon points="617,164 625,169 617,174" fill="#a1522c"/>
+
+      <!-- 第四部分 -->
+      <rect x="626" y="82" width="174" height="174" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.8"/>
+      <rect x="626" y="82" width="174" height="34" rx="8" fill="#a1522c"/>
+      <rect x="626" y="104" width="174" height="12" fill="#a1522c"/>
+      <text x="713" y="103" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">Part 4 · 动态系统 (M9–M10)</text>
+      <text x="636" y="134" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="600" fill="#a1522c">驯服生产流量动态性</text>
+      <text x="636" y="154" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M9: Orca 连续批处理</text>
+      <text x="636" y="170" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">  迭代级调度 + 选择性批处理</text>
+      <text x="636" y="189" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">• M10: vLLM PagedAttention</text>
+      <text x="636" y="205" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">  虚拟分页、写时复制 CoW</text>
+      <text x="636" y="224" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#2a251d">  CUDA Graphs 与全讲复盘</text>
+      <text x="636" y="246" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">思路：类比 OS 虚拟内存</text>
+
+      <!-- 底部当前位置条 -->
+      <rect x="20" y="270" width="780" height="26" rx="5" fill="#e9f2ee"/>
+      <text x="410" y="287" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.4" fill="#1f5a4c">当前位置：模块 1 建立推理产业动机、三大性能指标、训练/推理本质差异与彩色张量收缩记号，为 M2/M3 数学推导铺平道路</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 1-2 · CS336 Lecture 10 四大支柱 10 模块路线图。</strong>留意其中极其优美的计算机系统对偶：Part 3 的投机采样直接呼应现代 CPU 的分支预测（Speculative Execution），Part 4 的 PagedAttention 则直接呼应操作系统的分页虚拟内存（Paging &amp; Copy-on-Write）。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">step 1</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=2">step 2</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=3">step 3</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=4">step 4</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=5">step 5</a></div>
+
+  <h2 id="sec-cost">2 · 为什么推理效率主宰全生命周期成本？三大工作负载与 Agent 爆发</h2>
+
+  <p>在 <code>landscape()</code>（<code>lecture_10.py:63-77</code>）中，讲师首先纠偏了一个常见的窄视野——很多人以为“推理”仅指给终端用户提供 ChatGPT 聊天界面。事实上，推理渗透在现代大模型研发生命周期的<strong>三大核心工作负载</strong>中：</p>
+
+  <div class="card-grid">
+    <div class="mini-card">
+      <div class="n">工作负载 01 · ACTUAL USE</div>
+      <div class="t">实际生产服务</div>
+      <div class="d">包括对话机器人（Chatbots）、IDE 代码补全（Code Completion）、自主智能体（Agents）以及海量离线批处理数据清洗/标注（Batch Data Processing）。这是直接面向终端用户与企业客户产生收入的主战场。</div>
+    </div>
+    <div class="mini-card">
+      <div class="n">工作负载 02 · EVALUATION</div>
+      <div class="t">模型基准评测</div>
+      <div class="d">训练期间每间隔若干步都要跑全套评测集（指令遵循、长程推理、代码基准、LLM-as-a-Judge 打分），常常还要做 <code>pass@k</code> 或多次采样取平均。如果推理引擎慢 5 倍，整个研发迭代周期就会被卡死在评测排队上。</div>
+    </div>
+    <div class="mini-card">
+      <div class="n">工作负载 03 · RL ROLLOUTS</div>
+      <div class="t">强化学习后训练采样</div>
+      <div class="d">在 RLHF、PPO 尤其是 DeepSeek-R1 / GRPO 这类大规模推理强化学习中，每一步更新都要对同一批问题<strong>采样成百上千条长达数万 token 的思维链轨迹（Rollouts）</strong>，打分后再反传梯度。结果令人震撼：<strong>RL 训练中 70%–85% 的墙钟时间其实消耗在推理采样阶段！</strong></div>
+    </div>
+  </div>
+
+  <h3>2.1 一笔触目惊心的全生命周期账本：8.6T/天 vs 32T 预训练</h3>
+
+  <p>为什么说推理效率比训练效率更能决定一家 AI 公司的盈亏生死？讲师用了一句浓缩至极的经济学公理（<code>step 11</code>）：</p>
+
+  <div class="formula formula-quote">“Why <strong>efficiency</strong> matters: training is one-time cost, inference is repeated many times.”<small>—— <code>lecture_10.py:69</code>。预训练是一次性沉没投入（One-time Cost），而模型一旦上线，推理会以日、月、年为单位无限重复执行。</small></div>
+
+  <p>紧接着，讲稿在 <code>step 12–13</code> 甩出了两个极具震撼力的 2025–2026 工业界实测数量级（来自 <a href="https://www.pymnts.com/artificial-intelligence-2/2025/openai-bests-google-in-race-for-consumer-ai-token-consumption/">PYMNTS 报道</a> 与 2026 年 4 月的 <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/DeepSeek_V4.pdf">DeepSeek-V4 技术报告</a>）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>核算维度</th>
+          <th>基准事实（<code>lecture_10.py:70-71</code>）</th>
+          <th>定量换算（导师延伸算账）</th>
+          <th>对架构与系统的启示</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>前沿预训练总语料</strong></td>
+          <td>DeepSeek-V4 完整预训练消耗 <strong>\(32\text{T}\) tokens</strong></td>
+          <td>\(3.2 \times 10^{13}\) tokens（按 \(6ND\) 计，前向+反向共 \(3\times\) 前向算力）</td>
+          <td>即便规模空前，依然是一次性研发预算</td>
+        </tr>
+        <tr>
+          <td><strong>头部平台日推理量</strong></td>
+          <td>OpenAI 每日处理约 <strong>\(8.6\text{T}\) tokens / day</strong></td>
+          <td>仅需 \(32 / 8.6 \approx \mathbf{3.72\text{ 天}}\)，推理 token 数即追平一次完整前沿预训练！</td>
+          <td>哪怕推理每 token 算力是训练的 \(1/3\)（\(2N\) vs \(6N\)），约 <strong>11.2 天</strong>推理总 FLOPs 就超过整次预训练</td>
+        </tr>
+        <tr>
+          <td><strong>年度累计推理规模</strong></td>
+          <td>按 \(8.6\text{T}/\text{day} \times 365\text{ 天}\) 折算</td>
+          <td><strong>\(\approx 3{,}139\text{T}\) tokens / 年</strong>（约为 DeepSeek-V4 预训练语料的 <strong>\(98.1\times\)</strong>！）</td>
+          <td>推理算力优化每提升 \(10\%\)，每年省下的都是数亿至十亿美元级真金白银</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">跨讲呼应 · 与 Lecture 9 模块 8 “推理最优过训练”的无缝闭环</span>
+    还记得我们在 Lecture 9 模块 8 推导过的推理最优缩放定律（Sardana et al., 2024）吗？Chinchilla 追求的是“一次性训练算力 \(C_{\text{train}} = 6ND\) 最小”，给出 \(D/N \approx 20\)；但一旦把全生命周期的推理量 \(D_{\text{inf}}\) 写进总成本 \(6ND + 2N D_{\text{inf}}\)，最优方程就变成了把小模型“过度训练（Over-train）”到 \(100\times\text{–}200\times\)（例如 Llama 3 8B 喂 15T tokens）。Lecture 10 的 \(8.6\text{T}/\text{day}\) 就是那条公式背后的活生生现实注脚——<strong>推理吞吐量与每 token 成本正在反向重塑预训练架构与数据配方</strong>。
+  </div>
+
+  <h3>2.2 从 Chatbot 到 Agent：人类阅读瓶颈的彻底消失</h3>
+
+  <p>更令人警觉的是，上述 \(8.6\text{T}/\text{day}\) 还远不是终点。讲稿在 <code>step 14–17</code> 点出了一场正在发生的范式跃迁：大模型的主力消费者正在从<strong>人类（Chatbot）</strong>转向<strong>机器自主循环（Agent）</strong>：</p>
+
+  <ul>
+    <li><strong>对话机器人时代（Chatbots）</strong>：生成的绝大多数 token 最终要被人眼阅读。普通人的阅读极限大约在每秒 5–15 tokens，且很少愿意读完一篇长达两万字的回复——换言之，<strong>人类自身的注意力与阅读速度构成了一个天然的流量上限（humans are bottleneck）</strong>。</li>
+    <li><strong>智能体时代（Agents）</strong>：交互链路演变为 <code>query → internal trace → output for human</code>。用户输入一句短短的 50-token 指令（例如“修复这个仓库的竞态 Bug 并通过所有单测”），Agent 会在后台自主展开海量内部轨迹：反复检索代码库、长链条思考（CoT）、调用编译器与终端工具、阅读数万字报错日志、自我反思与多轮重试，最后只向人类汇报一句 100-token 的“已修复”。<strong>后台生成的内部 token 数几乎没有上界（can grow unbounded）！</strong></li>
+    <li><strong>铁律（<code>step 17</code>）</strong>：<strong>Tokens generated = compute spent（每多吐出一个 token，就在燃烧实打实的 GPU 算力与电费）</strong>。在测试时计算缩放（Test-Time Compute Scaling）时代，谁的推理系统单位美元能吐出多 3 倍的 token，谁的 Agent 就能在同样预算下多思考 3 倍深度、多试错 3 轮，从而直接把系统吞吐量兑换成端到端智能上限！</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=6">step 6</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=7">step 7</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=11">step 11</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=12">step 12</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=13">step 13</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=15">step 15</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=16">step 16</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=17">step 17</a></div>
+
+  <h2 id="sec-ecosystem">3 · 推理产业版图与四大开源引擎深度横评</h2>
+
+  <p>既然推理是一座万亿 token 级的巨型矿山，整个 AI 基础设施界都围绕它展开了军备竞赛（<code>lecture_10.py:78-87</code>）。讲师将商业服务提供商划分为两大阵营：</p>
+
+  <ul>
+    <li><strong>闭源模型自营推理商（Closed-model Providers）</strong>：如 <strong>OpenAI、Anthropic、Google</strong> 等。他们掌握全栈软硬件协同优势——可以在预训练阶段就针对自家推理硬件定制模型结构（例如把 GQA 组数、MoE 专家粒度、FP8 量化友好度与 TPU/GPU 拓扑联合设计），并且对内部推理加速黑科技严密保密。</li>
+    <li><strong>开源权重专业推理商（Open-weight Inference Providers）</strong>：如 <strong>Together AI、Fireworks AI、Baseten、DeepInfra</strong>（GPU 集群极致系统优化流派），以及 <strong>Groq、Cerebras</strong>（专用硬件破局流派）。由于所有人服务的模型权重完全一样（如 Llama、DeepSeek、Qwen），开源推理商之间的竞争彻底退化为一场赤裸裸的<strong>单位经济学与极速延迟之战</strong>——谁能用更低的价格提供更高的 tokens/s 和更稳的 P99 \(\TTFT\)，谁就赢得 API 流量。值得一提的是，Groq 用全片上 SRAM 组成的 LPU、Cerebras 用整片晶圆级引擎（WSE）把显存带宽推高到数十乃至上百 \(\TB/\mathrm{s}\)，本质上正是为了正面砸碎我们在下一模块推导的“HBM 内存带宽墙”！</li>
+  </ul>
+
+  <h3>3.1 四大开源推理软件引擎深度解剖</h3>
+
+  <p>如果你要在自己的 GPU 集群或个人电脑上部署开源权重模型，讲稿点名了业界最具代表性的四套开源推理引擎（<code>step 21–25</code>）。它们的定位、底层核心创新与适用边界截然不同：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>开源引擎</th>
+          <th>发起机构 / 开源地址</th>
+          <th>核心技术王牌</th>
+          <th>软件栈与硬件生态</th>
+          <th>最佳适用场景与工程取舍</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>vLLM</strong></td>
+          <td>UC Berkeley (<a href="https://github.com/vllm-project/vllm">GitHub</a>)</td>
+          <td>首创 <strong>PagedAttention</strong>（操作系统分页式 \(\KV\) Cache 管理，显存碎片压降至 \(&lt;4\%\)）+ 连续批处理 + Prefix Caching</td>
+          <td>Python 控制面 + C++/CUDA/Triton 高性能算子；支持 NVIDIA / AMD / TPU / CPU</td>
+          <td><strong>工业界默认首选（Good Default）</strong>：模型适配速度最快（新模型发布当天常即刻支持），社区庞大、OpenAI 兼容 API 开箱即用。模块 10 将深度拆解其核心算法。</td>
+        </tr>
+        <tr>
+          <td><strong>SGLang</strong></td>
+          <td>UC Berkeley (<a href="https://sgl-project.github.io/">Project</a>)</td>
+          <td>首创 <strong>RadixAttention</strong>（基于基数树 Radix Tree 的跨请求多轮自动前缀缓存复用）+ 有限状态机加速的结构化输出（Jump-Forward Decoding）</td>
+          <td>Python + 极低开销异步调度前端 + 定制 CUDA/FlashInfer 算子</td>
+          <td><strong>Agent 与多轮复杂工作流王者</strong>：特别适合多轮对话、Few-shot 共享提示、Tree-of-Thought 分支探索、JSON Schema 强约束输出与 RL 多轨迹采样场景。</td>
+        </tr>
+        <tr>
+          <td><strong>TensorRT-LLM</strong></td>
+          <td>NVIDIA (<a href="https://nvidia.github.io/TensorRT-LLM/overview.html">Docs</a>)</td>
+          <td>深度图编译与极致的 NVIDIA 硬件算子融合（FP8 / NVFP4 Tensor Core GEMM、定制 FMHA、In-Flight Batching、多卡 NVLink 定制 All-Reduce）</td>
+          <td>C++ / TensorRT 编译器引擎，深度绑定 NVIDIA Hopper / Blackwell 架构</td>
+          <td><strong>单厂商极限性能天花板</strong>：在固定模型、超大流量、需要榨干每一分 NVIDIA H100/B200 硬件极限的生产集群上表现最强；代价是引擎编译门槛与工程维护复杂度高于 vLLM/SGLang。</td>
+        </tr>
+        <tr>
+          <td><strong>llama.cpp</strong></td>
+          <td>ggml-org (<a href="https://github.com/ggml-org/llama.cpp">GitHub</a>)</td>
+          <td>零外部依赖纯 <strong>C/C++</strong> 架构（基于 <code>ggml</code> 张量库）+ 高度成熟的 <strong>GGUF</strong> 超低比特量化生态（Q4_K_M、Q5_K_M、IQ2 等）</td>
+          <td>全平台通吃：x86/ARM CPU、Apple Silicon Metal 统一内存、CUDA、Vulkan、ROCm</td>
+          <td><strong>端侧与本地推理之王</strong>：无需昂贵数据中心 GPU，在 MacBook 或普通 PC 内存里就能流畅跑起 7B–70B 量化模型；但缺乏面向数据中心高并发批处理的集群调度能力。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">工程选型直觉 · 为什么同样来自伯克利的 vLLM 与 SGLang 并驾齐驱？</span>
+    初学者常问：“vLLM 后来也支持了 Automatic Prefix Caching，SGLang 也有 Paged 内存管理，两者差异在哪？”差异在<strong>设计重心与抽象层级</strong>：vLLM 从底层显存分页切入，构建了最通用、兼容性最广的模型服务基座；SGLang 则从“把 LLM 当作可编程程序来执行（Structured Generation Language）”出发，把前缀树（Radix Tree）作为内存池的一等公民，并在运行时前端极致压缩 Python 调度开销，因此在多分支 Agent、高命中率前缀缓存与结构化 JSON 输出场景中常常占据先发优势。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=18">step 18</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=19">step 19</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=20">step 20</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=21">step 21</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=22">step 22</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=23">step 23</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=24">step 24</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=25">step 25</a></div>
+
+  <h2 id="sec-metrics">4 · 什么叫“快”？三大指标精确定义，以及训练 vs 推理的物理鸿沟</h2>
+
+  <p>“让推理变快”是一个过于含糊的口号——在系统工程里，如果你连“快”的精确度量衡都没定义清楚，就必然会在优化方向上南辕北辙。<code>lecture_10.py:90-94</code> 给出了衡量任何 LLM 推理系统的<strong>三大黄金性能指标</strong>：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>指标名称</th>
+          <th>精确物理定义与单位</th>
+          <th>对应推理阶段</th>
+          <th>敏感业务场景</th>
+          <th>工程目标与常见 SLA 量级</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>首字延迟<br>\(\TTFT\)</strong><br>（Time-to-First-Token）</td>
+          <td>从用户请求抵达服务器（排队等待 + 完整 Prompt 预填充计算）到客户端收到<strong>第 1 个输出 token</strong> 的耗时（单位：\(\ms\) 或 \(\mathrm{s}\)）</td>
+          <td>排队 + <strong>Prefill</strong>（预填充阶段）</td>
+          <td>实时交互聊天、IDE 行内代码补全、语音对话助手</td>
+          <td>越低越好：IDE 补全要求 \(&lt;150\text{–}300\,\ms\)；长文档对话希望控制在 \(0.5\text{–}2\,\mathrm{s}\) 内</td>
+        </tr>
+        <tr>
+          <td><strong>单请求逐字延迟<br>Latency / \(\TPOT\)</strong><br>（seconds/token）</td>
+          <td>生成首个 token 之后，<strong>单个查询</strong>每产出一个新输出 token 的平均耗时（单位：\(\mathrm{s}/\text{token}\) 或 \(\ms/\text{token}\)；倒数即单用户生成速度 \(\text{tokens/s/user}\)）</td>
+          <td><strong>Generation / Decode</strong>（自回归解码阶段）</td>
+          <td>交互式流式打字体验、实时推理 Agent（缩短长思维链等待时间）</td>
+          <td>越低越好：人类流畅阅读底线约 \(50\text{–}100\,\ms/\text{tok}\)（10–20 tok/s）；长思维链 Agent 渴望压到 \(5\text{–}15\,\ms/\text{tok}\)（65–200 tok/s）</td>
+        </tr>
+        <tr>
+          <td><strong>系统总吞吐量<br>Throughput</strong><br>（tokens/second）</td>
+          <td>整个推理节点/GPU 集群在<strong>所有并发查询（共 \(B\) 条）上合计</strong>每秒产出的总 token 数（单位：\(\text{tokens/s}\)）</td>
+          <td>全局聚合（尤其受 Decode 并发批大小 \(B\) 支配）</td>
+          <td>离线批数据处理、合成数据生成、基准评测、RL 大规模 Rollouts、API 单位成本定价</td>
+          <td>越高越好：直接决定<strong>每百万 token 硬件成本（Cost / 1M tokens）</strong>，目标是在满足延迟 SLA 下榨满吞吐</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>把这三个指标放进一条端到端请求时间线里，一个需要生成 \(L_{\text{out}}\) 个输出 token 的单条用户请求，其总响应时间（End-to-End Latency, \(T_{\text{E2E}}\)）精确满足：</p>
+
+  <div class="formula">\[T_{\text{E2E}} = \TTFT + (L_{\text{out}} - 1) \times \TPOT, \qquad \text{系统稳态解码吞吐量} = \frac{B}{\TPOT}\]<small>细微工程区分（导师补充）：业界有时同时追踪 \(\TPOT\)（整条回复的平均每 token 耗时）与 <strong>ITL（Inter-Token Latency，相邻两 token 间的瞬时间隔）</strong>。若系统把一个长 Prompt 的 Prefill 硬塞进正在进行的 Decode 批次里，会导致某一步 ITL 突然飙升几百毫秒（卡顿毛刺），即便整句平均 \(\TPOT\) 看着还行，流式阅读体验也会显得一卡一顿——这正是模块 9“分块预填充（Chunked Prefill）”要根治的顽疾。</small></div>
+
+  <p>注意上面公式右半边暗藏的<strong>致命张力</strong>：提高并发批大小 \(B\) 可以让系统总吞吐量 \(B / \TPOT\) 攀升，但正如我们将在模块 3 用 Llama 2 13B 精确证明的那样，增大 \(B\) 同时也会撑大 \(\KV\) Cache 的读取字节数，从而拉高单请求的 \(\TPOT\) 延迟！换言之，<strong>“低单请求延迟”与“高系统总吞吐量”天然是一对跷跷板</strong>。</p>
+
+  <h3>4.1 追问根源：为什么训练可以榨干 GPU，推理却举步维艰？</h3>
+
+  <p>在 <code>step 31–33</code>（<code>lecture_10.py:95-97</code>），讲师用短短两行对比点破了整个推理系统问题的第一性物理根源：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>对比维度</th>
+          <th>有监督训练（Supervised Training）</th>
+          <th>自回归推理（Autoregressive Inference）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>序列可见性</strong></td>
+          <td><strong>全序列已知（Teacher Forcing）</strong>：训练样本里的全部 \(T\) 个 token 早已躺在显存里</td>
+          <td><strong>严格因果依赖</strong>：必须先采样出第 \(t\) 个 token \(x_t\)，才能把它作为输入喂给模型去预测 \(x_{t+1}\)</td>
+        </tr>
+        <tr>
+          <td><strong>沿序列维的并行度</strong></td>
+          <td>借助因果掩码（Causal Mask），<strong>一次性对全部 \(T\) 个位置并行做前向与反向</strong></td>
+          <td><strong>Prefill 可并行（处理提示词）</strong>，但 <strong>Decode 阶段只能严格串行（每次 \(T=1\)）</strong>，无法沿生成序列并行</td>
+        </tr>
+        <tr>
+          <td><strong>核心线性代数形态</strong></td>
+          <td>庞大的<strong>矩阵–矩阵乘法（GEMM）</strong>：\((B\cdot T \times D) \times (D \times F)\)，每个权重元素被复用 \(B\cdot T\) 次</td>
+          <td>单请求解码退化为<strong>矩阵–向量乘法（GEMV）</strong>：\((1 \times D) \times (D \times F)\)，搬来一整个大矩阵却只乘一条向量！</td>
+        </tr>
+        <tr>
+          <td><strong>硬件瓶颈类型</strong></td>
+          <td><strong>算力受限（Compute-bound）</strong>：轻松跑出 \(40\%\text{–}55\%\) \(\MFU\)</td>
+          <td><strong>访存受限（Memory-bound）</strong>：不加批处理时 Tensor Core 利用率不足 \(1\%\)，99% 时间在等 HBM 搬运数据</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>这个根本差异决定了：Lecture 5–8 教我们的训练加速套路无法直接照搬到推理；我们需要一套精确到每一个维度与每一个字节的数学语言，把 Transformer 每一层的计算量（\(\FLOPs\)）与 HBM 读写量（bytes）算得一清二楚——这就是下一节的 <strong>einops 风格彩色张量记号</strong>。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=27">step 27</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=28">step 28</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=29">step 29</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=30">step 30</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=31">step 31</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=32">step 32</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=33">step 33</a></div>
+
+  <h2 id="sec-notation">5 · Transformer 张量符号与 einops 彩色收缩记号</h2>
+
+  <p>从 <code>review_transformer()</code>（<code>lecture_10.py:100-116</code>，<code>step 36–50</code>）开始，讲稿直接对接了 Google DeepMind 极具口碑的在线系统圣经——<strong>《How to Scale Your Model》（简称 JAX Scaling Book）</strong>的 Transformer 与推理两章。在进入下一模块的屋顶线推导之前，我们先为这份核心参考资料建立一张精读卡片，并把它的张量记号系统彻底内化为你的“肌肉记忆”。</p>
+
+  <div class="paper-card" id="ref-scaling-book">
+    <h3>How to Scale Your Model: A Systems View of LLMs on TPUs / GPUs（Transformers &amp; Inference 章节）</h3>
+    <div class="paper-meta"><span class="org">Google DeepMind (JAX-ML)</span> · Jacob Austin, Sholto Douglas, Roy Frostig, Anselm Levskaya, Charlie Chen, Sharad Vikram, Federico Lebron, Peter Choy, Vinay Ramasesh, Albert Webson, Reiner Pope · 2025 · <a href="https://jax-ml.github.io/scaling-book/transformers/">Transformers 章</a> · <a href="https://jax-ml.github.io/scaling-book/inference/">Inference 章</a></div>
+    <div class="tldr">一句话定位：Lecture 10 第一部分所有张量记号、Roofline 算术强度推导、KV Cache 账本与分片并行思想的直接理论母本——用极简的“彩色命名轴”替代容易写错下标的矩阵转置符号，让任意高维张量收缩的形状与 FLOPs 一眼直出。</div>
+
+    <h4>为什么传统线性代数符号在多头注意力里极其容易翻车？</h4>
+    <p>写标准二维矩阵乘 \(A \in \mathbb{R}^{m\times k}, B \in \mathbb{R}^{k\times n}\) 时，你还能靠大脑记住哪个轴要转置；但一进入现代 GQA Transformer，张量动辄是 4 维、5 维——比如 Query 是 <code>[B, T, K, G, H]</code>，Key 是 <code>[B, S, K, H]</code>，Value 是 <code>[B, S, K, H]</code>。传统符号不仅转置满天飞，还完全看不出哪个轴在做广播、哪个轴在做独立并行批处理、哪个轴在做内积求和。JAX Scaling Book 借鉴了 <strong>einops / einsum</strong> 思想：<strong>直接用单个大写字母同时表示一个维度的物理语义及其整数长度</strong>，并用三种颜色（或角色标签）彻底区分维度在乘法中的命运！</p>
+  </div>
+
+  <h3>5.1 三类维度的色彩法则（<code>step 38–44</code>）</h3>
+
+  <p>在任意两个张量做广义收缩乘法（<code>einsum</code>）时，每个出现的大写维度符号只能归属以下三种角色之一：</p>
+
+  <ol>
+    <li><strong style="color:#c0392b;">收缩维（Contracting dimensions，红色）</strong>：<strong>同时出现在两个操作数中，并从输出张量中消失</strong>。数学上表示沿该维度逐元素相乘并求和（\(\sum\)，即内积消元）。</li>
+    <li><strong style="color:#2563eb;">批处理维（Batching dimensions，蓝色）</strong>：<strong>同时出现在两个操作数中，且保留在输出张量中</strong>。数学上表示沿该维度逐切片一一对齐、各自独立做运算（不求和！）。</li>
+    <li><strong>自由 / 常规维（Regular dimensions，黑色）</strong>：<strong>只出现在其中一个操作数中，并原样保留在输出张量中</strong>。数学上对应外积展开的两个独立输出坐标轴。</li>
+  </ol>
+
+  <p>让我们逐一拆解讲稿 <code>lecture_10.py:104-108</code> 给出的两个经典示例，并写出它们的等价求和公式与精确 \(\FLOPs\) 计算口诀：</p>
+
+  <div class="formula">
+    <p style="margin:0 0 10px;font-family:var(--mono);font-size:16px;line-height:1.8;">
+      <strong>示例 1（线性投影）：</strong><code>BT<span style="color:#c0392b;font-weight:700;">D</span> × <span style="color:#c0392b;font-weight:700;">D</span>H → BTH</code><br>
+      <strong>示例 2（批量内积）：</strong><code><span style="color:#2563eb;font-weight:700;">B</span><span style="color:#c0392b;font-weight:700;">D</span> × <span style="color:#2563eb;font-weight:700;">B</span><span style="color:#c0392b;font-weight:700;">D</span> → <span style="color:#2563eb;font-weight:700;">B</span></code>
+    </p>
+    \[\begin{aligned}
+    \text{示例 1 等价求和：}\quad &amp; Y_{b,t,h} = \sum_{d=1}^{D} X_{b,t,d}\, W_{d,h}, \qquad \FLOPs = 2 B T D H \\[6pt]
+    \text{示例 2 等价求和：}\quad &amp; z_{b} = \sum_{d=1}^{D} u_{b,d}\, v_{b,d}, \qquad \FLOPs = 2 B D
+    \end{aligned}\]
+    <small>黄金 FLOPs 口诀（导师总结）：对任意一次张量收缩，其总浮点运算次数精确等于 <strong>\(2 \times (\text{所有出现过的唯一维度之积})\)</strong>——即把蓝维、黑维、红维各乘一遍再乘以 2（1 次乘法 + 1 次加法）！不信立刻验算：示例 1 唯一维为 \(\{B,T,D,H\} \Rightarrow 2BTDH\)；示例 2 唯一维为 \(\{B,D\} \Rightarrow 2BD\)；GQA 注意力 \(Q K^\top\)（<code><span style="color:#2563eb;font-weight:700;">B</span>T<span style="color:#2563eb;font-weight:700;">K</span>G<span style="color:#c0392b;font-weight:700;">H</span> × <span style="color:#2563eb;font-weight:700;">B</span>S<span style="color:#2563eb;font-weight:700;">K</span><span style="color:#c0392b;font-weight:700;">H</span> → <span style="color:#2563eb;font-weight:700;">B</span>ST<span style="color:#2563eb;font-weight:700;">K</span>G</code>）唯一维为 \(\{B,S,T,K,G,H\}\)，因为 \(KGH = NH = D\)，所以 \(\FLOPs = 2 B S T K G H = 2 B S T D\)，一行零失误！</small>
+  </div>
+
+  <h3>5.2 全讲统一的 10 个核心维度符号与四大架构约定</h3>
+
+  <p>为了保证从模块 1 到模块 10 的所有公式与 SymPy 代码（<code>lecture_10.py:9</code> 定义的 <code>B, S, T, D, F, N, K, H, L, V</code>）严丝合缝，我们把这 10 个符号的精确含义、以及讲稿 <code>step 46–50</code> 明确声明的四大架构约定整理如下：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>符号</th>
+          <th>英文全称与中文含义</th>
+          <th>典型取值（Llama 2 13B）</th>
+          <th>在推理账本中的关键角色</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>B</code></td><td>Batch size（并发请求批大小）</td><td>\(1,\; 64,\; 256\)</td><td>决定 MLP 算术强度与总 \(\KV\) Cache 倍数</td></tr>
+        <tr><td><code>S</code></td><td>Source / Context length（历史条件序列长度）</td><td>\(1{,}024\)（现代可达 \(10^5\text{–}10^6\)）</td><td>已缓存进 \(\KV\) Cache 的历史 token 数（Key/Value 序列轴）</td></tr>
+        <tr><td><code>T</code></td><td>Target / Query length（当前步前向的 token 数）</td><td>Prefill: \(T=S\)；Decode: \(T=1\)</td><td>区分训练/Prefill 并行与 Decode 串行的核心开关！</td></tr>
+        <tr><td><code>D</code></td><td>Model hidden dimension（模型残差流隐藏维）</td><td>\(5{,}120\)</td><td>贯穿整层的特征宽度，决定权重矩阵大小</td></tr>
+        <tr><td><code>F</code></td><td>Feed-forward intermediate dim（MLP 升维宽度）</td><td>\(13{,}824\)（\(\approx 2.7D\)）</td><td>讲稿约定通用比例 \(F=4D\)；SwiGLU 模型常取 \(\approx \frac{8}{3}D\) 对齐 256 倍数</td></tr>
+        <tr><td><code>N</code></td><td>Number of Query heads（Query 注意力头数）</td><td>\(40\)</td><td>满足 \(D = N H\)</td></tr>
+        <tr><td><code>K</code></td><td>Number of Key/Value heads（KV 头数）</td><td>MHA: \(40\)；GQA: \(8\)</td><td>\(\MHA\) 取 \(K=N\)，\(\GQA\) 取 \(1 &lt; K &lt; N\)，\(\MQA\) 取 \(K=1\)</td></tr>
+        <tr><td><code>G</code></td><td>Group size（每组共享 KV 的 Query 头数）</td><td>MHA: \(1\)；GQA: \(5\)</td><td>满足 \(N = K G\)；\(\KV\) 压缩比即 \(G = N/K\)</td></tr>
+        <tr><td><code>H</code></td><td>Head dimension（单注意力头维度）</td><td>\(128\)</td><td>几乎所有现代 Llama / DeepSeek / Qwen 都固定取 \(H=128\)</td></tr>
+        <tr><td><code>L</code> / <code>V</code></td><td>Layers（层数）/ Vocab size（词表大小）</td><td>\(L=40\)，\(V=32{,}000\)</td><td>\(L\) 线性放大总参数与 \(\KV\) Cache；\(2VD\) 为输入输出词嵌入参数</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>将上述符号和三色收缩法则拼装到一起，就能画出整个 Transformer 推理前向传播的“透明 X 光图”（取代外链原图 <code>transformer-diagram.png</code>，以清晰可读的本地矢量图呈现）：</p>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 400" width="820" height="400" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Transformer 推理层张量流与 einops 彩色收缩法则示意图">
+      <rect x="0" y="0" width="820" height="400" rx="10" fill="#faf8f3"/>
+      <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">Transformer 单层推理张量解剖与 einops 彩色收缩法则（对应 step 38–50）</text>
+
+      <!-- 图例 bar -->
+      <rect x="26" y="38" width="768" height="30" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1"/>
+      <circle cx="52" cy="53" r="5" fill="#c0392b"/>
+      <text x="64" y="57" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#c0392b">红 = 收缩维 (求和消失)</text>
+      <circle cx="242" cy="53" r="5" fill="#2563eb"/>
+      <text x="254" y="57" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#2563eb">蓝 = 批处理维 (双侧对齐保留)</text>
+      <circle cx="470" cy="53" r="5" fill="#2a251d"/>
+      <text x="482" y="57" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">黑 = 自由维 (单侧出现保留)</text>
+      <text x="665" y="57" font-family="ui-monospace, monospace" font-size="11" fill="#78705d">D=NH · N=KG · F≈4D</text>
+
+      <!-- 左半块：GQA Attention Block -->
+      <rect x="26" y="82" width="388" height="248" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <rect x="26" y="82" width="388" height="28" rx="8" fill="#1f5a4c"/>
+      <rect x="26" y="100" width="388" height="10" fill="#1f5a4c"/>
+      <text x="220" y="101" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">多头 / 分组查询注意力（GQA Attention）</text>
+
+      <!-- 输入 X -->
+      <rect x="135" y="120" width="170" height="26" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="220" y="137" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#1f5a4c">输入激活 X [B, T, D]</text>
+
+      <!-- 三个投影箭头 -->
+      <line x1="170" y1="146" x2="96" y2="164" stroke="#78705d" stroke-width="1.4"/>
+      <line x1="220" y1="146" x2="220" y2="164" stroke="#78705d" stroke-width="1.4"/>
+      <line x1="270" y1="146" x2="344" y2="164" stroke="#78705d" stroke-width="1.4"/>
+
+      <!-- Q, K, V boxes -->
+      <rect x="38" y="164" width="116" height="40" rx="5" fill="#faf8f3" stroke="#9c7a2a" stroke-width="1.1"/>
+      <text x="96" y="180" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.8" font-weight="700" fill="#2a251d">Q = X @ W_Q</text>
+      <text x="96" y="196" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.2" fill="#5c4d22">[B, T, K, G, H]</text>
+
+      <rect x="162" y="164" width="116" height="40" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="220" y="180" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.8" font-weight="700" fill="#a1522c">K (+ KV Cache)</text>
+      <text x="220" y="196" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.2" fill="#a1522c">[B, S, K, H]</text>
+
+      <rect x="286" y="164" width="116" height="40" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="344" y="180" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.8" font-weight="700" fill="#a1522c">V (+ KV Cache)</text>
+      <text x="344" y="196" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.2" fill="#a1522c">[B, S, K, H]</text>
+
+      <!-- Q@K^T contraction -->
+      <rect x="38" y="216" width="364" height="46" rx="5" fill="#f6f3ea" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="48" y="233" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.6" font-weight="700" fill="#2a251d">1) 注意力分数 A = softmax(Q @ K^T / √H):</text>
+      <text x="48" y="252" font-family="ui-monospace, monospace" font-size="11.2" font-weight="700">
+        <tspan fill="#2563eb">B</tspan><tspan fill="#2a251d">T</tspan><tspan fill="#2563eb">K</tspan><tspan fill="#2a251d">G</tspan><tspan fill="#c0392b">H</tspan>
+        <tspan fill="#78705d"> × </tspan>
+        <tspan fill="#2563eb">B</tspan><tspan fill="#2a251d">S</tspan><tspan fill="#2563eb">K</tspan><tspan fill="#c0392b">H</tspan>
+        <tspan fill="#78705d"> → </tspan>
+        <tspan fill="#2563eb">B</tspan><tspan fill="#2a251d">ST</tspan><tspan fill="#2563eb">K</tspan><tspan fill="#2a251d">G</tspan>
+        <tspan fill="#78705d">  (2BSTD FLOPs)</tspan>
+      </text>
+
+      <!-- A@V contraction -->
+      <rect x="38" y="272" width="364" height="46" rx="5" fill="#f6f3ea" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="48" y="289" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.6" font-weight="700" fill="#2a251d">2) 加权求和 O = A @ V，再经 W_O 投回 D 维:</text>
+      <text x="48" y="308" font-family="ui-monospace, monospace" font-size="11.2" font-weight="700">
+        <tspan fill="#2563eb">B</tspan><tspan fill="#c0392b">S</tspan><tspan fill="#2a251d">T</tspan><tspan fill="#2563eb">K</tspan><tspan fill="#2a251d">G</tspan>
+        <tspan fill="#78705d"> × </tspan>
+        <tspan fill="#2563eb">B</tspan><tspan fill="#c0392b">S</tspan><tspan fill="#2563eb">K</tspan><tspan fill="#2a251d">H</tspan>
+        <tspan fill="#78705d"> → </tspan>
+        <tspan fill="#2563eb">B</tspan><tspan fill="#2a251d">T</tspan><tspan fill="#2563eb">K</tspan><tspan fill="#2a251d">GH</tspan>
+        <tspan fill="#78705d">  (2BSTD FLOPs)</tspan>
+      </text>
+
+      <!-- 箭头 左 -> 右 -->
+      <line x1="416" y1="206" x2="430" y2="206" stroke="#9c7a2a" stroke-width="2.2"/>
+      <polygon points="428,201 437,206 428,211" fill="#9c7a2a"/>
+
+      <!-- 右半块：SwiGLU MLP Block -->
+      <rect x="438" y="82" width="356" height="248" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.6"/>
+      <rect x="438" y="82" width="356" height="28" rx="8" fill="#605690"/>
+      <rect x="438" y="100" width="356" height="10" fill="#605690"/>
+      <text x="616" y="101" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">门控前馈网络（SwiGLU / GeGLU MLP）</text>
+
+      <!-- 输入残差流 -->
+      <rect x="526" y="120" width="180" height="26" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+      <text x="616" y="137" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#605690">残差激活 X [B, T, D]</text>
+
+      <!-- Up & Gate -->
+      <rect x="452" y="160" width="328" height="46" rx="5" fill="#f6f3ea" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="462" y="177" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.6" font-weight="700" fill="#2a251d">1) 双路升维 U = X @ W_up,  G = X @ W_gate:</text>
+      <text x="462" y="196" font-family="ui-monospace, monospace" font-size="11.2" font-weight="700">
+        <tspan fill="#2a251d">BT</tspan><tspan fill="#c0392b">D</tspan>
+        <tspan fill="#78705d"> × </tspan>
+        <tspan fill="#c0392b">D</tspan><tspan fill="#2a251d">F</tspan>
+        <tspan fill="#78705d"> → </tspan>
+        <tspan fill="#2a251d">BTF</tspan>
+        <tspan fill="#78705d">  (各 2BTDF, 权重共享于所有 B!)</tspan>
+      </text>
+
+      <!-- 逐元素门控 -->
+      <rect x="452" y="216" width="328" height="32" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="616" y="236" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#5c4d22">2) 逐元素门控激活：H_mid = σ(G) ⊙ U  [B, T, F]</text>
+
+      <!-- Down projection -->
+      <rect x="452" y="258" width="328" height="60" rx="5" fill="#f6f3ea" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="462" y="275" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.6" font-weight="700" fill="#2a251d">3) 降维投影 Y = H_mid @ W_down:</text>
+      <text x="462" y="294" font-family="ui-monospace, monospace" font-size="11.2" font-weight="700">
+        <tspan fill="#2a251d">BT</tspan><tspan fill="#c0392b">F</tspan>
+        <tspan fill="#78705d"> × </tspan>
+        <tspan fill="#c0392b">F</tspan><tspan fill="#2a251d">D</tspan>
+        <tspan fill="#78705d"> → </tspan>
+        <tspan fill="#2a251d">BTD</tspan>
+        <tspan fill="#78705d">  (2BTDF FLOPs)</tspan>
+      </text>
+      <text x="462" y="311" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.3" fill="#605690">三矩阵合计：6BTDF FLOPs，权重 6DF 字节完全不依赖 B！</text>
+
+      <!-- 底部伏笔横条 -->
+      <rect x="26" y="344" width="768" height="42" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="410" y="362" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">一眼看穿模块 2 的核心秘密：为什么加大批大小 B 能拯救右边（MLP），却救不了左边（Attention）？</text>
+      <text x="410" y="379" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#2a251d">右图 MLP 乘法中 B 是黑色自由维（权重不含 B，全批共享）；左图 Attention 乘法中 B 是蓝色批处理维（每条序列独享私有 K/V Cache）！</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 1-3 · Transformer 推理单层的彩色张量收缩地图。</strong>注意一个令人拍案叫绝的对称洞察：在右侧 MLP 线性层（<code>BT<span style="color:#c0392b;font-weight:700;">D</span> × <span style="color:#c0392b;font-weight:700;">D</span>F → BTF</code>）里，\(B\) 是只出现在左操作数的<strong>黑色自由维</strong>，意味着权重 \(W\) 被整批 \(B\) 条请求共享；而在左侧注意力（<code><span style="color:#2563eb;font-weight:700;">B</span>T<span style="color:#2563eb;font-weight:700;">K</span>G<span style="color:#c0392b;font-weight:700;">H</span> × <span style="color:#2563eb;font-weight:700;">B</span>S<span style="color:#2563eb;font-weight:700;">K</span><span style="color:#c0392b;font-weight:700;">H</span></code>）里，\(B\) 是双侧对齐的<strong>蓝色批处理维</strong>，意味着每条请求的 \(\KV\) Cache 彼此孤立无法复用——这一视觉差异直接预言了模块 2 的全部屋顶线结论！</div>
+  </div>
+
+  <div class="warn">
+    <span class="tag">工程细节提醒 · 约定 \(F=4D\) 与现代 SwiGLU 的实际倍率</span>
+    讲稿在 <code>step 47</code> 给出教科书式简写约定 <code>F = 4 D</code>（源自 2017 原始双矩阵 ReLU/GeLU FFN，两矩阵参数量为 \(2 \times D \times 4D = 8D^2\)）。但在采用<strong>三矩阵门控 MLP（SwiGLU / GeGLU，\(W_{\text{up}}, W_{\text{gate}}, W_{\text{down}}\)）</strong>的现代模型（如 Llama 2/3、Mistral、DeepSeek）中，为了保持总参数量仍约等于 \(8D^2\)，通常把 \(F\) 设为 \(\frac{8}{3}D \approx 2.67D\) 并向上取整到 128 或 256 的倍数——例如我们即将在模块 3 精确验算的 Llama 2 13B 取 \(D=5{,}120,\; F=13{,}824 = 2.7D\)。因此在做理论量级推导时可以心算 \(F\sim 4D\)，但审计真实模型显存时务必代入实际 \(F\)！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=36">step 36</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=38">step 38</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=40">step 40</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=43">step 43</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=46">step 46</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=47">step 47</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=48">step 48</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=49">step 49</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=50">step 50</a></div>
+
+  <h2 id="sec-misconceptions">6 · 常见概念误区辨析</h2>
+
+  <div class="warn">
+    <span class="tag">误区 1 · “推理只要去掉反向传播，就比训练快 3 倍，所以瓶颈应该跟训练一样是算力！”</span>
+    <strong>纠偏：</strong>这个结论只对 <strong>Prefill（预填充）</strong>阶段大致成立，对 <strong>Decode（自回归解码）</strong>阶段完全错误！虽然每 token 的前向算力确实只有训练（前向+反向）的 \(1/3\)（\(2N\) vs \(6N\)），但 Decode 阶段每次只算 1 个 token，却必须把整套权重与历史 \(\KV\) Cache 从 HBM 读进片上再扔掉。结果 GPU 99% 的算力都在空等显存带宽——<strong>推理不是“小一号的训练”，而是一种截然不同的访存密集型负载</strong>。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 2 · “吞吐量高 = 单用户感觉快”</span>
+    <strong>纠偏：</strong>恰恰相反，两者在单卡上常常互相冲突！把批量从 \(B=1\) 拉大到 \(B=64\) 可以让系统总吞吐量暴涨二十多倍，但每一步需要搬运 64 份 \(\KV\) Cache，单用户的逐字延迟 \(\TPOT\) 反而变慢近 3 倍。如果你在给实时语音助手选型，盯着系统总吞吐量跑分下单，上线后用户体验会灾难性卡顿；反之，如果离线批处理合成数据却按 \(B=1\) 跑低延迟配置，你的 GPU 账单会贵出 20 倍！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 3 · “RL 后训练属于训练阶段，跟推理系统工程没关系”</span>
+    <strong>纠偏：</strong>现代大规模推理强化学习（如 GRPO / DeepSeek-R1）本质上是“<strong>超大规模在线推理引擎 + 周期性权重同步 + 梯度更新器</strong>”的混合体。在每个 RL 步中，集群的大部分 GPU（甚至专门划分的 Rollout 节点）都在运行 vLLM / SGLang 引擎以极高吞吐采样长达 8K–32K token 的长思考轨迹。推理引擎的吞吐瓶颈直接决定了 RL 后训练的研发迭代速度。
+  </div>
+
+  <h2 id="sec-recap">7 · 全模块逻辑串联（一页纸回顾）</h2>
+
+  <div class="formula formula-tree no-mathjax">
+    大模型推理（Inference）：model + prompt → response［从一次性训练跨入永续算力战场］<br>
+    &nbsp;&nbsp;├─ 为什么决定生死：训练是一次性成本，推理日复一日重复<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 量级震撼：OpenAI ~8.6T tok/day vs DeepSeek-V4 32T 预训练（3.72 天追平，年量 ~98×）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 三大工作负载：实际线上服务（Chat/Code/Agent/Batch）+ 模型评测 + RL 大规模 Rollouts<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ Agent 范式跃迁：query → 无界 internal trace → 人类简短输出（Tokens generated = compute spent）<br>
+    &nbsp;&nbsp;├─ 产业与开源引擎格局：<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 商业阵营：闭源全栈（OpenAI/Anthropic/Google）vs 开源权重算力商（Together/Fireworks/Groq/Cerebras）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 四大开源引擎：vLLM (PagedAttention) · SGLang (RadixAttention) · TensorRT-LLM (NVIDIA极致) · llama.cpp (C++本地)<br>
+    &nbsp;&nbsp;├─ 三大指标与物理鸿沟：<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ TTFT（首字等待，支配 Prefill） · Latency/TPOT（单请求 s/tok，支配 Decode） · Throughput（多请求总 tok/s，支配成本）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 根源差异：训练看全序列（并行 GEMM，Compute-bound） vs 推理逐字生成（串行 GEMV，Memory-bound）<br>
+    &nbsp;&nbsp;└─ 数学武器（JAX Scaling Book einops 彩色记号）：<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ 红=收缩维（双侧求和消失） · 蓝=批处理维（双侧对齐保留） · 黑=自由维（单侧保留）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ 核心洞察：MLP 中 B 为黑维（权重共享），Attention 中 B 为蓝维（KV 私有）→ 直指模块 2 屋顶线！
+    <small>带着这套精确的维度语言与三大指标，进入模块 2：亲手推导 H100 屋顶线、KV Cache 字节账本与 MLP / FlashAttention 算术强度！</small>
+  </div>
+
+  <h2 id="sec-quiz">8 · 自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</h2>
+  <p>完成本模块学习后，建议先独立作答以下 5 道由浅入深的分层题目，再展开参考解答核对。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】为什么从“人类对话机器人（Chatbot）”向“自主智能体（Agent）”演进，会令大模型推理效率的战略重要性发生指数级放大？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>在 Chatbot 时代，模型输出的 token 直接面向人类阅读，因此单次交互的输出长度和输出速率都受到<strong>人类生理阅读瓶颈</strong>的天然限制（通常几百至几千 token、10–20 tok/s 即可满足舒适阅读）。</p>
+        <p>而在 Agent 时代，工作流变成了 <code>query → internal trace → output for human</code>：在向人类交付最终简短答案之前，模型会在后台自主执行多轮长链思考（CoT）、检索代码/网页、调用工具、解析报错并自我修正，生成的内部 token 数量可以轻松达到数万甚至数十万且<strong>几乎没有天然上界（unbounded）</strong>。由于<strong>Tokens generated = compute spent</strong>，且 Agent 对长轨迹的完成时间同样敏感，推理引擎的单位成本与单流速度直接决定了 Agent 能否在合理时间与预算内完成复杂任务。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【张量推导】使用 JAX Scaling Book 的 einops 彩色收缩法则（红=收缩维、蓝=批处理维、黑=自由维），写出以下两个运算的输出张量形状与精确 \(\FLOPs\)：(a) GQA 的 Query 投影 \(X[B, T, D] \times W_Q[D, K, G, H]\)；(b) GQA 的注意力分数乘法 \(Q[B, T, K, G, H] \times K_{\text{cache}}[B, S, K, H]\)。并指出在这两个运算中，批大小 \(B\) 分别扮演什么角色？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) Query 投影</strong>：<code>BT<span style="color:#c0392b;font-weight:700;">D</span> × <span style="color:#c0392b;font-weight:700;">D</span>KGH → BTKGH</code>。
+            <ul>
+              <li>维度角色：\(D\) 为红色收缩维；\(B, T, K, G, H\) 仅出现在单侧，全为黑色自由维。</li>
+              <li>精确算力：\(\FLOPs = 2 B T D K G H = 2 B T D N H = 2 B T D^2\)（利用 \(N=KG, D=NH\)）。</li>
+              <li>\(B\) 的角色：<strong>黑色自由维</strong>——权重矩阵 \(W_Q\) 不含 \(B\)，整批请求共享同一份权重。</li>
+            </ul>
+          </li>
+          <li><strong>(b) GQA 注意力分数 \(Q K^\top\)</strong>：<code><span style="color:#2563eb;font-weight:700;">B</span>T<span style="color:#2563eb;font-weight:700;">K</span>G<span style="color:#c0392b;font-weight:700;">H</span> × <span style="color:#2563eb;font-weight:700;">B</span>S<span style="color:#2563eb;font-weight:700;">K</span><span style="color:#c0392b;font-weight:700;">H</span> → <span style="color:#2563eb;font-weight:700;">B</span>ST<span style="color:#2563eb;font-weight:700;">K</span>G</code>。
+            <ul>
+              <li>维度角色：\(H\) 为红色收缩维；\(B, K\) 同时在双侧出现且保留，为蓝色批处理维；\(T, G, S\) 为黑色自由维。</li>
+              <li>精确算力：\(\FLOPs = 2 B S T K G H = 2 B S T N H = 2 B S T D\)（注意：总算力与 MHA 相同，因为每个 Query 头都要和对应组的 Key 做内积，省掉的是 Key 的显存与 HBM 读写量而非 FLOPs！）。</li>
+              <li>\(B\) 的角色：<strong>蓝色批处理维</strong>——每个请求 \(b\) 的 Query 只能与自己私有的 \(K_{\text{cache}}[b]\) 做点积，跨请求无法共享 KV。</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【手算核算】假设某头部 AI 平台部署了一个参数量为 \(N\) 的稠密模型，其每日推理总量达到 \(8.6\text{T}\) tokens（参考 OpenAI 2025 量级）。已知预训练每 token 消耗约 \(6N\) \(\FLOPs\)，推理每 token 近似消耗 \(2N\) \(\FLOPs\)（暂不计注意力二次项）。对比 DeepSeek-V4 的 \(32\text{T}\) tokens 预训练规模：(a) 该平台需要几天推理出的 token 数等于一次完整预训练？(b) 需要几天推理累计消耗的纯 \(\FLOPs\) 超过一次完整预训练？(c) 某用户发出一条请求，测得 \(\TTFT = 600\,\ms\)，\(\TPOT = 18\,\ms/\text{tok}\)，共生成 \(L_{\text{out}} = 501\) 个输出 token，该请求的端到端延迟是多少秒？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) 按 token 数量追平</strong>：\(32\text{T} \div 8.6\text{T}/\text{天} \approx \mathbf{3.72\text{ 天}}\)。</li>
+          <li><strong>(b) 按纯 \(\FLOPs\) 追平</strong>：预训练总算力 \(C_{\text{train}} = 6N \times 32\text{T} = 192\text{T}\cdot N\)；每日推理算力 \(C_{\text{inf, day}} = 2N \times 8.6\text{T} = 17.2\text{T}\cdot N\)。所需天数为 \(192 \div 17.2 \approx \mathbf{11.16\text{ 天}}\)！（更何况推理时的硬件利用率 MFU 远低于训练，按实际 GPU-hours 与美元电费算，追平预训练成本的天数甚至远少于 11 天！）</li>
+          <li><strong>(c) 端到端延迟 \(T_{\text{E2E}}\)</strong>：
+            \[T_{\text{E2E}} = \TTFT + (L_{\text{out}} - 1)\times\TPOT = 0.600 + 500 \times 0.018 = 0.600 + 9.000 = \mathbf{9.60\text{ 秒}}\]
+            可见对长输出回复（尤其是思维链），\(\TPOT\) 的累加占比（93.75%）远超首字延迟 \(\TTFT\)（6.25%）。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【系统选型权衡】你需要为以下三种完全不同的业务场景分别挑选最合适的开源推理引擎（从 vLLM、SGLang、TensorRT-LLM、llama.cpp 中选择）并说明核心理由：(a) 一套高频多轮编程 Agent 系统，每次调用都共享 16K 仓库上下文前缀且要求严格输出 JSON 工具调用格式；(b) 一家企业在员工的离线 MacBook Pro（M4 Max 统一内存）上部署本地私有代码助手；(c) 一家头部云厂商用 512 张 NVIDIA H100 为固定版本的 70B 旗舰模型提供超高并发商业 API，配备专门的 CUDA/编译器团队。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ul>
+          <li><strong>(a) 编程 Agent（强前缀复用 + 结构化 JSON）→ 首选 SGLang</strong>：其首创的 <strong>RadixAttention</strong> 自动用基数树缓存并跨轮复用 16K 仓库前缀的 \(\KV\) Cache，大幅压低 \(\TTFT\)；同时其基于有限状态机的压缩/跳步解码（Jump-Forward Decoding）对 JSON Schema 约束输出有极佳加速。</li>
+          <li><strong>(b) 离线 MacBook 本地部署 → 首选 llama.cpp</strong>：纯 C/C++ 无重型 Python/CUDA 依赖，原生深度适配 Apple Silicon Metal 统一内存与高效 GGUF 4-bit 量化格式，可在本地个人设备上开箱即用。</li>
+          <li><strong>(c) 固定 70B 旗舰模型 + 512 卡 H100 商业极限吞吐 → 首选 TensorRT-LLM（或以 vLLM 作快速上线基线、再迁移至 TRT-LLM）</strong>：针对单一固定模型和全 NVIDIA 硬件栈，TensorRT-LLM 的静态图编译、FP8 Tensor Core 定制融合算子与定制 NVLink 通信能把单卡利用率榨到最高，从而摊薄 512 卡的长期硬件折旧。（若业务需要频繁上线每周新发布的开源模型且团队偏精简，则 <strong>vLLM</strong> 凭借最广的模型覆盖和极低运维成本成为更优默认解。）</li>
+        </ul>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】某团队为离线评测（10 万条指令遵循样本）和在线客服聊天共用同一套推理集群参数配置。为了冲高离线评测的吞吐量，运维把最大并发批大小 \(B\) 调得非常大，且允许长 Prompt 的 Prefill 直接与正在解码的批次混跑。上线后客服用户纷纷投诉：“发完消息要干等 6 秒才蹦出第一个字，而且吐字过程中每隔两秒就卡住不动！”请结合本模块的三大指标，诊断造成这两个现象的直接根因。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>“干等 6 秒才出第一个字” = \(\TTFT\) 恶化</strong>：在线客服与海量离线批处理任务混用队列且批大小拉大，导致交互请求在队列中严重排队；同时长 Prompt 批处理叠加 Prefill 计算时长，直接拉爆了首字延迟 \(\TTFT\)。</li>
+          <li><strong>“吐字过程中每隔两秒卡住不动” = ITL（逐字间隔）抖动 + 高 \(\TPOT\)</strong>：一方面，超大并发批大小 \(B\) 使每个 Decode 步搬运的 \(\KV\) Cache 体积剧增，拉高了平均 \(\TPOT\)；另一方面，允许新的长 Prompt Prefill 直接插队与正在 Decode 的请求同卡混跑，由于 Prefill 是耗时数百毫秒甚至秒级的重计算任务，它会把同批正在流式吐字的 Decode 请求整批“阻塞冻结”，在用户屏幕上表现为周期性卡顿毛刺。</li>
+          <li><strong>架构治本方向</strong>：将延迟敏感的在线交互流量与吞吐优先的离线评测队列<strong>物理/逻辑隔离</strong>；对在线服务限制合理批大小满足 \(\TPOT\) SLA，并采用<strong>Chunked Prefill（模块 9）</strong>或<strong>Prefill-Decode 分离部署（模块 3）</strong>消除 Prefill 对 Decode 的阻塞干扰。</li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="index.html"><span class="dir">← 上一模块</span>⌂ 总览与路线</a>
+    <a class="next" href="module_02.html"><span class="dir">下一模块 →</span>2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+  </div>
+
+</div></main>
+</body>
+</html>

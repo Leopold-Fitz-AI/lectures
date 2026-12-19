@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 9 · 连续批处理（Orca）：迭代级调度与选择性批处理 · CS336 Lecture 10</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html" class="active">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 09 · 第四部分 · 动态生产负载与推理系统引擎</div>
+  <h1>连续批处理（Orca）：迭代级调度与选择性批处理</h1>
+  <p class="lede">在前三个部分里，我们把单批推理的物理账本算得清清楚楚：自回归解码是典型的<strong>访存受限（memory-bound）</strong>过程，\(\MLP\) 层的算术强度恰好等于并发批大小 \(B\)；要想把读一次权重矩阵的 HBM 带宽摊薄、把吞吐量从 \(124.7\ \text{tok/s}\) 推向数千乃至上万 \(\text{tok/s}\)，唯一的系统级正道就是<strong>把有效并发批大小 \(B\) 做大</strong>。然而，当你真正把大模型部署到线上生产集群、面对每秒成百上千条真实用户请求时，一个令人措手不及的工程现实扑面而来：<strong>线上流量根本不是训练时那种规规矩矩的 \([B, S, D]\) 矩形张量块！</strong>请求到达时间错落有致、输入与输出长度相差数十倍、大量请求还共享冗长的系统提示词。沿用训练时代的“静态请求级批处理”会让 GPU 陷入严重的算力气泡与队头阻塞。本模块逐行拆解 <code>lecture_10.py</code> 的 <code>main()</code> 动态负载导论与 <code>continuous_batching()</code>（trace steps 380–404），精读里程碑论文 <strong>Orca（OSDI 2022）</strong> 的两大核心机制——<strong>迭代级调度（Iteration-Level Scheduling）</strong>与<strong>选择性批处理（Selective Batching）</strong>，并一路延伸到现代生产引擎标配的 <strong>Chunked Prefill（Sarathi-Serve）</strong> 与 <strong>Prefill-Decode 分离架构（DistServe）</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-dynamic-challenge">为什么动态线上流量会击穿训练式静态批处理（Steps 380–386）</a></li>
+      <li><a href="#sec-static-bubble">静态批处理的“气泡灾难”与排队延迟定量账本（Steps 387–392）</a></li>
+      <li><a href="#paper-orca">论文深读 · Orca：Transformer 生成式推理的分布式服务系统（OSDI 2022）</a></li>
+      <li><a href="#sec-iteration-level">核心机制一：迭代级调度（Iteration-Level Scheduling）与动态状态机（Steps 393–395）</a></li>
+      <li><a href="#sec-selective-batching">核心机制二：选择性批处理（Selective Batching）破解不规则张量困局（Steps 396–403）</a></li>
+      <li><a href="#sec-modern-evolution">现代演进：Chunked Prefill（Sarathi-Serve）与 Prefill-Decode 分离（DistServe）</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== SECTION 1 ==================== -->
+  <h2 id="sec-dynamic-challenge">1 · 为什么动态线上流量会击穿训练式静态批处理</h2>
+
+  <p>在 <code>lecture_10.py</code> 的第 46–51 行，讲师用四行极为精炼的文字为全讲第四部分（动态生产负载与推理系统）定下总纲：如果说前三部分解决的是“把单个模型的权重、\(\KV\) Cache 和采样过程变轻变快”（算法与架构层优化），那么第四部分解决的是<strong>“当真实世界的随机请求流像潮水般涌入 GPU 时，如何把零散的序列编织成高密度的有效计算”</strong>（系统与调度层优化）。</p>
+
+  <p>为什么不能直接照搬预训练框架（如 PyTorch DataLoader + Megatron-LM）的批处理方式？因为预训练面对的是<strong>离线、静态、可任意拼接切分</strong>的语料库——你可以把几十篇文档用 <code>&lt;eos&gt;</code> 首尾相接、像切方糕一样硬生生切成完全等长的 \([B, S]\) 稠密矩阵，所有序列同步开始、同步前向、同步反向、同步结束。而在真实推理服务（Live Traffic）中，批处理面临三大结构性难题：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>动态负载挑战（<code>lecture_10.py</code> 原文）</th>
+          <th>真实生产场景的具体表现</th>
+          <th>对传统静态批处理的致命打击</th>
+          <th>现代推理系统的对应解法</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. 请求到达时间不同步</strong><br><small>Requests arrive at different times</small></td>
+          <td>用户请求服从泊松或突发（bursty）到达过程，而非一次性齐刷刷就绪</td>
+          <td>为了凑满批量 \(B\)，早到的请求必须干等晚到的请求（batch-formation delay），直接拉爆 \(\TTFT\)；若不等而以 \(B=1\) 立即执行，则退化为访存地狱</td>
+          <td><strong>迭代级调度（Orca）</strong>：在每个单 token 解码步边界即时接纳新请求，零批凑齐等待</td>
+        </tr>
+        <tr>
+          <td><strong>2. 序列共享公共前缀</strong><br><small>Sequences have shared prefixes</small></td>
+          <td>相同长系统提示词（System Prompt）、Few-shot 示例、RL/代码生成中对同一 Prompt 采样 \(n\) 条轨迹（Parallel Sampling）</td>
+          <td>朴素系统为每条请求独立计算并存储完整前缀的 \(\KV\) Cache，既重复浪费 Prefill 算力，又成倍挤占宝贵的 HBM 显存</td>
+          <td><strong>PagedAttention 前缀共享 + 写时复制（模块 10）</strong>与 <strong>SGLang RadixAttention</strong></td>
+        </tr>
+        <tr>
+          <td><strong>3. 序列长度高度异构</strong><br><small>Sequences have different lengths</small></td>
+          <td>Prompt 长度从 10 tokens 到 100K tokens 不等；更棘手的是<strong>输出长度事前完全不可知</strong>（有的回复 5 字“好的”，有的生成 4000 字长代码）</td>
+          <td>输入端强行右/左补零（Padding）浪费大量 \(\FLOPs\) 与激活显存；输出端先吐出 <code>&lt;eos&gt;</code> 的请求被迫留在批次里空转陪跑，直至全批最长请求结束</td>
+          <td><strong>选择性批处理（Orca）</strong>消除 Padding + <strong>迭代级逐出</strong>消除尾部空转 + <strong>分页显存管理（vLLM）</strong>消除预留碎片</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师点睛 · 回扣第二部分屋顶线账本</span>
+    请把模块 2 与模块 3 的核心结论和本模块牢牢钉在一起：在 H100 上，单步解码读取 Llama 2 13B 参数（\(26.03\ \GB\)）的耗时约 \(7.77\ \ms\)，无论你这一个 step 里真正有效解码的是 1 条序列还是 64 条序列，这 \(26.03\ \GB\) 权重都必须完完整整从 HBM 读一遍！换句话说，<strong>静态批处理里的每一个空转槽位（Post-EOS Bubble）或每一个补零 Token（Padding Token），都是在白白挥霍最昂贵的 HBM 带宽与推理预算</strong>。如果说 GQA/MLA/量化是在“给每条请求瘦身”，那么 Continuous Batching 与 PagedAttention 就是在“把 GPU 算力与 HBM 带宽里的空气全部挤干”。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=380">step 380</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=381">step 381</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=382">step 382</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=383">step 383</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=384">step 384</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=385">step 385</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=386">step 386</a></div>
+
+  <!-- ==================== SECTION 2 ==================== -->
+  <h2 id="sec-static-bubble">2 · 静态批处理的“气泡灾难”与排队延迟定量账本</h2>
+
+  <p>在 <code>continuous_batching()</code> 开篇（trace steps 389–392），讲师对比了训练与推理的张量形态：训练阶段我们拿到的是规整的稠密矩形块（<code>batch size × sequence length</code>），而推理阶段由于请求在不同时刻到达、又在不同时刻结束，形成了一个参差不齐的<strong>不规则锯齿数组（ragged array）</strong>。讲稿在这里引用了著名的静态批处理示意图（Anyscale 博客经典图解），下面我们用一张高信息密度的原创矢量甘特图（图 9-1）精确还原这一现象，并将其与 Orca 迭代级连续批处理并排对比。</p>
+
+  <!-- 原创高清 SVG 9-1：静态批处理 vs 连续批处理 甘特时间轴对比 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 430" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="静态请求级批处理与连续迭代级批处理的 GPU 槽位时间轴对比图">
+      <defs>
+        <pattern id="hatch-bubble" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1="0" y1="0" x2="0" y2="8" stroke="#c8bfa8" stroke-width="2"/>
+        </pattern>
+      </defs>
+      <rect x="0" y="0" width="840" height="430" rx="10" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">静态请求级批处理（上）vs 连续迭代级批处理 Orca（下）时间轴对比</text>
+      <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">假设 GPU 并发槽位数 B = 4；R1–R4 于 t=0 到达，R5、R6 于 t=2 到达，R7 于 t=4 到达</text>
+
+      <!-- 图例 -->
+      <g font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#4c4636">
+        <rect x="132" y="52" width="14" height="12" rx="2" fill="#2b6cb0"/>
+        <text x="152" y="62">Prefill 阶段</text>
+        <rect x="234" y="52" width="14" height="12" rx="2" fill="#1f5a4c"/>
+        <text x="254" y="62">Decode 生成步</text>
+        <rect x="348" y="52" width="14" height="12" rx="2" fill="#d97706"/>
+        <text x="368" y="62">生成 EOS 完成</text>
+        <rect x="466" y="52" width="14" height="12" rx="2" fill="url(#hatch-bubble)" stroke="#b5ae9c"/>
+        <text x="486" y="62">无效陪跑气泡（Post-EOS Bubble）</text>
+        <rect x="666" y="52" width="14" height="12" rx="2" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3,2"/>
+        <text x="686" y="62">队列阻塞等待</text>
+      </g>
+
+      <!-- ==================== 上面板：静态批处理 ==================== -->
+      <rect x="20" y="74" width="800" height="162" rx="8" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="34" y="94" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">A · 传统静态批处理（Request-Level Static Batching）— 必须等全批最长请求完成才能换批</text>
+
+      <!-- 时间刻度线 x=90 到 x=790, 共 14 步, 每步 50px -->
+      <g stroke="#efeae0" stroke-width="1">
+        <line x1="140" y1="104" x2="140" y2="216"/>
+        <line x1="190" y1="104" x2="190" y2="216"/>
+        <line x1="240" y1="104" x2="240" y2="216"/>
+        <line x1="290" y1="104" x2="290" y2="216"/>
+        <line x1="340" y1="104" x2="340" y2="216"/>
+        <line x1="390" y1="104" x2="390" y2="216"/>
+        <line x1="440" y1="104" x2="440" y2="216"/>
+        <line x1="490" y1="104" x2="490" y2="216"/>
+        <line x1="540" y1="104" x2="540" y2="216"/>
+        <line x1="590" y1="104" x2="590" y2="216"/>
+        <line x1="640" y1="104" x2="640" y2="216"/>
+        <line x1="690" y1="104" x2="690" y2="216"/>
+        <line x1="740" y1="104" x2="740" y2="216"/>
+      </g>
+
+      <!-- Batch 1 / Batch 2 分隔红线 (t=7 -> x=440) -->
+      <line x1="440" y1="100" x2="440" y2="222" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="4,3"/>
+      <text x="444" y="111" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">Batch 2 才获准入场 (t=7)</text>
+
+      <!-- Slot labels -->
+      <g font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636" text-anchor="end">
+        <text x="82" y="124">Slot 0</text>
+        <text x="82" y="150">Slot 1</text>
+        <text x="82" y="176">Slot 2</text>
+        <text x="82" y="202">Slot 3</text>
+      </g>
+
+      <!-- Batch 1 (t=0..7, x=90..440) -->
+      <!-- Slot 0: R1 (P=1, D=2 -> EOS at t=3, bubble t=3..7) -->
+      <rect x="90" y="110" width="50" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="115" y="124" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R1:P</text>
+      <rect x="141" y="110" width="49" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="191" y="110" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="215" y="124" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+      <rect x="241" y="110" width="197" height="20" rx="3" fill="url(#hatch-bubble)" stroke="#c8bfa8"/>
+      <text x="340" y="124" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#78705d">空转 4 步（白耗带宽）</text>
+
+      <!-- Slot 1: R2 (P=1, D=6 -> EOS at t=7, longest) -->
+      <rect x="90" y="136" width="50" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="115" y="150" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R2:P</text>
+      <rect x="141" y="136" width="248" height="20" rx="3" fill="#1f5a4c"/>
+      <text x="265" y="150" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#fff">R2 长解码（拖住全批的木桶短板）</text>
+      <rect x="390" y="136" width="48" height="20" rx="3" fill="#d97706"/>
+      <text x="414" y="150" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+
+      <!-- Slot 2: R3 (P=1, D=3 -> EOS at t=4, bubble t=4..7) -->
+      <rect x="90" y="162" width="50" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="115" y="176" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R3:P</text>
+      <rect x="141" y="162" width="99" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="241" y="162" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="265" y="176" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+      <rect x="291" y="162" width="147" height="20" rx="3" fill="url(#hatch-bubble)" stroke="#c8bfa8"/>
+      <text x="364" y="176" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#78705d">空转 3 步</text>
+
+      <!-- Slot 3: R4 (P=1, D=1 -> EOS at t=2, bubble t=2..7) -->
+      <rect x="90" y="188" width="50" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="115" y="202" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R4:P</text>
+      <rect x="141" y="188" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="165" y="202" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+      <rect x="191" y="188" width="247" height="20" rx="3" fill="url(#hatch-bubble)" stroke="#c8bfa8"/>
+      <text x="314" y="202" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#78705d">空转 5 步！同时 R5/R6 在队外干等</text>
+
+      <!-- Batch 2 (t=7..12, x=440..690): R5 (P=1,D=4), R6 (P=1,D=2), R7 (P=1,D=3), Slot 3 empty! -->
+      <rect x="442" y="110" width="48" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="466" y="124" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R5:P</text>
+      <rect x="491" y="110" width="149" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="641" y="110" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="665" y="124" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+
+      <rect x="442" y="136" width="48" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="466" y="150" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R6:P</text>
+      <rect x="491" y="136" width="49" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="541" y="136" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="565" y="150" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+      <rect x="591" y="136" width="99" height="20" rx="3" fill="url(#hatch-bubble)" stroke="#c8bfa8"/>
+
+      <rect x="442" y="162" width="48" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="466" y="176" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R7:P</text>
+      <rect x="491" y="162" width="99" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="591" y="162" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="615" y="176" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+      <rect x="641" y="162" width="49" height="20" rx="3" fill="url(#hatch-bubble)" stroke="#c8bfa8"/>
+
+      <rect x="442" y="188" width="248" height="20" rx="3" fill="url(#hatch-bubble)" stroke="#c8bfa8"/>
+      <text x="566" y="202" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#78705d">无第 8 条请求 · 整槽闲置</text>
+
+      <!-- 总耗时标注 -->
+      <rect x="700" y="132" width="108" height="58" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1"/>
+      <text x="754" y="151" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#a1522c">总耗时 12 步</text>
+      <text x="754" y="166" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#4c4636">有效槽: 28 / 48</text>
+      <text x="754" y="180" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">利用率仅 58.3%</text>
+
+      <!-- ==================== 下面板：连续批处理 ==================== -->
+      <rect x="20" y="248" width="800" height="168" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="34" y="268" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">B · 连续迭代级批处理（Orca Continuous Batching）— 任一请求 EOS 立即退场，新请求下一迭代即插即入</text>
+
+      <!-- 网格线 -->
+      <g stroke="#efeae0" stroke-width="1">
+        <line x1="140" y1="278" x2="140" y2="390"/>
+        <line x1="190" y1="278" x2="190" y2="390"/>
+        <line x1="240" y1="278" x2="240" y2="390"/>
+        <line x1="290" y1="278" x2="290" y2="390"/>
+        <line x1="340" y1="278" x2="340" y2="390"/>
+        <line x1="390" y1="278" x2="390" y2="390"/>
+        <line x1="440" y1="278" x2="440" y2="390"/>
+        <line x1="490" y1="278" x2="490" y2="390"/>
+        <line x1="540" y1="278" x2="540" y2="390"/>
+        <line x1="590" y1="278" x2="590" y2="390"/>
+        <line x1="640" y1="278" x2="640" y2="390"/>
+        <line x1="690" y1="278" x2="690" y2="390"/>
+        <line x1="740" y1="278" x2="740" y2="390"/>
+      </g>
+
+      <g font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636" text-anchor="end">
+        <text x="82" y="298">Slot 0</text>
+        <text x="82" y="324">Slot 1</text>
+        <text x="82" y="350">Slot 2</text>
+        <text x="82" y="376">Slot 3</text>
+      </g>
+
+      <!-- Slot 0: R1 (0..3) -> 立即插入 R6 (t=3..6, R6于t=2到达,仅等1步!) -->
+      <rect x="90" y="284" width="50" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="115" y="298" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R1:P</text>
+      <rect x="141" y="284" width="49" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="191" y="284" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="215" y="298" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+      <rect x="242" y="284" width="48" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="266" y="298" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R6:P</text>
+      <rect x="291" y="284" width="49" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="341" y="284" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="365" y="298" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+
+      <!-- Slot 1: R2 (0..7) 丝滑持续解码 -->
+      <rect x="90" y="310" width="50" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="115" y="324" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R2:P</text>
+      <rect x="141" y="310" width="248" height="20" rx="3" fill="#1f5a4c"/>
+      <text x="265" y="324" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#fff">R2 持续解码（不阻塞其他槽位换人）</text>
+      <rect x="390" y="310" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="414" y="324" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+
+      <!-- Slot 2: R3 (0..4) -> 立即插入 R7 (t=4..8, 零等待!) -->
+      <rect x="90" y="336" width="50" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="115" y="350" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R3:P</text>
+      <rect x="141" y="336" width="99" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="241" y="336" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="265" y="350" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+      <rect x="292" y="336" width="48" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="316" y="350" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R7:P</text>
+      <rect x="341" y="336" width="99" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="441" y="336" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="465" y="350" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+
+      <!-- Slot 3: R4 (0..2) -> 立即插入 R5 (t=2..7, 零等待!) -->
+      <rect x="90" y="362" width="50" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="115" y="376" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R4:P</text>
+      <rect x="141" y="362" width="49" height="20" rx="3" fill="#d97706"/>
+      <text x="165" y="376" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+      <rect x="192" y="362" width="48" height="20" rx="3" fill="#2b6cb0"/>
+      <text x="216" y="376" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fff">R5:P</text>
+      <rect x="241" y="362" width="149" height="20" rx="3" fill="#1f5a4c"/>
+      <rect x="391" y="362" width="48" height="20" rx="3" fill="#d97706"/>
+      <text x="415" y="376" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#fff">EOS</text>
+
+      <!-- 完成线 t=8 -> x=490 -->
+      <line x1="490" y1="274" x2="490" y2="394" stroke="#1f5a4c" stroke-width="2" stroke-dasharray="4,3"/>
+      <text x="496" y="288" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">全部 7 条请求于 t=8 竣工！</text>
+
+      <!-- 对比效益卡片 -->
+      <rect x="510" y="302" width="294" height="78" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="657" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">连续批处理三大直接红利</text>
+      <text x="524" y="339" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#2a251d">1. 完工时间缩短：12 步 → 8 步（吞吐量 +50%，长尾场景达 5×–36×）</text>
+      <text x="524" y="355" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#2a251d">2. 槽位利用率跃升：58.3% → 87.5%（有效槽 28/32，近乎零气泡）</text>
+      <text x="524" y="371" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" fill="#2a251d">3. 排队 TTFT 骤降：R5/R7 实现 0 步排队，无需干等 R2 结束</text>
+
+      <!-- 时间轴下标 -->
+      <g font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#78705d" text-anchor="middle">
+        <text x="90" y="408">t=0</text>
+        <text x="140" y="408">t=1</text>
+        <text x="190" y="408">t=2</text>
+        <text x="240" y="408">t=3</text>
+        <text x="290" y="408">t=4</text>
+        <text x="340" y="408">t=5</text>
+        <text x="390" y="408">t=6</text>
+        <text x="440" y="408">t=7</text>
+        <text x="490" y="408">t=8</text>
+        <text x="540" y="408">t=9</text>
+        <text x="590" y="408">t=10</text>
+        <text x="640" y="408">t=11</text>
+        <text x="690" y="408">t=12</text>
+      </g>
+    </svg>
+    <div class="diagram-cap"><strong>图 9-1</strong> · 静态批处理（Static Batching）与连续批处理（Continuous Batching）的槽位利用率对比（重绘并扩展自 <code>lecture_10.py</code> step 392 概念图）。在静态批处理中，只要批次里混入一条长回复请求 \(R_2\)，先结束的 \(R_1, R_3, R_4\) 就必须在槽位里空转陪跑，同时在队外已到达的 \(R_5, R_6, R_7\) 被迫承受长达 3–5 步的队头阻塞；而连续批处理在每个单 token 迭代步结束时检查 <code>&lt;eos&gt;</code>，立刻释放槽位并塞入新请求。</div>
+  </div>
+
+  <h3>2.1 定量账本：长尾分布下静态批处理的槽位利用率有多惨？</h3>
+
+  <p>图 9-1 里 \(B=4\) 只是温和演示；在线上真实大模型服务（例如 ChatGPT、ShareGPT 或代码补全流量）中，输出长度 \(G_i\) 通常服从<strong>重尾分布（Heavy-tailed / Log-normal）</strong>——中位数可能只有 60 tokens，而 P95 却高达 1000 tokens。对于一个大小为 \(B\) 的静态批次，所有请求的解码阶段总槽位数由全批最长的那条请求 \(\max_{1 \le i \le B} G_i\) 决定，因此解码阶段的有效利用率精确为：</p>
+
+  <div class="formula">\[
+    \eta_{\text{static}}(B) = \frac{\sum_{i=1}^{B} G_i}{B \cdot \max_{1 \le i \le B} G_i}
+    = \frac{\bar{G}_B}{G_{(B)}}
+  \]<small>其中 \(\bar{G}_B\) 为批内平均生成长度，\(G_{(B)} = \max_i G_i\) 为批内最大生成长度（第 \(B\) 阶顺序统计量）。</small></div>
+
+  <p>请看这个公式揭示的残酷反直觉悖论——<strong>“静态批处理的规模反噬效应”</strong>：</p>
+  <ul>
+    <li>我们在模块 2–3 拼命想把 \(B\) 放大（比如从 \(B=4\) 放大到 \(B=64\)），以期提升 \(\MLP\) 算术强度与吞吐量；</li>
+    <li>但在静态批处理里，<strong>批大小 \(B\) 越大，抽中一条极端长尾请求的概率越高，极值 \(G_{(B)} = \max_i G_i\) 随之飙升</strong>！假设输出长度服从均值 \(\mu = 100\) 的指数分布，当 \(B = 64\) 时，\(\mathbb{E}[G_{(64)}] = \mu H_{64} \approx 4.74\,\mu = 474\) tokens，于是静态批处理的平均槽位利用率直接腰斩至 \(\eta_{\text{static}}(64) \approx 1 / 4.74 \approx \mathbf{21.1\%}\)——接近 <strong>79% 的解码槽位都在做无意义的 <code>&lt;pad&gt;</code> 空转</strong>！</li>
+    <li>如果是更符合真实对话日志的对数正态分布或帕累托重尾分布，当 \(B=64\) 时抽中一条 2048-token 长代码回复轻而易举，此时有效利用率甚至跌破 <strong>10%</strong>！你以为你在跑 \(B=64\) 的高效批处理，实际上 GPU 90% 的时间都在给空气搬运权重。</li>
+  </ul>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=387">step 387</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=388">step 388</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=389">step 389</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=390">step 390</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=391">step 391</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=392">step 392</a></div>
+
+  <!-- ==================== SECTION 3 ==================== -->
+  <h2 id="paper-orca">3 · 论文深读 · Orca（OSDI 2022）</h2>
+
+  <div class="paper-card">
+    <h3>Orca: A Distributed Serving System for Transformer-Based Generative Models</h3>
+    <div class="paper-meta"><span class="org">Seoul National University / FriendliAI</span> · Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, Byung-Gon Chun · OSDI 2022 · <a href="https://www.usenix.org/system/files/osdi22-yu.pdf">USENIX OSDI 2022 PDF</a> · <a href="https://www.youtube.com/watch?v=Ob9PPLxETYU">作者演讲录像</a></div>
+    <div class="tldr">现代大模型推理引擎的开山鼻祖：首次看穿自回归生成引擎不能沿用传统推理框架（如 Triton / FasterTransformer）的“请求级”黑盒调度，而是把调度粒度下沉到<strong>单个解码迭代步（Iteration-Level Scheduling）</strong>，并用<strong>选择性批处理（Selective Batching）</strong>打破不同长度序列无法拼接的张量死结，在同等延迟约束下将 GPT-3 175B 吞吐量推高高达 36.9 倍。</div>
+
+    <h4>背景与核心洞察</h4>
+    <p>2022 年以前，主流深度学习推理服务框架（如 NVIDIA Triton Inference Server 搭配 FasterTransformer）都是为 ResNet、BERT 这类“单次前向即结束”的判别式模型设计的：调度器把一批请求塞进执行引擎（Execution Engine），直到这批请求全部跑完 <code>generate()</code> 循环返回最终字符串，调度器才能取回控制权。作者敏锐地指出：<strong>生成式 Transformer 的本质不是“一次调用”，而是由数十至数千次同构的前向迭代（Iteration）组成的循环！</strong>只要把调度循环从“请求外部”挪到“单步迭代之间”，就能彻底消灭早完空转与队头阻塞。</p>
+
+    <h4>两大支柱技术创新</h4>
+    <ul>
+      <li><strong>支柱一 · 迭代级调度（Iteration-Level Scheduling）</strong>：引擎每次只调用执行器跑<strong>单步迭代</strong>（对新请求是 <code>Initiation</code> / Prefill，对运行中请求是 <code>Increment</code> / 单 token Decode）。每一步结束，控制权立刻交还调度器：生成了 <code>&lt;eos&gt;</code> 或触达 <code>max_tokens</code> 的请求当场逐出并回传给用户；等待队列里的新请求在<strong>下一毫秒的迭代步</strong>立刻补位进入运行批次。</li>
+      <li><strong>支柱二 · 选择性批处理（Selective Batching）</strong>：迭代级调度带来了新麻烦——同一个批次里同时混杂着刚进来的 Prefill 请求（例如长度 3、9、5 tokens）和正在解码的老请求（每次 1 token，但历史 \(\KV\) Cache 长度各异）。传统 Tensor 批处理要求所有样本维度完全对齐。Orca 把每层 Transformer 劈成两半：<strong>非注意力算子</strong>（LayerNorm/RMSNorm、QKV/O 投影、MLP、残差加）只看当前 token 自身，根本不关心它属于哪条序列，直接沿序列维拼接成零 Padding 的二维扁平矩阵 \([\sum_i L_i, H]\) 一次 GEMM 算完；<strong>注意力算子</strong>则拆分回各自序列，分别与自己的 \(\KV\) Cache 做计算。</li>
+    </ul>
+
+    <h4>系统级关键结果（论文实测）</h4>
+    <table class="kv">
+      <thead><tr><th>评测维度</th><th>FasterTransformer（静态请求级批处理）</th><th>Orca（迭代级调度 + 选择性批处理）</th></tr></thead>
+      <tbody>
+        <tr><td>评测模型与硬件</td><td colspan="2">GPT-3 175B（多节点多卡张量并行 + 流水线并行），合成与真实长度分布流量</td></tr>
+        <tr><td>同等延迟下吞吐量</td><td>1.0×（基线）</td><td><strong>最高达 36.9× 吞吐提升</strong>（高并发长尾分布场景）</td></tr>
+        <tr><td>单步延迟分布</td><td>受制于批内最长输出，短请求尾部延迟极差</td><td>短请求完成即走，P99 延迟下降一个数量级</td></tr>
+        <tr><td>显存管理方式（历史局限）</td><td>静态连续预留</td><td>仍按 <code>max_seq_len</code> 连续预留 \(\KV\) Cache（直接催生次年 SOSP 2023 的 vLLM / PagedAttention！）</td></tr>
+      </tbody>
+    </table>
+
+    <h4>影响与传承</h4>
+    <p>Orca 奠定了今天所有主流大模型推理引擎（vLLM、SGLang、TensorRT-LLM <code>inflight_batching</code>、TGI）的调度骨架。“Continuous Batching”（行业俗称，亦称 In-Flight Batching）已成为大语言模型服务的默认前提；而 Orca 尚未解决的两大遗留痛点——① 按最大长度预留 \(\KV\) Cache 导致的严重显存碎片（由次年 <strong>vLLM PagedAttention</strong> 终结，见模块 10），② 长 Prefill 与 Decode 混批引发的生成卡顿（由 <strong>Sarathi-Serve Chunked Prefill</strong> 与 <strong>DistServe P/D 分离</strong>终结，见第 6 节）——恰好勾勒出了 2022–2025 年整个推理系统研究的黄金演进脉络。</p>
+  </div>
+
+  <!-- ==================== SECTION 4 ==================== -->
+  <h2 id="sec-iteration-level">4 · 核心机制一：迭代级调度（Iteration-Level Scheduling）与动态状态机</h2>
+
+  <p>在 <code>lecture_10.py</code> 的第 561–563 行（trace steps 393–395），讲师把迭代级调度的精髓浓缩为两句话：<strong>逐 token 步进解码（Decode step by step）</strong>，并且<strong>在新请求到达的瞬间立刻将其编入当前运行批次，绝不等待已有请求生成完毕</strong>。</p>
+
+  <p>从系统实现视角看，连续批处理调度器维护着三个显式队列和一个全局死循环——这简直就是操作系统的进程调度器（OS Process Scheduler）在 GPU 推理引擎里的精准镜像：</p>
+
+  <pre class="code-block"><code># Orca / vLLM 风格迭代级调度器伪代码（每轮循环 = 1 次 GPU Transformer 前向步）
+waiting_queue = deque()   # 新到达、尚未完成 Prefill 的等待请求
+running_batch = []        # 正在 GPU 中执行迭代的活跃请求集合
+
+while True:
+    # 1. 准入控制（Admission Control）：只要并发槽位 &amp; KV 显存预算允许，立刻从等待队列提拔新请求
+    while waiting_queue and can_admit(running_batch, waiting_queue[0], max_batch_tokens, kv_free_blocks):
+        req = waiting_queue.popleft()
+        req.phase = "PREFILL"          # 本次迭代携带全部 Prompt tokens（长度 P_i）
+        running_batch.append(req)
+
+    if not running_batch:
+        wait_for_new_requests()
+        continue
+
+    # 2. 单步执行（Single Iteration Forward）：经由 Selective Batching 打包成一个扁平张量
+    #    - PREFILL 请求贡献 P_i 个输入 token，并写入 P_i 个 KV Cache 槽位
+    #    - DECODE  请求贡献   1 个输入 token，并追加   1 个 KV Cache 槽位
+    next_tokens = execution_engine.step(running_batch)
+
+    # 3. 逐出与状态跃迁（Eviction &amp; State Transition）：完成即退场，零气泡！
+    survivors = []
+    for req, tok in zip(running_batch, next_tokens):
+        req.append_token(tok)
+        stream_token_to_client(req, tok)   # 立刻流式推给客户端（降低感知 TTFT / TPOT）
+        if tok == EOS_ID or req.output_len >= req.max_tokens:
+            free_kv_cache(req)             # 立刻释放显存！下一迭代即可供新请求使用
+            mark_finished(req)
+        else:
+            req.phase = "DECODE"           # 下一步进入单 token 自回归解码
+            survivors.append(req)
+    running_batch = survivors</code></pre>
+
+  <h3>4.1 排队论视角：利特尔法则（Little's Law）解释双赢奇迹</h3>
+
+  <p>很多初学者会疑惑：<em>“模块 3 明明说大批量会让延迟变差、吞吐变好，为什么连续批处理能同时把吞吐量提上去、又把端到端延迟压下来？”</em> 答案藏在<strong>端到端延迟的两段式拆分</strong>与<strong>利特尔法则（Little's Law）</strong>里：</p>
+
+  <div class="formula">\[
+    T_{\text{E2E}} = \underbrace{T_{\text{queue}}}_{\text{排队等待时间}} + \underbrace{T_{\text{service}}}_{\text{GPU 实际执行时间}}
+    \qquad\text{且稳态满足}\qquad
+    L = \lambda \cdot W
+  \]<small>其中 \(\lambda\) 为请求到达率（req/s），\(W\) 为平均端到端停留时间，\(L\) 为系统内平均在途请求数。</small></div>
+
+  <ul>
+    <li><strong>静态批处理的双杀</strong>：因为空转气泡，系统真实服务速率 \(\mu_{\text{static}}\) 极低；一旦线上到达率 \(\lambda\) 逼近 \(\mu_{\text{static}}\)，根据 M/G/1 排队论，排队等待时间 \(T_{\text{queue}} \propto \frac{1}{\mu - \lambda}\) 会呈双曲线<strong>爆炸式飙升</strong>！即使单次 GPU step 看似快了 2 毫秒，请求在队列里却白白干等了 3 秒钟。</li>
+    <li><strong>连续批处理的逆转</strong>：通过彻底消灭 Post-EOS 气泡，单卡真实吞吐速率 \(\mu_{\text{cont}}\) 提升 3×–10×；系统远未达到饱和点，排队延迟 \(T_{\text{queue}}\) 几乎归零！即便动态批大小 \(B\) 略高导致单步 GPU 耗时 \(\TPOT\) 仅增加区区几毫秒（回扣模块 3：Llama 2 13B GQA 从 \(B=1\) 升到 \(B=64\)，延迟只从 \(8\ \ms\) 微升到 \(9.97\ \ms\)，吞吐却暴涨 51 倍！），总延迟 \(T_{\text{E2E}}\) 依然断崖式下降。</li>
+  </ul>
+
+  <div class="note">
+    <span class="tag">工程细节 · 内存溢出与抢占（Preemption）</span>
+    由于每条运行中请求每步都会增长 1 个新的 \(\KV\) 槽位，且事前不知道谁会何时输出 <code>&lt;eos&gt;</code>，连续批处理存在一种“乐观超卖”风险：原本准入时显存够用，跑了 50 步后所有请求都没结束，剩余空闲 \(\KV\) 显存突然耗尽！生产系统（如 vLLM）的标准解法是<strong>抢占（Preemption）</strong>——将最晚进入的请求（LIFO，因为已投入成本最小）暂时踢回 <code>waiting_queue</code>，选择<strong>重计算（Recomputation，把已生成 token 当新 prompt 下次重算 Prefill）</strong>或<strong>换出至 CPU RAM（Swapping）</strong>。这一机制和操作系统内存吃紧时的页面换出（Swap-out）如出一辙。
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=393">step 393</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=394">step 394</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=395">step 395</a></div>
+
+  <!-- ==================== SECTION 5 ==================== -->
+  <h2 id="sec-selective-batching">5 · 核心机制二：选择性批处理（Selective Batching）破解不规则张量困局</h2>
+
+  <p>迭代级调度听起来如此顺理成章，那为什么 2022 年以前没人这么干？在 <code>lecture_10.py</code> 第 565–573 行（trace steps 396–403），讲师用苏格拉底式的反问直戳痛点：</p>
+
+  <ul>
+    <li><strong>直觉陷阱（step 397）</strong>：“批处理（Batching）不是要求所有序列拥有完全相同的维度才能拼成 3D 张量 \([B, S, H]\) 吗？”</li>
+    <li><strong>现实困境（step 398, 401）</strong>：在同一个迭代步里，不同请求携带的待处理 token 数各不相同——例如三条并发请求的隐状态形状分别是 <strong><code>[3, H]</code>、<code>[9, H]</code>、<code>[5, H]</code></strong>（注：此处讲稿沿用 Orca 原文记号，用 \(H\) 表示模型隐藏维度，对应前文模块 1 的 \(D\)）！如果强行按最长维度 \(9\) 补零拼成 \([3, 9, H]\)，会凭空塞进 \((9-3) + (9-9) + (9-5) = 10\) 个假 token，凭空白费 \(10/27 \approx \mathbf{37.0\%}\) 的矩阵乘算力与激活显存；而在真实场景里，当一条 1024-token 的新 Prefill 请求与 63 条 1-token 的 Decode 请求混在同一个迭代步时，若强行 Padding 成 \([64, 1024, H]\)，有效 token 仅 \(1024 + 63 = 1087\) 个，总槽位却高达 \(65536\) 个——<strong>98.3% 的计算全在算零！</strong></li>
+  </ul>
+
+  <h3>5.1 手术刀式拆解：Token-wise 算子 vs Sequence-wise 算子</h3>
+
+  <p>Orca 的<strong>选择性批处理（Selective Batching）</strong>提出了一记极其优雅的降维打击：<strong>审视 Transformer 每一层的所有算子，按它们是否需要“跨 token 交互”一分为二！</strong></p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>算子类别</th>
+          <th>包含的具体 Transformer 操作</th>
+          <th>是否跨 token / 跨序列交互？</th>
+          <th>选择性批处理执行策略</th>
+          <th>数学张量形状（以 <code>[3,H], [9,H], [5,H]</code> 为例）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>非注意力算子</strong><br><small>Token-wise Ops（占模型绝大部分权重与 \(\FLOPs\)）</small></td>
+          <td>LayerNorm / \(\RMSNorm\)、\(Q/K/V\) 线性投影、输出投影 \(W_O\)、残差连接、SwiGLU \(\MLP\)（\(W_{\text{up}}, W_{\text{gate}}, W_{\text{down}}\)）、词表 LM Head</td>
+          <td><strong>完全独立！</strong>第 \(t\) 个 token 的输出只取决于它自己的 \(H\) 维向量，与它属于哪条请求、前面有多少历史无关</td>
+          <td><strong>无视批次维度，直接沿 token 维拼接（Pack / Concatenate）为单个 2D 扁平矩阵</strong>，一次大 GEMM 算完，<strong>ZERO Padding！</strong></td>
+          <td>\([3, H] \oplus [9, H] \oplus [5, H] \;\longrightarrow\; \mathbf{[3 + 9 + 5,\; H] = [17,\; H]}\)<br>与权重 \([H, F]\) 相乘输出 \([17, F]\)</td>
+        </tr>
+        <tr>
+          <td><strong>注意力算子</strong><br><small>Sequence-wise Op</small></td>
+          <td>多头因果自注意力 \(\Attention(Q_i, K_i, V_i)\)（含 RoPE 位置编码与 \(\KV\) Cache 读写）</td>
+          <td><strong>严格按序列隔离！</strong>请求 \(i\) 的 Query 只能 Attend 到请求 \(i\) 自己的历史 \(\KV_i\)，绝不能串台到请求 \(j\)</td>
+          <td><strong>Split（或按元数据偏移索引）逐序列独立计算</strong>，每条序列按各自的当前位置编号应用 RoPE 并查询专属 \(\KV\) Cache</td>
+          <td>拆分回 3 路：<br>• 序列 1：\([3, H]\) 对 \(\KV_1\)<br>• 序列 2：\([9, H]\) 对 \(\KV_2\)<br>• 序列 3：\([5, H]\) 对 \(\KV_3\)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- 原创高清 SVG 9-2：Orca Selective Batching [3,H] + [9,H] + [5,H] -> [17,H] 完整张量流 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Orca 选择性批处理单层 Transformer 张量流：非注意力层拼接为 [17,H] 零填充矩阵乘，注意力层按序列拆分独立计算">
+      <defs>
+        <marker id="arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4c4636"/>
+        </marker>
+        <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="840" height="390" rx="10" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">Orca 选择性批处理（Selective Batching）单层 Transformer 张量流剖析</text>
+      <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">对应 lecture_10.py step 401–403：三条变长输入 [3, H]、[9, H]、[5, H] 无需任何 Padding，非注意力层直拼为 [17, H]</text>
+
+      <!-- 底部两栏背景区分：Packed GEMM vs Per-Sequence Attention -->
+      <rect x="172" y="56" width="150" height="270" rx="8" fill="#e9f2ee" fill-opacity="0.55" stroke="#1f5a4c" stroke-dasharray="4,3"/>
+      <text x="247" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">Packed 2D（零填充）</text>
+
+      <rect x="348" y="56" width="212" height="270" rx="8" fill="#faf4e1" fill-opacity="0.7" stroke="#9c7a2a" stroke-dasharray="4,3"/>
+      <text x="454" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#9c7a2a">Per-Sequence Attention</text>
+
+      <rect x="586" y="56" width="166" height="270" rx="8" fill="#e9f2ee" fill-opacity="0.55" stroke="#1f5a4c" stroke-dasharray="4,3"/>
+      <text x="669" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">Packed 2D（零填充）</text>
+
+      <!-- 1. 左侧三条不规则输入序列 -->
+      <text x="78" y="88" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">变长输入序列</text>
+
+      <!-- Seq A [3, H] -->
+      <rect x="24" y="102" width="108" height="36" rx="5" fill="#2b6cb0"/>
+      <text x="78" y="118" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#fff">Req A</text>
+      <text x="78" y="132" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#dbeafe">[3, H]</text>
+
+      <!-- Seq B [9, H] -->
+      <rect x="24" y="154" width="108" height="72" rx="5" fill="#1f5a4c"/>
+      <text x="78" y="186" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#fff">Req B</text>
+      <text x="78" y="202" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#d1fae5">[9, H]</text>
+
+      <!-- Seq C [5, H] -->
+      <rect x="24" y="242" width="108" height="50" rx="5" fill="#a1522c"/>
+      <text x="78" y="264" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#fff">Req C</text>
+      <text x="78" y="280" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.5" fill="#fde6d8">[5, H]</text>
+
+      <!-- 箭头到 Concat [17, H] -->
+      <line x1="132" y1="120" x2="184" y2="128" stroke="#4c4636" stroke-width="1.4" marker-end="url(#arr-dark)"/>
+      <line x1="132" y1="190" x2="184" y2="190" stroke="#4c4636" stroke-width="1.4" marker-end="url(#arr-dark)"/>
+      <line x1="132" y1="267" x2="184" y2="255" stroke="#4c4636" stroke-width="1.4" marker-end="url(#arr-dark)"/>
+
+      <!-- 2. Packed Tensor [17, H] + Norm & QKV Proj -->
+      <rect x="188" y="96" width="118" height="28" rx="4" fill="#2b6cb0"/>
+      <text x="247" y="114" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#fff">A: 3 rows</text>
+      <rect x="188" y="125" width="118" height="84" rx="4" fill="#1f5a4c"/>
+      <text x="247" y="171" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#fff">B: 9 rows</text>
+      <rect x="188" y="210" width="118" height="47" rx="4" fill="#a1522c"/>
+      <text x="247" y="237" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#fff">C: 5 rows</text>
+
+      <rect x="184" y="266" width="126" height="48" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="247" y="283" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#1f5a4c">[17, H] @ W_QKV</text>
+      <text x="247" y="297" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">RMSNorm + 单次大 GEMM</text>
+      <text x="247" y="309" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="700" fill="#1f5a4c">权重只读 1 次 · 0 Padding</text>
+
+      <!-- Split 箭头 -->
+      <line x1="306" y1="110" x2="362" y2="122" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#arr-dark)"/>
+      <line x1="306" y1="167" x2="362" y2="190" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#arr-dark)"/>
+      <line x1="306" y1="233" x2="362" y2="262" stroke="#9c7a2a" stroke-width="1.4" marker-end="url(#arr-dark)"/>
+      <text x="334" y="96" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" font-weight="700" fill="#9c7a2a">Split</text>
+
+      <!-- 3. 中间三路独立 Attention + 各自 KV Cache -->
+      <!-- Attn A -->
+      <rect x="366" y="96" width="176" height="54" rx="6" fill="#ffffff" stroke="#2b6cb0" stroke-width="1.3"/>
+      <text x="454" y="114" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#2b6cb0">Attn(Q_A [3,H], KV_A)</text>
+      <text x="454" y="129" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#4c4636">读写 Req A 专属 KV Cache</text>
+      <text x="454" y="142" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.5" fill="#78705d">输出 [3, H]（严格隔离）</text>
+
+      <!-- Attn B -->
+      <rect x="366" y="164" width="176" height="54" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="454" y="182" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">Attn(Q_B [9,H], KV_B)</text>
+      <text x="454" y="197" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#4c4636">读写 Req B 专属 KV Cache</text>
+      <text x="454" y="210" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.5" fill="#78705d">输出 [9, H]（严格隔离）</text>
+
+      <!-- Attn C -->
+      <rect x="366" y="232" width="176" height="54" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1.3"/>
+      <text x="454" y="250" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">Attn(Q_C [5,H], KV_C)</text>
+      <text x="454" y="265" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#4c4636">读写 Req C 专属 KV Cache</text>
+      <text x="454" y="278" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.5" fill="#78705d">输出 [5, H]（严格隔离）</text>
+
+      <text x="454" y="310" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#9c7a2a">现代引擎：FlashAttention varlen 单核融合！</text>
+
+      <!-- Concat 箭头 -->
+      <line x1="542" y1="122" x2="598" y2="112" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-teal)"/>
+      <line x1="542" y1="190" x2="598" y2="167" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-teal)"/>
+      <line x1="542" y1="260" x2="598" y2="233" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-teal)"/>
+      <text x="572" y="96" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">Concat</text>
+
+      <!-- 4. 右侧 Packed O-Proj + MLP -->
+      <rect x="602" y="96" width="134" height="28" rx="4" fill="#2b6cb0"/>
+      <text x="669" y="114" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#fff">A: 3 rows</text>
+      <rect x="602" y="125" width="134" height="84" rx="4" fill="#1f5a4c"/>
+      <text x="669" y="171" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#fff">B: 9 rows</text>
+      <rect x="602" y="210" width="134" height="47" rx="4" fill="#a1522c"/>
+      <text x="669" y="237" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#fff">C: 5 rows</text>
+
+      <rect x="598" y="266" width="142" height="48" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="669" y="283" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.6" font-weight="700" fill="#1f5a4c">[17, H] → O_Proj + MLP</text>
+      <text x="669" y="297" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.9" fill="#4c4636">W_O + RMSNorm + SwiGLU</text>
+      <text x="669" y="309" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="700" fill="#1f5a4c">算术强度 = 17（全额有效）</text>
+
+      <!-- 输出到下一层 -->
+      <line x1="740" y1="185" x2="778" y2="185" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+      <rect x="782" y="142" width="46" height="86" rx="6" fill="#1f5a4c"/>
+      <text x="805" y="177" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#fff">送入</text>
+      <text x="805" y="193" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#fff">下层</text>
+      <text x="805" y="210" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.6" fill="#d1fae5">[17,H]</text>
+
+      <!-- 底部定量对比条 -->
+      <rect x="20" y="338" width="800" height="40" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="420" y="355" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">定量账本对比：朴素 Padding [3, 9, H] = 27 行（10 行无效补零，浪费 37.0% 算力与显存）</text>
+      <text x="420" y="370" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" fill="#1f5a4c">vs 选择性批处理 Packed [3+9+5, H] = [17, H]（0% 补零浪费；现代 FlashAttention varlen 甚至省去物理 Split/Concat 拷贝！）</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 9-2</strong> · Orca 选择性批处理（Selective Batching）在单层 Transformer 内的精确张量流。注意一个常被忽略的现代优化：原始 Orca 论文在概念上展示了 <code>Split</code> 与 <code>Concat</code>，但在今天的 vLLM / SGLang / FlashAttention-2（<code>flash_attn_varlen_func</code>）中，所有序列从头到尾都保持在同一个连续的 <code>[total_tokens, H]</code> 缓冲区中，只需传入一个极小的累计长度数组 <code>cu_seqlens = [0, 3, 12, 17]</code>，单个融合 CUDA 核函数就能直接按序列边界并行执行变长注意力，连 <code>Split/Concat</code> 的内存拷贝都彻底归零！</div>
+  </div>
+
+  <h3>5.2 算术强度复核：为什么选择性批处理直接救活了 \(\MLP\)？</h3>
+
+  <p>让我们立刻用模块 2 推导过的 \(\MLP\) 算术强度公式，验证选择性批处理带来的硬件级红利。回顾 <code>lecture_10.py</code> step 126：当 \(N_{\text{tok}} = \sum_{i=1}^B L_i\) 个有效 token 打包成一个 2D 矩阵 \([N_{\text{tok}}, D]\) 去乘以权重 \(W_{\text{up}}, W_{\text{gate}}, W_{\text{down}}\) 时：</p>
+
+  <div class="formula">\[
+    \AI_{\MLP}^{\text{selective}} = \frac{6\, N_{\text{tok}}\, D F}{4\, N_{\text{tok}}\, (D + F) + 6\, D F}
+    \;\xrightarrow{\;N_{\text{tok}} \ll D, F\;}\;
+    N_{\text{tok}} = \sum_{i=1}^{B} L_i
+  \]<small>关键发现：在混合批（既有新到达的 Prefill 请求又有运行中的 Decode 请求）中，哪怕只有 1 条 512-token 的 Prefill 请求搭上 63 条 1-token 的 Decode 请求，打包总行数瞬间跃升至 \(N_{\text{tok}} = 512 + 63 = 575 > 295\)（H100 屋顶线拐点）！整个批次的 \(QKV/O\) 投影与 \(\MLP\) 权重矩阵被顺带推入了<strong>算力受限（compute-bound）的满载甜蜜区</strong>——这就是下文 Sarathi-Serve 提出 Chunked Prefill 的直接理论源泉！</small></div>
+
+  <div class="warn">
+    <span class="tag">易混淆点 · 连续批处理能不能把 Decode 注意力变成算力受限？</span>
+    <strong>绝对不能！</strong>请务必回扣模块 2（trace steps 155–160）的铁律：在自回归解码步里，注意力层的算术强度是 \(\AI_{\Attn}^{\text{decode}} = \frac{S}{S+1} &lt; 1\)，<strong>完全不依赖批大小 \(B\)</strong>！无论 Orca 连续批处理把有效批大小维持得多高，每条序列依然必须读取自己专属的 \(\KV\) Cache，解码注意力永远是访存受限的。连续批处理的真正威力在于：① 把公共权重（占 13B–70B 模型几十上百 GB）的访存摊薄到尽可能多的<strong>真实有效 token</strong> 上；② 消除请求级同步气泡与队列停顿；③ 借助下文所述的 Prefill-Decode 混编（Chunked Prefill），用 Prefill 的高算术强度免费“捎带”处理 Decode 的 \(\MLP\) 权重读取！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=396">step 396</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=397">step 397</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=398">step 398</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=399">step 399</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=400">step 400</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=401">step 401</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=402">step 402</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=403">step 403</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=404">step 404</a></div>
+
+  <!-- ==================== SECTION 6 ==================== -->
+  <h2 id="sec-modern-evolution">6 · 现代演进：Chunked Prefill（Sarathi-Serve）与 Prefill-Decode 分离（DistServe）</h2>
+
+  <p>当你把 Orca 连续批处理真正上线到日活千万的对话产品中，很快就会遭遇一个全新的延迟幽灵——<strong>生成停顿（Generation Stall / Prefill-Decode Interference）</strong>，它把我们在模块 1 与模块 3 学过的两大核心指标（\(\TTFT\) 与单 token 间隔延迟 \(\text{ITL} / \TPOT\)）直接顶成了死对头！</p>
+
+  <p>故事是这样的：假设你的 H100 上正有 63 个老用户在流畅地阅读模型流式吐字，每步解码只需 \(18\ \ms\)（约 \(55\ \text{tok/s}\)，阅读体验丝滑无比）。突然，第 64 个用户发来一篇 <strong>8,192 tokens 的长 PDF 论文</strong>请求总结。按照朴素 Orca 的规则，这条新请求的整个 8,192-token Prefill 在下一步迭代里被直接塞进了运行批次！于是：</p>
+  <ul>
+    <li>这一轮迭代的总计算量瞬间从 63 个 token 暴涨到 \(8192 + 63 = 8255\) 个 token，单步耗时从 \(18\ \ms\) 猛然飙升至 <strong>\(300\text{–}600\ \ms\)</strong>！</li>
+    <li>结果，那 63 个正在看字的老用户屏幕同时“卡顿半秒”（P99 ITL 尖刺暴涨 20× 以上）；如果每隔半秒就来一个长文档请求，所有在线聊天用户的生成速度都会像幻灯片一样一顿一顿的！</li>
+    <li>反过来，如果你为了保护老用户的 ITL，干脆把新到达的长文档请求关在门外不让进，那新用户的 \(\TTFT\) 就会立刻违背 SLA。这就是 2023–2024 年推理系统最著名的 <strong>Prefill-Decode 干扰两难</strong>。</li>
+  </ul>
+
+  <!-- 原创高清 SVG 9-3：朴素混批卡顿 vs Chunked Prefill vs P/D 分离 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="朴素 Orca 混批导致的生成停顿、Sarathi-Serve 分块预填充（Chunked Prefill）与 DistServe 预填充解码分离架构三方对比">
+      <rect x="0" y="0" width="840" height="355" rx="10" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">破解 Prefill-Decode 互相干扰：从朴素 Orca 到 Chunked Prefill 与 P/D 分离</text>
+      <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">对比三种调度架构在 63 条流式 Decode 请求运行期间，突发一条 2048-token 长 Prefill 请求时的 ITL（字间延迟）与算力利用表现</text>
+
+      <!-- 方案 1：朴素 Orca (Prefill-First 混批) -->
+      <rect x="20" y="56" width="800" height="84" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="34" y="75" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#a1522c">1. 朴素连续批处理（直接整段 Prefill 混入）→ 严重 ITL 尖刺（Generation Stall）</text>
+
+      <rect x="34" y="86" width="52" height="24" rx="3" fill="#1f5a4c"/>
+      <text x="60" y="102" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#fff">D (18ms)</text>
+      <rect x="90" y="86" width="52" height="24" rx="3" fill="#1f5a4c"/>
+      <text x="116" y="102" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#fff">D (18ms)</text>
+
+      <!-- 巨长 Prefill 阻塞 -->
+      <rect x="146" y="86" width="320" height="24" rx="3" fill="#a1522c"/>
+      <text x="306" y="102" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#fff">长 Prompt 整段 Prefill (2048 tok) + 63 Decode → 耗时 260ms!</text>
+
+      <rect x="470" y="86" width="52" height="24" rx="3" fill="#1f5a4c"/>
+      <text x="496" y="102" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#fff">D (18ms)</text>
+      <rect x="526" y="86" width="52" height="24" rx="3" fill="#1f5a4c"/>
+      <text x="552" y="102" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#fff">D (18ms)</text>
+
+      <text x="602" y="96" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" font-weight="700" fill="#a1522c">✗ 63 个老用户集体卡顿 260ms</text>
+      <text x="602" y="111" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#78705d">P99 ITL/TPOT 彻底失控</text>
+      <text x="34" y="128" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">痛点：单个长 Prefill 独占数亿次矩阵乘，把同一批次所有 Decode token 的吐字时间全部拖死</text>
+
+      <!-- 方案 2：Chunked Prefill (Sarathi-Serve) -->
+      <rect x="20" y="152" width="800" height="88" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="34" y="171" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">2. 分块预填充（Sarathi-Serve Chunked Prefill，vLLM 默认开启）→ 捎带解码、削峰填谷</text>
+
+      <!-- 4 个均匀 Chunked 混合步：每步 512 Prefill + 63 Decode = 575 tokens (~45ms) -->
+      <g font-family="ui-monospace,Menlo,monospace" font-size="8.4">
+        <rect x="34" y="182" width="96" height="24" rx="3" fill="#2b6cb0"/>
+        <rect x="130" y="182" width="26" height="24" rx="3" fill="#1f5a4c"/>
+        <text x="82" y="198" text-anchor="middle" fill="#fff">P1(512)</text>
+        <text x="143" y="198" text-anchor="middle" fill="#fff">D</text>
+
+        <rect x="162" y="182" width="96" height="24" rx="3" fill="#2b6cb0"/>
+        <rect x="258" y="182" width="26" height="24" rx="3" fill="#1f5a4c"/>
+        <text x="210" y="198" text-anchor="middle" fill="#fff">P2(512)</text>
+        <text x="271" y="198" text-anchor="middle" fill="#fff">D</text>
+
+        <rect x="290" y="182" width="96" height="24" rx="3" fill="#2b6cb0"/>
+        <rect x="386" y="182" width="26" height="24" rx="3" fill="#1f5a4c"/>
+        <text x="338" y="198" text-anchor="middle" fill="#fff">P3(512)</text>
+        <text x="399" y="198" text-anchor="middle" fill="#fff">D</text>
+
+        <rect x="418" y="182" width="96" height="24" rx="3" fill="#2b6cb0"/>
+        <rect x="514" y="182" width="26" height="24" rx="3" fill="#1f5a4c"/>
+        <text x="466" y="198" text-anchor="middle" fill="#fff">P4(512)</text>
+        <text x="527" y="198" text-anchor="middle" fill="#fff">D</text>
+      </g>
+
+      <text x="562" y="192" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" font-weight="700" fill="#1f5a4c">✓ 单步 token 上限锁死 ~575（>295）</text>
+      <text x="562" y="207" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">Decode 免费搭 Prefill 权重读取顺风车，ITL 平滑可控</text>
+      <text x="34" y="226" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">代价：后续块 P2/P3/P4 需反复重读前序块已生成的 KV Cache（仅轻微增加注意力的带宽开销）</text>
+
+      <!-- 方案 3：Prefill-Decode Disaggregation (DistServe) -->
+      <rect x="20" y="252" width="800" height="90" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.3"/>
+      <text x="34" y="271" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#605690">3. Prefill-Decode 物理分离（DistServe / Splitwise / Mooncake）→ 算力集群与带宽集群解耦</text>
+
+      <!-- Prefill 节点 -->
+      <rect x="34" y="282" width="224" height="32" rx="5" fill="#2b6cb0"/>
+      <text x="146" y="297" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#fff">Prefill 专用池（算力优先 · 小批量低 TTFT）</text>
+      <text x="146" y="309" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.4" fill="#dbeafe">满载 Tensor Core · 0 Decode 干扰</text>
+
+      <!-- KV 传输箭头 -->
+      <line x1="262" y1="298" x2="362" y2="298" stroke="#605690" stroke-width="2" stroke-dasharray="4,2"/>
+      <polygon points="360,293 370,298 360,303" fill="#605690"/>
+      <text x="314" y="291" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#605690">KV Cache 传输</text>
+      <text x="314" y="311" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.2" fill="#78705d">NVLink / InfiniBand RDMA</text>
+
+      <!-- Decode 节点 -->
+      <rect x="374" y="282" width="236" height="32" rx="5" fill="#1f5a4c"/>
+      <text x="492" y="297" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#fff">Decode 专用池（高带宽 · 大并发稳 TPOT）</text>
+      <text x="492" y="309" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.4" fill="#d1fae5">恒定低抖动 ITL · 独立配置并行策略</text>
+
+      <text x="626" y="294" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" font-weight="700" fill="#605690">✓ 彻底物理隔离 TTFT 与 TPOT</text>
+      <text x="626" y="309" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.9" fill="#4c4636">可为 P/D 异构选配不同并行度与 GPU</text>
+      <text x="34" y="331" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">回扣模块 3（step 219–221）：讲稿早在屋顶线章就指出“Prefill 用小批量降 TTFT，Decode 用大批量提吞吐”——DistServe 把它变成了物理现实！</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 9-3</strong> · 现代连续批处理的两大演进方向：中小集群（1–8 卡）首选 <strong>Chunked Prefill</strong>（将长 Prompt 切成固定 token 预算块，顺带“捎带”解码请求一起吃满 \(\MLP\) 算术强度）；超大规模多机集群（数十至数千卡，如 DeepSeek / Mooncake / 大厂 API）首选 <strong>Prefill-Decode 分离（Disaggregation）</strong>，让算力密集的 Prefill 与带宽密集的 Decode 各自按最优并行度独立扩缩容。</div>
+  </div>
+
+  <h3>6.1 两大现代演进方案的技术对比</h3>
+
+  <ul>
+    <li><strong>方案 A · 分块预填充（Chunked Prefill，Agrawal et al., OSDI 2024 <em>Sarathi-Serve</em>）</strong>：设定一个单步总 token 预算（例如 <code>max_num_batched_tokens = 512</code> 或 <code>2048</code>）。调度器先给所有活跃的 Decode 请求各分配 1 个 token 配额，剩下的配额（如 \(512 - 63 = 449\) tokens）再从等待中的长 Prompt 里切出一段 chunk 拼进同一批！妙处一箭双雕：① 既保证了每一步的延迟上限有严格界（彻底消灭 260 ms 卡顿）；② 更妙的是，由于每步总 token 数稳稳高于 H100 的 \(295\) 算术强度拐点，原本处于访存受限的 63 条 Decode 请求相当于<strong>“免费搭上了 Prefill 读取权重的顺风车”（Stall-free Piggybacking）</strong>！如今 vLLM V1 与 SGLang 均已将 Chunked Prefill 设为默认执行模式。</li>
+    <li><strong>方案 B · Prefill-Decode 物理分离（PD Disaggregation，Zhong et al., OSDI 2024 <em>DistServe</em>；Patel et al., ISCA 2024 <em>Splitwise</em>）</strong>：还记得模块 3（<code>lecture_10.py</code> L366–368，trace steps 219–221）讲师埋下的那颗伏笔吗？<em>“Use smaller batch sizes during prefill for faster TTFT; use larger batch sizes during generation to improve throughput.”</em> 在同一张 GPU 上同时追求这两种截然相反的批大小与并行策略注定处处掣肘。DistServe 直接把集群划分为 <strong>Prefill 实例池</strong> 与 <strong>Decode 实例池</strong>：Prefill 实例采用低流水线延迟配置、全力压低 \(\TTFT\)；算完首个 token 后，通过高速 NVLink 或 InfiniBand RDMA 将生成的 \(\KV\) Cache 异步推送至 Decode 实例；Decode 实例则维持大并发、恒定低抖动的 \(\TPOT\)，且两者还能独立按流量峰谷弹性扩缩比例（甚至用不同型号芯片异构混部，如算力极强的 GPU 做 Prefill，高 HBM 容量/带宽芯片做 Decode）。同时，借助模块 4 的 GQA/MLA（例如 DeepSeek MLA 将 \(\KV\) 压缩 93%+），跨节点传输 \(\KV\) Cache 的网络带宽瓶颈被大幅削弱，使 P/D 分离在百万上下文时代如虎添翼！</li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">承上启下 · 通往模块 10（PagedAttention）的最后一公里</span>
+    至此，我们已经用 <strong>Orca 连续批处理</strong> 打通了时间维度（消除气泡）与计算维度（选择性批处理消除 Padding）。但只要把并发批大小 \(B\) 真正拉高，系统立刻就会撞上第二堵更坚硬的墙——<strong>HBM 显存墙</strong>！在 Orca 原版实现里，系统依然要为每条进入批次的请求预先分配一整块长度等于 <code>max_seq_len</code>（例如 2048 或 4096）的<strong>连续 \(\KV\) Cache 显存</strong>。结果是：哪怕算力槽位全空着，HBM 显存也被大量永远用不到的预留空间与碎片塞得满满当当，硬生生把有效批大小 \(B\) 掐死在理论上限的三分之一！怎么用操作系统的“虚拟内存分页”思想彻底粉碎这堵显存墙？请翻开全讲压轴篇章——<strong>模块 10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</strong>。
+  </div>
+
+  <!-- ==================== SECTION 7: QUIZZES ==================== -->
+  <h2 id="sec-quiz">7 · 分层自测题（5 题）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [基础算例 · 静态批处理的槽位浪费账本] 某推理服务采用传统静态批处理（\(B=4\)），同批 4 条请求同时开始解码（忽略 Prefill 耗时差异），它们的真实输出长度分别为 \(G_1 = 12,\; G_2 = 28,\; G_3 = 40,\; G_4 = 240\) tokens。(1) 计算该批次解码阶段的有效槽位利用率 \(\eta_{\text{static}}\) 与浪费的 Post-EOS 气泡占比；(2) 若改用 Orca 连续批处理，且队列中始终有充足新请求即时补位，理论吞吐量相对静态批处理大约可提升多少倍？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>静态批处理利用率核算</strong>：
+            <ul>
+              <li>总有效生成 token 数：\(\sum_{i=1}^4 G_i = 12 + 28 + 40 + 240 = \mathbf{320}\) tokens；</li>
+              <li>批内最大输出长度：\(\max_i G_i = \mathbf{240}\) 步，因此 GPU 消耗的总槽位-步数为 \(4 \times 240 = \mathbf{960}\)；</li>
+              <li>有效槽位利用率：\(\eta_{\text{static}} = \frac{320}{960} = \mathbf{33.3\%}\)，高达 <strong>\(66.7\%\)（640 个槽位-步）全都是无意义空转气泡</strong>！</li>
+            </ul>
+          </li>
+          <li><strong>连续批处理理论加速比</strong>：
+            在连续批处理下，\(R_1, R_2, R_3\) 分别在第 12、28、40 步结束时立即腾出槽位给等待队列中的新请求，理想稳态槽位利用率逼近 \(100\%\)。在相同的每步单批开销下，系统有效吞吐量提升约 \(1 / 0.333 = \mathbf{3.0\text{ 倍}}\)（在更大批大小 \(B=32/64\) 与更重尾分布下，这一倍数轻松达到 5×–36×）。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [张量Mechanics · 选择性批处理与零填充账本] 呼应 <code>lecture_10.py</code> step 401–403：假设某单步迭代内，当前活跃批次包含 4 条请求，本步各自需要前向传播的 token 隐状态形状分别为 <code>[3, H]</code>、<code>[9, H]</code>、<code>[5, H]</code> 以及 <code>[1, H]</code>（1 条正在解码的请求），其中 \(H = 4096\)。(1) 对比“朴素 3D Padding”与“Orca 选择性批处理”在 \(\MLP\) 层构造的输入张量形状及无效补零占比；(2) 为什么在非注意力层可以直接把这 4 条请求的行拼成一个二维矩阵相乘，而进入注意力层时却必须区分序列边界？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>张量形状与浪费占比</strong>：
+            <ul>
+              <li><strong>朴素 3D Padding</strong>：必须对齐到最大长度 9，张量形状为 <code>[4, 9, 4096]</code>，共计 \(4 \times 9 = 36\) 行；而真实有效 token 只有 \(3 + 9 + 5 + 1 = 18\) 行，因此整整 \(18 / 36 = \mathbf{50.0\%}\) 的矩阵乘 \(\FLOPs\) 与中间激活显存全浪费在补零 token 上！</li>
+              <li><strong>Orca 选择性批处理</strong>：沿 token 维直接拼接为 2D 扁平张量 <strong><code>[18, 4096]</code></strong>，无效补零占比精确为 <strong>\(0\%\)</strong>。</li>
+            </ul>
+          </li>
+          <li><strong>算子本质差异</strong>：
+            <ul>
+              <li><strong>非注意力算子（Token-wise）</strong>：\(\RMSNorm\)、\(Q/K/V/O\) 投影与 SwiGLU \(\MLP\) 均对每一行向量独立施加相同的线性/逐元素变换，第 \(r\) 行的输出完全不依赖第 \(r'\) 行的内容，因此将不同请求的 token 堆叠进同一个 2D 矩阵做 GEMM，在数学上与逐条计算<strong>逐位等价</strong>，同时把权重矩阵读取摊薄到全部 18 行上；</li>
+              <li><strong>注意力算子（Sequence-wise）</strong>：每个 token 的 Query 必须与<strong>同一条请求</strong>之前所有历史 token 的 Key/Value 做点积与 Softmax，并绑定该请求各自的位置编码偏移（RoPE position IDs）。如果直接对 <code>[18, H]</code> 做普通稠密自注意力，不同用户的上下文会互相泄漏串台，且无法索引各自长度各异的 \(\KV\) Cache——因此必须按 <code>cu_seqlens = [0, 3, 12, 17, 18]</code> 拆分或由 varlen FlashAttention 核函数分序列独立计算。</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [屋顶线贯通 · 为什么连续批处理能同时提升吞吐并压低端到端延迟？] 某同学提出质疑：“模块 3 的公式清清楚楚写着 \(\text{latency} = (P_{\text{bytes}} + B \cdot \KV_{\text{seq}})/\BW\)，增大 \(B\) 明明会让单步延迟变慢；那为什么 Orca 论文里把静态批处理换成高并发连续批处理后，不仅吞吐量暴涨，用户感知的平均端到端延迟反而大幅下降？”请结合屋顶线方程与排队论给出严密解答。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>该同学混淆了<strong>“单步 GPU 执行延迟（\(\TPOT\)）”</strong>与<strong>“用户端到端总延迟（\(T_{\text{E2E}} = T_{\text{queue}} + T_{\text{service}}\)”</strong>两个维度：</p>
+        <ol>
+          <li><strong>GPU 单步耗时对 \(B\) 的不敏感区</strong>：如模块 3 所示，在 GQA 模型中权重 \(P_{\text{bytes}}\) 占主导（Llama 2 13B GQA 权重 \(22.68\ \GB\)，单序列 \(\KV\) 仅 \(0.168\ \GB\)）。批大小 \(B\) 从 1 增至 64，单步耗时 \(\TPOT\) 仅从 \(8.0\ \ms\) 温和增加到 \(9.97\ \ms\)（仅增 25%），吞吐却飙升 50 倍以上！</li>
+          <li><strong>静态批处理的排队延迟爆炸</strong>：在线上恒定到达率 \(\lambda\) 下，静态批处理因 Post-EOS 气泡白白浪费了 60%–80% 的有效吞吐，导致系统实际服务率 \(\mu_{\text{static}}\) 极低；一旦 \(\lambda \to \mu_{\text{static}}\)，新到达请求在队外等待前一批长尾请求竣工的排队时间 \(T_{\text{queue}}\) 动辄数秒甚至数十秒——远超那区区 2 毫秒的 \(\TPOT\) 增量！</li>
+          <li><strong>短请求不再陪跑</strong>：即便对已经在批内的短请求而言，静态批处理常要求整批结束后才统一返回（或在资源层面占据槽位拖累后续请求），而连续批处理不仅流式即时返回，更把有效服务率 \(\mu_{\text{cont}}\) 拉升数倍，直接把 \(T_{\text{queue}}\) 压缩至近乎零，从而实现<strong>高吞吐与低端到端延迟的双赢</strong>。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [现代演进 · Chunked Prefill 为什么能让 Decode “免费搭便车”？] 在 H100（屋顶线拐点 \(\AI_{\text{H100}} \approx 295\ \FLOPs/\text{byte}\)）上部署大模型，当前有 64 条活跃 Decode 请求。此时新到达一条 2,048 tokens 的长 Prompt 请求。(1) 若采用朴素 Orca 一次性把 2,048 tokens 塞入当前步，为什么会破坏老用户的体验？(2) 若启用 Sarathi-Serve 风格的 <strong>Chunked Prefill</strong>（设定单步总 token 预算为 576，即每次切 512 个 Prefill token 搭配 64 个 Decode token），请用模块 2 的 \(\MLP\) 算术强度公式说明：为什么这 64 条 Decode 请求几乎“零额外耗时”地搭了 Prefill 的顺风车？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>朴素整段混入的危害</strong>：一次性执行 \(2048 + 64 = 2112\) 个 token 的前向计算完全处于算力受限区，且计算量是常规 64-token 解码步的 30 余倍，单步时间从 ~15 ms 骤增至数百毫秒。由于 64 条 Decode 请求被打包在同一个迭代步内同步等待，全部 64 位正在流式阅读的用户会同时遭遇严重的 <strong>Generation Stall（ITL 尖刺）</strong>。</li>
+          <li><strong>Chunked Prefill 的屋顶线“搭便车”原理解析</strong>：
+            <ul>
+              <li>单独跑 64 条 Decode 时，\(\MLP\) 算术强度 \(\AI_{\MLP} = 64 \ll 295\)，GPU 的 Tensor Core 超过 <strong>78% 处于空等 HBM 搬运权重的闲置状态</strong>；</li>
+              <li>采用 Chunked Prefill 切出 512 个 Prefill token 与 64 个 Decode token 混编后，打包矩阵总行数为 \(N_{\text{tok}} = 512 + 64 = \mathbf{576} &gt; 295\)！权重矩阵依然只需从 HBM 读 1 次，原本被 64 条 Decode 白白闲置掉的 Tensor Core 算力全部被这 512 个 Prefill token 吃满；</li>
+              <li>反过来看，512 个 Prefill token 已经让系统跨过 295 拐点进入算力受限区，多塞进 64 个 Decode token 仅让本步总计算量增加 \(64 / 512 = 12.5\%\)，却换来了 64 位在线用户的连续流畅吐字，同时把单步耗时严格封顶在可接受的 ~30–45 ms 范围内，完美平衡了 \(\TTFT\)、\(\text{ITL}\) 与总吞吐！</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [架构师实战 · 混合业务线的集群调度决策] 你负责运营一个 32 张 H100 的推理集群，同时承载两类截然不同的线上业务：① <strong>实时交互对话</strong>（平均 Prompt 1.5K tokens，输出 300 tokens，严苛 SLA：\(\TTFT &lt; 500\ \ms\)，\(\text{ITL} &lt; 35\ \ms\)）；② <strong>长文档摘要批量任务</strong>（Prompt 高达 32K tokens，输出 400 tokens，高吞吐优先）。如果把两类流量混跑在同一个默认连续批处理实例里会发生什么灾难？对比 <strong>Chunked Prefill</strong> 与 <strong>Prefill-Decode 物理分离（DistServe）</strong>，你会如何为这 32 张 H100 设计生产部署拓扑？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>混跑灾难诊断</strong>：32K 长文档的一次 Prefill 算力极大（注意力二次项 \(O(S^2)\) 更是爆炸），单次前向可能霸占 GPU 超过 1–2 秒！混跑在默认连续批处理下，只要有一条摘要请求进入 Prefill，同卡上所有实时对话用户的 \(\text{ITL}\) 会瞬间飙到 1000+ ms，彻底击穿 35 ms 红线；即便把长文档切成 512-token 的 Chunked Prefill（共 64 个块），由于第 \(k\) 个块都需要反复读取前 \(k-1\) 个块累计高达 32K 的 \(\KV\) Cache，长上下文下的注意力重读带宽开销会显著拖慢每一轮混合迭代！</li>
+          <li><strong>32 卡 H100 生产拓扑设计方案</strong>：
+            <ul>
+              <li><strong>架构主选：Prefill-Decode 物理分离（DistServe 模式）+ 业务优先级队列</strong>。将 32 张 H100 按实测算力/带宽负载比动态切分（例如 8–12 卡作为 <strong>Prefill 专用池</strong>，20–24 卡作为 <strong>Decode 专用池</strong>），内部通过 NVLink / InfiniBand RDMA 传输 \(\KV\) Cache；</li>
+              <li><strong>Prefill 池隔离策略</strong>：对实时交互对话开启最高优先级抢占队列，确保 1.5K Prompt 在 Prefill 池内以极小批量毫秒级算完，死守 \(\TTFT &lt; 500\ \ms\)；32K 长文档摘要在 Prefill 池空闲窗口中开启 Chunked Prefill 消化（防止单个 32K 请求阻塞实时对话的 Prefill 抢占）；</li>
+              <li><strong>Decode 池稳态策略</strong>：完全不执行任何 Prefill，专心以大并发连续批处理配合 PagedAttention（模块 10）与 CUDA Graphs 稳定吐字，轻松将两类业务的 \(\text{ITL}\) 一致压在 20–30 ms 以内，同时吃满 Decode 吞吐与集群 HBM 利用率！</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_08.html"><span class="dir">← 上一模块</span>模块 8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <a class="next" href="module_10.html"><span class="dir">下一模块 →</span>模块 10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </div>
+
+</div></main>
+</body>
+</html>

@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进 · CS336 Lecture 10</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html" class="active">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 8 · 第三部分 · 无损捷径：投机采样与数学证明</div>
+  <h1>投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</h1>
+  <p class="lede">在第二部分（模块 4–7）中，无论 \(\KV\) 压缩、低比特量化还是剪枝蒸馏，本质上都在做同一场交易——用一点点可控的精度损失，去换取访存搬运量的大幅下降。然而，在代码生成、数学推理、金融审计或高保真对齐模型上，许多团队会提出一个近乎苛刻的要求：<strong>“我一个比特的分布偏移都不要——我要输出序列在数学上严格服从原始 70B 大模型 \(q(x_t \mid x_{&lt;t})\) 的精确概率分布，同时速度还得快上 \(2\times\text{–}3\times\)！”</strong> 这听起来像是违背热力学定律的免费午餐，但 <strong>投机采样（Speculative Decoding / Speculative Sampling）</strong> 真的靠两把绝世好剑做到了：第一把是硬件物理之剑——在访存受限的 GPU 上，<strong>并行验证 \(K\) 个 token（类似 Prefill）几乎与串行生成 \(1\) 个 token 一样快</strong>（“checking is faster than generation”）；第二把是概率论之剑——<strong>修改版拒绝采样（Modified Rejection Sampling）</strong>保证了无论草稿模型 \(p\) 多烂、温度 \(T\) 多高，最终输出的每一个 token 都在数学上<strong>百分之百严格服从目标大模型 \(q\)</strong>！本模块将从屋顶线不对称性讲起，逐行拆解 DeepMind 算法伪代码，完成从二元词表 <code>{A, B}</code> 到任意大词表 \(\mathcal{V}\) 的完整无损证明，推导期望接收长度与墙钟加速比公式，精读 Chinchilla 70B/4B 实证曲线，并一路延展至现代推理引擎最前沿的草稿架构革新——<strong>Medusa</strong> 与 <strong>EAGLE</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-asymmetry">物理根基：为什么“并行验证 \(K\) 个 token”几乎与“生成 1 个 token”一样快？</a></li>
+      <li><a href="#sec-paper-sps">论文深读 · Speculative Decoding / Sampling（Leviathan 2022 &amp; Chen 2023）</a></li>
+      <li><a href="#sec-algorithm">算法逐行解剖：修改版拒绝采样与 <code>speculative-sampling-algorithm.png</code> 精读</a></li>
+      <li><a href="#sec-exact-proof">百分之百无损的数学证明：先走通 <code>{A, B}</code>，再证任意词表 \(\mathcal{V}\) 恒等式</a></li>
+      <li><a href="#sec-speedup-math">期望接收 token 数与墙钟加速比公式：\(\mathbb{E}[\#\text{tokens}]\) 与最优窗口 \(K^*\)</a></li>
+      <li><a href="#sec-empirical">Chinchilla 70B/4B 实证战绩与消融剖析：精读 <code>results.png</code> 与 <code>stats.png</code></a></li>
+      <li><a href="#sec-medusa-eagle">生产级草稿模型配对与架构演进：Medusa 与 EAGLE（精读 <code>medusa-eagle.png</code>）</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-asymmetry">1 · 物理根基：为什么“并行验证 \(K\) 个 token”几乎与“生成 1 个 token”一样快？</h2>
+
+  <p>在写下哪怕一行概率公式之前，我们必须先用模块 2 亲手建立的<strong>屋顶线模型（Roofline Model）</strong>回答一个最朴素的物理问题：<strong>如果最终还是要让昂贵的大模型 \(q\) 亲自过目并打分，为什么不直接让大模型 \(q\) 自己一步一步生成，反倒多此一举先请一个小模型 \(p\) 猜 \(K\) 个词再让大模型去验？</strong></p>
+
+  <p>答案就藏在讲稿第 508–511 行那句石破天惊的洞见里：<strong>“In other words, checking is faster than generation.”（验证远快于生成！）</strong></p>
+
+  <p>让我们直接用 H100 的屋顶线算一笔一目了然的硬账（回想模块 2 的精确结论）：</p>
+  <ul>
+    <li><strong>H100 的屋顶线拐点（Accelerator Intensity）</strong>：\(\frac{989\text{ TFLOP/s}}{3.35\text{ TB/s}} \approx \mathbf{295\ \FLOPs/\text{byte}}\)。</li>
+    <li><strong>标准自回归解码（\(B=1, T=1\)）</strong>：每生成一个 token，GPU 都必须把整个 70B 模型的 \(140\ \GB\)（BF16）权重完整地从 HBM 搬进 SRAM 一遍，而 MLP 层的算术强度仅仅是 \(\AI = B\cdot T = \mathbf{1\ \FLOPs/\text{byte}}\)！这意味着 <strong>H100 超过 \(99.6\%\) 的 Tensor Core 算力都在原地空转、干等显存总线把权重慢慢搬完</strong>。如果你要生成 \(K = 4\) 个 token，就得悲惨地把这 \(140\ \GB\) 权重来来回回搬运 <strong>4 整趟</strong>（总计搬运 \(560\ \GB\)）！</li>
+    <li><strong>投机验证（Parallel Verification，\(B=1, T = K+1 = 5\)）</strong>：如果一个小巧飞快的草稿模型 \(p\) 已经把未来 \(K=4\) 个候选词 \(\tilde{x}_1, \tilde{x}_2, \tilde{x}_3, \tilde{x}_4\) 提前猜了出来，我们就可以把当前末尾 token 与这 4 个草稿 token 拼成一条长度为 \(K+1 = 5\) 的短序列，像 <strong>Prefill 阶段一样一次性喂给大模型 \(q\) 做单次前向传播</strong>！凭借 Transformer 的因果注意力掩码（Causal Mask），大模型只需把 \(140\ \GB\) 权重从 HBM 搬运 <strong>1 趟</strong>，顺手就把算术强度从 \(1\) 抬高到 \(5\)（依然远低于 \(295\) 的算力天花板！），在<strong>几乎与解码单个 token 完全相同的墙钟时间（Wall-Clock Time）</strong>内，一次性吐出全部 <strong>\(K+1 = 5\) 组完整的词表概率分布</strong>！</li>
+  </ul>
+
+  <div class="formula">\[
+    \underbrace{t_q(T = K+1) \;\approx\; t_q(T = 1)}_{\text{只要 } B(K+1) \ll 295\text{，并行验证 } K+1 \text{ 个 token 几乎零额外时间！}}
+    \qquad\text{vs.}\qquad
+    \underbrace{t_q^{\text{seq}}(K\text{ tokens}) \;=\; K \cdot t_q(T = 1)}_{\text{串行解码搬运 } K \text{ 趟权重，耗时严格线性膨胀 } K\times}
+  \]<small>这就像一个极其忙碌的顶级专家（目标大模型 \(q\)）每天光把整座图书馆的参考书搬上桌面就要花 14 毫秒：如果让实习生（草稿模型 \(p\)）先花 2 毫秒草拟 4 个词，专家搬一次书就能顺手一口气审完这 4 个词并在末尾补写第 5 个词——<strong>原本要搬 5 趟书（70 ms）的活，现在只搬 1 趟书（14 ms）外加实习生的几毫秒草稿费就干完了！</strong></small></div>
+
+  <div class="insight">
+    <span class="tag">计算机体系结构的绝妙映射 · CPU 分支预测（Speculative Execution）</span>
+    正如讲稿末尾（<code>main()</code> 第 59 行）专门点出的系统思想传承：投机采样在灵魂深处就是现代乱序执行 CPU 的 <strong>分支预测与投机执行（Branch Prediction &amp; Speculative Execution）</strong>！CPU 遇到条件分支时，不会傻傻停下来等昂贵的内存加载算完分支条件，而是用廉价的分支预测器（Branch Predictor ↔ 草稿模型 \(p\)）大胆猜一条路径提前往下跑，等真实条件就绪后并行核验（Target Verify ↔ 目标模型 \(q\)）：猜对了就瞬间赚到好几个周期的指令吞吐；猜错了就优雅回滚（Flush Pipeline ↔ 截断错误后缀并回退 \(\KV\) Cache）——<strong>对外呈现的计算结果永远百分百精确无误！</strong>
+  </div>
+
+  <div class="diagram-box" id="fig-draft-verify-timeline">
+    <svg viewBox="0 0 840 310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="标准串行自回归解码与投机采样并行验证时间轴对比图">
+      <rect x="0" y="0" width="840" height="310" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 8-1：屋顶线不对称性实战——标准串行解码（搬 5 趟权重）vs 投机采样（K=4 草稿 + 搬 1 趟权重并行验证）</text>
+
+      <!-- Track 1: Naive Autoregressive Decoding -->
+      <rect x="24" y="44" width="792" height="106" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="38" y="65" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">A. 标准自回归解码（ArS）：生成 5 个 token 必须串行执行 5 次大模型前向（每次搬运全量权重，AI ≈ 1）</text>
+
+      <!-- 5 serial target blocks: each 136px wide, gap 8px, total 712px -->
+      <g transform="translate(38,78)">
+        <rect x="0" y="0" width="136" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="68" y="19" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">Target q (T=1)</text>
+        <text x="68" y="34" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#4d4736">14.1 ms → x₁</text>
+
+        <rect x="146" y="0" width="136" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="214" y="19" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">Target q (T=1)</text>
+        <text x="214" y="34" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#4d4736">14.1 ms → x₂</text>
+
+        <rect x="292" y="0" width="136" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="360" y="19" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">Target q (T=1)</text>
+        <text x="360" y="34" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#4d4736">14.1 ms → x₃</text>
+
+        <rect x="438" y="0" width="136" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="506" y="19" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">Target q (T=1)</text>
+        <text x="506" y="34" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#4d4736">14.1 ms → x₄</text>
+
+        <rect x="584" y="0" width="136" height="44" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+        <text x="652" y="19" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">Target q (T=1)</text>
+        <text x="652" y="34" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#4d4736">14.1 ms → x₅</text>
+      </g>
+      <text x="760" y="140" text-anchor="end" font-family="monospace" font-size="9.5" font-weight="700" fill="#a1522c">总耗时 = 5 × 14.1 = 70.5 ms（搬运 5× 模型权重）</text>
+
+      <!-- Track 2: Speculative Sampling (K=4) -->
+      <rect x="24" y="162" width="792" height="122" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="38" y="183" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">B. 投机采样（SpS, K=4）：小草稿 p 连猜 4 词（~8.2 ms）+ 大模型 q 单次并行审 5 组分布（~14.6 ms）</text>
+
+      <g transform="translate(38,196)">
+        <!-- 4 tiny draft boxes -->
+        <rect x="0" y="0" width="38" height="44" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.1"/>
+        <text x="19" y="19" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#7a5d17">p</text>
+        <text x="19" y="34" text-anchor="middle" font-family="monospace" font-size="8.2" fill="#4d4736">x̃₁</text>
+
+        <rect x="42" y="0" width="38" height="44" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.1"/>
+        <text x="61" y="19" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#7a5d17">p</text>
+        <text x="61" y="34" text-anchor="middle" font-family="monospace" font-size="8.2" fill="#4d4736">x̃₂</text>
+
+        <rect x="84" y="0" width="38" height="44" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.1"/>
+        <text x="103" y="19" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#7a5d17">p</text>
+        <text x="103" y="34" text-anchor="middle" font-family="monospace" font-size="8.2" fill="#4d4736">x̃₃</text>
+
+        <rect x="126" y="0" width="38" height="44" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.1"/>
+        <text x="145" y="19" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#7a5d17">p</text>
+        <text x="145" y="34" text-anchor="middle" font-family="monospace" font-size="8.2" fill="#4d4736">x̃₄</text>
+
+        <!-- Arrow -->
+        <line x1="169" y1="22" x2="186" y2="22" stroke="#1f5a4c" stroke-width="1.6"/>
+        <polygon points="186,18 194,22 186,26" fill="#1f5a4c"/>
+
+        <!-- Single parallel target verify block (144px wide — almost identical to 136px!) -->
+        <rect x="198" y="0" width="152" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+        <text x="274" y="18" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">Target q 并行前向 (T=5)</text>
+        <text x="274" y="34" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#2a251d">1 趟搬运 → 输出 K+1=5 组 logits</text>
+
+        <!-- Bracket showing massive time saved -->
+        <rect x="366" y="0" width="354" height="44" rx="5" fill="#f0edf8" stroke="#605690" stroke-dasharray="4 3" stroke-width="1.1"/>
+        <text x="543" y="18" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4f4678">省下 ~47.7 ms（理论最高 3.1× 加速！）</text>
+        <text x="543" y="34" text-anchor="middle" font-family="sans-serif" font-size="8.8" fill="#4d4736">全过 → 得 x₁..x₄ + 赠送 x₅（5 词）；若第 j 词被拒 → 得 j 词（≥1 词）</text>
+      </g>
+
+      <text x="38" y="266" font-family="sans-serif" font-size="9.4" fill="#4d4736">关键边界条件：一旦大批量并发使得 B×(K+1) 逼近或超过 H100 屋顶线拐点 295，验证阶段本身进入 compute-bound，加速红利随之收窄！</text>
+      <text x="420" y="300" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">核心本质：用“小模型串行猜测”把“大模型串行访存（AI=1）”转化为“大模型并行验证（AI=K+1）”</text>
+    </svg>
+    <div class="diagram-cap">图 8-1：以 DeepMind Chinchilla 70B（目标 \(q\)，单步 \(14.1\ \ms\)）与 4B（草稿 \(p\)，单步约 \(2.05\ \ms\)）在 \(K=4\) 下的真实耗时为例对比。标准自回归生成 5 个 token 必须搬运 5 趟 70B 权重、耗时 \(70.5\ \ms\)；而投机采样每轮循环总耗时仅约 \(22.8\ \ms\)（4 次小草稿 + 1 次大模型并行验证），在全部接受时一次性产出 <strong>\(K+1 = 5\) 个严格来自 \(q\) 的 token</strong>！同时注意下方红线警示：投机采样在低批量（\(B\) 小、深度 memory-bound）下收益最大，当高并发大批量使 \(B(K+1) \gtrsim 295\) 时，大模型验证自身不再“免费”。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=341">step 341</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=342">step 342</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=343">step 343</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=344">step 344</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=345">step 345</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=346">step 346</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=347">step 347</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-paper-sps">2 · 论文深读 · Speculative Decoding / Sampling（Leviathan 2022 &amp; Chen 2023）</h2>
+
+  <p>在学术史上，投机采样最美妙的“双星闪耀”发生在 2022 年底至 2023 年初：Google Research（Leviathan et al., 2022-11）与 DeepMind（Chen et al., 2023-02）几乎在同一时期独立发明了这套完全等价的修改版拒绝采样算法（前者称其为 <strong>Speculative Decoding</strong>，后者称其为 <strong>Speculative Sampling, SpS</strong>），并在 Chinchilla 70B 与 T5-XXL 上双双兑现了 \(2\times\text{–}3.4\times\) 的无损墙钟加速！讲稿第 513 行将两篇开创性文献并列引用，我们把它们合并进一张深读卡片系统掌握：</p>
+
+  <div class="paper-card" id="card-speculative-2022-2023">
+    <h3>Fast Inference from Transformers via Speculative Decoding &amp; Accelerating Large Language Model Decoding with Speculative Sampling</h3>
+    <div class="paper-meta">
+      <span class="org">Google Research</span> · Yaniv Leviathan, Matan Kalman, Yossi Matias · ICML 2023 (arXiv 2022-11-30) · <a href="https://arxiv.org/abs/2211.17192">arXiv:2211.17192</a><br>
+      <span class="org">DeepMind</span> · Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau, Laurent Sifre, John Jumper · arXiv 2023-02-02 · <a href="https://arxiv.org/abs/2302.01318">arXiv:2302.01318</a>
+    </div>
+    <div class="tldr">一句话定位：现代大模型无损加速的奠基双璧——首次将“廉价草稿模型多步猜测 + 目标大模型单步并行验证”与“保分布的修改版拒绝采样（含残差重采样与末尾赠送 token）”结合，在不改动目标模型权重、不损失哪怕 0.01% 分布精度的前提下，在 70B 级大模型上实现 \(2\times\text{–}3\times\) 端到端低延迟提速。</div>
+
+    <h4>历史源流与核心突破（超越 2018 年 Blockwise Parallel Decoding）</h4>
+    <p>早在 2018 年，Stern et al.（Google）就提出过只适用于 <strong>贪心解码（Greedy Decoding，\(T=0\)）</strong> 的 <em>Blockwise Parallel Decoding</em>：贪心解码下校验极其简单——只要草稿猜的词 \(\tilde{x}_t\) 恰好等于目标模型的 \(\arg\max q\) 就收下，不等就替换成 \(\arg\max q\)。但真实世界的聊天、代码、摘要与强化学习采样几乎都使用 <strong>非零温度随机采样（Temperature / Top-\(p\) Nucleus Sampling）</strong>！如果直接套用朴素拒绝采样，一旦拒绝就得从头重抽，在最坏情况下可能死循环多次，完全违背低延迟目标。Leviathan et al. 与 Chen et al. 共同攻克了这一核心难题：<strong>在首次拒绝处，直接从归一化残差分布 \(r(x) = \operatorname{norm}(\max(0, q(x) - p(x)))\) 补抽一个精确修正 token 并立刻结束本轮校验</strong>，从而<strong>数学上同时锁死了两个硬保证</strong>：</p>
+    <ul>
+      <li><strong>确定性进度下界</strong>：每轮大模型验证<strong>必然至少前进 1 个 token</strong>（即便第 1 个草稿词就被拒，残差重采样仍产出一个有效 token），绝不原地踏步；最多前进 <strong>\(K+1\) 个 token</strong>（\(K\) 个草稿全过 + 免费赠送第 \(K+1\) 个 token）。</li>
+      <li><strong>任意采样策略 100% 分布无损</strong>：无论是纯随机采样、温度缩放 \(T\)、Top-\(k\) 还是 Nucleus Top-\(p\)，只要将截断/温度变换先作用在 \(p, q\) 得到有效分布，修改版拒绝采样输出的边缘分布与直接从目标分布 \(q\) 采样<strong>逐元素完全恒等</strong>！</li>
+    </ul>
+
+    <h4>两篇论文的互补贡献</h4>
+    <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>维度</th><th>Leviathan et al. (Google, 2022)</th><th>Chen et al. (DeepMind, 2023)</th></tr></thead>
+      <tbody>
+        <tr><td><strong>术语命名</strong></td><td>Speculative Decoding（投机解码，窗口记为 \(\gamma\)）</td><td>Speculative Sampling / SpS（投机采样，窗口记为 \(K\)，本讲采用此记号）</td></tr>
+        <tr><td><strong>核心理论推导</strong></td><td>给出期望接受率 \(\beta = 1 - D_{\text{TV}}(p, q)\)（总变差距离！）、期望产出 \(\frac{1-\alpha^{\gamma+1}}{1-\alpha}\) 与完整加速比公式</td><td>给出清晰的 Algorithm 2 伪代码（即讲稿 <code>speculative-sampling-algorithm.png</code>）与大规模 70B 分布式 TPU 实战剖析</td></tr>
+        <tr><td><strong>旗舰实验验证</strong></td><td>T5-XXL (11B) + T5-Small/Base/Large；LaMDA 137B；实现 <strong>\(2\times\text{–}3.4\times\)</strong> 加速</td><td><strong>Chinchilla 70B + 4B 草稿</strong>（4× TPU v4，\(B=1, K=4\)）：XSum <strong>\(1.92\times\text{–}2.01\times\)</strong>、HumanEval <strong>\(2.46\times\)</strong></td></tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=348">step 348</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=349">step 349</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=350">step 350</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=351">step 351</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=352">step 352</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-algorithm">3 · 算法逐行解剖：修改版拒绝采样与 <code>speculative-sampling-algorithm.png</code> 精读</h2>
+
+  <p>下面我们把讲稿第 519 行展示的 DeepMind 原论文 Algorithm 2（<code>images/speculative-sampling-algorithm.png</code>）完整铺开，逐行精读每一条语句的执行逻辑与工程细节，并顺手把原论文伪代码中暗藏的 3 处下标笔误当场揪出来！</p>
+
+  <div class="diagram-box">
+    <img src="images/speculative-sampling-algorithm.png" alt="DeepMind Chen et al. 2023 Algorithm 2 投机采样完整伪代码">
+    <div class="diagram-cap">图 8-2（课程原图 <code>images/speculative-sampling-algorithm.png</code>）：Chen et al. (2023) 原论文 Algorithm 2 完整伪代码。外层 <code>while n &lt; T</code> 循环每迭代一次包含四大动作：① 草稿模型 \(p\) 自回归连猜 \(K\) 步生成 \(\tilde{x}_1, \dots, \tilde{x}_K\)；② 目标模型 \(q\) <strong>单次并行前向</strong>同时算出 \(K+1\) 组条件分布 \(q(x \mid x_1,\dots,x_n),\dots,q(x \mid x_1,\dots,x_n,\tilde{x}_1,\dots,\tilde{x}_K)\)；③ 从 \(t=1\) 到 \(K\) 逐位抽 \(r \sim U[0,1]\)，以概率 \(\min\big(1, \frac{q(\tilde{x}_t \mid \cdot)}{p(\tilde{x}_t \mid \cdot)}\big)\) 接受草稿，一旦某步被拒则立刻从归一化残差分布 \((q - p)_+\) 补抽一个修正词并跳出内循环；④ 若 \(K\) 个草稿<strong>全部通过</strong>，直接利用早就白算好的第 \(K+1\) 组分布免费赠送采样一个额外 token \(x_{n+K+1} \sim q(\cdot \mid x_1,\dots,x_n,\tilde{x}_1,\dots,\tilde{x}_K)\)。</div>
+  </div>
+
+  <h3>四步走逐行精讲（附零 Bug 工业级规范写法）</h3>
+
+  <p>记当前已经确认（Committed）的前缀序列为 \(x_{1:n}\)，本轮前瞻窗口长度为 \(K\)：</p>
+  <ol>
+    <li><strong>阶段一 · 草稿自回归猜测（Drafting）</strong>：用廉价草稿模型 \(p\) 串行跑 \(K\) 步解码，依次采样 \(\tilde{x}_t \sim p_t(\cdot) \triangleq p(\cdot \mid x_{1:n}, \tilde{x}_{1:t-1})\)（\(t = 1,\dots,K\)），并把每一步的完整概率分布 \(p_t\) 缓存下来备用。</li>
+    <li><strong>阶段二 · 目标模型单次并行验证（Parallel Target Scoring）</strong>：将 \((x_n, \tilde{x}_1, \dots, \tilde{x}_K)\)（实际喂入新产生的 \(K\) 个草稿 token 及末尾触发位置，复用前缀 \(x_{1:n-1}\) 的 \(\KV\) Cache）一次性送入目标大模型 \(q\) 做单次前向，并行得到全部 <strong>\(K+1\) 组条件概率分布</strong>：
+      \[q_1(\cdot) = q(\cdot \mid x_{1:n}), \quad q_2(\cdot) = q(\cdot \mid x_{1:n}, \tilde{x}_1), \quad \dots, \quad q_{K+1}(\cdot) = q(\cdot \mid x_{1:n}, \tilde{x}_{1:K})\]
+    </li>
+    <li><strong>阶段三 · 顺序核验与首次拒绝处残差重采样（Modified Rejection Verification）</strong>：令被接受计数器 \(m \leftarrow 0\)，对 \(t = 1, \dots, K\) 依次检验：
+      <ul>
+        <li>抽独立均匀随机数 \(r_t \sim U[0, 1]\)，计算接受阈值 \(\alpha_t = \min\!\left(1,\; \dfrac{q_t(\tilde{x}_t)}{p_t(\tilde{x}_t)}\right)\)。</li>
+        <li><strong>若 \(r_t &lt; \alpha_t\)（接受！）</strong>：正式落盘 \(x_{n+t} \leftarrow \tilde{x}_t\)，令 \(m \leftarrow m + 1\)，继续检验下一个位置 \(t+1\)。注意：只要大模型觉得这个草稿词比草稿自己认为的还合理（\(q_t(\tilde{x}_t) \ge p_t(\tilde{x}_t)\)），则 \(\alpha_t = 1\)，<strong>100% 直接放行</strong>；只有当草稿“过度自信/超采”了某个词（\(p_t(\tilde{x}_t) &gt; q_t(\tilde{x}_t)\)）时，才以比例 \(q_t/p_t\) 放行，以 \(1 - q_t/p_t\) 概率驳回！</li>
+        <li><strong>若 \(r_t \ge \alpha_t\)（首次拒绝！）</strong>：立刻作废 \(\tilde{x}_t, \dots, \tilde{x}_K\) 以及它们在目标模型中对应的尾部 \(\KV\) Cache，并在第 \(t\) 位从<strong>归一化残差分布</strong>补抽一个精确的修正 token：
+          \[x_{n+t} \sim r_t^{\text{res}}(x) \;\triangleq\; \operatorname{norm}\!\Big(\max\big(0,\; q_t(x) - p_t(x)\big)\Big) \;=\; \frac{\max\big(0,\; q_t(x) - p_t(x)\big)}{\sum_{x' \in \mathcal{V}} \max\big(0,\; q_t(x') - p_t(x')\big)}\]
+          随后令 \(n \leftarrow n + t\)（本轮共前进 \(t = m+1 \ge 1\) 个 token），<strong>直接跳出验证循环</strong>进入下一轮！</li>
+      </ul>
+    </li>
+    <li><strong>阶段四 · 全票通过的“免费赠送第 \(K+1\) 词”（Bonus Token）</strong>：如果循环完整跑完、全部 \(K\) 个草稿都过关（\(m = K\)），千万别浪费阶段二里顺手已经算好的第 \(K+1\) 组分布 \(q_{K+1}(\cdot)\)！直接从 \(q_{K+1}\) 再白赚一个 token：\(x_{n+K+1} \sim q_{K+1}(\cdot)\)，令 \(n \leftarrow n + K + 1\)。这样每轮产出严格落在 <strong>\([1,\; K+1]\)</strong> 闭区间内！</li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">CS336 法医级勘误 · 原论文 Algorithm 2（图 8-2）中的三处细微伪代码笔误！</span>
+    自己从零实现论文算法时，切忌照抄伪代码不加审视——细读图 8-2 中 Chen et al. (2023) 的原始印刷体，你会发现竟藏着 <strong>3 处下标与记号小 Bug</strong>：<br>
+    1. <strong>双倍递增陷阱</strong>：内循环是 <code>for t = 1 : K do</code>，接受分支却写了 <code>Set x_{n+t} ← x̃_t and n ← n + 1</code>——如果把循环变量 \(t\) 和指针 \(n\) 同时加 1，下一轮的 \(n+t\) 会一下跳过 2 个位置！（正确做法是用固定起点 \(n_0\) 索引 \(x_{n_0+t}\)，循环结束后再统一更新 \(n\)，或者直接写 <code>x_{n+1} ← x̃_t; n ← n + 1</code>）。<br>
+    2. <strong>else 分支漏更指针 \(n\)</strong>：在拒绝分支 <code>sample x_{n+t} ~ (q - p)_+ and exit for loop</code> 后忘记写更新 <code>n ← n + t</code>（并且同样忘记注明需丢弃草稿与目标模型多余的尾部 \(\KV\) Cache）。<br>
+    3. <strong>条件概率简写</strong>：判断条件里的 \(\frac{q(x|\dots)}{p(x|\dots)}\) 省略了代入草稿词 \(x = \tilde{x}_t\)，且 \((q - p)_+\) 隐含了归一化操作 \(\operatorname{norm}(\max(0, q-p))\)。<br>
+    这就是 CS336 倡导 <em>“understanding via building”</em> 的魅力——只有真正打算把它写成可运行代码，你才会一眼识破顶会原论文里的印刷小坑！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=353">step 353</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=354">step 354</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=355">step 355</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=356">step 356</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-exact-proof">4 · 百分之百无损的数学证明：先走通 <code>{A, B}</code>，再证任意词表 \(\mathcal{V}\) 恒等式</h2>
+
+  <p>这是整讲最优雅、最令人拍案叫绝的数学时刻！无论草稿模型 \(p\) 是 8B 的聪明小弟，还是一个瞎猜乱蒙的随机均匀分布，为什么这套“按 \(\min(1, q/p)\) 接收 + 按 \(\operatorname{norm}(\max(0, q-p))\) 残差补抽”的流程，就能保证最终输出随机变量 \(X\) 的分布<strong>严格等于目标模型 \(q\)</strong>？</p>
+
+  <h3>热身实战：讲稿中的二元词表 <code>{A, B}</code> 直观证明（<code>lecture_10.py</code> L524–532）</h3>
+
+  <p>先跟随讲稿一步步走通只有两个词 \(\mathcal{V} = \{A, B\}\) 的极简情形。设目标分布为 \([q(A), q(B)]\)，草稿分布为 \([p(A), p(B)]\)，且满足 \(q(A)+q(B)=1,\; p(A)+p(B)=1\)。不失一般性，假设草稿<strong>过度采样了 \(A\)</strong>，即 \(p(A) &gt; q(A)\)（比如 \(q = [0.4, 0.6],\; p = [0.7, 0.3]\)），由概率和为 1 必然立即推出草稿<strong>欠采样了 \(B\)</strong>，即 \(p(B) &lt; q(B)\)：</p>
+
+  <ul>
+    <li><strong>两个词的接受概率</strong>：
+      <ul>
+        <li>若草稿抽中 \(A\)（超采词）：接受概率为 \(\min\!\left(1, \frac{q(A)}{p(A)}\right) = \dfrac{q(A)}{p(A)} &lt; 1\)；拒绝概率为 \(1 - \dfrac{q(A)}{p(A)}\)。</li>
+        <li>若草稿抽中 \(B\)（欠采词）：接受概率为 \(\min\!\left(1, \frac{q(B)}{p(B)}\right) = \mathbf{1}\)（永远不被拒绝！）。</li>
+      </ul>
+    </li>
+    <li><strong>归一化残差分布 \(r(x) = \operatorname{norm}(\max(0, q(x)-p(x)))\)</strong>：
+      <ul>
+        <li>\(A\) 的非负残差为 \(\max(0, q(A) - p(A)) = 0\)；</li>
+        <li>\(B\) 的非负残差为 \(\max(0, q(B) - p(B)) = q(B) - p(B) &gt; 0\)；</li>
+        <li>归一化（除以总和 \(q(B) - p(B)\)）后，残差分布恰好就是 <strong>\([r(A), r(B)] = [0,\; 1]\)</strong>！（注：讲稿第 529 行 <code>Residual probabilities max(q-p, 0): [0, 1]</code> 隐去了归一化分母，严格写法是 \(\operatorname{norm}(\max(0, q-p)) = [0, 1]\)，即一旦发生拒绝，\(100\%\) 改抽欠采词 \(B\)！）</li>
+      </ul>
+    </li>
+    <li><strong>用全概率公式核对最终输出概率</strong>：
+      <div class="formula">\[
+        \begin{aligned}
+          P(X = A) &= \underbrace{p(A) \cdot \frac{q(A)}{p(A)}}_{\text{草稿抽 }A\text{ 且被接受}} \;+\; \underbrace{p(A)\!\left(1 - \frac{q(A)}{p(A)}\right) \cdot 0}_{\text{草稿抽 }A\text{ 被拒后残差抽 }A} \;+\; \underbrace{p(B) \cdot (1 - 1) \cdot 0}_{\text{草稿抽 }B\text{ 绝不被拒}} \;=\; \mathbf{q(A)} \\[6pt]
+          P(X = B) &= \underbrace{p(B) \cdot 1}_{\text{草稿抽 }B\text{ 直接接受}} \;+\; \underbrace{p(A) \cdot \left(1 - \frac{q(A)}{p(A)}\right) \cdot 1}_{\text{草稿抽 }A\text{ 被拒后残差改抽 }B} \;=\; p(B) + p(A) - q(A) \;=\; 1 - q(A) \;=\; \mathbf{q(B)}
+        \end{aligned}
+      \]<small>看！上面那个 \(p(A) - q(A)\) 多抽出来的“溢出质量”，被拒绝阀门精准截留下来，一滴不漏地倒进了欠采词 \(B\) 的水池里，恰好把 \(p(B)\) 补齐到 \(q(B)\)！</small></div>
+    </li>
+  </ul>
+
+  <h3>严格定理：任意大规模词表 \(\mathcal{V}\)（如 \(|\mathcal{V}| = 128{,}000\)）的完备证明</h3>
+
+  <p>现在把这一优美的“溢水补洼”守恒律推广到任意有限词表 \(\mathcal{V}\)（并由数学归纳法自然延伸至整条长度为 \(T\) 的自回归序列，因为每一步的条件分布精确相等，乘积联合分布必然精确相等！）。</p>
+
+  <p><strong>引理（总拒绝概率等于非负残差总质量，即总变差距离 \(D_{\text{TV}}(p, q)\)）</strong>：在任意单步位置，设事件 \(\text{Accept}\) 为草稿 \(\tilde{x} \sim p\) 被接受，事件 \(\text{Reject}\) 为其被拒绝。先算总接受概率 \(\beta\)：</p>
+
+  <div class="formula">\[
+    \beta \;\triangleq\; P(\text{Accept})
+    \;=\; \sum_{x \in \mathcal{V}} p(x)\,\min\!\left(1,\; \frac{q(x)}{p(x)}\right)
+    \;=\; \sum_{x \in \mathcal{V}} \min\big(p(x),\; q(x)\big)
+  \]<small>这里约定当 \(p(x)=0\) 时 \(p(x)\min(1, q(x)/p(x)) = 0 = \min(0, q(x))\)，因此无需担忧分母为零！</small></div>
+
+  <p>于是，<strong>总拒绝概率 \(1 - \beta\)</strong> 满足一个堪称艺术品的恒等式：</p>
+
+  <div class="formula">\[
+    \begin{aligned}
+      P(\text{Reject}) \;=\; 1 - \beta
+      &= \sum_{x \in \mathcal{V}} q(x) - \sum_{x \in \mathcal{V}} \min\big(p(x), q(x)\big) \\
+      &= \sum_{x \in \mathcal{V}} \Big(q(x) - \min\big(p(x), q(x)\big)\Big)
+       \;=\; \sum_{x \in \mathcal{V}} \max\big(0,\; q(x) - p(x)\big) \;\triangleq\; Z
+    \end{aligned}
+  \]<small>注意这步变形只用到了恒等式 \(q - \min(p, q) = \max(0, q - p)\)！由此可见：<strong>总拒绝概率 \(P(\text{Reject}) = 1 - \beta\) 与残差分布的归一化分母 \(Z = \sum_{x'} \max(0, q(x') - p(x'))\) 严格相等！</strong>同时，由于对称性 \(\sum_x \max(0, q(x)-p(x)) = \sum_x \max(0, p(x)-q(x)) = \frac{1}{2}\sum_x |q(x)-p(x)| = D_{\text{TV}}(p, q)\)，所以单步期望接受率恰好是 <strong>\(\beta = 1 - D_{\text{TV}}(p, q)\)</strong>！</small></div>
+
+  <p><strong>主定理（精确分布恒等式 \(P(X = x) = q(x)\)）</strong>：若 \(Z = 0\)，则 \(p \equiv q\)，每步必接受且直接服从 \(q\)。若 \(Z &gt; 0\)，对任意词 \(x \in \mathcal{V}\)，输出 \(X = x\) 仅有两种互斥途径——“草稿抽中 \(x\) 并被接受”或“草稿被拒且残差重采样抽中 \(x\)”：</p>
+
+  <div class="formula">\[
+    \begin{aligned}
+      P(X = x)
+      &= P(\tilde{x} = x \;\land\; \text{Accept}) \;+\; P(\text{Reject}) \cdot r(x) \\[4pt]
+      &= p(x)\,\min\!\left(1,\; \frac{q(x)}{p(x)}\right) \;+\; Z \cdot \frac{\max\big(0,\; q(x) - p(x)\big)}{Z} \\[4pt]
+      &= \min\big(p(x),\; q(x)\big) \;+\; \max\big(0,\; q(x) - p(x)\big) \\[4pt]
+      &= \begin{cases}
+          q(x) + 0 = \mathbf{q(x)}, & \text{若 } p(x) \ge q(x)\text{（超采区）} \\[4pt]
+          p(x) + \big(q(x) - p(x)\big) = \mathbf{q(x)}, & \text{若 } p(x) &lt; q(x)\text{（欠采区）}
+         \end{cases}
+      \;\;\equiv\;\; \mathbf{q(x)} \qquad \blacksquare
+    \end{aligned}
+  \]<small><strong>证毕！</strong>分子分母中的 \(Z = P(\text{Reject})\) 精准相消，无论 \(x\) 落在超采区还是欠采区，两项之和恒等于 \(q(x)\)。进而，由于第 \(t\) 步给定正确前缀 \(x_{1:n+t-1}\) 下的条件分布恒等于 \(q(\cdot \mid x_{1:n+t-1})\)，且拒绝后立刻截断后续草稿、全接受后额外赠送的第 \(K+1\) 词本来就抽自 \(q_{K+1}\)，整条生成序列的联合分布 \(\prod_{i} q(x_i \mid x_{&lt;i})\) 与标准自回归采样<strong>百分之百严格同分布</strong>！</small></div>
+
+  <div class="diagram-box" id="fig-rejection-geometry">
+    <svg viewBox="0 0 840 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="修改版拒绝采样与残差分布面积守恒几何示意图">
+      <rect x="0" y="0" width="840" height="300" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 8-3：修改版拒绝采样的“面积守恒”几何直觉——截留的超采面积 ≡ 补齐的欠采残差面积（Z = 1 - β）</text>
+
+      <!-- Left Panel: 4-token bar chart comparing p(x) and q(x) -->
+      <rect x="24" y="42" width="490" height="222" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="269" y="62" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">示例 4 词词表：草稿分布 p = [0.45, 0.25, 0.20, 0.10] vs 目标分布 q = [0.25, 0.35, 0.15, 0.25]</text>
+
+      <!-- Baseline y=224, max height 140px = prob 0.50 (280px per 1.0) -->
+      <line x1="68" y1="224" x2="488" y2="224" stroke="#4d4736" stroke-width="1.2"/>
+      <g stroke="#e5dfd0" stroke-width="0.8">
+        <line x1="68" y1="196" x2="488" y2="196"/>
+        <line x1="68" y1="168" x2="488" y2="168"/>
+        <line x1="68" y1="140" x2="488" y2="140"/>
+        <line x1="68" y1="112" x2="488" y2="112"/>
+        <line x1="68" y1="84" x2="488" y2="84"/>
+      </g>
+      <g font-family="monospace" font-size="8.5" fill="#78705d" text-anchor="end">
+        <text x="62" y="87">0.50</text>
+        <text x="62" y="115">0.40</text>
+        <text x="62" y="143">0.30</text>
+        <text x="62" y="171">0.20</text>
+        <text x="62" y="199">0.10</text>
+        <text x="62" y="227">0.00</text>
+      </g>
+
+      <!-- Token 1: p=0.45 (126px, y=98), q=0.25 (70px, y=154). Accepted overlap min=0.25 (teal), excess p-q=0.20 (red striped) -->
+      <rect x="94" y="154" width="60" height="70" fill="#1f5a4c" opacity="0.82"/>
+      <rect x="94" y="98" width="60" height="56" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="3 2"/>
+      <text x="124" y="124" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="700" fill="#a1522c">拒 -0.20</text>
+      <text x="124" y="192" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="700" fill="#ffffff">收 0.25</text>
+      <text x="124" y="240" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">词 A (超采)</text>
+
+      <!-- Token 2: p=0.25 (70px, y=154), q=0.35 (98px, y=126). Accepted min=0.25 (teal), deficit q-p=0.10 (gold/green fill) -->
+      <rect x="196" y="154" width="60" height="70" fill="#1f5a4c" opacity="0.82"/>
+      <rect x="196" y="126" width="60" height="28" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="226" y="143" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="700" fill="#7a5d17">补 +0.10</text>
+      <text x="226" y="192" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="700" fill="#ffffff">收 0.25</text>
+      <text x="226" y="240" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">词 B (欠采)</text>
+
+      <!-- Token 3: p=0.20 (56px, y=168), q=0.15 (42px, y=182). Accepted min=0.15, excess p-q=0.05 -->
+      <rect x="298" y="182" width="60" height="42" fill="#1f5a4c" opacity="0.82"/>
+      <rect x="298" y="168" width="60" height="14" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="3 2"/>
+      <text x="328" y="163" text-anchor="middle" font-family="monospace" font-size="8.3" font-weight="700" fill="#a1522c">拒 -0.05</text>
+      <text x="328" y="206" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="700" fill="#ffffff">收 0.15</text>
+      <text x="328" y="240" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">词 C (超采)</text>
+
+      <!-- Token 4: p=0.10 (28px, y=196), q=0.25 (70px, y=154). Accepted min=0.10, deficit q-p=0.15 -->
+      <rect x="400" y="196" width="60" height="28" fill="#1f5a4c" opacity="0.82"/>
+      <rect x="400" y="154" width="60" height="42" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="430" y="178" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="700" fill="#7a5d17">补 +0.15</text>
+      <text x="430" y="213" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="700" fill="#ffffff">收 0.10</text>
+      <text x="430" y="240" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">词 D (欠采)</text>
+
+      <!-- Curved flow arrows from red excess to gold deficit -->
+      <path d="M 154 114 Q 190 92 222 122" fill="none" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="3 2"/>
+      <polygon points="219,124 225,125 224,119" fill="#a1522c"/>
+      <path d="M 358 174 Q 380 144 398 164" fill="none" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="3 2"/>
+      <polygon points="395,166 401,167 400,161" fill="#a1522c"/>
+
+      <!-- Right Panel: Exact numeric conservation ledger -->
+      <rect x="530" y="42" width="286" height="222" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="673" y="63" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">精确质量守恒账本</text>
+
+      <rect x="546" y="76" width="254" height="48" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+      <text x="556" y="93" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">① 绿色重叠区 = 直接接受概率 β</text>
+      <text x="556" y="112" font-family="monospace" font-size="9" fill="#2a251d">β = 0.25 + 0.25 + 0.15 + 0.10 = 0.75</text>
+
+      <rect x="546" y="132" width="254" height="54" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+      <text x="556" y="149" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">② 红色虚线区 = 截留总拒绝质量 Z</text>
+      <text x="556" y="166" font-family="monospace" font-size="8.8" fill="#2a251d">拒绝 = 0.20(A) + 0.05(C) = 0.25 = 1-β</text>
+      <text x="556" y="180" font-family="monospace" font-size="8.8" fill="#7a5d17">欠采 = 0.10(B) + 0.15(D) = 0.25 ≡ Z!</text>
+
+      <rect x="546" y="194" width="254" height="58" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.9"/>
+      <text x="556" y="211" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#7a5d17">③ 残差重采样分布 r = norm(max(0, q-p))</text>
+      <text x="556" y="227" font-family="monospace" font-size="8.8" fill="#2a251d">r = [0, 0.10/0.25, 0, 0.15/0.25]</text>
+      <text x="556" y="242" font-family="monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">  = [0, 0.40, 0, 0.60] → 完美还原 q!</text>
+
+      <text x="420" y="286" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#4d4736">数学奇迹：总变差距离 D_TV(p, q) 恰好既是拒绝率，也是“削峰填谷”把 p 精确重塑为 q 的搬运总量</text>
+    </svg>
+    <div class="diagram-cap">图 8-3：4 词词表的几何守恒示例。绿色柱块 \(\min(p(x), q(x))\) 是草稿直接通过的部分（总面积 \(\beta = 0.75\)）；红色虚线块是草稿在超采词 A、C 上多押的“溢水面积”（总计 \(0.20 + 0.05 = 0.25\)）；金色实线块是欠采词 B、D 缺口的“洼地面积”（总计 \(0.10 + 0.15 = 0.25\)）。因为 \(\sum p = \sum q = 1\)，溢水面积永远精准等于洼地面积！拒绝采样把 \(0.25\) 的拒绝质量按 \([0, 0.40, 0, 0.60]\) 精准倒回 B 与 D，得到 \(P(X) = [0.25, 0.25+0.10, 0.15, 0.10+0.15] = [0.25, 0.35, 0.15, 0.25] \equiv q\)！</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=357">step 357</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=358">step 358</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=359">step 359</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=360">step 360</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=361">step 361</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=362">step 362</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=363">step 363</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=364">step 364</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=365">step 365</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-speedup-math">5 · 期望接收 token 数与墙钟加速比公式：\(\mathbb{E}[\#\text{tokens}]\) 与最优窗口 \(K^*\)</h2>
+
+  <p>证明了“100% 无损”之后，系统工程师最关心的下一个硬核问题就是：<strong>到底能快多少倍？前瞻步数 \(K\) 设得越大越好吗？</strong> 让我们严格推导出 Leviathan et al. (2022) 的经典解析公式！</p>
+
+  <p>设草稿模型在单个位置被目标模型接受的平均独立同分布概率为 \(\alpha \triangleq \mathbb{E}[\beta] = 1 - \mathbb{E}[D_{\text{TV}}(p, q)] \in [0, 1]\)。令随机变量 \(N_{\text{out}} \in \{1, 2, \dots, K+1\}\) 表示一轮投机采样最终产出的有效 token 总数：</p>
+  <ul>
+    <li>若第 1 个草稿即被拒（概率 \(1-\alpha\)），残差补抽 1 词 → 产出 \(1\) 个 token；</li>
+    <li>若前 \(m\) 个草稿通过、第 \(m+1\) 个被拒（\(0 \le m \le K-1\)，概率 \(\alpha^m (1-\alpha)\)），加上残差补抽 1 词 → 产出 \(m+1\) 个 token；</li>
+    <li>若全部 \(K\) 个草稿通过（概率 \(\alpha^K\)），加上免费赠送词 → 产出 \(K+1\) 个 token。</li>
+  </ul>
+
+  <p>利用生存函数求和公式 \(\mathbb{E}[N_{\text{out}}] = \sum_{j=1}^{K+1} P(N_{\text{out}} \ge j)\)——注意 \(P(N_{\text{out}} \ge j)\) 恰好就是“前 \(j-1\) 个草稿全被接受的概率 \(\alpha^{j-1}\)”（对 \(j=1,\dots,K+1\) 均成立！），一步即得极其优美的截断几何级数闭式解：</p>
+
+  <div class="formula">\[
+    \mathbb{E}\!\left[\#\text{tokens}\right]
+    \;=\; \sum_{j=1}^{K+1} P(N_{\text{out}} \ge j)
+    \;=\; 1 + \alpha + \alpha^2 + \cdots + \alpha^K
+    \;=\; \frac{1 - \alpha^{K+1}}{1 - \alpha}
+    \qquad (\alpha &lt; 1)
+  \]<small>极限检验一目了然：① 若草稿完全垃圾（\(\alpha = 0\)），每轮仍稳拿 \(1\) 个 token（靠残差保底）；② 若草稿是完美先知（\(\alpha = 1\)），每轮拿满 \(K+1\) 个 token；③ 即使草稿再准只要 \(\alpha &lt; 1\)，当 \(K \to \infty\) 时单轮期望产出也存在<strong>硬天花板 \(\frac{1}{1-\alpha}\)</strong>（例如 \(\alpha = 0.8\) 时，无论 \(K\) 拉多大，每轮最多平均吐出 \(5\) 个 token！）。</small></div>
+
+  <p>接下来把<strong>草稿模型的耗时成本</strong>算进总墙钟账本！设目标大模型做一次验证前向耗时为 \(t_q\)（在低批量下 \(t_q(K+1) \approx t_q(1) = t_q\)），草稿模型自回归生成 1 个 token 耗时为 \(t_p\)，定义<strong>草稿-目标耗时比（Cost Ratio）\(c \triangleq t_p / t_q\)</strong>（例如 DeepMind 70B/4B 实验中 \(c \approx 2.05 / 14.1 \approx 0.145\)；若 70B 配 1B 或 EAGLE 1 层头，\(c\) 可低至 \(0.02\text{–}0.05\)）。则每轮投机循环总耗时为 \(t_{\text{loop}} = K\, t_p + t_q = t_q(1 + c K)\)，对比标准自回归每 token 耗时 \(t_q\)，得到<strong>端到端墙钟净加速比（Net Wall-Clock Speedup）</strong>：</p>
+
+  <div class="formula">\[
+    \text{Speedup}(K; \alpha, c)
+    \;=\; \frac{\mathbb{E}[\#\text{tokens}] \cdot t_q}{t_q + K\, t_p}
+    \;=\; \frac{1 - \alpha^{K+1}}{(1 - \alpha)(1 + c K)}
+  \]<small><strong>极其重要的系统推论——存在唯一最优前瞻窗口 \(K^*\)！</strong><br>
+  • <strong>分子 \(\frac{1-\alpha^{K+1}}{1-\alpha}\) 边际收益指数衰减</strong>（第 \(K\) 步新增的期望收益只有 \(\alpha^K\)）；<br>
+  • <strong>分母 \(1 + c K\) 却是严格线性增长</strong>（每多猜 1 步都要白掏一笔确定的草稿耗时 \(c\)）！<br>
+  • <strong>加速的充要条件（\(K=1\) 能比 \(K=0\) 更快）</strong>：\(\frac{1+\alpha}{1+c} &gt; 1 \iff \mathbf{\alpha &gt; c}\)！只要草稿的平均接受率高于它的相对耗时比（比如耗时只有大模型 \(10\%\) 的草稿，哪怕接受率只有 \(50\%\) 也能净赚加速！），投机采样就一定正收益；而当 \(K\) 超过拐点 \(K^*\) 后，再盲目加大 \(K\) 反而会让总耗时倒退反弹——这正是下一节 XSum 曲线出现 <strong>U 型谷底</strong> 的精确数学根源！</small></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-empirical">6 · Chinchilla 70B/4B 实证战绩与消融剖析：精读 <code>results.png</code> 与 <code>stats.png</code></h2>
+
+  <p>理论公式再美，也要放在真实 70B 大模型的实测数据上接受检验！讲稿第 534–535 行连续展示了 DeepMind（Chen et al., 2023）的两张硬核图表：<strong>Chinchilla 70B（目标）+ Chinchilla 4B（草稿）</strong>在 4× TPU v4 上、批量 \(B=1\) 下的质量/速度基准表（Table 1）以及跨 \(K=0..7\) 的三联消融图。</p>
+
+  <div class="diagram-box">
+    <img src="images/speculative-sampling-results.png" alt="DeepMind Chen et al. 2023 Table 1 Chinchilla 70B 投机采样实测速度与精度表">
+    <div class="diagram-cap">图 8-4（课程原图 <code>images/speculative-sampling-results.png</code>）：DeepMind Table 1，在 <strong>Chinchilla 70B + 4B 草稿</strong>、\(B=1, K=4\) 下对比标准自回归采样（<code>ArS</code>）与投机采样（<code>SpS</code>）。三大实测战绩逐项核对：① <strong>XSum（ROUGE-2, Nucleus \(p=0.8\)）</strong>：精度 <code>0.112 → 0.114</code>（统计学等价），单 token 延迟 <code>14.1 ms → 7.52 ms</code>，净加速 <strong>\(1.92\times\)</strong>；② <strong>XSum（ROUGE-2, Greedy）</strong>：精度 <code>0.157 → 0.156</code>，延迟 <code>14.1 ms → 7.00 ms</code>，净加速 <strong>\(2.01\times\)</strong>；③ <strong>HumanEval（100-Shot, Nucleus \(p=0.95, T=0.8\)）</strong>：通过率 <code>45.1% → 47.0%</code>，延迟 <code>14.1 ms → 5.73 ms</code>，净加速高达 <strong>\(2.46\times\)</strong>！</div>
+  </div>
+
+  <div class="note">
+    <span class="tag">敏锐读表 · 两个常被面试官追问的细节！</span>
+    <strong>追问一：既然数学上证明了“100% 严格同分布”，为什么 Table 1 里 SpS 的分数不是精确相等（如 <code>0.112 vs 0.114</code>、<code>45.1% vs 47.0%</code>、甚至 Greedy 也差了 <code>0.157 vs 0.156</code>）？</strong><br>
+    • 在 <strong>Nucleus 随机采样</strong>下，“严格同分布”指的是两者抽取自<strong>同一个概率分布 \(q\)</strong>，而不是逐条输出完全相同的随机样本——就像掷两枚完全相同的均匀硬币 100 次，一次正面 45 次、另一次正面 47 次，纯属有限测试集上的正常蒙特卡洛抽样波动（在统计检验下零显著差异）！<br>
+    • 而在 <strong>Greedy 贪心解码</strong>下，理论上若浮点完全精确则应当一字不差；微小的 <code>0.157 vs 0.156</code> 差异源自 GPU/TPU 上并行矩阵乘（\(T=K+1\)）与单 token 矩阵-向量乘（\(T=1\)）的<strong>BF16 浮点加法非结合律（Floating-Point Non-Associativity）</strong>——当某步 top-1 与 top-2 的 logit 差距极小（如 \(10^{-3}\)）时，极少数样本可能触发 argmax 翻转，随后在自回归链中分化。<br><br>
+    <strong>追问二：为什么代码任务 HumanEval（\(2.46\times\)）比新闻摘要 XSum（\(1.92\times\)）足足快了一大截？</strong><br>
+    因为编程语言具有极强的<strong>局部语法冗余与低条件熵</strong>（例如 <code>def </code>、<code>return </code>、缩进、括号配对、重复出现的局部变量名与固定套路）——连 4B 的小草稿模型也能把这些确定性极高的代码骨架猜得八九不离十，从而在整条序列上拉高了接受率 \(\alpha\)；相反，抽象新闻摘要（XSum）的措辞高度自由发散，4B 与 70B 的分布散度 \(D_{\text{TV}}(p, q)\) 更大，接受率较低！
+  </div>
+
+  <h3>三联图全景解剖：用实测曲线反推草稿成本比 \(c\) 与最优窗口 \(K^*\)</h3>
+
+  <div class="diagram-box">
+    <img src="images/speculative-sampling-stats.png" alt="DeepMind Chen et al. 2023 不同草稿长度 K 下的总耗时、接受率与单轮循环时间三联图">
+    <div class="diagram-cap">图 8-5（课程原图 <code>images/speculative-sampling-stats.png</code>）：横轴统一为草稿长度 \(K \in \{0, 1, \dots, 7\}\)（\(K=0\) 即标准自回归基线），三张子图精准印证了第 5 节的加速比理论：<br>
+    • <strong>左图（Mean Sampling Time, 128 tokens）</strong>：基线 \(K=0\) 为 \(1{,}805\ \ms\)（即 \(128 \times 14.1\ \ms\)）。<strong>XSum（橙线）</strong>呈清晰的 <strong>U 型曲线</strong>：在 <strong>\(K^* = 3\) 处触底（\(\approx 935\ \ms\)，约 \(1.93\times\) 加速）</strong>，继续增至 \(K=4\text{–}7\) 时耗时反而缓缓反弹至 \(\approx 1{,}000\ \ms\)！而高接受率的 <strong>HumanEval（蓝线）</strong>则一路单调下滑，到 \(K=7\) 压低至 <strong>\(\approx 670\ \ms\)（约 \(2.7\times\) 加速！）</strong>；<br>
+    • <strong>中图（Acceptance rate）</strong>：随着 \(K\) 增大，单轮 \(K\) 个草稿中最终存活的比例因串联“一票否决”效应单调下滑——HumanEval 从 \(0.95\)（\(K=1\)）温和降至 \(0.68\)（\(K=7\)），而高熵任务 XSum 则从 \(0.88\)（\(K=1\)）陡降至 \(0.46\)（\(K=7\)）；<br>
+    • <strong>右图（Total loop time）</strong>：一条近乎完美的<strong>直线</strong>！\(K=0\) 时为 \(14.1\ \ms\)，每增加 1 个草稿 token，单轮循环耗时稳定增加约 <strong>\(2.05\ \ms\)</strong>（\(K=1: 16.3,\; K=4: 22.8,\; K=7: 28.5\ \ms\)），直接读出草稿相对耗时比 <strong>\(c = 2.05 / 14.1 \approx 0.145\)</strong>！</div>
+  </div>
+
+  <p>让我们立刻拿右图实测出的 <strong>\(c \approx 0.145\)</strong> 反向代回第 5 节的理论加速比公式做一次“实验-理论核对”！在 XSum 上，取 \(K=1\) 的单步接受率 \(\alpha \approx 0.85\text{–}0.88\)（考虑多步条件相关性，有效均值 \(\alpha_{\text{eff}} \approx 0.78\)）：</p>
+  <div class="formula">\[
+    \begin{aligned}
+      K = 3\text{：}\quad & \text{Speedup}(3) = \frac{1 - 0.78^4}{(1 - 0.78)(1 + 0.145 \times 3)} = \frac{0.6298}{0.22 \times 1.435} \approx \mathbf{1.995\times} \quad (\text{实测 } 1805 / 935 = 1.93\times) \\[4pt]
+      K = 7\text{：}\quad & \text{Speedup}(7) = \frac{1 - 0.78^8}{(1 - 0.78)(1 + 0.145 \times 7)} = \frac{0.8630}{0.22 \times 2.015} \approx \mathbf{1.947\times} \quad (\text{反而低于 } K=3\text{！})
+    \end{aligned}
+  \]<small>理论公式不仅在量级上严丝合缝地吻合了实测数字，还精准预言了 XSum 在 \(K=3\) 附近触底反弹的拐点！而这也启发了现代推理引擎（如 vLLM、TensorRT-LLM）中的<strong>动态自适应 \(K\) 调节（Dynamic Draft Length）</strong>：当模型正在写代码或重复样板时动态把 \(K\) 调大至 6–8，遇到高熵创意写作时自动把 \(K\) 收缩到 2–3！</small></div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=366">step 366</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=367">step 367</a></div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-medusa-eagle">7 · 生产级草稿模型配对与架构演进：Medusa 与 EAGLE（精读 <code>medusa-eagle.png</code>）</h2>
+
+  <p>公式 \(\text{Speedup} = \frac{1-\alpha^{K+1}}{(1-\alpha)(1+cK)}\) 指明了优化投机采样的唯二终极杠杆：<strong>拼命拉高接受率 \(\alpha\)（让草稿分布 \(p\) 无限贴近目标分布 \(q\)），同时拼命压低耗时比 \(c\)（让草稿跑得快如闪电）</strong>！讲稿第 537–545 行清晰勾勒了工业界沿着这两根杠杆演进的两代实践范式：</p>
+
+  <h3>第一代生产实践：经典大小模型配对 + 知识蒸馏对齐</h3>
+  <ul>
+    <li><strong>主流尺寸配对（约 \(8\times\text{–}10\times\) 参数比例）</strong>：讲稿给出两组最经典的工业黄金组合——<strong>Target 70B + Draft 8B</strong>（如 Llama 3.1 70B / 8B），以及 <strong>Target 8B + Draft 1B</strong>（如 Llama 3.1 8B / Llama 3.2 1B）。这个 \(8\times\text{–}10\times\) 的比例恰好把耗时比 \(c\) 压在 \(0.10\text{–}0.15\) 左右，同时小模型仍有足够语言能力守住 \(\alpha \approx 0.7\text{–}0.85\)。</li>
+    <li><strong>强硬前提——词表（Tokenizer）必须 100% 一致</strong>：因为拒绝采样要逐词计算比值 \(q(x)/p(x)\)，草稿与目标必须共享完全相同的词表；这也是为什么通常选择同一模型家族的大小号配对！</li>
+    <li><strong>与模块 7 梦幻联动——用蒸馏把草稿对齐到目标（DistillSpec）</strong>：普通预训练出来的 8B 小模型未必在每个语境下都和 70B 口味一致；如果在上线前用目标 70B 对草稿 8B 做一轮轻量的 <strong>On-Policy / Logit 知识蒸馏（专门最小化 \(D_{\text{TV}}\) 或 \(\KL\) 散度）</strong>，或者直接拿模块 7 里 <strong>Minitron 剪枝蒸馏</strong> 衍生出的小模型当草稿，接受率 \(\alpha\) 可飙升 \(10\%\text{–}20\%\)，端到端速度再上一个台阶！</li>
+  </ul>
+
+  <h3>第二代架构革命：告别独立草稿模型——Medusa 与 EAGLE</h3>
+
+  <p>虽然“70B + 8B 独立草稿”已经很好用，但在真实生产运维中仍有三大痛点：(1) 你必须额外寻找、训练并维护一台同词表的独立小模型（还要额外占用一份显存和独立 \(\KV\) Cache）；(2) 独立草稿只看到了离散的 token ID，完全浪费了目标大模型刚刚辛苦算出来的<strong>高维语义隐状态（Penultimate Hidden States）</strong>；(3) 独立草稿仍需串行跑 \(K\) 步！为了根治这些痛点，2024 年涌现出了两篇影响极其深远的草稿架构创新——<strong>Medusa</strong> 与 <strong>EAGLE</strong>。</p>
+
+  <div class="diagram-box">
+    <img src="images/medusa-eagle.png" alt="Speculative Sampling、Lookahead、Medusa 与 EAGLE 四大草稿范式对比原图">
+    <div class="diagram-cap">图 8-6（课程原图 <code>images/medusa-eagle.png</code>，源自 EAGLE 原论文 Figure 1）：全景对比四大投机草稿范式！<strong>左上（Speculative Sampling）</strong>：独立 <code>Smaller LLM</code> 以纯 token 序列自回归依次预测 \(t_4\)、\(t_5\)；<strong>右上（Lookahead）</strong>：免训练的 <code>2-Gram, Jacobi</code> 并行迭代解码（无需额外参数但接受率偏低）；<strong>左下（Medusa）</strong>：直接复用目标模型倒数第二层特征 \(f_2\)，挂接多个<strong>独立并行解码头</strong>（<code>Medusa Head1 → t₄</code>、<code>Medusa Head2 → t₅</code>），零串行草稿延迟但忽略了 \(t_4\) 与 \(t_5\) 之间的条件依赖；<strong>右下（EAGLE）</strong>：革命性地在<strong>特征层（Feature Level）</strong>做 1 层轻量自回归——把前移 1 步的采样 token 与上一层特征拼合输入 <code>Embedding layer &amp; Auto-regression Head</code>（先用 \((t_2, f_1), (t_3, f_2) \to f_3 \to t_4\)，再把采出的 \(t_4\) 与 \(f_3\) 拼回输入预测 \(f_4 \to t_5\)），既极度轻量又彻底消除条件依赖盲区！</div>
+  </div>
+
+  <div class="paper-card" id="card-medusa-eagle">
+    <h3>Medusa (2024) &amp; EAGLE (2024)：免独立小模型的下一代草稿架构</h3>
+    <div class="paper-meta">
+      <span class="org">Princeton / Together / UIUC</span> · Tianle Cai, Yuhong Li, Zhengyang Geng, Hongwu Peng, Jason D. Lee, Deming Chen, Tri Dao · ICML 2024 (arXiv 2024-01-19) · <a href="https://arxiv.org/abs/2401.10774">arXiv:2401.10774 (Medusa)</a><br>
+      <span class="org">BUPT / Waterloo / Huawei</span> · Yuhui Li, Fangyun Wei, Chao Zhang, Hongyang Zhang · ICML 2024 (arXiv 2024-01-26) · <a href="https://arxiv.org/pdf/2401.15077">arXiv:2401.15077 (EAGLE)</a>
+    </div>
+    <div class="tldr">一句话定位：从“外挂独立小模型”转向“寄生在目标大模型高维特征上的超轻量预测头”——Medusa 用并行多头 + 树状注意力干掉了草稿串行步数；EAGLE 则一针见血地指出“特征级自回归 + 前移一步采样 token 融合”才是高接受率且 100% 无损的终极形态，成为今天 vLLM / SGLang 生产部署中最受欢迎的投机加速引擎！</div>
+
+    <h4>1. Medusa：并行多头（Multiple Decoding Heads）+ 树状注意力（Tree Attention）</h4>
+    <ul>
+      <li><strong>核心结构</strong>：冻结（Medusa-1）或联合微调（Medusa-2）目标大模型，仅在目标模型最后一个隐层特征 \(f_t\) 之上并行挂接 \(K\) 个极轻量的残差 MLP 解码头：第 \(k\) 个头直接一步预测未来第 \(t+k+1\) 个 token（例如图 8-6 中由 \(f_2\) 同时并行吐出 \(t_4\) 和 \(t_5\)）。因为 \(K\) 个头完全并行，<strong>草稿阶段耗时比 \(c\) 暴降至几乎为零</strong>！</li>
+      <li><strong>树状注意力验证（Tree Attention）</strong>：既然 Medusa Head 1 给出了 Top-\(b_1\) 个候选词、Head 2 给出了 Top-\(b_2\) 个候选词，与其只猜一条链，不如把笛卡尔积组合成一棵<strong>候选词树（Candidate Tree，如 64 个节点）</strong>，通过定制的<strong>树形因果注意力掩码（Tree Causal Mask）</strong>让目标大模型在<strong>单次前向</strong>中并行验证整棵树的所有分支，然后挑出最长被接受的路径！</li>
+      <li><strong>致命短板（条件独立假设）</strong>：看看图 8-6 左下角——<code>Medusa Head2</code> 预测 \(t_5\) 时，<strong>根本不知道 <code>Medusa Head1</code> 到底选了哪个 \(t_4\)</strong>！如果上下文是 <code>"I love"</code>，\(t_4\) 可能是 <code>" eating"</code> 也可能是 <code>" playing"</code>，两者后面接的 \(t_5\)（<code>" apples"</code> vs <code>" basketball"</code>）截然不同！因此 Medusa 在高温度随机采样下联合概率失配严重（原论文甚至不得不引入启发式 Typical Acceptance 牺牲严格无损性来勉强提速）。</li>
+    </ul>
+
+    <h4>2. EAGLE（Extrapolation Algorithm for Greater Language-model Efficiency）：直击“特征不确定性”</h4>
+    <ul>
+      <li><strong>两大核心洞察</strong>：
+        <ol>
+          <li><strong>预测“特征”远比预测“Token”容易</strong>：目标大模型倒数第二层的连续特征向量 \(f_t \in \mathbb{R}^D\) 蕴含丰富的连续语义规律，其自回归外推难度显著低于高熵离散词表上的 token 预测——一旦预测出下一步的特征 \(\hat{f}_{t+1}\)，直接复用目标大模型现成的冻结输出头 <code>lm_head</code>（无需重复训练巨型词表投影矩阵！）即可得到精确词表分布 \(p(\cdot) = \softmax(W_{\text{lm}} \hat{f}_{t+1})\)！</li>
+          <li><strong>必须喂入“前移一步的采样 Token”来消除采样不确定性（Feature Uncertainty）</strong>：为什么纯靠 \((f_1, f_2)\) 无法精准外推 \(f_3\)？因为 \(f_2\) 只决定了概率分布，在真正掷骰子采样出具体 token \(t_4\) 之前，宇宙还没坍缩到具体分支（这就是 <em>Feature Uncertainty</em>）！EAGLE 的神来之笔在于：<strong>把每个位置的特征 \(f_{i-1}\) 与已经落盘的下一步 token 嵌入 \(e(t_i)\) 拼接起来（图 8-6 右下角的 <code>[t₂, f₁]</code>, <code>[t₃, f₂]</code> → 预测 \(f_3 \to t_4\)；随后立刻把采出的 \(t_4\) 与 \(f_3\) 拼成 <code>[t₄, f₃]</code> → 预测 \(f_4 \to t_5\)）</strong>！</li>
+        </ol>
+      </li>
+      <li><strong>惊人的工程性价比</strong>：EAGLE 的草稿核心仅仅是<strong>单个轻量级 Transformer Decoder 层</strong>（仅占 70B 目标模型不到 \(1\%\text{–}3\%\) 的参数量，耗时比 \(c\) 极小！），再结合树状并行验证与 <strong>100% 严格无损的修改版拒绝采样</strong>，在 Vicuna / Llama 2 / Llama 3 70B 上普遍实现了 <strong>\(2.7\times\text{–}3.5\times\)</strong> 的无损端到端加速（后续 EAGLE-2 动态树与 EAGLE-3 融合多层特征更将单请求加速推向 \(4\times\text{–}5\times\)！）。</li>
+    </ul>
+  </div>
+
+  <div class="diagram-box" id="fig-draft-evolution">
+    <svg viewBox="0 0 840 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="标准独立草稿模型、Medusa并行多头与EAGLE特征级自回归架构深度对比图">
+      <rect x="0" y="0" width="840" height="315" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 8-7：三代投机草稿架构演进——独立小模型 vs Medusa 并行多头 vs EAGLE 特征级自回归</text>
+
+      <!-- Col 1: Standard Draft LLM -->
+      <rect x="20" y="42" width="256" height="238" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <rect x="20" y="42" width="256" height="30" rx="6" fill="#faf4e1"/>
+      <text x="148" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#7a5d17">① 标准独立草稿（70B + 8B）</text>
+
+      <g transform="translate(36,84)">
+        <rect x="16" y="0" width="192" height="26" rx="4" fill="#f3efe5" stroke="#c8c0ae"/>
+        <text x="112" y="17" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#2a251d">仅输入离散 Token: t₁, t₂, t₃</text>
+        <line x1="112" y1="26" x2="112" y2="40" stroke="#7a5d17" stroke-width="1.4"/>
+        <polygon points="108,38 112,44 116,38" fill="#7a5d17"/>
+        <rect x="16" y="44" width="192" height="34" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+        <text x="112" y="59" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#7a5d17">独立小模型 p（如 8B / 1B）</text>
+        <text x="112" y="72" text-anchor="middle" font-family="sans-serif" font-size="8.3" fill="#4d4736">自回归连跑 K 步，独享权重与 KV</text>
+        <line x1="112" y1="78" x2="112" y2="92" stroke="#7a5d17" stroke-width="1.4"/>
+        <polygon points="108,90 112,96 116,90" fill="#7a5d17"/>
+        <rect x="28" y="96" width="168" height="22" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+        <text x="112" y="110" text-anchor="middle" font-family="monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">线性链: t₄ → t₅ → ... → t_{3+K}</text>
+      </g>
+      <text x="34" y="226" font-family="sans-serif" font-size="8.8" fill="#1f5a4c">✓ 100% 无损，无需改大模型代码</text>
+      <text x="34" y="242" font-family="sans-serif" font-size="8.8" fill="#a1522c">✗ 需同词表独立小模型 + 额外显存</text>
+      <text x="34" y="258" font-family="sans-serif" font-size="8.8" fill="#a1522c">✗ 完全未利用大模型高维特征 f</text>
+
+      <!-- Col 2: Medusa -->
+      <rect x="292" y="42" width="256" height="238" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <rect x="292" y="42" width="256" height="30" rx="6" fill="#f0edf8"/>
+      <text x="420" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#4f4678">② Medusa（并行多头 + 树验证）</text>
+
+      <g transform="translate(308,84)">
+        <rect x="34" y="0" width="156" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+        <text x="112" y="17" text-anchor="middle" font-family="monospace" font-size="8.8" font-weight="700" fill="#1f5a4c">目标模型末层特征 f₂</text>
+        <line x1="80" y1="26" x2="54" y2="44" stroke="#605690" stroke-width="1.3"/>
+        <line x1="144" y1="26" x2="170" y2="44" stroke="#605690" stroke-width="1.3"/>
+        <rect x="6" y="44" width="96" height="34" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+        <text x="54" y="59" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#4f4678">Head 1 (MLP)</text>
+        <text x="54" y="72" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#2a251d">直接猜 t₄</text>
+
+        <rect x="122" y="44" width="96" height="34" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+        <text x="170" y="59" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#4f4678">Head 2 (MLP)</text>
+        <text x="170" y="72" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#2a251d">盲猜 t₅ (不知 t₄!)</text>
+
+        <line x1="104" y1="61" x2="120" y2="61" stroke="#a1522c" stroke-width="1.4" stroke-dasharray="2 2"/>
+        <text x="112" y="56" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#a1522c">✗</text>
+
+        <rect x="20" y="96" width="184" height="22" rx="4" fill="#f0edf8" stroke="#605690"/>
+        <text x="112" y="110" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#4f4678">笛卡尔积候选树 → Tree Attention 验证</text>
+      </g>
+      <text x="306" y="226" font-family="sans-serif" font-size="8.8" fill="#1f5a4c">✓ 零串行草稿步，无需独立小模型</text>
+      <text x="306" y="242" font-family="sans-serif" font-size="8.8" fill="#1f5a4c">✓ 树验证同时试探多条分支路径</text>
+      <text x="306" y="258" font-family="sans-serif" font-size="8.8" fill="#a1522c">✗ 头间条件独立，高温采样接受率骤降</text>
+
+      <!-- Col 3: EAGLE -->
+      <rect x="564" y="42" width="256" height="238" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="564" y="42" width="256" height="30" rx="6" fill="#e9f2ee"/>
+      <text x="692" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">③ EAGLE（特征级 1 层自回归）</text>
+
+      <g transform="translate(580,84)">
+        <rect x="6" y="0" width="212" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c"/>
+        <text x="112" y="17" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="700" fill="#1f5a4c">拼接特征+前移Token: [f₁;t₂], [f₂;t₃]</text>
+        <line x1="112" y1="26" x2="112" y2="40" stroke="#1f5a4c" stroke-width="1.4"/>
+        <polygon points="108,38 112,44 116,38" fill="#1f5a4c"/>
+
+        <rect x="6" y="44" width="212" height="34" rx="5" fill="#1f5a4c"/>
+        <text x="112" y="59" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">1 层超轻量自回归头 + 复用 lm_head</text>
+        <text x="112" y="72" text-anchor="middle" font-family="monospace" font-size="8.3" fill="#e9f2ee">输出 f₃→t₄，再把 [f₃;t₄] 喂回得 f₄→t₅!</text>
+
+        <line x1="112" y1="78" x2="112" y2="92" stroke="#1f5a4c" stroke-width="1.4"/>
+        <polygon points="108,90 112,96 116,90" fill="#1f5a4c"/>
+
+        <rect x="14" y="96" width="196" height="22" rx="4" fill="#faf4e1" stroke="#9c7a2a"/>
+        <text x="112" y="110" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#7a5d17">精准候选树 + 100% 严格无损树状拒绝采样</text>
+      </g>
+      <text x="578" y="226" font-family="sans-serif" font-size="8.8" fill="#1f5a4c">✓ 消除特征不确定性，高温也 100% 无损</text>
+      <text x="578" y="242" font-family="sans-serif" font-size="8.8" fill="#1f5a4c">✓ 仅 1 层权重（&lt;3%），耗时比 c 极低</text>
+      <text x="578" y="258" font-family="sans-serif" font-size="8.8" fill="#1f5a4c">✓ 端到端实测 2.7×–4×+ 工业首选</text>
+
+      <text x="420" y="301" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#4d4736">演进逻辑：从“外挂独立小模型”→“免小模型并行多头（失配）”→“特征级自回归+采样条件化（极速且精确）”</text>
+    </svg>
+    <div class="diagram-cap">图 8-7：横向拆解三代投机草稿架构的输入信息流、依赖建模能力与系统开销。EAGLE 通过将目标模型倒数第二层的高维连续特征 \(f_{i-1}\) 与已采出的具体 token \(t_i\) 拼合输入仅 1 层的自回归头，并直接复用目标模型的冻结 <code>lm_head</code>，把“低耗时比 \(c\)”、“高接受率 \(\alpha\)”与“任意温度 100% 精确无损”三项指标同时推向了极致。</div>
+  </div>
+
+  <h3>全模块横向收束：三类草稿路线与适用边界</h3>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>草稿方案</th>
+        <th>代表配对 / 结构</th>
+        <th>耗时比 \(c\)</th>
+        <th>接受率 \(\alpha\)（含非零温度）</th>
+        <th>需额外训练？</th>
+        <th>数学严格无损？</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>独立小草稿（SpS）</strong></td>
+        <td>70B+8B、8B+1B（可配蒸馏对齐）</td>
+        <td>中（\(\sim 0.08\text{–}0.15\)）</td>
+        <td>高（蒸馏后更高）</td>
+        <td>否（现成同族小模型）；蒸馏更佳</td>
+        <td><strong>是（100%）</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Lookahead / N-gram</strong></td>
+        <td>Prompt 匹配 / Jacobi 并行迭代</td>
+        <td>极低（\(\approx 0\)）</td>
+        <td>仅在代码编辑/检索摘抄极高，自由对话低</td>
+        <td><strong>否（完全免训练）</strong></td>
+        <td><strong>是（100%）</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Medusa</strong></td>
+        <td>目标末层挂 \(K\) 个并行 MLP 头 + 树验证</td>
+        <td>极低（并行 1 步）</td>
+        <td>贪心高；<strong>高温随机采样显著下降</strong></td>
+        <td>是（训多头，1–2 天单卡）</td>
+        <td>严格拒采下收益受限；常需 Typical 近似</td>
+      </tr>
+      <tr>
+        <td><strong>EAGLE / EAGLE-2/3</strong></td>
+        <td>1 层自回归头输入 \([f_{i-1}; e(t_i)]\) + 树验证</td>
+        <td><strong>极低（\(\sim 0.02\text{–}0.04\)）</strong></td>
+        <td><strong>极高（全温度一致强劲）</strong></td>
+        <td>是（仅训 1 层头，数小时至 1 天）</td>
+        <td><strong>是（100%）</strong></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="warn">
+    <span class="tag">系统全局观 · 投机采样并非万能药：何时它会失效？通往第四部分！</span>
+    学完模块 8，请务必牢记投机采样的<strong>唯一但致命的物理前提</strong>：<strong>目标大模型当前必须处于访存受限（Memory-Bound）区域，即 \(B(K+1) \ll \AI_{\text{accel}}\)（H100 上约为 \(295\)）！</strong><br>
+    • 在<strong>低并发、重延迟场景</strong>（例如个人交互式编码助手、单用户 Agent 深度推理，\(B = 1\text{–}16\)），GPU 算力严重富余，投机采样能白嫖空闲 Tensor Core 斩获 \(2\times\text{–}4\times\) 的惊人低延迟提速！<br>
+    • 但在<strong>超高并发大批量吞吐场景</strong>（例如离线批量处理 \(B = 128\text{–}256\)），此时 \(B(K+1)\) 早已突破 \(295\)，并行验证 \(K+1\) 个 token 的时间会从“免费”退化成“接近 \(K+1\) 倍单步耗时”——这时投机采样不仅加速锐减，甚至可能因为拒绝浪费 FLOPs 而拖慢总吞吐！<br>
+    而现实生产服务中，用户请求偏偏是<strong>动态到达、长短不一、前缀重叠</strong>的！如何把零散到达的动态请求高效组织进 GPU 批处理、把显存碎片率从 \(60\%+\) 砍到 \(4\%\) 以下？这就把我们自然带进了 Lecture 10 最精彩的收官篇章——<strong>第四部分：连续批处理（Orca，模块 9）与 PagedAttention（vLLM，模块 10）</strong>！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=368">step 368</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=369">step 369</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=370">step 370</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=371">step 371</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=372">step 372</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=373">step 373</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=374">step 374</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=375">step 375</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=376">step 376</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=377">step 377</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=378">step 378</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=379">step 379</a></div>
+
+  <!-- ==================== 8 ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+  <p>请先独立推导并动手验算，再展开参考解答核对每一步细节。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [物理机制与边界] 请用 H100 的屋顶线拐点（\(\approx 295\ \FLOPs/\text{byte}\)）解释：(a) 为什么单请求（\(B=1\)）下让 70B 大模型并行验证 \(K=5\) 个草稿 token 耗时几乎等同于解码 1 个 token？(b) 如果线上服务已经把并发批量开到了 \(B = 128\)，此时再强行开启 \(K = 5\) 的投机采样会发生什么？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) \(B=1, K=5\) 为什么几乎免费</strong>：在单请求下，MLP 层解码 1 个 token 的算术强度为 \(\AI = B\cdot T = 1\)，并行验证 \(K+1 = 6\) 个 token 的算术强度提升至 \(\AI = 6\)。两者都远远低于 H100 的算力拐点 \(295\ \FLOPs/\text{byte}\)，均深陷 <strong>memory-bound</strong> 区间——耗时由把 70B 权重（\(140\ \GB\)）从 HBM 搬进 SRAM 的唯一一趟带宽时间决定，多算 5 倍矩阵乘法几乎被搬运延迟完全掩盖！<br><br>
+        <strong>(b) \(B=128, K=5\) 为何反而可能变慢</strong>：此时单次并行验证处理的 token 总数为 \(B(K+1) = 128 \times 6 = \mathbf{768}\)，远超 H100 的 \(295\) 算力屋顶线，验证阶段彻底变成 <strong>compute-bound</strong>！此时验证 6 个 token 的时间不再等于 1 个 token，而是飙升至接近 \(6\times\) 单步算力耗时（且任何被拒绝的草稿所消耗的 Tensor Core FLOPs 全部白白浪费），外加草稿模型本身耗时，系统净吞吐往往不如关闭投机采样！
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [数值实战验证] 假设某一步词表仅有 3 个词 \(\{A, B, C\}\)，目标模型分布为 \(q = [0.50,\; 0.30,\; 0.20]\)，草稿模型分布为 \(p = [0.20,\; 0.60,\; 0.20]\)。请精确计算：(a) 草稿分别抽中 \(A, B, C\) 时的接受概率；(b) 单步总接受概率 \(\beta\) 与总拒绝概率 \(1-\beta\)；(c) 归一化残差分布 \(r = [r(A), r(B), r(C)]\)；(d) 逐项验证最终输出概率 \([P(X=A), P(X=B), P(X=C)]\) 是否严格等于 \(q\)。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 各词接受概率 \(\min(1, q(x)/p(x))\)</strong>：<br>
+        • 抽中 \(A\)：\(\min(1, 0.50/0.20) = \mathbf{1}\)（欠采词，100% 接受）；<br>
+        • 抽中 \(B\)：\(\min(1, 0.30/0.60) = \mathbf{0.50}\)（超采词，50% 接受、50% 拒绝）；<br>
+        • 抽中 \(C\)：\(\min(1, 0.20/0.20) = \mathbf{1}\)（恰好匹配，100% 接受）。<br><br>
+        <strong>(b) 总接受概率 \(\beta\) 与总拒绝概率 \(1-\beta\)</strong>：<br>
+        \[\beta = \sum_{x} \min(p(x), q(x)) = 0.20 + 0.30 + 0.20 = \mathbf{0.70}, \qquad P(\text{Reject}) = 1 - \beta = \mathbf{0.30}\]
+        <strong>(c) 归一化残差分布 \(r(x) = \operatorname{norm}(\max(0, q(x)-p(x)))\)</strong>：<br>
+        • 原始非负差值 \(\max(0, q-p) = [0.30,\; 0,\; 0]\)，归一化分母 \(Z = 0.30\)（恰好等于 \(P(\text{Reject})\)！）；<br>
+        • 归一化残差分布：\(r = \mathbf{[1.0,\; 0,\; 0]}\)（一旦拒绝，100% 补抽 \(A\)）。<br><br>
+        <strong>(d) 逐项核验最终分布</strong>：<br>
+        • \(P(X=A) = p(A)\cdot 1 + P(\text{Reject})\cdot r(A) = 0.20 + 0.30 \times 1 = \mathbf{0.50 = q(A)}\)；<br>
+        • \(P(X=B) = p(B)\cdot 0.50 + P(\text{Reject})\cdot 0 = 0.60 \times 0.50 = \mathbf{0.30 = q(B)}\)；<br>
+        • \(P(X=C) = p(C)\cdot 1 + P(\text{Reject})\cdot 0 = 0.20 = \mathbf{q(C)}\)。完全严格恒等！
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [算法反例排查] 假如某位工程师在实现投机采样时觉得“算归一化残差分布 \((q - p)_+\) 太麻烦了”，自作主张把拒绝分支改成：<strong>“一旦第 \(t\) 个草稿被拒，直接从目标模型的原始分布 \(q_t(\cdot)\) 重新采样一个词 \(x_{n+t} \sim q_t\)”</strong>！请问：(a) 这样做还会保持 100% 无损吗？(b) 请用 <code>{A, B}</code> 二元词表（设 \(q=[0.4, 0.6],\; p=[0.7, 0.3]\)）算出这个错误实现输出的真实分布，说明偏差偏向了哪一侧？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 绝不会保持无损！</strong>直接从 \(q\) 重抽会严重破坏分布精确性——它会把超采词（如 \(A\)）<strong>重复采样两次</strong>（第一次接受通道已经把 \(A\) 的份额拿满了，拒绝重抽又按 \(q(A)\) 给了 \(A\) 第二次机会！）。<br><br>
+        <strong>(b) 数值反例计算（\(q=[0.4, 0.6],\; p=[0.7, 0.3]\)）</strong>：<br>
+        • 接受概率：\(A\) 为 \(0.4/0.7 = 4/7\)，\(B\) 为 \(1\)；<br>
+        • 总拒绝概率：\(P(\text{Reject}) = 0.7 \times (1 - 4/7) = \mathbf{0.30}\)；<br>
+        • 若拒绝后错误地从 \(q = [0.4, 0.6]\) 重抽：<br>
+        \[P_{\text{bug}}(X=A) = 0.7 \times \frac{4}{7} + 0.30 \times 0.40 = 0.40 + 0.12 = \mathbf{0.52} \neq 0.40\]
+        \[P_{\text{bug}}(X=B) = 0.30 \times 1 + 0.30 \times 0.60 = 0.30 + 0.18 = \mathbf{0.48} \neq 0.60\]
+        <strong>结论</strong>：错误实现把原本只有 \(0.40\) 概率的词 \(A\) 硬生生抬高到了 \(0.52\)（整体分布被严重拉向草稿模型的偏差方向！）。唯有使用残差分布 \(\operatorname{norm}(\max(0, q-p))\) 把超采词在重采样中的概率<strong>精准归零</strong>，才能守住 100% 无损！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [性能调优算账] 某生产集群部署了一套 70B + EAGLE 1 层草稿系统，实测草稿相对耗时比低至 \(c = t_p / t_q = 0.04\)，平均单步接受率为 \(\alpha = 0.80\)。请使用公式 \(\text{Speedup}(K) = \frac{1-\alpha^{K+1}}{(1-\alpha)(1+cK)}\)：(a) 分别计算 \(K = 1, 4, 6, 10\) 时的期望产出 token 数与端到端净加速比；(b) 若换成一个较重的 8B 独立草稿，耗时比升高到 \(c = 0.20\)（仍假设 \(\alpha = 0.80\)），比较 \(K = 4\) 与 \(K = 10\) 的加速比，并说明为什么低耗时比 \(c\) 允许使用更长的前瞻窗口 \(K^*\)？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) EAGLE 轻量草稿（\(c = 0.04, \alpha = 0.80\)）</strong>：<br>
+        • \(K=1\)：\(\mathbb{E}[\#] = \frac{1-0.8^2}{0.2} = 1.80\)，\(\text{Speedup} = \frac{1.80}{1.04} \approx \mathbf{1.73\times}\)；<br>
+        • \(K=4\)：\(\mathbb{E}[\#] = \frac{1-0.8^5}{0.2} = 3.362\)，\(\text{Speedup} = \frac{3.362}{1.16} \approx \mathbf{2.90\times}\)；<br>
+        • \(K=6\)：\(\mathbb{E}[\#] = \frac{1-0.8^7}{0.2} = 3.951\)，\(\text{Speedup} = \frac{3.951}{1.24} \approx \mathbf{3.19\times}\)；<br>
+        • \(K=10\)：\(\mathbb{E}[\#] = \frac{1-0.8^{11}}{0.2} = 4.571\)，\(\text{Speedup} = \frac{4.571}{1.40} \approx \mathbf{3.26\times}\)（在 \(K^* \approx 9\text{–}10\) 附近达到峰值 \(\sim 3.27\times\)！）。<br><br>
+        <strong>(b) 较重草稿（\(c = 0.20, \alpha = 0.80\)）</strong>：<br>
+        • \(K=4\)：\(\text{Speedup} = \frac{3.362}{1 + 0.80} = \frac{3.362}{1.80} \approx \mathbf{1.87\times}\)；<br>
+        • \(K=10\)：\(\text{Speedup} = \frac{4.571}{1 + 2.00} = \frac{4.571}{3.00} \approx \mathbf{1.52\times}\)（大幅倒退！实际上 \(c=0.20\) 时峰值早在 \(K^* = 3\) 处就已见顶：\(\frac{2.952}{1.60} \approx 1.85\text{–}1.87\times\)）。<br>
+        <strong>物理直觉</strong>：第 \(K\) 步草稿的边际产出收益为 \(\alpha^K\)，而边际时间成本斜率为 \(c\)。当 \(c\) 越小时，哪怕第 7–10 步的边际产出 \(\alpha^K\) 已经衰减得很小，只要它依然高于极低的边际耗时代价，拉长窗口 \(K\) 就能继续赚取净加速！
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [前沿架构深度辨析] 同样是“免去独立小模型、直接复用目标大模型倒数第二层特征 \(f\)”，请精准剖析 <strong>EAGLE</strong> 相比 <strong>Medusa</strong> 做出的两个关键架构改动，并解释为什么在温度 \(T = 0.8\) 的开放式对话场景中，Medusa 会遭遇严重的性能滑坡，而 EAGLE 却能保持极高接受率且 100% 无损？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>EAGLE 相对 Medusa 的两大核心架构改动</strong>：<br>
+        1. <strong>从“并行条件独立多头”升级为“1 层轻量特征级自回归头”</strong>：Medusa 用 \(K\) 个彼此隔离的独立 MLP 头从同一个 \(f_2\) 同时盲猜 \(t_4, t_5, t_6\)；而 EAGLE 用单个轻量级 Transformer Decoder 层在连续特征空间中逐步外推 \(f_2 \to f_3 \to f_4\)，并直接复用目标模型冻结的 <code>lm_head</code> 输出词表分布。<br>
+        2. <strong>显式拼入“前移一步的采样 Token 嵌入”解决特征不确定性（Feature Uncertainty）</strong>：EAGLE 在外推 \(f_3\) 时不仅输入 \(f_1, f_2\)，还拼入了已经采样落盘的 \(t_2, t_3\)；在预测出 \(f_3\) 并采样得到具体的 \(t_4\) 后，立刻把 \([f_3; e(t_4)]\) 喂回草稿头去预测 \(f_4\) 与 \(t_5\)！<br><br>
+        <strong>为什么高温（\(T=0.8\)）下两者高下立判</strong>：<br>
+        在非零温度采样下，下一个词 \(t_4\) 存在多种高概率分叉（如 <code>"apple"</code> vs <code>"computer"</code>），而后续词 \(t_5\) 强依赖于到底采样了哪个 \(t_4\)（条件概率 \(q(t_5 \mid x_{\le 3}, t_4)\)）。Medusa 的 Head 2 只能输出边缘平均分布 \(p(t_5 \mid x_{\le 3})\)，与目标模型在验证时看到的精确条件分布 \(q(t_5 \mid x_{\le 3}, t_4)\) 之间存在巨大的总变差距离 \(D_{\text{TV}}\)，导致严格拒绝采样下接受率 \(\alpha = 1 - D_{\text{TV}}\) 断崖式暴跌！而 EAGLE 把采出来的 \(t_4\) 显式喂回自回归草稿头，让草稿分布严格建模真正的条件分布 \(p(t_5 \mid x_{\le 3}, t_4)\)，因此在任意高温下都能与 \(q\) 高度契合，兼得极高接受率与 100% 数学无损！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_07.html"><span class="dir">← 上一模块</span>7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <a class="next" href="module_09.html"><span class="dir">下一模块 →</span>9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+  </div>
+
+</div></main>
+</body>
+</html>

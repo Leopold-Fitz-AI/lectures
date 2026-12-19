@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式 · CS336 Lecture 10</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L10</a><span>大模型推理系统深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 推理工作负载与屋顶线数学账本</div>
+    <a href="module_01.html">1 · 推理全景、三大指标与 Transformer 张量符号</a>
+    <a href="module_02.html">2 · 算术强度、KV Cache 与 Prefill/Decode 屋顶线剖析</a>
+    <a href="module_03.html">3 · 延迟与吞吐量权衡：Llama 2 13B H100 实算</a>
+    <div class="nav-group">第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+    <a href="module_04.html">4 · 压缩 KV Cache（上）：GQA 与 DeepSeek MLA 深度剖析</a>
+    <a href="module_05.html">5 · 压缩 KV Cache（下）：CLA、滑动窗口与 DeepSeek v4 注意力</a>
+    <a href="module_06.html">6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a href="module_07.html" class="active">7 · 结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</a>
+    <div class="nav-group">第三部分 · 无损捷径：投机采样与数学证明</div>
+    <a href="module_08.html">8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+    <div class="nav-group">第四部分 · 动态生产负载与推理系统引擎</div>
+    <a href="module_09.html">9 · 连续批处理（Orca）：迭代级调度与选择性批处理</a>
+    <a href="module_10.html">10 · PagedAttention（vLLM）、前缀共享与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 10<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=1">可执行 trace · 437 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 7 · 第二部分 · 有损捷径：KV 压缩、量化与剪枝蒸馏</div>
+  <h1>结构化剪枝与知识蒸馏：NVIDIA Minitron 实战范式</h1>
+  <p class="lede">前面三个模块，我们沿着“减少访存字节数”这一条物理主线已经打出了两套重拳：模块 4–5 用 \(\GQA/\MLA/\CLA\)/滑动窗口压缩<strong>动态显存</strong>（\(\KV\) Cache），模块 6 用 \(\text{FP8}/\text{INT8}/\text{INT4}\) 与 \(\GPTQ/\AWQ\) 压缩每个参数的<strong>单元素位宽</strong>。但还有第三条最直接、也最“粗暴”的路——直接改变模型的<strong>物理拓扑结构</strong>，把一个已经训练好的昂贵大模型“外科手术式地切掉一批不重要的层、注意力头与隐藏通道”，再用知识蒸馏迅速把精度修补回来！讲稿用两句极富画面感的口语概括了它的核心直觉：<strong>“just rip out parts of an expensive model to make it cheaper... and then fix it up.”</strong> 本模块围绕 <strong>NVIDIA Minitron（Muralidharan et al., 2024）</strong> 深度剖析结构化剪枝的硬件必然性、基于 \(1{,}024\) 条校准样本的重要性评分与重排裁剪闭环、深度剪枝与宽度剪枝的底层权衡、Nemotron-4 15B → 8B/4B 节省高达 <strong>\(40\times\)</strong> 训练 token 的经济学奇迹，以及从零训练配方（From-Scratch Recipe）与剪枝蒸馏配方（Distillation Recipe）的战略抉择，最后用一张全景账本收束整个“有损捷径”板块。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-unstructured-vs-structured">为什么“挖零散权重”救不了 GPU？非结构化剪枝 vs 结构化剪枝</a></li>
+      <li><a href="#sec-minitron-card">论文深读 · Compact Language Models via Pruning and Knowledge Distillation（Minitron, 2024）</a></li>
+      <li><a href="#sec-minitron-algo">Minitron 三步法与五阶段迭代闭环：精读 <code>pruning-kd-loop.png</code></a></li>
+      <li><a href="#sec-depth-vs-width">深度剪枝 vs 宽度剪枝：架构权衡、剪枝准则与蒸馏修复配方</a></li>
+      <li><a href="#sec-minitron-results">Nemotron-4 15B → Minitron 8B / 4B 实证战绩：精读 <code>pruning-kd.png</code></a></li>
+      <li><a href="#sec-two-recipes">两条路线的经济学对决：From-Scratch Recipe vs Distillation Recipe</a></li>
+      <li><a href="#sec-lossy-synthesis">第二部分总复盘：有损捷径全景对比与组合部署矩阵</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-unstructured-vs-structured">1 · 为什么“挖零散权重”救不了 GPU？非结构化剪枝 vs 结构化剪枝</h2>
+
+  <p>在深度学习十余年的模型压缩史中，“剪枝（Pruning）”并不是新鲜词——早在 1990 年 Yann LeCun 的 <em>Optimal Brain Damage</em> 与 2015 年 Song Han 的 <em>Deep Compression</em> 就已经证明，神经网络的权重矩阵中存在大量绝对值极小的冗余元素，把其中 \(50\%\) 甚至 \(80\%\) 置零后，模型精度几乎不掉。然而，当你真正把一个“\(50\%\) 非结构化稀疏”的大语言模型搬上 NVIDIA H100 做推理时，往往会愕然发现：<strong>不仅没有提速 \(2\times\)，实测延迟反而可能变慢！</strong></p>
+
+  <p>要看穿这一反直觉现象，必须回到我们在模块 2 与模块 3 建立的 GPU 硬件物理账本：</p>
+
+  <ul>
+    <li><strong>非结构化剪枝（Unstructured / Weight-Level Pruning）的“稀疏索引陷阱”</strong>：把矩阵 \(W \in \mathbb{R}^{D \times F}\) 中零散分布的单个权重置零，得到的是一张像瑞士奶酪一样孔洞随机分布的稀疏矩阵。GPU 的 Tensor Core 是为<strong>规则的稠密分块矩阵乘法（Dense Tiled GEMM，如 \(16\times 8\times 16\) MMA 指令）</strong>设计的。如果沿用稠密存储格式，那些被置零的权重照样要从 HBM 读进来、照样占满显存带宽——<strong>\(0\) 的读取成本与非零数完全一样</strong>！如果改用 CSR/COO 等通用稀疏格式，则必须额外存储列索引与行偏移（元数据开销），且 GPU 线程束（Warp）在读取不规则稀疏索引时会发生严重的<strong>非合并访存（Uncoalesced Memory Access）</strong>与控制流分化；在通用稀疏度低于 \(90\%\text{–}95\%\) 时，cuSPARSE 在 GPU 上的实际吞吐往往远不如高度优化的稠密 cuBLAS GEMM！</li>
+    <li><strong>半结构化 2:4 稀疏（Semi-Structured 2:4 Sparsity）的有限折中</strong>：NVIDIA Ampere/Hopper 架构在硬件层面支持每 4 个连续权重中恰有 2 个为零的 2:4 稀疏 Tensor Core（如 SparseGPT、Wanda 的 2:4 模式），它能把权重存储与理论算力压缩至接近 \(50\%\)，但有两个硬限制：(1) 稀疏率被硬件焊死在 \(50\%\)，无法自由剪出任意目标尺寸（比如从 15B 剪到 4B）；(2) 在解码阶段（\(B\) 较小时的 memory-bound 区域），2:4 压缩仍需携带 2-bit 索引掩码，实际端到端加速比通常仅在 \(1.2\times\text{–}1.5\times\) 之间，且无法减少 \(\KV\) Cache 的维度！</li>
+    <li><strong>结构化剪枝（Structured Pruning）的降维打击</strong>：与其在矩阵内部东挖一个洞、西挖一个洞，结构化剪枝直接<strong>按整块、整行、整列、整层</strong>进行物理切除——把原本 \((D, F)\) 的权重矩阵实打实地裁成更小的稠密矩阵 \((D', F')\)，把原本 \(L\) 层裁成 \(L'\) 层，把原本 \(N\) 个查询头与 \(K\) 个 \(\KV\) 头裁成 \(N', K'\) 个！</li>
+  </ul>
+
+  <div class="formula">\[
+    \begin{aligned}
+      \text{原模型：}\quad & \text{参数量 } P = 2VD + 3LDF + 2L(NH + KH)D, \qquad \KV_{\text{seq}} = 4SLKH \\[4pt]
+      \text{结构化裁剪后：}\quad & \text{参数量 } P' = 2VD' + 3L'D'F' + 2L'(N'H + K'H)D', \qquad \KV'_{\text{seq}} = 4SL'K'H
+    \end{aligned}
+  \]<small>结构化剪枝产物是一台<strong>百分之百标准的稠密小号 Transformer</strong>：无需任何定制稀疏 CUDA 核函数，直接无缝享受 cuBLAS、FlashAttention、vLLM PagedAttention 以及 \(\text{FP8}/\text{INT4}\) 量化的全部原生加速，并且同步缩减了权重搬运量 \(P'\)、\(\KV\) Cache 容量 \(\KV'_{\text{seq}}\) 与计算量 \(\FLOPs\)！</small></div>
+
+  <div class="diagram-box" id="fig-pruning-axes">
+    <svg viewBox="0 0 840 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="非结构化剪枝与结构化剪枝硬件对比及Transformer四大结构化裁剪轴">
+      <rect x="0" y="0" width="840" height="355" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 7-1：非结构化 vs 结构化剪枝的 GPU 硬件真相 &amp; Transformer 四大结构化裁剪轴</text>
+
+      <!-- Left Panel: Unstructured vs Structured Matrix -->
+      <rect x="20" y="42" width="375" height="275" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="207" y="63" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#a1522c">A. 为什么 GPU 偏爱“整块切除”而非“随机挖洞”？</text>
+
+      <!-- Unstructured 6x6 grid -->
+      <text x="110" y="85" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">非结构化剪枝（50% 零散置零）</text>
+      <g transform="translate(46,94)">
+        <rect x="0" y="0" width="128" height="108" fill="#faf8f3" stroke="#78705d" stroke-width="1"/>
+        <!-- 6x6 cells (21.3x18) -->
+        <rect x="2" y="2" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="23" y="2" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="44" y="2" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="65" y="2" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="86" y="2" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="107" y="2" width="18" height="14" rx="2" fill="#1f5a4c"/>
+
+        <rect x="2" y="20" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="23" y="20" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="44" y="20" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="65" y="20" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="86" y="20" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="107" y="20" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+
+        <rect x="2" y="38" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="23" y="38" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="44" y="38" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="65" y="38" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="86" y="38" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="107" y="38" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+
+        <rect x="2" y="56" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="23" y="56" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="44" y="56" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="65" y="56" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="86" y="56" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="107" y="56" width="18" height="14" rx="2" fill="#1f5a4c"/>
+
+        <rect x="2" y="74" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="23" y="74" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="44" y="74" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="65" y="74" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="86" y="74" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="107" y="74" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+
+        <rect x="2" y="92" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="23" y="92" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="44" y="92" width="18" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="65" y="92" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="86" y="92" width="18" height="14" rx="2" fill="#efeae0" stroke="#c8c0ae" stroke-dasharray="2 1"/>
+        <rect x="107" y="92" width="18" height="14" rx="2" fill="#1f5a4c"/>
+      </g>
+      <rect x="34" y="212" width="152" height="90" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+      <text x="110" y="229" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">✗ GPU 推理几乎无加速</text>
+      <text x="42" y="246" font-family="sans-serif" font-size="8.6" fill="#4d4736">• 仍需按原形状搬运，或加索引表</text>
+      <text x="42" y="261" font-family="sans-serif" font-size="8.6" fill="#4d4736">• 破坏 Tensor Core 规则分块</text>
+      <text x="42" y="276" font-family="sans-serif" font-size="8.6" fill="#4d4736">• 线程束访存不合并、延迟恶化</text>
+      <text x="42" y="291" font-family="sans-serif" font-size="8.6" fill="#4d4736">• KV Cache 维度丝毫未减小</text>
+
+      <!-- Structured 6x6 -> 4x4 compact dense -->
+      <text x="294" y="85" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">结构化剪枝（整行/整列物理切除）</text>
+      <g transform="translate(216,94)">
+        <rect x="0" y="0" width="82" height="72" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+        <rect x="3" y="3" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="23" y="3" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="43" y="3" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="63" y="3" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="3" y="20" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="23" y="20" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="43" y="20" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="63" y="20" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="3" y="37" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="23" y="37" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="43" y="37" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="63" y="37" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="3" y="54" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="23" y="54" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="43" y="54" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <rect x="63" y="54" width="17" height="14" rx="2" fill="#1f5a4c"/>
+        <!-- Cut off columns/rows shown ghosted with red slash -->
+        <rect x="88" y="0" width="38" height="104" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/>
+        <line x1="92" y1="6" x2="122" y2="98" stroke="#a1522c" stroke-width="1.3"/>
+        <text x="107" y="56" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#a1522c">切除</text>
+        <rect x="0" y="78" width="82" height="26" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/>
+        <text x="41" y="95" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#a1522c">整行切除</text>
+      </g>
+      <rect x="206" y="212" width="174" height="90" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+      <text x="293" y="229" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">✓ 真·稠密小矩阵，立竿见影</text>
+      <text x="214" y="246" font-family="sans-serif" font-size="8.6" fill="#2a251d">• 满血运行原生 cuBLAS GEMM</text>
+      <text x="214" y="261" font-family="sans-serif" font-size="8.6" fill="#2a251d">• HBM 权重搬运量线性骤降</text>
+      <text x="214" y="276" font-family="sans-serif" font-size="8.6" fill="#2a251d">• 层数/头数裁减直降 KV Cache</text>
+      <text x="214" y="291" font-family="sans-serif" font-size="8.6" fill="#2a251d">• 可正交叠加 FP8/INT4 量化</text>
+
+      <!-- Right Panel: 4 Pruning Axes in Transformer -->
+      <rect x="410" y="42" width="410" height="275" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="615" y="63" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">B. Transformer 架构内的四大结构化裁剪轴（Minitron 搜索空间）</text>
+
+      <!-- Axis 1: Depth (Layers) -->
+      <rect x="428" y="78" width="180" height="106" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="518" y="96" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7a5d17">① 深度轴：层数 L → L'</text>
+      <g transform="translate(442,106)">
+        <rect x="0" y="0" width="152" height="14" rx="3" fill="#1f5a4c"/><text x="76" y="10.5" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#fff">Layer 1 (保留)</text>
+        <rect x="0" y="18" width="152" height="14" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/><text x="76" y="28.5" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#a1522c">Layer k (整层移除 ✗)</text>
+        <rect x="0" y="36" width="152" height="14" rx="3" fill="#1f5a4c"/><text x="76" y="46.5" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#fff">Layer L (保留)</text>
+      </g>
+      <text x="518" y="175" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">降串行延迟显著，但精度损失较陡</text>
+
+      <!-- Axis 2: Hidden / Embedding Dim -->
+      <rect x="624" y="78" width="180" height="106" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="714" y="96" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">② 宽度轴：隐藏维 D → D'</text>
+      <g transform="translate(638,108)">
+        <rect x="0" y="0" width="32" height="44" rx="3" fill="#1f5a4c"/><text x="16" y="26" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#fff">Emb4</text>
+        <rect x="38" y="0" width="32" height="44" rx="3" fill="#1f5a4c"/><text x="54" y="26" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#fff">Emb2</text>
+        <rect x="76" y="0" width="32" height="44" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/><text x="92" y="26" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#a1522c">Emb1</text>
+        <rect x="114" y="0" width="32" height="44" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/><text x="130" y="26" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#a1522c">Emb3</text>
+      </g>
+      <text x="714" y="175" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">跨全层残差流统一裁剪，需全局对齐</text>
+
+      <!-- Axis 3: Attention Heads -->
+      <rect x="428" y="196" width="180" height="106" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+      <text x="518" y="214" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4f4678">③ 宽度轴：注意力头 N → N'</text>
+      <g transform="translate(442,226)">
+        <rect x="0" y="0" width="32" height="42" rx="3" fill="#605690"/><text x="16" y="25" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#fff">H3</text>
+        <rect x="38" y="0" width="32" height="42" rx="3" fill="#605690"/><text x="54" y="25" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#fff">H1</text>
+        <rect x="76" y="0" width="32" height="42" rx="3" fill="#605690"/><text x="92" y="25" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#fff">H4</text>
+        <rect x="114" y="0" width="32" height="42" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/><text x="130" y="25" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#a1522c">H2✗</text>
+      </g>
+      <text x="518" y="291" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">直接缩减投影矩阵与 KV Cache 占用</text>
+
+      <!-- Axis 4: MLP / FFN Channels -->
+      <rect x="624" y="196" width="180" height="106" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="714" y="214" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">④ 宽度轴：MLP 通道 F → F'</text>
+      <g transform="translate(638,226)">
+        <rect x="0" y="0" width="32" height="42" rx="3" fill="#2c5f8a"/><text x="16" y="25" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#fff">CH1</text>
+        <rect x="38" y="0" width="32" height="42" rx="3" fill="#2c5f8a"/><text x="54" y="25" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#fff">CH4</text>
+        <rect x="76" y="0" width="32" height="42" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/><text x="92" y="25" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#a1522c">CH2</text>
+        <rect x="114" y="0" width="32" height="42" rx="3" fill="#fbf0e5" stroke="#a1522c" stroke-dasharray="3 2"/><text x="130" y="25" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#a1522c">CH3</text>
+      </g>
+      <text x="714" y="291" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">参数占比约 2/3，冗余度最高、最抗剪</text>
+
+      <text x="420" y="340" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">核心结论：结构化剪枝沿着 {层数 L, 隐藏维 D, 注意力头 N/K, MLP 通道 F} 四轴做整块裁剪，产出原生稠密小模型</text>
+    </svg>
+    <div class="diagram-cap">图 7-1：左图直观对比非结构化“零散挖洞”与结构化“整块切除”在 GPU 硬件上的本质分野——前者即使置零 \(50\%\) 也因破坏 Tensor Core 规则分块与合并访存而难以提速，后者直接缩减矩阵维度，无缝吃满原生稠密 GEMM 与 \(\KV\) Cache 瘦身红利；右图展示 Transformer 中可被结构化裁剪的四大正交维度，与 NVIDIA Minitron 的搜索空间严格对应。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=321">step 321</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=322">step 322</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=323">step 323</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-minitron-card">2 · 论文深读 · NVIDIA Minitron（Muralidharan et al., 2024）</h2>
+
+  <p>既然结构化剪枝如此诱人，为什么在 2023 年之前很少有人用它去打造媲美同尺寸从零预训练模型（如 Llama 3 8B、Mistral 7B）的强力小模型？历史上的结构化剪枝（例如 LLM-Pruner、Sheared LLaMA）往往存在两大痛点：一是仅靠梯度或权重幅值裁剪后精度暴跌严重；二是剪枝后若仅用常规交叉熵（Next-Token Prediction）继续预训练，仍然需要消耗上万亿 token 才能缓慢爬回性能。2024 年 7 月，NVIDIA 团队发布的 <strong>Minitron</strong> 彻底改写了这套工业配方——他们把“激活敏感度结构化剪枝”与“教师 Logit 知识蒸馏”组合成一套高度工程化的迭代流水线，直接从 15B 模型里“雕刻”出横扫同级对手的 8B 与 4B 模型。</p>
+
+  <div class="paper-card" id="card-minitron-2024">
+    <h3>Compact Language Models via Pruning and Knowledge Distillation</h3>
+    <div class="paper-meta"><span class="org">NVIDIA</span> · Saurav Muralidharan, Sharath Turuvekere Sreenivas, Raviraj Joshi, Marcin Chochowski, Mostofa Patwary, Mohammad Shoeybi, Bryan Catanzaro, Jan Kautz, Pavlo Molchanov · NeurIPS 2024 (arXiv 2024-07-19) · <a href="https://arxiv.org/abs/2407.14679">arXiv:2407.14679</a></div>
+    <div class="tldr">一句话定位：现代大模型“剪枝 + 知识蒸馏”范式的工业级标杆——仅用 \(1{,}024\) 条校准样本评估神经元/注意力头/嵌入维/层的重要性，经结构化裁剪后通过 Logit 知识蒸馏在不足 \(100\text{B}\) tokens 内完成精度修复，从 Nemotron-4 15B 衍生出 Minitron 8B 与 4B，相比从零训练节省最高 \(40\times\) 训练 token 且 MMLU 反而高出 9 个百分点（+16% 相对增益）。</div>
+
+    <h4>核心研究问题：为什么“大剪小”比“从零训小”好得多？</h4>
+    <p>传统构建模型家族（Model Family，例如同时发布 15B、8B、4B 三个规格以覆盖云端、企业单卡与端侧部署）的做法，是分别把 15B、8B、4B 各自在数万亿至十余万亿 token 上从随机初始化（Random Init）独立训练一遍。Minitron 提出了一个极具颠覆性的核心洞察：<strong>既然我们已经花了巨额算力把最大号模型（如 Nemotron-4 15B，8T tokens）训练得无比聪明，为什么还要让 8B 和 4B 像婴儿一样从随机噪声重新学起？</strong>把 15B 的精华子结构原封不动地切出来作为“极佳初始化”，再让 15B 充当老师用软概率分布（Logits）手把手教它修复损伤，既保留了大模型见过的海量知识，又只需付出极小的修复算力！</p>
+
+    <h4>Minitron 的四大关键方法论贡献</h4>
+    <ul>
+      <li><strong>纯前向激活重要性评分（Activation-Based Importance，零反向传播！）</strong>：仅使用极小的校准集（<strong>\(1{,}024\) 条样本</strong>），全程只需做一次前向传播（Forward-Only，无需计算耗费巨量显存的梯度与二阶 Hessian！），通过统计激活与权重输出的 \(L_2\) 范数聚合指标，给每个嵌入维、注意力头与 MLP 神经元打分。</li>
+      <li><strong>跨全层联合宽度剪枝 + 单调迭代（Iterative / Single-Shot Width &amp; Depth）</strong>：统一覆盖 <code>{embedding/hidden dim, attention heads, MLP channels, layers}</code> 四大维度；为保证所有 Transformer 层共享同一条残差流（Residual Stream）且每层拥有规整一致的张量形状，论文对嵌入维实施跨层全局排序，对头数与 MLP 通道在各层保持统一裁剪比例，确保产出的 Minitron 8B/4B 是完全标准的稠密架构。</li>
+      <li><strong>纯 Logit 蒸馏（\(\KL\) 散度）主导精度修复</strong>：系统消融了常规交叉熵（CE / Conventional Training）与知识蒸馏（KD）的差距，并细致对比了仅用输出 Logit 蒸馏、中间隐状态（Hidden States）对齐与注意力图对齐的效果，发现<strong>仅用 Logit \(\KL\) 蒸馏（搭配少量原始数据硬标签）</strong>即可在极少 token（约 \(94\text{B}\) tokens，不到 0.1T！）下实现惊人的精度恢复，且大幅压低训练开销。</li>
+      <li><strong>一套可复用的“大模型家族剪枝最佳实践清单”</strong>：论文把全部消融实验沉淀为 5 条极其锋利的工程铁律——(1) 要训家族模型，先训最大号再迭代剪枝蒸馏；(2) 用前向激活重要性估计宽度维度；(3) <strong>宽度剪枝全面优于深度剪枝</strong>（尤其在蒸馏修复后）；(4) 剪枝后必须用<strong>知识蒸馏</strong>而非普通交叉熵修复，且在同尺寸下用<em>原始未剪枝的大教师</em>（而非中间小教师）蒸馏更稳健；(5) 从 15B → 8B → 4B 渐进式剪枝可避免单步大幅裁剪导致的表示崩塌。</li>
+    </ul>
+
+    <h4>核心实验配置与战绩一览（Nemotron-4 15B 家族）</h4>
+    <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>模型规格</th><th>构建方式</th><th>训练 / 修复 Token 消耗</th><th>MMLU 准确率</th><th>核心解读</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Nemotron-4 15B</strong>（教师起点）</td><td>从零预训练</td><td>\(8.0\text{T}\) tokens</td><td><strong>\(\approx 65.2\%\)</strong></td><td>高投入旗舰教师，为整个家族提供知识底座</td></tr>
+        <tr><td><strong>Minitron 8B</strong>（剪枝+蒸馏）</td><td>15B 结构化宽度剪枝 + KD</td><td><strong>\(94\text{B}\)（\(\approx 0.094\text{T}\)）tokens</strong></td><td><strong>\(\approx 63.7\%\)</strong></td><td>仅耗 15B 的 \(1.2\%\) 修复 token，保留 \(97.7\%\) 精度！</td></tr>
+        <tr><td><strong>Minitron 4B</strong>（二级迭代）</td><td>8B 结构化剪枝 + KD</td><td><strong>\(94\text{B}\)（\(\approx 0.094\text{T}\)）tokens</strong></td><td><strong>\(\approx 58.6\%\)</strong></td><td>压倒 Phi-2（2.7B, 1.4T）与 Nemotron-3 8B（3.8T）</td></tr>
+        <tr><td><strong>Nemotron-3 8B</strong>（同门从零训）</td><td>从零预训练（基线）</td><td>\(3.8\text{T}\) tokens</td><td>\(\approx 54.7\%\)</td><td>Minitron 8B 比其便宜 <strong>\(40\times\)</strong> 且 MMLU 高出 <strong>\(+9\%\)</strong>！</td></tr>
+        <tr><td><strong>LLaMa-3 8B</strong>（行业标杆）</td><td>从零超训（Over-training）</td><td>\(15.0\text{T}\) tokens</td><td>\(\approx 65.0\%\)</td><td>多花 <strong>\(150\times\)</strong> 以上 token 才略胜 Minitron 8B 约 \(1.3\%\)</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=324">step 324</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-minitron-algo">3 · Minitron 三步法与五阶段迭代闭环：精读 <code>pruning-kd-loop.png</code></h2>
+
+  <p>讲稿第 496–499 行将 Minitron 的算法高度凝练为三步：<strong>(1) 在 \(1{,}024\) 条小校准集上识别重要的 <code>{layer, head, hidden dimension}</code>；(2) 移除不重要的结构单元得到小模型；(3) 将原模型蒸馏到剪枝后的小模型中</strong>。而 NVIDIA 原论文的经典流程图（<code>images/pruning-kd-loop.png</code>）把这三步进一步展开为了一个带绿色循环箭头的<strong>五阶段迭代闭环（Iterative Loop）</strong>——让我们逐帧精读原图中的每一个色块与标签！</p>
+
+  <div class="diagram-box">
+    <img src="images/pruning-kd-loop.png" alt="NVIDIA Minitron 剪枝与知识蒸馏五阶段迭代闭环流程图">
+    <div class="diagram-cap">图 7-2（课程原图 <code>images/pruning-kd-loop.png</code>）：NVIDIA Minitron 五阶段迭代剪枝与蒸馏闭环。<strong>阶段 1（Trained LLM）</strong>：完整的预训练 Transformer，包含 <code>Embedding</code>、<code>Transformer Block</code>（<code>Layer norm → Attention → Layer norm → MLP</code>）至 <code>Layer L</code>；<strong>阶段 2（Estimate importance）</strong>：在 \(1{,}024\) 条校准样本上做纯前向推理，给每个嵌入通道（<code>Emb1–4</code>）、整层（<code>Layer 1</code>）、注意力头（<code>Head1–4</code>）与 MLP 通道（<code>CH 1–4</code>）打分（颜色越深代表越重要）；<strong>阶段 3（Rank）</strong>：按重要性从高到低重排（如嵌入维重排为 <code>Emb4, Emb2, Emb1, Emb3</code>，注意力头重排为 <code>Head3, Head1, Head4, Head2</code>，MLP 通道重排为 <code>CH 1, CH 4, CH 2, CH 3</code>，同时浅色的 <code>Layer 1</code> 排在末尾）；<strong>阶段 4（Trim）</strong>：物理截断尾部不重要单元——<code>Emb</code> 4→2、<code>Layer 1</code> 整层切除、<code>Head</code> 4→3、<code>CH</code> 4→2；<strong>阶段 5（Distillation）</strong>：在原始 <strong>1. Trained LLM（教师）</strong> 与裁剪后的 <strong>4. Trim（学生）</strong> 之间建立双向灰色箭头所指的蒸馏对齐，修复精度，并可通过中央绿色 <strong>Iterative</strong> 闭环继续迭代（如 15B → 8B → 4B）。</div>
+  </div>
+
+  <h3>数学拆解：Minitron 如何用 \(1{,}024\) 条样本精准给每个组件打分？</h3>
+
+  <p>看到“仅用 \(1{,}024\) 条样本、只跑前向传播就能评估上百亿参数中每个通道的重要性”，你一定会追问：<strong>数学上具体怎么算每个 <code>Emb</code>、<code>Head</code>、<code>CH</code> 和 <code>Layer</code> 的分数？</strong> Minitron 给出了极为简洁、硬件友好且经得起大规模消融检验的纯前向激活重要性公式（Activation-Based Importance Scoring）：</p>
+
+  <div class="formula">\[
+    \begin{aligned}
+      &\text{① 嵌入 / 隐藏维 } i \in \{1,\dots,D\}\text{：} \qquad
+        I_{\text{emb}}(i) = \sum_{b, s} \left|\, \LN(X)_{b, s, i} \,\right|
+        \quad\text{（或沿样本/序列聚合的 } L_2\text{ 范数）} \\[6pt]
+      &\text{② 注意力头 } h \in \{1,\dots,N\}\text{：} \qquad
+        I_{\text{head}}^{(l)}(h) = \sum_{b, s} \left\|\, \Attn^{(l)}_h(X_{b, s}) \,\right\|_2 \\[6pt]
+      &\text{③ MLP 中间通道 } j \in \{1,\dots,F\}\text{：} \qquad
+        I_{\text{mlp}}^{(l)}(j) = \sum_{b, s} \left\|\, \left(\sigma(X W_{\text{gate}}^{(l)}) \odot (X W_{\text{up}}^{(l)})\right)_{b, s, j} \cdot W_{\text{down}}^{(l)}[j, :] \,\right\|_2 \\[6pt]
+      &\text{④ 整层（Depth）} l \in \{1,\dots,L\}\text{：} \qquad
+        I_{\text{layer}}(l) = 1 - \mathbb{E}_{b, s}\!\left[\frac{X_{\text{in}}^{(l)} \cdot X_{\text{out}}^{(l)}}{\|X_{\text{in}}^{(l)}\|_2 \, \|X_{\text{out}}^{(l)}\|_2}\right]
+        \quad\text{（块影响力 BI：输入输出余弦距离）}
+    \end{aligned}
+  \]<small>这里有一个极精妙的工程细节——<strong>批次与序列维度的聚合方式</strong>！Minitron 的消融实验发现，对校准集的批次维（Batch）取<strong>均值（Mean）</strong>、对序列长度维（Sequence）取 <strong>\(L_2\) 范数</strong>（即先对单条序列沿 token 维求 \(L_2\)，再跨 \(1{,}024\) 条样本求平均）的效果显著好于简单求和或最大值：因为不同 token 位置的激活幅度差异极大，\(L_2\) 范数能敏锐捕捉那些“虽然不常触发、但一旦触发就承载关键语义的离群通道”（这与模块 6 中 \(\AWQ\) 发现的“激活离群通道决定显著权重”在物理直觉上完全同源！）。至于整层剪枝，Minitron 还系统对比了基于余弦距离的 <strong>Block Influence（BI，ShortGPT 准则）</strong> 与直接<strong>移除单层看校准集困惑度（PPL）增量</strong>的贪心准则——结果发现，在仅仅 \(1{,}024\) 条校准样本上直接测“删掉第 \(l\) 层后的验证集 Loss 增量”既快又远比余弦近似精准！</small></div>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 从模块 6 到模块 7 的底层共鸣：激活才是硬道理！</span>
+    请把模块 6 的 <strong>\(\AWQ\)（Activation-aware Weight Quantization）</strong> 与本模块的 <strong>Minitron（Activation-based Pruning）</strong> 放在一起端详！两者不约而同地抛弃了“只看权重绝对值大小 \(|W|\)”的古典做法，转而盯着<strong>前向激活分布 \(X\)</strong>。原因完全一致：在大语言模型中，某些权重本身数值平平无奇，但如果它乘上了幅值巨大的关键激活通道（或者它在前向输出中贡献了高能量的特征向量），删掉或粗暴量化它就会引发全网雪崩；反之，权重本身很大、但对应输入激活常年接近零的“僵尸神经元”，一刀切掉也毫无痛感。此外，为什么只用 \(1{,}024\) 条样本就够了？因为我们估计的不是百万级稀疏概率分布，而是通道级别的二阶能量统计量（\(D \approx 6{,}144\) 维向量），\(1{,}024\) 条长达 \(4{,}096\) token 的校准样本实际上提供了超过 <strong>\(400\) 万个 token 观测点</strong>，中心极限定理早已让通道排序高度收敛！
+  </div>
+
+  <div class="note">
+    <span class="tag">细节辨析 · 讲稿第 498 行的口语化简写</span>
+    细心的读者会发现，<code>lecture_10.py</code> 第 497 行先写明要识别重要的 <code>{layer, head, hidden dimension}</code>，而紧接着第 498 行简写成了 <code>"2. Remove unimportant layers to get a smaller model"</code>。结合紧邻原图 <code>pruning-kd-loop.png</code> 的阶段 4（Trim）可以一目了然：第 2 步移除的并不只是 <code>layers</code>（深度维），而是同时涵盖了 <strong>Embedding/Hidden 维（<code>Emb1, Emb3</code>）、Attention Heads（<code>Head2</code>）、MLP 通道（<code>CH 2, CH 3</code>）以及整层（<code>Layer 1</code>）</strong> 这四个结构化轴——并且正如我们下一节要看到的，在 Minitron 的最终优胜配方里，<strong>宽度裁剪（Heads + MLP + Hidden）的贡献甚至远远超过了深度裁剪（Layers）</strong>！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=325">step 325</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=326">step 326</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=327">step 327</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=328">step 328</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=329">step 329</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-depth-vs-width">4 · 深度剪枝 vs 宽度剪枝：架构权衡、剪枝准则与蒸馏修复配方</h2>
+
+  <p>假设你的目标非常明确：手里有一个 \(15\text{B}\) 的大模型（例如 Nemotron-4 15B：\(L = 32\) 层，\(D = 6{,}144\)，\(N = 48\) 个查询头，\(K = 8\) 个 \(\GQA\) 键值头，\(F = 24{,}576\)），现在你想把它裁成一台 \(8\text{B}\) 的紧凑模型。你面前摆着两条完全不同的动刀方案：</p>
+
+  <ol>
+    <li><strong>深度剪枝（Depth Pruning）</strong>：保留所有矩阵原本的宽度（\(D = 6{,}144, F = 24{,}576\)），直接砍掉一半左右的 Transformer 层（例如 \(L: 32 \to 16\) 层）；</li>
+    <li><strong>宽度剪枝（Width Pruning）</strong>：尽量保留全部层数（\(L = 32\) 层不动），转而把每一层的“腰围”瘦身一圈（例如 \(D: 6{,}144 \to 4{,}096\)，\(F: 24{,}576 \to 16{,}384\)，\(N: 48 \to 32\)）。</li>
+  </ol>
+
+  <p>这两条路线的参数量都是 \(8\text{B}\)，在推理延迟、精度恢复能力与蒸馏收益上却呈现出截然不同的物理特性！下面这张对比表凝练了 Minitron 的核心架构洞察：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>对比维度</th>
+        <th>深度剪枝（砍层数 \(L\)）</th>
+        <th>宽度剪枝（砍 \(D / N / F\)）</th>
+        <th>系统与精度深层原因</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>单请求延迟（\(B=1\)）</strong></td>
+        <td><strong>略占优（强项）</strong></td>
+        <td>良好（略逊于同参数浅宽模型）</td>
+        <td>层与层之间必须严格串行同步（kernel 启动与 AllReduce 通信次数 \(\propto L\)）；减层直接缩短串行关键路径</td>
+      </tr>
+      <tr>
+        <td><strong>高并发吞吐与 \(\KV\) Cache</strong></td>
+        <td>\(\KV\) 随 \(L\) 线性缩小</td>
+        <td>\(\KV\) 随 \(K\) 线性缩小（若同步剪头）</td>
+        <td>两者均大幅降低总显存；在算力受限或大批量下，宽矩阵更易打满 Tensor Core，但窄深模型也能保持高利用率</td>
+      </tr>
+      <tr>
+        <td><strong>剪枝瞬间精度损伤</strong></td>
+        <td>中等到剧烈（尤其移除前几层或末层）</td>
+        <td><strong>更平滑、分布更均匀</strong></td>
+        <td>每一层内各头/通道间存在高度冗余（如 MLP 24K 通道）；而整层切除会直接打断推理链条中的一层复合非线性变换</td>
+      </tr>
+      <tr>
+        <td><strong>蒸馏修复后的最终精度</strong></td>
+        <td>明显落后（恢复天花板偏低）</td>
+        <td><strong>全面碾压！（Minitron 胜出主力）</strong></td>
+        <td>深度决定了 Transformer 的“多跳推理步骤数（Serial Computation Depth）”；宽度冗余容易靠蒸馏重分配，丢失的深度极难靠短程修复补回</td>
+      </tr>
+      <tr>
+        <td><strong>硬件对齐约束</strong></td>
+        <td>极其自由（\(L\) 为任意整数）</td>
+        <td>须保持 \(D', F'\) 为 \(64/128\) 倍数，且 \(\GQA\) 组比 \(N'/K'\) 整除</td>
+        <td>为了吃满 H100 Tensor Core 对齐与 \(\GQA\) 架构不变性，宽度裁剪需按对齐步长取整</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>为什么“宽度剪枝 + Logit 知识蒸馏”能成为绝对王者？</h3>
+
+  <p>Minitron 论文中做了一组极具说服力的对照实验：把剪枝后的 \(8\text{B}\) 模型分别用<strong>传统从零式交叉熵（Conventional Training，只看真实数据标签 \(y_t\) 的 One-Hot 分布）</strong>和<strong>知识蒸馏（Knowledge Distillation，同时向教师 \(15\text{B}\) 的完整词表概率分布 \(p_T(\cdot \mid x_{&lt;t})\) 对齐）</strong>各修复训练几十亿到近千亿 token。结果令人震撼——<strong>在同等修复 token 预算下，知识蒸馏的 MMLU 精度比普通继续预训练高出整整 \(3\text{–}6\) 个百分点，验证集损失曲线全程大幅下移！</strong></p>
+
+  <p>从信息论的角度看，这背后有一个极其清晰的数学原因：<strong>“暗知识（Dark Knowledge）”的梯度信噪比远高于独热标签（One-Hot Label）！</strong></p>
+
+  <div class="formula">\[
+    \mathcal{L}_{\text{Minitron}}
+    \;=\;
+    \underbrace{\mathcal{L}_{\text{CE}}\!\big(y_t,\; p_S(\cdot \mid x_{&lt;t})\big)}_{\text{真实数据硬标签监督（可选，权重 }\alpha\text{）}}
+    \;+\;
+    \lambda_{\text{KL}}\,\underbrace{\KL\!\Big(p_T(\cdot \mid x_{&lt;t}) \;\big\|\; p_S(\cdot \mid x_{&lt;t})\Big)}_{\text{前向 KL 散度：逼迫学生覆盖教师的完整概率支撑}}
+    \;+\;
+    \lambda_{\text{feat}}\,\underbrace{\sum_{m \in \mathcal{M}} \MSE\!\big(h_T^{(m)},\; \phi_m(h_S^{(m)})\big)}_{\text{可选中间态对齐（投影 }\phi_m\text{ 匹配不同宽度）}}
+  \]<small>展开前向 \(\KL\) 散度项：\(\KL(p_T \| p_S) = \sum_{v \in \mathcal{V}} p_T(v) \log \frac{p_T(v)}{p_S(v)} = -H(p_T) - \sum_{v \in \mathcal{V}} p_T(v) \log p_S(v)\)。由于教师熵 \(H(p_T)\) 对学生参数是常数，最小化 \(\KL(p_T \| p_S)\) 等价于最小化学生分布与教师软分布的交叉熵！每预测一个 token，普通硬标签只给学生提供<strong>1 个正确答案的 1 bit 信号</strong>（其余 \(|\mathcal{V}|-1 \approx 10^5\) 个词全当成 0）；而教师的软分布 \(p_T\) 却同时告诉学生“正确答案概率 0.62，近义词 A 概率 0.21，语法合理但语义稍弱的词 B 概率 0.08，绝对不通顺的词 C 概率 \(10^{-7}\)”——<strong>单 token 携带的监督信息密度暴涨数十倍</strong>！</small></div>
+
+  <p>关于上述损失函数中的三个精细配方选择，Minitron 的消融实验给出了三条宝贵的实战结论：</p>
+  <ul>
+    <li><strong>纯 Logit \(\KL\) 往往已经足够，且零显存额外投影负担</strong>：虽然公式里写出了中间隐状态对齐 \(\MSE(h_T, \phi(h_S))\)（由于剪枝后 \(D' &lt; D\)，必须额外引入线性适配矩阵 \(\phi_m \in \mathbb{R}^{D \times D'}\) 或对齐注意力图），但 Minitron 实测表明，在只做宽度剪枝（或轻度深度剪枝）且学生直接继承教师截断权重的前提下，<strong>仅使用输出端 Logit 前向 \(\KL\) 散度（Forward \(\KL\)，Mode-Covering）</strong>就能达到与加入隐状态蒸馏几乎持平甚至更优的效果——因为学生的隐空间本来就是从教师子空间切出来的，天然与教师高度同构，强行加线性投影对齐反而可能限制剪枝后各层的自我重组！</li>
+    <li><strong>为什么选前向 \(\KL(p_T \| p_S)\) 而非反向 \(\KL(p_S \| p_T)\)？</strong> 当剪枝刚完成时，学生模型的分布残缺不全；前向 \(\KL\) 对“教师觉得可能、学生却给极低概率”的词施加无穷大惩罚（\(\log(1/p_S) \to +\infty\)），强迫学生迅速把被剪掉的知识面（Mode-Covering）重新补全，这在预训练/基础模型修复阶段至关重要（相比之下，反向 \(\KL\) 更偏 Mode-Seeking，多用于特定任务微调或 RL 对齐防幻觉）。</li>
+    <li><strong>教师选型定律：若剪枝跨度大，宁可两步渐进，也不要跳过修复</strong>：从 15B 直接一步腰斩到 4B（裁去 \(73\%\) 参数）时，单步重要度排序的线性近似误差会急剧放大；而采用 <code>15B → 8B（修复）→ 4B（修复）</code> 的<strong>迭代剪枝蒸馏（Iterative Pruning + KD）</strong>，第一步先温和裁去 \(47\%\) 并用 \(15\text{B}\) 老师修补，再在健康的新 8B 上重新评估激活重要性裁到 4B（蒸馏时仍可用最强教师或对应上一级教师指导），精度明显高于一步到位！</li>
+  </ul>
+
+  <div class="warn">
+    <span class="tag">易混淆点 · 剪枝后的“蒸馏修复”需要教师在线跑前向，算力账真的划算吗？</span>
+    很多同学算到这里会突然警觉：“等等！蒸馏修复每训练 1 个 token，不仅学生（8B）要做前向+反向（\(6 \times 8\text{B}\) FLOPs），老师（15B）也要做一次前向推理（\(2 \times 15\text{B}\) FLOPs）啊！算下来每个 token 的成本不是比普通训练贵了吗？”<br>
+    我们来立刻算一笔硬账！<br>
+    • <strong>普通训练 8B 每 token 算力</strong>：\(6 \times 8\text{B} = 48\text{ GFLOPs/token}\)；<br>
+    • <strong>15B 蒸馏 8B 每 token 算力</strong>：学生前向反向 \(6 \times 8\text{B} = 48\) + 教师纯前向 \(2 \times 15\text{B} = 30\)（且教师无梯度、无优化器状态、可并行流水线），合计 <strong>\(78\text{ GFLOPs/token}\)</strong>——单 token 仅贵了 <strong>\(1.625\times\)</strong>！<br>
+    • 但总 token 数却从从零训练的 \(3.8\text{T}\)（Nemotron-3 8B）或 \(15\text{T}\)（Llama 3 8B）骤降到了仅仅 <strong>\(0.094\text{T}\)（\(94\text{B}\)）</strong>——token 数少了 \(40\times\) 到 \(160\times\)！<br>
+    • <strong>净算力节省</strong>：\(40 / 1.625 \approx \mathbf{24.6\times}\)（对比 Nemotron-3 8B），或 \(160 / 1.625 \approx \mathbf{98\times}\)（对比 Llama 3 8B）！哪怕把教师前向算力一分不差地算进来，依然是碾压级的数量级胜利！
+  </div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-minitron-results">5 · Nemotron-4 15B → Minitron 8B / 4B 实证战绩：精读 <code>pruning-kd.png</code></h2>
+
+  <p>现在，让我们把目光聚焦到讲稿第 502 行展示的 NVIDIA Minitron 核心结果图（<code>images/pruning-kd.png</code>）。这张散点图的信息密度极高，横轴是<strong>训练该模型所需的 Token 成本（Cost to train the model, trillion tokens）</strong>，纵轴是极具代表性的综合知识基准 <strong>MMLU Score（%）</strong>，圆圈面积则直观映射了模型参数量大小：</p>
+
+  <div class="diagram-box">
+    <img src="images/pruning-kd.png" alt="NVIDIA Minitron 8B 与 4B 在训练 Token 成本与 MMLU 精度上的帕累托突破散点图">
+    <div class="diagram-cap">图 7-3（课程原图 <code>images/pruning-kd.png</code>）：各主流开源模型在“训练成本（万亿 tokens）”与“MMLU 分数（%）”平面上的分布。绿色虚线箭头（<code>Pruning Path</code>）清晰标出了从 <strong>Nemotron-4 15B</strong>（<code>Pruning start</code>，\(8.0\text{T}\) tokens，MMLU \(\approx 65.2\%\)）向左直跃至 <strong>Minitron 8B</strong>（\(\approx 0.1\text{T}\) tokens，精确值 \(94\text{B}\)，MMLU \(\approx 63.7\%\)）、再向下迭代衍生至 <strong>Minitron 4B</strong>（\(\approx 0.1\text{T}\) tokens，MMLU \(\approx 58.6\%\)）的帕累托飞跃路径。图中红色对比箭头直指同门从零训练的 <strong>Nemotron-3 8B</strong>（\(\approx 3.8\text{T}\) tokens，MMLU \(\approx 54.7\%\)），标注了极具冲击力的实证结论：<strong><code>40x cheaper</code></strong> 与 <strong><code>9% bettter</code></strong>（注：原论文图里把 <em>better</em> 拼多了一个 <em>t</em>，成了广为流传的经典“论文彩蛋”！）。</div>
+  </div>
+
+  <h3>逐点深读：把 <code>pruning-kd.png</code> 上的每一个坐标点拆解清楚</h3>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>图中模型</th>
+        <th>图例类别</th>
+        <th>横轴：图中标示训练成本</th>
+        <th>纵轴：MMLU 分数</th>
+        <th>深度对比与启示</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Nemotron-4 15B</strong></td>
+        <td>Pruning start（绿边橙心）</td>
+        <td>\(8.0\text{T}\) tokens</td>
+        <td>\(\approx 65.2\%\)</td>
+        <td>剪枝起点与知识教师；MMLU 略高于 Mistral 7B 与 Llama 3 8B</td>
+      </tr>
+      <tr>
+        <td><strong>Minitron 8B</strong></td>
+        <td>Minitron 产出（红边绿心）</td>
+        <td><strong>\(\approx 0.1\text{T}\)（\(94\text{B}\)）tokens</strong></td>
+        <td><strong>\(\approx 63.7\%\)</strong></td>
+        <td>紧贴最左侧纵轴！以 \(1/85\) 教师数据量保住绝大部分知识，追平 \(8\text{T}\) 的 Mistral 7B</td>
+      </tr>
+      <tr>
+        <td><strong>Minitron 4B</strong></td>
+        <td>Minitron 产出（红边绿心）</td>
+        <td><strong>\(\approx 0.1\text{T}\)（\(94\text{B}\)）tokens</strong></td>
+        <td><strong>\(\approx 58.6\%\)</strong></td>
+        <td>仅 4B 参数就轻松反超 8B 的 Nemotron-3、7B 的 LLaMa-2 以及 2.7B 的 Phi-2</td>
+      </tr>
+      <tr>
+        <td><strong>LLaMa-3 8B</strong></td>
+        <td>Other Models（黑边橙心）</td>
+        <td>\(15.0\text{T}\) tokens</td>
+        <td>\(\approx 65.0\%\)</td>
+        <td>位于图最右上角：靠暴力超训（1,875 tokens/param）拿到 65%，成本高出 Minitron 8B 两个数量级</td>
+      </tr>
+      <tr>
+        <td><strong>Mistral 7B</strong></td>
+        <td>Other Models</td>
+        <td>\(\approx 8.0\text{T}\) tokens</td>
+        <td>\(\approx 64.0\%\)</td>
+        <td>正处于 Nemotron-4 15B 正下方；Minitron 8B 以极小边际成本逼近其表现</td>
+      </tr>
+      <tr>
+        <td><strong>Gemma 7B</strong></td>
+        <td>Other Models</td>
+        <td>图中标示 \(\approx 3.0\text{T}\)</td>
+        <td>\(\approx 64.5\%\)</td>
+        <td>高效中型代表（注：Gemma 1 论文官方报告 7B 为 6T，Minitron 原图纵横轴将其绘于 ~3T 处）</td>
+      </tr>
+      <tr>
+        <td><strong>Phi-2（2.7B）</strong></td>
+        <td>Other Models</td>
+        <td>\(\approx 1.4\text{T}\) tokens</td>
+        <td>\(\approx 56.7\%\)</td>
+        <td>高质量合成教科书数据典范，但仍被 Minitron 4B 以更少修复 token 超越</td>
+      </tr>
+      <tr>
+        <td><strong>Nemotron-3 8B</strong></td>
+        <td>对比基线（红边橙心）</td>
+        <td>\(\approx 3.8\text{T}\) tokens</td>
+        <td>\(\approx 54.7\%\)</td>
+        <td>与 Minitron 8B 同尺寸、同机构，构成最干净的 <strong>\(40\times\) 省 token、\(+9\%\) 提精度</strong>对照</td>
+      </tr>
+      <tr>
+        <td><strong>LLaMa-2 7B</strong></td>
+        <td>Other Models</td>
+        <td>\(2.0\text{T}\) tokens</td>
+        <td>\(\approx 46.0\%\)</td>
+        <td>2023 年经典基线，在现代剪枝蒸馏与高质量数据面前已大幅落后</td>
+      </tr>
+      <tr>
+        <td><strong>Gemma 2B</strong></td>
+        <td>Other Models</td>
+        <td>\(\approx 3.0\text{T}\) tokens</td>
+        <td>\(\approx 42.3\%\)</td>
+        <td>展示从零训练极小模型时，即使喂入 \(3\text{T}\) tokens 也面临严峻的表示容量与收敛瓶颈</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="warn">
+    <span class="tag">批判性阅读 · 这张图里藏着一个“沉没成本”会计视角！</span>
+    作为一名严谨的 CS336 工程师，看到图 7-3 中 Minitron 8B 赫然标着 <code>0.1T tokens</code> 时，一定要敏锐地问一句：<strong>“那 Nemotron-4 15B 前面花掉的 \(8.0\text{T}\) tokens 算不算成本？”</strong><br>
+    答案取决于你的业务场景！<br>
+    • <strong>如果你只需要单独一台 8B 模型，且手里没有任何现成的大模型</strong>：为了先从零训一台 15B（\(8\text{T}\) tokens，算力 \(6 \times 15\text{B} \times 8\text{T} = 7.2 \times 10^{23}\ \FLOPs\)），再花 \(94\text{B}\) tokens 剪枝蒸馏出 8B，总算力其实约等于直接从零把一台 8B 模型训上 \(15\text{T}\) tokens（Llama 3 8B 的算力 \(6 \times 8\text{B} \times 15\text{T} = 7.2 \times 10^{23}\ \FLOPs\)）！此时 <code>0.1T</code> 只是<strong>边际增量成本（Marginal Cost）</strong>，并非全生命周期总成本。<br>
+    • <strong>但如果你正在打造一整套多尺寸模型家族（如 15B + 8B + 4B + 2B），或者你本就要上线 flagship 15B 模型、甚至可以直接复用开源社区已训练好的强力大模型（如 Llama 3.1 70B / Qwen 32B）</strong>：那么最大号模型的 \(8\text{T}\) 预训练开销就是已经付清的<strong>共享固定成本（Amortized / Sunk Cost）</strong>！在此基础上每多衍生出一个新尺寸，你真的只需要额外支付不到 \(0.1\text{T}\) tokens 的极低边际成本——这就是下一节讲稿核心总结的真正精髓！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=330">step 330</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=331">step 331</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-two-recipes">6 · 两条路线的经济学对决：From-Scratch Recipe vs Distillation Recipe</h2>
+
+  <p>在走完 \(\KV\) Cache 压缩（模块 4–5）、量化（模块 6）与剪枝蒸馏（模块 7）全部三大“有损捷径”后，讲稿回到 <code>main()</code> 第 32–41 行，站在更高维度的系统工程视角给出了极为精辟的总结——<strong>“Summary: reduce inference complexity without hurting accuracy”</strong>，并把业界打造高速小模型的所有实践归纳为两大元配方（Meta-Recipes）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>元配方</th>
+        <th>讲稿原文步骤（<code>lecture_10.py</code> L34–41）</th>
+        <th>典型代表案例</th>
+        <th>适用前提与核心优势</th>
+        <th>局限与风险</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>配方 A：<br>从零训练配方<br>（From-Scratch Recipe）</strong></td>
+        <td>
+          1. Define faster model architecture（定义更快的模型架构）<br>
+          2. Train faster model（从零训练该更快模型）
+        </td>
+        <td>DeepSeek-V2/V3（原生 \(\MLA\) + MoE）、Mistral 7B（原生 \(\GQA\) + SWA）、Llama 3 8B（15T 超训）、Mamba-2 / GatedDeltaNet</td>
+        <td>当新架构与旧架构差异极大（如 Transformer → SSM/Linear Attention、MHA → 深度定制 \(\MLA\) + MoE），权重难以直接迁移，且预算允许为单一核心架构砸入万亿级预训练算力</td>
+        <td>每次想新增一个小尺寸规格都要重新烧掉万亿级 token；极小模型（如 2B–4B）从随机初始化出发往往学不到大模型的复杂推理表征</td>
+      </tr>
+      <tr>
+        <td><strong>配方 B：<br>蒸馏修复配方<br>（Distillation Recipe）</strong></td>
+        <td>
+          1. Define faster model architecture（定义更快的模型架构）<br>
+          2. Initialize weights using original model（用原大模型权重初始化新架构，即使架构不同！）<br>
+          3. Repair faster model (distillation)（用知识蒸馏修复该更快模型）
+        </td>
+        <td>NVIDIA Minitron（15B→8B→4B）、GQA Uptraining（MHA 均值池化初始化 \(\GQA\) + 5% 修复）、Gemma 2 2B/9B（27B 蒸馏）、Llama 3.2 1B/3B（剪枝+蒸馏自 8B）、Qwen 2.5/3 小尺寸系列</td>
+        <td><strong>构建多尺寸模型家族的绝对最优解</strong>！大教师算力一次投入、全家摊销；不仅支持维度裁减（剪枝），还支持跨架构“手术移植”（如 MHA→\(\GQA\) 均值合并、Attention→线性注意力转化），修复成本仅需原训练的 \(1\%\text{–}5\%\)</td>
+        <td>受限于大教师的能力上限（学生很难在通用知识上超越教师，但有时能在特定领域通过数据配比逼近）；需确保教师与学生词表（Tokenizer）完全一致以做逐 token Logit \(\KL\) 蒸馏</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>数学定量摊销账本：什么时候“大训一棵树 + 剪枝蒸馏全家”彻底打穿“逐个从零训”？</h3>
+
+  <p>假设一家 AI 实验室要对外发布一套覆盖全场景的 \(M\) 个尺寸模型家族 \(\{N_1 &gt; N_2 &gt; \dots &gt; N_M\}\)（例如 <code>{15B, 8B, 4B}</code>，或 Llama 3.1/3.2 家族的 <code>{70B, 8B, 3B, 1B}</code>），要求每个模型都达到相当于“从零训练 \(D_{\text{scratch}}\) tokens（例如 \(8\text{T}\) 或 \(15\text{T}\)）”的高水准（回忆 Lecture 9 模块 8 的推理最优超训规律：如今连 4B/8B 小模型也要喂 \(8\text{T}\text{–}15\text{T}\) tokens！）。我们来直接对比两条路线的总训练 \(\FLOPs\)：</p>
+
+  <div class="formula">\[
+    \begin{aligned}
+      C_{\text{From-Scratch}} &= 6\, D_{\text{scratch}} \sum_{i=1}^{M} N_i \\[6pt]
+      C_{\text{Prune+KD}} &= \underbrace{6\, N_1 D_{\text{scratch}}}_{\text{仅从零训练最大教师 } N_1} \;+\; \sum_{i=2}^{M} \underbrace{\big(6 N_i + 2 N_{\text{teacher}(i)}\big)\, D_{\text{kd}}}_{\text{剪枝后学生前向反向 + 教师纯前向蒸馏修复}}
+    \end{aligned}
+  \]<small>代入 <code>{15B, 8B, 4B}</code> 家族、设 \(D_{\text{scratch}} = 8\text{T}\) tokens、\(D_{\text{kd}} = 0.094\text{T}\)（\(94\text{B}\)）tokens，且 8B 与 4B 均由 15B（或逐级由 15B/8B）蒸馏：<br>
+  • <strong>全家族从零训练</strong>：\(6 \times (15 + 8 + 4)\text{B} \times 8\text{T} = 6 \times 27 \times 8 \times 10^{21} = \mathbf{1.296 \times 10^{24}\ \FLOPs}\)（总计消耗 <strong>\(24\text{T}\)</strong> tokens）；<br>
+  • <strong>15B 从零 + 8B/4B 剪枝蒸馏</strong>：教师 \(6\times 15\times 8\times 10^{21} = 7.20\times 10^{23}\) + 8B 蒸馏 \((6\times 8 + 2\times 15)\times 0.094\times 10^{21} = 7.33\times 10^{21}\) + 4B 蒸馏 \((6\times 4 + 2\times 8)\times 0.094\times 10^{21} = 3.76\times 10^{21} \approx \mathbf{7.31 \times 10^{23}\ \FLOPs}\)！<br>
+  整个家族直接砍掉 <strong>\(43.6\%\) 的总算力</strong>（省下超过 \(5.6\times 10^{23}\ \FLOPs\)，相当于免费白赚一台 8B 加一台 4B，且两台小模型的修复增量算力合计仅占最大号教师的 <strong>\(1.5\%\)</strong>！）。如果家族里再继续增加 2B、1B 或按不同垂直行业（代码/金融/端侧）衍生出 5 个定制尺寸，摊销优势还会进一步放大至数倍！</small></div>
+
+  <div class="diagram-box" id="fig-family-compute">
+    <svg viewBox="0 0 840 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="从零训练配方与剪枝蒸馏配方构建多尺寸模型家族的累计算力对比图">
+      <rect x="0" y="0" width="840" height="315" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 7-4：构建模型家族（15B → 8B → 4B → 2B）的累计训练算力摊销对比（D_scratch = 8T, D_kd = 94B）</text>
+
+      <!-- Left Chart: Cumulative FLOPs curve -->
+      <rect x="24" y="42" width="470" height="236" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="259" y="62" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">累计训练算力（× 10²³ FLOPs）随家族成员数量增长</text>
+
+      <!-- Plot area: x from 86 to 468, y from 80 (14.5) to 238 (0) -->
+      <rect x="86" y="78" width="382" height="160" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1"/>
+      <g stroke="#e5dfd0" stroke-width="0.8">
+        <line x1="86" y1="110" x2="468" y2="110"/>
+        <line x1="86" y1="142" x2="468" y2="142"/>
+        <line x1="86" y1="174" x2="468" y2="174"/>
+        <line x1="86" y1="206" x2="468" y2="206"/>
+      </g>
+      <!-- Y-axis ticks: 0->238, 3.5->206, 7.0->174, 10.5->142, 14.0->110, 17.5->78? Let's make linear: 0=238, 4=206, 8=174, 12=142, 16=110 (8px per unit!) -->
+      <!-- Wait: 16 -> 110, 12 -> 142, 8 -> 174, 4 -> 206, 0 -> 238 (each 4 units = 32 px, so 1 unit = 8 px). Top 78 = 20 units -->
+      <g font-family="monospace" font-size="8.8" fill="#78705d" text-anchor="end">
+        <text x="80" y="82">20</text>
+        <text x="80" y="114">16</text>
+        <text x="80" y="146">12</text>
+        <text x="80" y="178">8</text>
+        <text x="80" y="210">4</text>
+        <text x="80" y="241">0</text>
+      </g>
+      <text x="42" y="158" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736" transform="rotate(-90 42 158)">累计算力 (10²³ FLOPs)</text>
+
+      <!-- X ticks: 15B (x=130), +8B (x=235), +4B (x=340), +2B (x=445) -->
+      <g font-family="sans-serif" font-size="9.2" font-weight="700" fill="#4d4736" text-anchor="middle">
+        <text x="130" y="254">15B</text>
+        <text x="235" y="254">15B + 8B</text>
+        <text x="340" y="254">15B + 8B + 4B</text>
+        <text x="445" y="254">+ 2B (4规格)</text>
+      </g>
+
+      <!-- From-Scratch values (in 10^23 FLOPs): 15B=7.20 (y=180.4), +8B=11.04 (y=149.7), +4B=12.96 (y=134.3), +2B=13.92 (y=126.6) -->
+      <!-- Wait: if each trained to 15T like Llama 3: or keep 8T exact to formula above! -->
+      <!-- 7.20 -> 238 - 7.2*8 = 180.4; 11.04 -> 238 - 11.04*8 = 149.7; 12.96 -> 238 - 12.96*8 = 134.3; 13.92 -> 238 - 13.92*8 = 126.6 -->
+      <!-- Shaded savings area -->
+      <polygon points="130,180.4 235,149.7 340,134.3 445,126.6 445,179.3 340,179.5 235,179.8 130,180.4" fill="#e9f2ee" opacity="0.8"/>
+
+      <!-- From-Scratch polyline (orange/warn) -->
+      <polyline points="130,180.4 235,149.7 340,134.3 445,126.6" fill="none" stroke="#a1522c" stroke-width="2.6"/>
+      <circle cx="130" cy="180.4" r="4.5" fill="#a1522c"/>
+      <circle cx="235" cy="149.7" r="4.5" fill="#a1522c"/>
+      <circle cx="340" cy="134.3" r="4.5" fill="#a1522c"/>
+      <circle cx="445" cy="126.6" r="4.5" fill="#a1522c"/>
+      <g font-family="monospace" font-size="8.6" font-weight="700" fill="#a1522c" text-anchor="middle">
+        <text x="130" y="170">7.20</text>
+        <text x="235" y="140">11.04</text>
+        <text x="340" y="124">12.96</text>
+        <text x="445" y="117">13.92</text>
+      </g>
+
+      <!-- Prune+KD polyline (teal/accent): 7.20 (y=180.4), 7.27 (y=179.8), 7.31 (y=179.5), 7.33 (y=179.3) -->
+      <polyline points="130,180.4 235,179.8 340,179.5 445,179.3" fill="none" stroke="#1f5a4c" stroke-width="2.6"/>
+      <circle cx="130" cy="180.4" r="4.2" fill="#1f5a4c"/>
+      <circle cx="235" cy="179.8" r="4.2" fill="#1f5a4c"/>
+      <circle cx="340" cy="179.5" r="4.2" fill="#1f5a4c"/>
+      <circle cx="445" cy="179.3" r="4.2" fill="#1f5a4c"/>
+      <g font-family="monospace" font-size="8.6" font-weight="700" fill="#1f5a4c" text-anchor="middle">
+        <text x="235" y="195">7.27</text>
+        <text x="340" y="195">7.31</text>
+        <text x="445" y="195">7.33</text>
+      </g>
+
+      <!-- Savings bracket -->
+      <line x1="340" y1="139" x2="340" y2="174" stroke="#1f5a4c" stroke-width="1.3" stroke-dasharray="3 2"/>
+      <rect x="278" y="148" width="124" height="20" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.9"/>
+      <text x="340" y="161" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#1f5a4c">三规格净省 43.6% 算力!</text>
+
+      <!-- Legend inside left panel -->
+      <rect x="96" y="86" width="198" height="42" rx="4" fill="#ffffff" stroke="#e5dfd0"/>
+      <line x1="106" y1="100" x2="128" y2="100" stroke="#a1522c" stroke-width="2.5"/>
+      <text x="134" y="103" font-family="sans-serif" font-size="8.8" fill="#2a251d">From-Scratch 逐个从零训 (8T)</text>
+      <line x1="106" y1="117" x2="128" y2="117" stroke="#1f5a4c" stroke-width="2.5"/>
+      <text x="134" y="120" font-family="sans-serif" font-size="8.8" fill="#2a251d">Prune + KD 家族迭代 (94B修复)</text>
+
+      <!-- Right Panel: Decision Tree / Strategy Box -->
+      <rect x="510" y="42" width="308" height="236" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="664" y="63" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">工程选型决策指南</text>
+
+      <rect x="526" y="76" width="276" height="58" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+      <text x="536" y="93" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">✓ 必选 Prune + KD 蒸馏配方</text>
+      <text x="536" y="108" font-family="sans-serif" font-size="8.6" fill="#2a251d">• 需交付多尺寸模型家族（云+边+端）</text>
+      <text x="536" y="123" font-family="sans-serif" font-size="8.6" fill="#2a251d">• 手里已有开源/自研强力大模型（如 70B/15B）</text>
+
+      <rect x="526" y="144" width="276" height="58" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.9"/>
+      <text x="536" y="161" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#7a5d17">✓ 必选 From-Scratch 从零配方</text>
+      <text x="536" y="176" font-family="sans-serif" font-size="8.6" fill="#2a251d">• 彻底切换非同构底层范式（如纯 SSM / 扩散 LM）</text>
+      <text x="536" y="191" font-family="sans-serif" font-size="8.6" fill="#2a251d">• 更换词表 Tokenizer 或突破现有最强教师上限</text>
+
+      <rect x="526" y="212" width="276" height="54" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="0.9"/>
+      <text x="536" y="229" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4f4678">★ 现代前沿趋势：先大训、再剪枝蒸馏、后量化</text>
+      <text x="536" y="244" font-family="sans-serif" font-size="8.6" fill="#2a251d">Llama 3.2 1B/3B、Gemma 2 2B/9B 与 Minitron</text>
+      <text x="536" y="258" font-family="sans-serif" font-size="8.6" fill="#2a251d">均验证：小模型最佳上限往往来自大模型蒸馏！</text>
+
+      <text x="420" y="300" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#4d4736">一旦最大号教师就位，每新增一个剪枝蒸馏子模型的边际算力不到教师的 1%–2%，彻底平缓化家族扩展曲线</text>
+    </svg>
+    <div class="diagram-cap">图 7-4：左图严格按 \(C_{\text{From-Scratch}} = 6 D_{\text{scratch}} \sum N_i\) 与 \(C_{\text{Prune+KD}} = 6 N_1 D_{\text{scratch}} + \sum (6 N_i + 2 N_{\text{teacher}}) D_{\text{kd}}\)（取 \(D_{\text{scratch}} = 8\text{T}, D_{\text{kd}} = 94\text{B}\)）绘制多尺寸模型家族的累计训练算力曲线。一旦完成旗舰 15B 的训练（\(7.20\times 10^{23}\ \FLOPs\)），后续衍生 8B、4B、2B 的边际曲线近乎水平，三规格合计净省 <strong>\(43.6\%\)</strong> 总算力（四规格净省 <strong>\(47.3\%\)</strong>）；右图总结了工程选型边界与现代工业界的“大模型蒸馏小模型”共识。</div>
+  </div>
+
+  <div class="insight">
+    <span class="tag">导师洞察 · 为什么蒸馏甚至能突破“小模型自身缩放定律”的上限？</span>
+    仔细回想 Lecture 9 的 Chinchilla 缩放定律：小模型在常规独热数据（One-Hot Next-Token）上即使被疯狂超训（如 Gemma 2B 喂入 3T tokens），往往在某个 MMLU 天花板附近收益递减严重。而 <strong>Gemma 2（2024）</strong>、<strong>Llama 3.2 1B/3B（2024）</strong> 与 <strong>Minitron（2024）</strong> 共同揭示了一个惊人现象：<strong>同样是 4B/8B 模型，用更大更强的教师做 Logit 蒸馏（结合剪枝初始化），其能达到的最终精度往往显著超越纯靠硬标签从零超训的小模型！</strong> 原因在于大教师相当于把原始语料中隐晦的语义关联、多义词消歧和推理中间概率“提前咀嚼消化成了平滑软标签”，大幅降低了小模型拟合复杂分布的优化难度（Gradient Variance 更低、目标曲面更平滑）。从这个意义上讲，蒸馏配方不仅是在“省算力”，更是在“抬升小模型的能力天花板”！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=333">step 333</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=334">step 334</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=335">step 335</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=336">step 336</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=337">step 337</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=338">step 338</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=339">step 339</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_10.json&step=340">step 340</a></div>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="sec-lossy-synthesis">7 · 第二部分总复盘：有损捷径全景对比与组合部署矩阵</h2>
+
+  <p>至此，我们已经完整攻克了 Lecture 10 第二部分 <strong>Taking Shortcuts (Lossy)</strong> 的全部三大武器库：\(\KV\) Cache 压缩（模块 4–5）、模型量化（模块 6）以及结构化剪枝与知识蒸馏（模块 7）。在迈入第三部分“完全无损的数学魔法——投机采样”之前，让我们把所有有损捷径放进同一张硬件账本，看清它们各自打击哪块瓶颈、彼此之间如何<strong>正交叠加（Orthogonal Composition）</strong>：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>优化家族</th>
+        <th>代表技术</th>
+        <th>核心打击对象（公式中的哪一项？）</th>
+        <th>典型收益量级</th>
+        <th>改造成本</th>
+        <th>精度风险与缓解手段</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>\(\KV\) 压缩（横/纵轴）</strong><br>模块 4–5</td>
+        <td>\(\GQA\)、\(\MLA\)、\(\CLA\)</td>
+        <td>单序列 \(\KV\) Cache：\(4 S L K H\) 中的 \(K\)、\(K H \to C+64\) 或跨层 \(L\)</td>
+        <td>\(\KV\) 显存降 <strong>\(5\times\text{–}30\times\)</strong>；高并发 \(B\) 上限与吞吐暴涨</td>
+        <td>从零训练，或 5% 算力 Uptraining（如 MHA→\(\GQA\)）</td>
+        <td>极低（\(\MLA\) 甚至略胜 \(\MHA\)）；注意 \(\MLA\) 需解耦 RoPE（\(512+64\)）</td>
+      </tr>
+      <tr>
+        <td><strong>\(\KV\) 压缩（序列轴）</strong><br>模块 5</td>
+        <td>滑动窗口 SWA、DeepSeek-V4（\(\CSA/\DSA/\HCA\)）、SSM</td>
+        <td>单序列 \(\KV\) Cache 中的序列长度 \(S \to W\)（常数）或稀疏 \(k \ll S\)</td>
+        <td>长上下文（128K–1M）下显存与注意力耗时从 \(O(S)\) 压至 \(O(1)\) 或次线性</td>
+        <td>架构级预训练或长上下文继续训练</td>
+        <td>纯局部窗口损伤远距检索 → 必须采用<strong>局部+全局交错混合层</strong>或稀疏精准召回</td>
+      </tr>
+      <tr>
+        <td><strong>模型量化</strong><br>模块 6</td>
+        <td>\(\text{FP8}\)、\(\text{INT8}\)、\(\GPTQ\)、\(\AWQ\)（\(\text{INT4}/\text{INT3}\)）</td>
+        <td>单元素字节数 \(2\text{ B} \to 1\text{ B} / 0.5\text{ B}\)（可同时压缩权重 \(P\) 与 \(\KV\)）</td>
+        <td>权重显存降 <strong>\(2\times\text{–}4\times\)</strong>，单请求解码提速 <strong>\(1.8\times\text{–}3.2\times\)</strong></td>
+        <td><strong>最低！</strong>PTQ 仅需几百条校准样本、数分钟至数小时</td>
+        <td>\(\text{FP8}/\text{INT8}\) 近乎无损；\(\text{INT4}/\text{INT3}\) 须用 \(\AWQ\) 激活缩放保护 \(0.1\%\text{–}1\%\) 显著通道</td>
+      </tr>
+      <tr>
+        <td><strong>结构化剪枝 + 蒸馏</strong><br>模块 7</td>
+        <td>NVIDIA Minitron（宽度/深度裁剪 + Logit \(\KL\) KD）</td>
+        <td>模型拓扑尺寸本身：\((L, D, F, N, K) \to (L', D', F', N', K')\)，同步缩减 \(P\)、\(\KV\) 与 \(\FLOPs\)</td>
+        <td>参数与延迟同步减半以上；家族衍生省 <strong>\(40\times\)</strong> 训练 token</td>
+        <td>中等：\(1{,}024\) 校准 + 约 \(1\%\text{–}2\%\) 原训练量的蒸馏修复</td>
+        <td>宽度剪枝 + 前向 \(\KL\) 蒸馏保真度极高；避免一步大跨度剪层导致推理深度断层</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">工业级黄金组合拳 · 三大有损捷径完全正交！</span>
+    在真实生产部署中，这三类技术绝非“三选一”，而是逐层叠加的<strong>乘法增益</strong>：先用 <strong>\(\GQA/\MLA\)</strong> 设计高效旗舰大模型（例如 Nemotron-4 15B 或 Llama 3.1 70B），再用 <strong>Minitron 剪枝 + 蒸馏</strong>按需雕刻出面向边缘或高 QPS 场景的 8B/4B 稠密小模型，最后在上线前套一层 <strong>\(\text{FP8}\) 或 \(\AWQ\ \text{INT4}\) 量化</strong>！三招叠加下来，单卡显存占用可压缩 \(10\times\text{–}20\times\)，推理成本暴降一个量级以上。但请记住——它们全都有一个共同的数学属性：<strong>改变了输出概率分布 \(q(x_t \mid x_{&lt;t})\)，因此本质上都是“有损捷径（Lossy）”</strong>。如果我们要求在数学上<strong>百分之百一字不差地严格从原大模型 \(q\) 中采样</strong>，还能加速推理吗？欢迎进入模块 8 的魔法世界：<strong>投机采样（Speculative Sampling）</strong>！
+  </div>
+
+  <!-- ==================== 8 ==================== -->
+  <h2 id="sec-quiz">8 · 分层自测题</h2>
+  <p>请先独立思考并动手推算，再展开参考解答核对每一步推导。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [硬件直觉] 某团队对一个 13B 参数的 Transformer 执行了 \(50\%\) 的非结构化幅值剪枝（把绝对值最小的一半单个权重置为 \(0\)），并在 H100 上用标准 BF16 推理框架跑 \(B=1\) 解码测试。结果发现延迟几乎没有任何下降（甚至在转成 CSR 稀疏格式后还变慢了）。请从 GPU 访存与 Tensor Core 计算两个层面解释原因，并说明为什么 NVIDIA Minitron 的结构化剪枝能够兑现真实加速。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>为什么非结构化 \(50\%\) 剪枝无法加速 GPU 推理：</strong><br>
+        (1) <strong>若保留稠密存储格式</strong>：HBM 仍然必须把所有为 \(0\) 的元素照单全收地搬入芯片，总字节搬运量丝毫未减；而 \(B=1\) 解码严格处于 memory-bound 区间（\(\text{latency} = \text{memory}/\BW\)），因此端到端延迟完全不变。<br>
+        (2) <strong>若改用 CSR/COO 通用稀疏格式</strong>：虽然跳过了零值，但必须额外存储并读取非零元素的行列索引元数据；更重要的是，随机分布的孔洞彻底破坏了 GPU 线程束（Warp）的<strong>合并访存（Coalesced Access）</strong>与 Tensor Core 的规则稠密分块（Tiled GEMM），导致有效带宽与硬件利用率骤降，在稀疏度低于 \(90\%\) 时往往比稠密 cuBLAS 更慢。<br>
+        (3) <strong>结构化剪枝（Minitron）为何立竿见影</strong>：它沿 <code>{layer, head, hidden dim, MLP channel}</code> 整块物理切除权重，产出的是矩阵维度真实缩小的<strong>标准稠密小 Transformer</strong>——不仅参数搬运量 \(P'\)、\(\KV\) Cache 容量 \(\KV'_{\text{seq}}\) 与计算量 \(\FLOPs\) 同步成比例缩水，而且无需任何定制稀疏算子，直接吃满原生稠密 cuBLAS 与 FlashAttention 的峰值性能！
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [算法机制] 在 Minitron 的五阶段迭代闭环（<code>pruning-kd-loop.png</code>）中，为什么只需要 \(1{,}024\) 条校准样本做<strong>纯前向传播</strong>就能完成 <code>{Emb, Head, CH}</code> 的重要性评估？这与模块 6 中 \(\AWQ\) 的核心洞察有何深层共通之处？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(1) 为什么 \(1{,}024\) 条样本 + 纯前向就足够</strong>：<br>
+        • <strong>统计量维度极低且观测点充足</strong>：我们要估计的不是百亿个单权重的精确二阶曲率，而是每层数千个通道/几十个注意力头的相对能量排序。\(1{,}024\) 条长文本样本（如每条 \(2{,}048\text{–}4{,}096\) tokens）实际包含数百万个 token 级别的激活向量，足以让通道 \(L_2\) 范数的排序高度收敛。<br>
+        • <strong>免去反向传播的巨额显存开销</strong>：对 15B+ 大模型跑反向传播或计算 Hessian 逆矩阵需要存储全网激活与梯度，显存开销极高；纯前向激活统计只需一次标准推理前向，几分钟内即可完成全网打分。<br>
+        <strong>(2) 与 \(\AWQ\)（模块 6）的深层共鸣</strong>：<br>
+        两者都跳出了“静态看权重幅值 \(|W|\)”的旧范式，转而以<strong>数据驱动的激活能量 \(X\)</strong> 为准绳——在大模型中，真正承载语义信息的往往是少数高幅值激活通道（Salient Channels）。\(\AWQ\) 通过通道缩放保护对应这些显著激活的 \(0.1\%\text{–}1\%\) 权重免受量化截断，而 Minitron 则通过激活 \(L_2\) 范数排序优先保留高能量通道、安全裁掉长期沉寂的冗余通道。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [架构权衡] 假设你要把一个 32 层、15B 的大模型结构化剪枝成 8B。方案甲砍掉 16 层（纯深度剪枝），方案乙保留 32 层但同步缩窄隐藏维 \(D\)、头数 \(N\) 与 MLP 通道 \(F\)（纯宽度剪枝）。请对比两者在 (a) 剪枝后经蒸馏修复的最终 MMLU 精度，以及 (b) \(B=1\) 极端低延迟场景下的推理耗时上各自的表现与物理原因。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 蒸馏修复后的最终精度：方案乙（宽度剪枝）全面胜出</strong>。<br>
+        Transformer 的层数 \(L\) 决定了模型在单次前向中能够执行的<strong>串行多跳推理深度（Sequential Composition Depth）</strong>；而每一层内部的 \(D, N, F\) 存在大量横向特征冗余。整层砍半（\(32 \to 16\)）会永久损失网络的串行抽象深度，很难靠短程蒸馏弥补；而宽度瘦身完整保留了 32 层推理链路，只需通过教师的 Logit \(\KL\) 蒸馏把剩余通道重新分工，即可恢复 \(97\%+\) 的教师精度。<br>
+        <strong>(b) \(B=1\) 低延迟推理耗时：方案甲（深度剪枝）往往略占优势</strong>。<br>
+        虽然两者总参数搬运量相近（均约 8B），但层与层之间存在严格的数据依赖，不能并行执行：\(32\) 层意味着 \(2\times\) 于 \(16\) 层的 CUDA Kernel 启动开销、LayerNorm 同步次数以及多卡张量并行（TP）下的 <strong>AllReduce 集合通信次数（每层 2 次）</strong>！在 \(B=1\) 延迟敏感且多卡切分的场景中，层数减半带来的串行同步削减是实打实的毫秒级收益。因此在极端追求低延迟的产品中，实践中常采用“宽度剪枝为主 + 适度温和剪层为辅”的混合策略。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [定量算力账] 某公司计划构建一套覆盖 <code>{32B, 14B, 7B, 3B}</code> 四个规格的大模型家族，目标质量均对标 <strong>\(D_{\text{scratch}} = 10\text{T}\) tokens</strong> 的从零预训练水平。若采用 Minitron 剪枝蒸馏配方：仅将 32B 从零训练 \(10\text{T}\) tokens，然后逐级迭代剪枝蒸馏（\(32\text{B}\to 14\text{B}\to 7\text{B}\to 3\text{B}\)），每级蒸馏修复耗费 <strong>\(D_{\text{kd}} = 0.1\text{T}\)（\(100\text{B}\)）tokens</strong>（按单 token 算力：学生前向+反向 \(6 N_S\)，上一级教师纯前向 \(2 N_T\)）。请分别计算：(a) 四个模型全部从零训练的总 \(\FLOPs\)；(b) 剪枝蒸馏路线的总 \(\FLOPs\) 及总体算力节省比例；(c) 单独看 14B 这一档，蒸馏修复相对从零训 14B 节省了多少倍算力？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 全家族从零训练总算力</strong>（\(C = 6 D_{\text{scratch}} \sum N_i\)）：<br>
+        \[\sum N_i = (32 + 14 + 7 + 3)\text{B} = 56\text{B}\]
+        \[C_{\text{From-Scratch}} = 6 \times 56\times 10^9 \times 10\times 10^{12} = \mathbf{3.36 \times 10^{24}\ \FLOPs}\]
+        <strong>(b) 剪枝蒸馏路线总算力</strong>：<br>
+        • 32B 教师从零训练：\(6 \times 32\times 10^9 \times 10\times 10^{12} = 1.920 \times 10^{24}\ \FLOPs\)；<br>
+        • \(32\text{B} \to 14\text{B}\) 蒸馏修复：\((6\times 14 + 2\times 32)\times 10^9 \times 0.1\times 10^{12} = 148 \times 10^{20} = 0.0148 \times 10^{24}\ \FLOPs\)；<br>
+        • \(14\text{B} \to 7\text{B}\) 蒸馏修复：\((6\times 7 + 2\times 14)\times 10^9 \times 0.1\times 10^{12} = 70 \times 10^{20} = 0.0070 \times 10^{24}\ \FLOPs\)；<br>
+        • \(7\text{B} \to 3\text{B}\) 蒸馏修复：\((6\times 3 + 2\times 7)\times 10^9 \times 0.1\times 10^{12} = 32 \times 10^{20} = 0.0032 \times 10^{24}\ \FLOPs\)；<br>
+        • <strong>总计</strong>：\(C_{\text{Prune+KD}} = (1.920 + 0.0148 + 0.0070 + 0.0032)\times 10^{24} = \mathbf{1.945 \times 10^{24}\ \FLOPs}\)！<br>
+        • <strong>全家族净省算力比例</strong>：\((3.36 - 1.945)/3.36 \approx \mathbf{42.1\%}\)（三台小模型的全部蒸馏算力合计仅占 32B 教师的 \(1.3\%\)！）。<br><br>
+        <strong>(c) 14B 单档的边际算力节省倍率</strong>：<br>
+        • 从零训练 14B 需 \(6 \times 14\text{B} \times 10\text{T} = 8.40 \times 10^{23}\ \FLOPs\)；<br>
+        • 32B 蒸馏修复 14B 仅需 \(1.48 \times 10^{22}\ \FLOPs\)；<br>
+        • 边际算力节省倍率：\(8.40\times 10^{23} / 1.48\times 10^{22} \approx \mathbf{56.8\times}\)（哪怕计入 32B 教师前向，依然便宜了近 57 倍！）。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [综合设计 · 跨模块协同] 假设你手里只有一台 32B 稠密 \(\MHA\) 老模型，目标是部署到单张 24 GB 消费级显卡上服务高并发问答（单次上下文 \(S = 4{,}096\)），且要求尽最大可能守住精度。请结合模块 4–7 所学知识，设计一套“跨架构移植 + 剪枝蒸馏 + 量化”的三阶段有损压缩流水线，并说明为什么<strong>剪枝蒸馏必须放在量化之前</strong>，而不是先量化再剪枝？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>推荐三阶段正交压缩流水线</strong>：<br>
+        1. <strong>阶段一（结构化宽度剪枝 + \(\MHA \to \GQA\) 架构手术）</strong>：基于 \(1{,}024\) 条校准样本做前向激活重要性评估，沿 <code>{D, F, N}</code> 裁至约 8B–14B 规模，同时采用 Ainslie et al. (2023) 的组内均值池化（Mean Pooling）把 32B 的 \(\MHA\) 键值头合并为 \(\GQA\)（例如 \(1:4\) 或 \(1:8\) 组比），一举砍掉绝大部分权重与 \(\KV\) Cache 体积。<br>
+        2. <strong>阶段二（全精度 BF16 下的 Logit \(\KL\) 知识蒸馏修复）</strong>：以原始 32B 模型为教师，在 \(50\text{B}\text{–}100\text{B}\) tokens 上用前向 \(\KL(p_T \| p_S)\) 联合修复剪枝损伤与 \(\GQA\) 合并误差，产出高精度的 BF16 紧凑学生模型（若 14B BF16 为 28 GB 仍略超 24 GB，或 8B BF16 为 16 GB）。<br>
+        3. <strong>阶段三（部署前 PTQ 量化：\(\AWQ\ \text{INT4}\) 权重 + \(\text{FP8}\ \KV\) Cache）</strong>：对蒸馏收敛后的最终小模型运行 \(\AWQ\) 校准，将权重压至 \(\text{INT4}\)（8B 权重仅占 \(\sim 4.5\text{ GB}\)，14B 权重仅占 \(\sim 7.5\text{ GB}\)），把剩余 \(16\text{–}19\text{ GB}\) 显存全部让渡给高并发长上下文 \(\KV\) Cache！<br><br>
+        <strong>为什么剪枝蒸馏必须放在量化之前？</strong><br>
+        (1) 蒸馏修复需要做高精度梯度更新（BF16/FP32 主权重 + AdamW 状态），低比特量化后的离散权重无法直接平滑反传，且剪枝重组会彻底改变各层的激活离群分布（Outlier Channels）；<br>
+        (2) \(\AWQ/\GPTQ\) 的通道缩放因子与 Hessian 补偿高度依赖“最终定型模型的真实激活分布”，因此必须等剪枝与蒸馏把拓扑和权重分布彻底固定后，最后一步再做一次性低成本 PTQ 量化（或者在蒸馏末尾短程接入 \(\QAT\) 进一步压榨 \(\text{INT4}\) 精度）。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_06.html"><span class="dir">← 上一模块</span>6 · 模型量化完全剖析：格式、QAT、PTQ、GPTQ 与 AWQ</a>
+    <a class="next" href="module_08.html"><span class="dir">下一模块 →</span>8 · 投机采样（Speculative Sampling）与 Medusa / EAGLE 演进</a>
+  </div>
+
+</div></main>
+</body>
+</html>

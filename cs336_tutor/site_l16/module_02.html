@@ -1,0 +1,939 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 2 · GRPO 原理与 Dr. GRPO 数学修正：去 Critic、基线与长度偏置 · CS336 Lecture 16</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L16</a><span>后训练 2：可验证奖励强化学习（RLVR）深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 核心算法深剖：PPO 实战代码、GRPO 与 Dr. GRPO</div>
+    <a href="module_01.html">1 · 从 GPT-3.5 到 o1/R1：RLVR 动机与 PPO 真实代码剖析</a>
+    <a href="module_02.html" class="active">2 · GRPO 原理与 Dr. GRPO 数学修正：去 Critic、基线与长度偏置</a>
+    <div class="nav-group">第二部分 · 标杆推理模型案例：DeepSeek-R1 与 Kimi k1.5</div>
+    <a href="module_03.html">3 · DeepSeek-R1-Zero 与 R1 全流程解密：Aha Moment、蒸馏与失败复盘</a>
+    <a href="module_04.html">4 · Kimi k1.5 算法解密：镜像下降 RL、长度惩罚与课程采样</a>
+    <a href="module_05.html">5 · 大规模 RL 系统架构、扩展曲线与负梯度消融（Kimi Infra）</a>
+    <div class="nav-group">第三部分 · Qwen 3 混合思考、智能体 RL 与全讲总复盘</div>
+    <a href="module_06.html">6 · Qwen 3 推理后训练全景：思考模式融合与测试时扩展</a>
+    <a href="module_07.html">7 · 前沿跃迁：Qwen 3 Coder Next 与大规模 Agentic RL 工程</a>
+    <a href="module_08.html">8 · RLVR 全局纵览：算法与模型总对照、核心定律与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 16 (Tatsu Hashimoto)<br><a href="../../lecture_16.pdf">原始 PDF · 61 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a> · <a href="../site_l15/index.html">L15</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 16 · 模块 2（PDF p.17–24）</div>
+<h1>\(\GRPO\) 原理与 \(\DrGRPO\) 数学修正：去 Critic、基线与长度偏置</h1>
+
+<p class="lede">在模块 1 里，我们亲眼见识了真实 \(\PPO\) 代码（AlpacaFarm）的沉重包袱：为了估计每个词元位置的优势函数，训练集群不得不额外供养一个与策略模型同等规模的<strong>价值模型（Critic）</strong>，外加双边裁剪、奖励白化与 \(\GAE\) 递归等数十个极易翻车的工程细节。那么，既然大语言模型的推理任务本质上是一个只在结尾发一次可验证奖励的 Bandit 问题，我们能不能<strong>彻底砍掉 Critic 模型</strong>，直接在同一道题上多采样几条回答、用“组内平均分”充当动态基线？这正是 DeepSeekMath（Shao et al., 2024）提出、后来引爆 DeepSeek-R1 浪潮的<strong>组相对策略优化（\(\GRPO\)，Group Relative Policy Optimization）</strong>（<a class="chip" href="../../lecture_16.pdf#page=17">PDF p.17</a>–<a class="chip" href="../../lecture_16.pdf#page=21">p.21</a>）。本模块先逐行剖析 \(\GRPO\) 目标函数、Schulman 无偏非负 <code>k3</code> \(\KL\) 估计器与 <code>nano-aha-moment</code> 极简源码；接着跟随 Tatsu 回到强化学习教科书 <strong>Sutton &amp; Barto 第 13.4 节基线定理</strong>（<a class="chip" href="../../lecture_16.pdf#page=22">PDF p.22</a>–<a class="chip" href="../../lecture_16.pdf#page=24">p.24</a>），用严格的数学证明揭开 \(\GRPO\) 公式里藏着的两处致命隐疾——<strong>除以组内标准差破坏无偏性（过度放大极易/极难题权重）</strong>，以及<strong>除以单条回复长度 \(1/|o_i|\) 制造“错误答案越写越长”的响应级长度偏置</strong>——并完整解读 <strong>\(\DrGRPO\)</strong>（Liu et al., 2025）如何用两刀极简外科手术根治偏置、在几乎不掉分的前提下把推理 token 消耗砍半！</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-why-not-ppo-dpo">为什么还需要新算法？\(\PPO\) 与 \(\DPO\) 在 \(\RLVR\) 下的双重瓶颈（PDF p.17）</a></li>
+    <li><a href="#sec-grpo-core">\(\GRPO\) 核心架构与数学精解：去 Critic、Schulman <code>k3</code> 与 DeepSeekMath 实证（PDF p.18, 21）</a></li>
+    <li><a href="#sec-tiny-grpo">Tiny \(\GRPO\) 源码逐行审计：<code>McGill-NLP/nano-aha-moment</code>（PDF p.19–20）</a></li>
+    <li><a href="#sec-baseline-theorem">回归 Sutton &amp; Barto 第一性原理：为何除以 \(\std\) 破坏了基线无偏性？（PDF p.22–23）</a></li>
+    <li><a href="#sec-length-bias-drgrpo">响应级长度偏置与 \(\DrGRPO\) 外科修正：揭开“错答变长”之谜（PDF p.23–24）</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-why-not-ppo-dpo">1 · 为什么还需要新算法？\(\PPO\) 与 \(\DPO\) 在 \(\RLVR\) 下的双重瓶颈</h2>
+
+<p>翻开 <a class="chip" href="../../lecture_16.pdf#page=17">PDF p.17</a>（<em>Why do we need yet another RL algorithm..?</em>），Tatsu 用极简的四行要点，精准点出了在可验证推理任务（\(\RLVR\)）中，此前 Lecture 15 的两大主角 \(\PPO\) 与 \(\DPO\) 为何各自卡壳：</p>
+
+<ul>
+  <li><strong>为什么不用 \(\PPO\)？（Why not PPO?）</strong>
+    <ol>
+      <li><strong>实战实现极其繁杂脆弱（complicated implementation）</strong>：正如模块 1 解剖的“37 个实现细节”与 AlpacaFarm 源码，外/内层同步、双裁剪、温度对齐、\(\GAE\) 白化顺序稍有差池就会静默退化或直接发散；</li>
+      <li><strong>价值模型吃显存又难调教（Value model: memory hungry, involves additional tuning for training）</strong>：为了给每个词元前缀 \(s_t = (x, y_{\lt t})\) 估值，\(\PPO\) 必须维护一个与策略同等参数量（例如 70B 甚至 671B）的可训练 <strong>Critic 网络</strong>！这不仅几乎让<strong>可训练参数、梯度与 Adam 一阶/二阶动量状态的显存占用直接翻倍</strong>，更要命的是：在 \(\RLVR\) 里我们没有预训练好的神经奖励模型可以拿来热启动 Critic，而面对长达数千甚至上万 token 的数学推理链，从零训一个精准预测“第 2417 个词元处最终能否解对这道 AIME 题”的价值网络，其难度几乎不亚于训练策略本身！</li>
+    </ol>
+  </li>
+  <li><strong>为什么不用 \(\DPO\)？（Why not DPO?）</strong>
+    <ol>
+      <li><strong>数据形态天然不匹配（Data not inherently pairwise / Bradley-Terry）</strong>：\(\DPO\) 的闭式推导建立在成对偏好 \((x, y_w, y_l)\) 与 Bradley–Terry 比较模型之上；而 \(\RLVR\) 验证器直接对每条独立生成的轨迹打出逐点客观奖励 \(r(q, o_i) \in \{0, 1\}\)（或连续测试通过率），并不天然是两两成对比较；</li>
+      <li><strong>离线本质限制在线探索（Offline, though could be made online by iterating）</strong>：推理能力的涌现高度依赖模型在自身最新策略分布上<strong>在线试错、不断把推演边界向外推进</strong>。虽然迭代式 \(\DPO\)（Iterative DPO）可以人为把离线更新做成多轮在线，但每一轮仍需人为配对正负样本并忍受策略偏移，远不如直接做在线策略梯度干脆利落。</li>
+    </ol>
+  </li>
+</ul>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>核心维度</th>
+        <th>\(\PPO\)（在线 Actor–Critic）</th>
+        <th>\(\DPO\)（离线偏好闭式优化）</th>
+        <th>\(\GRPO\)（无 Critic 组内基线在线 RL）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>\(\RLVR\) 显存常驻大模型数</strong></td>
+        <td><strong>3 份</strong>（可训练 Actor + <strong>可训练 Critic</strong> + 冻结 Ref）<br>注：\(\RLHF\) 中还要加第 4 份 RM</td>
+        <td><strong>2 份</strong>（可训练 Actor + 冻结 Ref）</td>
+        <td><strong>2 份</strong>（可训练 Actor + 冻结 Ref，\(\beta=0\) 时甚至仅 1 份！）</td>
+      </tr>
+      <tr>
+        <td><strong>优化器状态显存开销</strong></td>
+        <td><strong>\(2\times\) 模型规模</strong>（Actor 与 Critic 均需 Adam 状态）</td>
+        <td>\(1\times\) 模型规模</td>
+        <td><strong>\(1\times\) 模型规模（立省 50% 训练显存！）</strong></td>
+      </tr>
+      <tr>
+        <td><strong>基线（Baseline）来源</strong></td>
+        <td>神经网络 Critic \(V_{\psi}(s_t)\) + \(\GAE\)</td>
+        <td>隐式配分函数在 \((y_w, y_l)\) 差值中消去</td>
+        <td>对同一题目采样 \(G\) 条回复的<strong>经验组均值 \(\mean(\mathbf{r})\)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>数据与采样形态</strong></td>
+        <td>在线逐条采样（每题通常 \(G=1\)）</td>
+        <td>离线成对偏好 \((x, y_w, y_l)\)</td>
+        <td>在线按组采样（每题 \(G \in [8, 64]\) 条并发展开）</td>
+      </tr>
+      <tr>
+        <td><strong>核心换取的代价</strong></td>
+        <td>高显存、高调参复杂度、Critic 拟合误差</td>
+        <td>离线分布偏移、难以处理多样本绝对分</td>
+        <td><strong>以推理期采样算力（\(G\) 倍 rollout）换取训练期 Critic 显存与实现极简性</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p>看清表格最后一行，你就抓住了 \(\GRPO\) 架构交易的本质：<strong>它用相对廉价、易于并行扩展的“组内多采样前向算力”（每道题多生成 \(G\) 条候选答案），换掉了极其昂贵、极易失稳的“可训练 Critic 网络”！</strong></p>
+
+<hr>
+
+<h2 id="sec-grpo-core">2 · \(\GRPO\) 核心架构与数学精解：去 Critic、Schulman <code>k3</code> 与 DeepSeekMath 实证</h2>
+
+<div class="paper-card">
+  <h3>论文精读 · DeepSeekMath：无 Critic 组相对策略优化（\(\GRPO\)）的诞生</h3>
+  <div class="paper-meta">
+    <span class="org">DeepSeek-AI · 清华大学 · 北京大学</span> · Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei Zhang, Mingchuan Zhang, Y.K. Li, Y. Wu, Daya Guo (2024, arXiv:2402.03300) — <em>DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models</em>
+  </div>
+  <div class="tldr">
+    <strong>一句话精华：</strong>针对大语言模型通常只在序列末尾获得结果奖励的特殊结构，彻底移除与策略同尺寸的 Critic 模型，对每道题从旧策略采样一组 \(G\) 条输出，直接用组内奖励的标准化分数（Z-score）估计优势，同时把非负无偏的 Schulman <code>k3</code> \(\KL\) 惩罚直接写入损失函数。
+  </div>
+  <h4>核心设计突破</h4>
+  <ul>
+    <li><strong>架构瘦身</strong>：在 7B 数学底座上砍掉 Critic 后，训练显存与反向传播计算量近乎减半，实现代码量从上千行骤降至几十行（见第 3 节 <code>nano-aha-moment</code>）。</li>
+    <li><strong>组内相对基线</strong>：同一题目 \(q\) 下的 \(G\) 条回复共享相同的题目难度背景，因此它们的平均分 \(\mean(\{r_1, \dots, r_G\})\) 天然构成了该题当前策略期望得分 \(V^{\piold}(q)\) 的蒙特卡洛估计！</li>
+    <li><strong>统一视角</strong>：论文同时证明 \(\SFT\)、\(\RFT\)、\(\DPO\)、\(\PPO\) 与 \(\GRPO\) 均可统一写为“数据源 × 奖励函数 × 梯度系数”的广义策略梯度框架，且实验证明在线 \(\GRPO\)（带负优势梯度）显著压制仅强化正样本的 \(\RFT\) 与 Online \(\RFT\)。</li>
+  </ul>
+  <div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=4">PDF p.4</a> <a class="chip" href="../../lecture_16.pdf#page=18">PDF p.18</a> <a class="chip" href="../../lecture_16.pdf#page=21">PDF p.21</a></div>
+</div>
+
+<h3>2.1 \(\GRPO\) 完整目标函数（序列级简写 vs Token 级真实展开）</h3>
+
+<p>对照 <a class="chip" href="../../lecture_16.pdf#page=18">PDF p.18</a>（DeepSeek-R1 论文框图，Eq. 1–3）与 <a class="chip" href="../../lecture_16.pdf#page=23">PDF p.23</a>（Dr. GRPO 论文精确 token 级写法），我们来同时列出 \(\GRPO\) 的标准数学表达。对于每道从题目分布 \(P(Q)\) 中抽取的问题 \(q\)，先用旧策略 \(\piold\) 采样一组共 \(G\) 条完整输出 \(\{o_1, o_2, \dots, o_G\}\)，验证器为每条输出打出标量奖励 \(\{r_1, r_2, \dots, r_G\}\)，随后最大化如下目标：</p>
+
+<div class="formula">\[
+  \begin{aligned}
+    \mathcal{J}_{\GRPO}(\theta) &= \E_{\substack{q \sim P(Q) \\ \{o_i\}_{i=1}^{G} \sim \piold(O \mid q)}}\!\left[
+      \frac{1}{G} \sum_{i=1}^{G} \frac{1}{|o_i|} \sum_{t=1}^{|o_i|} \left\{
+        \min\!\left(
+          \rho_{i,t}(\theta)\,\Ahat_{i,t},\;
+          \clip\!\bigl(\rho_{i,t}(\theta),\, 1-\epsilon,\, 1+\epsilon\bigr)\,\Ahat_{i,t}
+        \right)
+        - \beta\,\DKL^{\mathrm{k3}}\!\bigl(\pitheta \,\|\, \piref\bigr)_{i,t}
+      \right\}
+    \right] \\[8pt]
+    \text{其中：}\quad & \rho_{i,t}(\theta) = \frac{\pitheta(o_{i,t} \mid q, o_{i,\lt t})}{\piold(o_{i,t} \mid q, o_{i,\lt t})}, \qquad
+    \Ahat_{i,t} = A_i = \frac{r_i - \mean(\{r_1, r_2, \dots, r_G\})}{\std(\{r_1, r_2, \dots, r_G\})}
+  \end{aligned}
+\]<small>注：<a class="chip" href="../../lecture_16.pdf#page=18">PDF p.18</a> 右侧特意放了 \(\PPO\) 公式作为对照（<em>PPO for reference</em>），其主体裁剪结构与 \(\PPO\) 一脉相承，核心变动只有三处：（1）把依赖 Critic 的 \(\Ahat_t^{\GAE}\) 换成了组内 Z-score 常数优势 \(A_i\)（结果监督下同一条回复 \(o_i\) 的所有词元共享同一个标量 \(A_i\)）；（2）将 \(\KL\) 惩罚从奖励内部抽离出来，改用 Schulman <code>k3</code> 估计器直接放入目标函数显式求导；（3）在序列内部引入了平均因子 \(\frac{1}{|o_i|}\)（这恰恰会在第 5 节引爆响应级长度偏置！）。</small></div>
+
+<div class="insight">
+  <span class="tag">极简本质（PDF p.18 底部原话）</span>
+  Tatsu 在 <a class="chip" href="../../lecture_16.pdf#page=18">PDF p.18</a> 最下方写下了一句极其透彻的洞察：<strong>“In the <em>online</em> case (rollout+immediate update), this is just policy gradient with group normalized rewards.”</strong> 为什么？假设每采样一批 <code>rollouts</code> 只做 <strong>1 步</strong>梯度更新（即 <code>noptepochs = 1</code> 且整个 rollout 批作为一个大梯度步），那么在求导那一点上 \(\pitheta = \piold\)，重要性采样比率恒为 \(\rho_{i,t}(\theta) = 1\)，永远落在区间 \([1-\epsilon, 1+\epsilon]\) 内部，裁剪永远不会触发！此时比率的梯度退化为：
+  \[
+    \left.\nabla_{\theta} \frac{\pitheta(o_{i,t} \mid s)}{\piold(o_{i,t} \mid s)}\right|_{\theta = \theta_{\mathrm{old}}} = \frac{\nabla_{\theta} \pitheta(o_{i,t} \mid s)}{\pitheta(o_{i,t} \mid s)} = \nabla_{\theta} \log \pitheta(o_{i,t} \mid s).
+  \]
+  因此，纯在线单步更新下的 \(\GRPO\) 连 <code>ratio</code> 和 <code>clip</code> 都不需要写——它就退化成了 <code>-logps * advantages</code> 加 \(\KL\) 惩罚（正如第 3 节 <code>nano-aha-moment</code> 源码所示）！只有当你为了省采样开销、在同一批 rollouts 上连续做多步小批量更新（多轮 off-policy 复用）时，<code>ratio</code> 与 <code>clip</code> 才真正派上用场。
+</div>
+
+<h3>2.2 艺术品般的 <code>k3</code> 估计器：同时做到“逐样本非负”与“期望严格无偏”</h3>
+
+<p>还记得模块 1 在 AlpacaFarm 的 <code>_shape_reward</code>（<a class="chip" href="../../lecture_16.pdf#page=14">PDF p.14</a>）里留下的悬念吗？简单的单样本 \(\KL\) 估计 \(k_1 = \log \pitheta - \log \piref\) 会取负值导致发散，而硬截断 <code>clamp(logp - ref_logp, min=0)</code> 虽然止住了发散却引入了系统偏差。现在看 <a class="chip" href="../../lecture_16.pdf#page=18">PDF p.18</a> 公式（2）中 \(\GRPO\) 采用的 <strong>Schulman <code>k3</code> 估计器</strong>（John Schulman, 2020 <em>Approximating KL Divergence</em>）：</p>
+
+<div class="formula">\[
+  \DKL^{\mathrm{k3}}(\pitheta \,\|\, \piref) = \frac{\piref(o_i \mid q)}{\pitheta(o_i \mid q)} - \log \frac{\piref(o_i \mid q)}{\pitheta(o_i \mid q)} - 1
+\]<small>记密度比 \(w = \frac{\piref(x)}{\pitheta(x)} = \exp(\log \piref - \log \pitheta) > 0\)，则 \(\mathrm{k3}(w) = w - \log w - 1\)。它只需采样点处的两个标量对数概率，计算复杂度 \(\mathcal{O}(1)\)，无需对整个大词表求期望。</small></div>
+
+<p>我们来用短短两行证明为什么它是工程与数学的完美结合：</p>
+<ol>
+  <li><strong>证明逐样本严格非负（永不发放“反向 \(\KL\) 奖励”）</strong>：令 \(u = \log w = \log \piref - \log \pitheta \in \mathbb{R}\)，则
+    \[
+      \mathrm{k3}(w) = e^{u} - u - 1 \ge 0 \quad \forall\, u \in \mathbb{R},
+    \]
+    这是因为指数函数 \(e^u\) 是严格凸函数，它在 \(u = 0\) 处的切线恰好是 \(1 + u\)，函数图像恒在切线上方，且当且仅当 \(\pitheta = \piref\)（即 \(u = 0\)）时取等号 \(0\)！无论策略怎么震荡，<code>k3</code> 绝不会变成负数。</li>
+  <li><strong>证明在 \(o \sim \pitheta\) 下期望严格无偏</strong>：对 \(o \sim \pitheta\) 取数学期望，利用 \(\E_{o \sim \pitheta}\!\left[\frac{\piref(o)}{\pitheta(o)}\right] = \sum_{o} \pitheta(o)\frac{\piref(o)}{\pitheta(o)} = \sum_{o} \piref(o) = 1\)，立即得到：
+    \[
+      \E_{o \sim \pitheta}\!\bigl[\mathrm{k3}(w)\bigr] = \underbrace{\E_{\pitheta}\!\left[\frac{\piref(o)}{\pitheta(o)}\right]}_{=\,1} - \E_{\pitheta}\!\left[\log \frac{\piref(o)}{\pitheta(o)}\right] - 1 = \E_{\pitheta}\!\left[\log \frac{\pitheta(o)}{\piref(o)}\right] = \DKL(\pitheta \,\|\, \piref)!
+    \]
+    不仅无偏，而且由于控制变量项 \(w - 1\) 与 \(-\log w\) 高度负相关，在 \(\pitheta \approx \piref\) 时 <code>k3</code> 的方差比朴素 \(k_1 = -\log w\) 低几个数量级！</li>
+</ol>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>\(\KL\) 估计器（记 \(w = \piref / \pitheta\)）</th>
+        <th>表达式</th>
+        <th>逐样本非负？</th>
+        <th>期望严格无偏？</th>
+        <th>工程表现</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>朴素 <code>k1</code></strong></td>
+        <td>\(-\log w = \log \pitheta - \log \piref\)</td>
+        <td>否（可大幅为负）</td>
+        <td>是</td>
+        <td>高方差；放到奖励里时易因负值引发策略崩塌</td>
+      </tr>
+      <tr>
+        <td><strong>AlpacaFarm 截断 <code>k1</code></strong></td>
+        <td>\(\max(-\log w,\, 0)\)</td>
+        <td>是</td>
+        <td><strong>否（系统高估）</strong></td>
+        <td>止住了发散，但牺牲了无偏性</td>
+      </tr>
+      <tr>
+        <td><strong>二次近似 <code>k2</code></strong></td>
+        <td>\(\frac{1}{2}(\log w)^2\)</td>
+        <td>是</td>
+        <td>否（仅小偏离近似）</td>
+        <td>方差极低，大偏离时梯度精度不够</td>
+      </tr>
+      <tr>
+        <td><strong>Schulman <code>k3</code>（\(\GRPO\) 采用）</strong></td>
+        <td>\(w - \log w - 1\)</td>
+        <td><strong>是（恒 \(\ge 0\)）</strong></td>
+        <td><strong>是（严格无偏）</strong></td>
+        <td>低方差、非负、无偏，现代 \(\RLVR\) 默认标配</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="diagram-box">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 365" role="img" aria-label="PPO Critic 架构与 GRPO 无 Critic 组内相对基线架构对比">
+    <defs>
+      <marker id="arr-g1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#4c4636"/>
+      </marker>
+      <marker id="arr-g2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#1f5a4c"/>
+      </marker>
+    </defs>
+
+    <!-- 上半：PPO 架构 -->
+    <rect x="14" y="14" width="792" height="152" rx="12" fill="#fbf0e5" stroke="#e5cfbe" stroke-width="1.3"/>
+    <rect x="28" y="24" width="330" height="24" rx="6" fill="#a1522c"/>
+    <text x="193" y="40" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">经典 PPO：需维护独立可训练 Critic + GAE（重显存）</text>
+
+    <rect x="28" y="64" width="84" height="54" rx="8" fill="#ffffff" stroke="#a49a83"/>
+    <text x="70" y="88" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#2a251d">题目 q</text>
+    <text x="70" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">单条展开</text>
+
+    <line x1="112" y1="91" x2="136" y2="91" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-g1)"/>
+
+    <rect x="140" y="60" width="118" height="62" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="199" y="82" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">策略模型 π_θ</text>
+    <text x="199" y="100" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">可训练（1× 显存）</text>
+    <text x="199" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">输出轨迹 o</text>
+
+    <!-- 分叉到 Ref / Verifier / Value -->
+    <line x1="258" y1="91" x2="296" y2="91" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-g1)"/>
+    <line x1="274" y1="91" x2="274" y2="134" stroke="#a1522c" stroke-width="1.5"/>
+    <line x1="274" y1="134" x2="296" y2="134" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr-g1)"/>
+
+    <rect x="300" y="56" width="140" height="46" rx="8" fill="#ffffff" stroke="#9c7a2a"/>
+    <text x="370" y="75" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#8b691c">参考 π_ref + 验证器</text>
+    <text x="370" y="92" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#4c4636">r_t = −β·kl_t + R(q,o)</text>
+
+    <rect x="300" y="110" width="140" height="46" rx="8" fill="#ffe6dc" stroke="#a1522c" stroke-width="1.8"/>
+    <text x="370" y="129" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">价值模型 V_ψ（Critic）</text>
+    <text x="370" y="146" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#a1522c">可训练（+1× 显存与 Adam！）</text>
+
+    <line x1="440" y1="79" x2="478" y2="94" stroke="#4c4636" stroke-width="1.4" marker-end="url(#arr-g1)"/>
+    <line x1="440" y1="133" x2="478" y2="112" stroke="#a1522c" stroke-width="1.4" marker-end="url(#arr-g1)"/>
+
+    <rect x="482" y="68" width="128" height="68" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.3"/>
+    <text x="546" y="90" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">GAE 优势估计</text>
+    <text x="546" y="108" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">逐 token A_hat_t</text>
+    <text x="546" y="124" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">另需训练 vf_loss</text>
+
+    <line x1="610" y1="102" x2="638" y2="102" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-g1)"/>
+
+    <rect x="642" y="68" width="148" height="68" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.3"/>
+    <text x="716" y="90" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#a1522c">双网络联合更新</text>
+    <text x="716" y="108" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">pg_loss + vf_coef·vf_loss</text>
+    <text x="716" y="124" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">37 处细节 · 难调参</text>
+
+    <!-- 下半：GRPO 架构 -->
+    <rect x="14" y="182" width="792" height="170" rx="12" fill="#e9f2ee" stroke="#bfd9ce" stroke-width="1.4"/>
+    <rect x="28" y="192" width="382" height="24" rx="6" fill="#1f5a4c"/>
+    <text x="219" y="208" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">GRPO（DeepSeekMath）：彻底移除 Critic，组内相对打分作基线</text>
+
+    <rect x="28" y="246" width="84" height="56" rx="8" fill="#ffffff" stroke="#1f5a4c"/>
+    <text x="70" y="270" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">题目 q</text>
+    <text x="70" y="288" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c6b60">组采样 G 条</text>
+
+    <line x1="112" y1="274" x2="136" y2="274" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-g2)"/>
+
+    <rect x="140" y="232" width="128" height="86" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+    <text x="204" y="254" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">仅训练策略 π_θ</text>
+    <text x="204" y="272" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">生成 {o₁, o₂, …, o_G}</text>
+    <text x="204" y="290" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#1f5a4c">无 Critic · 省 50% 显存</text>
+    <text x="204" y="307" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">冻结参考 π_ref 仅算 k3</text>
+
+    <line x1="268" y1="274" x2="296" y2="274" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-g2)"/>
+
+    <rect x="300" y="226" width="136" height="98" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.3"/>
+    <text x="368" y="247" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#8b691c">可验证打分器</text>
+    <text x="368" y="267" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">o₁ → r₁ = 1</text>
+    <text x="368" y="284" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">o₂ → r₂ = 0</text>
+    <text x="368" y="301" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">…  o_G → r_G</text>
+    <text x="368" y="317" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" fill="#78705d">数学/代码确定性验证</text>
+
+    <line x1="436" y1="274" x2="466" y2="274" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-g2)"/>
+
+    <rect x="470" y="226" width="156" height="98" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.4"/>
+    <text x="548" y="247" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#605690">组内相对优势 A_i</text>
+    <text x="548" y="269" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="600" fill="#2a251d">GRPO: (r_i − μ) / (σ+1e-4)</text>
+    <text x="548" y="290" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">Dr. GRPO: r_i − μ（无偏）</text>
+    <text x="548" y="311" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">广播至 o_i 的每个 token</text>
+
+    <line x1="626" y1="274" x2="652" y2="274" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-g2)"/>
+
+    <rect x="656" y="226" width="136" height="98" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="724" y="247" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">纯策略单网更新</text>
+    <text x="724" y="268" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">PPO-clip(ρ, A_i)</text>
+    <text x="724" y="287" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">− β · k3_KL(π_θ‖π_ref)</text>
+    <text x="724" y="309" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">仅需几十行核心代码！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 2-1 · \(\PPO\)（Actor–Critic）与 \(\GRPO\)（无 Critic 组内相对基线）架构对比（对应 <a class="chip" href="../../lecture_16.pdf#page=17">PDF p.17</a>–<a class="chip" href="../../lecture_16.pdf#page=18">p.18</a> 与 <a class="chip" href="../../lecture_16.pdf#page=23">p.23</a>）。</strong>\(\GRPO\) 彻底移除了可训练的价值模型 \(V_{\psi}\) 与 \(\GAE\) 递归，用同一题目采样 \(G\) 条输出的组内统计量构造基线，并显式加入非负无偏的 <code>k3</code> \(\KL\) 项。</div>
+</div>
+
+<h3>2.3 DeepSeekMath 实证首秀：\(\GRPO\) 全面压制 \(\RFT\)（PDF p.21）</h3>
+
+<p>砍掉 Critic 这么激进，效果到底打不打折扣？<a class="chip" href="../../lecture_16.pdf#page=21">PDF p.21</a>（<em>How well does it work?</em>）直接放出了 DeepSeekMath 论文的 <strong>Figure 5</strong>（在 <code>DeepSeekMath-Instruct 1.3B</code> 模型上连续训练 0 到 8500 步，对比 <strong>GSM8K</strong> 与 <strong>MATH</strong> 两大数学基准的准确率变化）。请看精确读数对比：</p>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>训练方法（DeepSeekMath-Instruct 1.3B · PDF p.21）</th>
+        <th>GSM8K 准确率（起点 ~56.5%）</th>
+        <th>MATH 准确率（起点 ~26.3%）</th>
+        <th>机制解读与后续伏笔</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>\(\RFT\)</strong>（离线拒绝采样微调，紫线）</td>
+        <td>迅速在约 \(59\%\text{–}60\%\) 躺平</td>
+        <td>在约 \(27.5\%\text{–}28.3\%\) 震荡见顶</td>
+        <td>只过滤出做对的轨迹做 \(\SFT\)，缺乏在线刷新与对错误推理链的负梯度惩罚</td>
+      </tr>
+      <tr>
+        <td><strong>Online \(\RFT\)</strong>（在线拒绝采样微调，绿线）</td>
+        <td>缓步爬升至约 \(61.5\%\text{–}62.5\%\)</td>
+        <td>爬升至约 \(29.0\%\text{–}29.6\%\)</td>
+        <td>用最新策略实时采样带来明显增益，但依然只有“正向模仿”，缺少负梯度</td>
+      </tr>
+      <tr>
+        <td><strong>\(\GRPO\) + OS</strong>（结果监督 Outcome Supervision，橙线）</td>
+        <td>稳步冲上约 <strong>\(63.5\%\text{–}64.5\%\)</strong></td>
+        <td>冲上约 <strong>\(29.5\%\text{–}30.3\%\)</strong></td>
+        <td>只看最终答案对错，借助组内负优势压低错误轨迹概率，大幅甩开 Online \(\RFT\)！</td>
+      </tr>
+      <tr>
+        <td><strong>\(\GRPO\) + PS</strong>（过程监督 Process Supervision，蓝线）</td>
+        <td>最高触及约 <strong>\(64.5\%\text{–}65.6\%\)</strong></td>
+        <td>最高触及约 <strong>\(29.8\%\text{–}30.6\%\)</strong></td>
+        <td>在 1.3B 小模型上，过程奖励（PRM）确实再多榨出约 \(0.5\%\text{–}1\%\) 收益</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p>请牢记 Tatsu 在 <a class="chip" href="../../lecture_16.pdf#page=21">PDF p.21</a> 最底部留下的两句悬念伏笔：<em>“Outperforms RFT (reinforcing correct answers), with some gains from process supervision. We will get back to this later..”</em> 这两句话分别埋向全讲最精彩的两段反转：（1）在模块 3 的 <strong>DeepSeek-R1</strong> 里，团队扩大到 671B 大模型长思维链后，反而果断<strong>放弃了过程监督（\(\PRM\)）</strong>，发现纯结果验证（OS）在大规模下既防作弊又更易扩展；（2）在模块 5 的 <strong>Kimi k1.5 消融实验</strong>里，我们将正面回答为什么带负梯度的 \(\RL\) 能系统性碾压只学正样本的 Expert Iteration / \(\RFT\)！</p>
+
+<hr>
+
+<h2 id="sec-tiny-grpo">3 · Tiny \(\GRPO\) 源码逐行审计：<code>McGill-NLP/nano-aha-moment</code></h2>
+
+<p>模块 1 里的 AlpacaFarm PPO 光是核心逻辑就横跨好几个文件、几百行代码；而去掉 Critic 后，\(\GRPO\) 到底能精简到什么地步？<a class="chip" href="../../lecture_16.pdf#page=19">PDF p.19</a> 与 <a class="chip" href="../../lecture_16.pdf#page=20">PDF p.20</a> 直接给出了开源社区著名的极简复现项目 <code>github.com/McGill-NLP/nano-aha-moment</code> 的两段完整代码——全部核心训练逻辑加起来竟然<strong>不到 60 行 Python</strong>！</p>
+
+<h3>3.1 损失计算：<code>compute_pg_loss</code>（PDF p.19）</h3>
+
+<pre class="code-block"><code>def compute_pg_loss(
+    policy_model: Union[DeepSpeedEngine, PreTrainedModel],
+    reference_model: Union[DeepSpeedEngine, PreTrainedModel],
+    batch: Dict[str, torch.Tensor],
+    total_response_len: int,
+) -&gt; Tuple[torch.Tensor, Dict[str, float]]:
+    input_ids = batch["input_ids"]            # [batch_size, seq_len]
+    attention_mask = batch["attention_mask"]  # [batch_size, seq_len]
+    labels = batch["labels"]                  # [batch_size, seq_len] with -100 for ignored positions
+    advantages = batch["advantages"]          # [batch_size, seq_len]
+
+    model_inputs = {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "labels": labels,
+    }
+    labels_mask = (labels[..., 1:] != -100).float()  # [batch_size, seq_len-1]
+
+    with torch.no_grad():
+        ref_logps = compute_token_log_probs(
+            reference_model, model_inputs, TEMPERATURE
+        )  # [batch_size, seq_len-1]
+
+    logps = compute_token_log_probs(policy_model, model_inputs, TEMPERATURE)  # [batch_size, seq_len-1]
+
+    kl_penalty = torch.exp(ref_logps - logps) - (ref_logps - logps) - 1  # [batch_size, seq_len-1]
+    kl_penalty = kl_penalty * labels_mask  # [batch_size, seq_len-1]
+
+    entropy = -logps.sum() / labels_mask.sum()  # scalar
+
+    policy_loss = -logps * advantages[..., 1:]  # [batch_size, seq_len-1]
+    policy_loss = policy_loss * labels_mask     # [batch_size, seq_len-1]
+
+    loss = (policy_loss + KL_COEFFICIENT * kl_penalty).sum() / total_response_len  # scalar</code></pre>
+
+<p>这段代码简直是教科书级的纯在线 \(\GRPO\) 范本，请留意其中四处极其犀利的细节：</p>
+<ol>
+  <li><strong>自回归右移一位的掩码对齐（<code>[..., 1:]</code>）</strong>：语言模型在第 \(t\) 个位置预测的是第 \(t+1\) 个词元，因此 <code>compute_token_log_probs</code> 输出张量长度为 <code>seq_len - 1</code>；相应地，<code>labels_mask</code> 与 <code>advantages</code> 都必须切掉第 0 位（<code>[..., 1:]</code>），并且用 <code>labels != -100</code> 精确屏蔽 Prompt 提示词与 Padding 区域，确保梯度<strong>只回传给模型自己生成的回复 token</strong>！</li>
+  <li><strong>逐 token 精确实现 Schulman <code>k3</code></strong>：<code>torch.exp(ref_logps - logps) - (ref_logps - logps) - 1</code> 逐词元把 \(\frac{\piref}{\pitheta} - \log \frac{\piref}{\pitheta} - 1\) 翻译成了一行无分支张量运算，再乘上 <code>labels_mask</code>，直接进入最终 <code>loss</code> 求导！</li>
+  <li><strong>为什么没有 <code>ratio</code> 与 <code>clip</code>？</strong> 正如第 2.1 节证明的，<code>nano-aha-moment</code> 采用<strong>纯在线单步更新</strong>（每批采样完立即做 1 次梯度更新），策略尚未漂移，<code>policy_loss = -logps * advantages[..., 1:]</code> 在梯度上与未裁剪的 \(\GRPO\) 完全等价！</li>
+  <li><strong>神来之笔的归一化分母 <code>/ total_response_len</code></strong>：仔细看最后一行！它并没有对每条序列单独除以各自的长度 <code>|o_i|</code>，而是把整个批次所有有效 token 的损失加起来再除以 <code>total_response_len</code>（即批内所有回复总 token 数）！无心插柳柳成荫——这种 <strong>token 级全局平均</strong>竟然天然规避了原版 \(\GRPO\) 的响应级长度偏置（我们在第 5 节会立刻看到它的惊人威力）！</li>
+</ol>
+
+<h3>3.2 优势计算与组内归一化（PDF p.20）</h3>
+
+<p>再看 <a class="chip" href="../../lecture_16.pdf#page=20">PDF p.20</a>（<em>Advantage computation is also very simple..</em>）展示的另一半核心源码：</p>
+
+<pre class="code-block"><code>assert len(all_generations) == len(all_finish_reasons)
+assert len(all_generations) == len(samples) * GENERATIONS_PER_SAMPLE
+
+# Process responses and calculate rewards
+groups = [
+    list(range(i, i + GENERATIONS_PER_SAMPLE))
+    for i in range(0, len(all_generations), GENERATIONS_PER_SAMPLE)
+]  # example: [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
+
+all_query_token_ids, all_responses_token_ids, all_advantages = [], [], []
+stats = {"response_lengths": [], "rewards": [], "non_stop_rate": []}
+
+for sample, group_indices in zip(samples, groups):
+    finish_reasons = [all_finish_reasons[i] for i in group_indices]
+    response_token_ids = [all_generations[i] for i in group_indices]
+    responses = tokenizer.batch_decode(response_token_ids, skip_special_tokens=False)
+
+    rewards_and_metrics = [compute_reward(resp, sample) for resp in responses]
+    rewards, reward_metrics = zip(*rewards_and_metrics)
+
+    rewards = np.array(rewards)  # [group_size]
+    response_advantages = (rewards - rewards.mean()) / (rewards.std() + 1e-4)
+
+    advantages = [
+        [resp_adv] * len(resp)
+        for resp_adv, resp in zip(response_advantages, response_token_ids)
+    ]
+
+    all_query_token_ids.extend([sample["input_ids"]] * GENERATIONS_PER_SAMPLE)
+    all_responses_token_ids.extend(response_token_ids)
+    all_advantages.extend(advantages)
+
+    stats["rewards"].extend(rewards)
+    stats["non_stop_rate"].extend([fr != "stop" for fr in finish_reasons])
+    stats["response_lengths"].extend([len(ids) for ids in response_token_ids])
+    for rm in reward_metrics:
+        for k, v in rm.items():
+            stats.setdefault(f"reward_metrics/{k}", []).append(v)</code></pre>
+
+<p>Tatsu 在 <a class="chip" href="../../lecture_16.pdf#page=20">PDF p.20</a> 左侧特意指出这行点睛细节：<strong>“Main difference here is just the <code>1e-4</code> stability factor in the std calculation.”</strong> 让我们思考两个在真实训练中极其高频的边界情形：</p>
+<ul>
+  <li><strong>情形 1：组内全对（如 <code>[1, 1, 1, 1]</code>）或全错（如 <code>[0, 0, 0, 0]</code>）</strong>：此时 <code>rewards.std() == 0.0</code>！如果没有 <code>+ 1e-4</code>，分母为零立刻爆出 <code>NaN</code> 炸毁整个模型权重。加上 <code>+ 1e-4</code> 后，由于分子 <code>rewards - rewards.mean()</code> 恒等于 <code>0.0</code>，整组 <code>response_advantages</code> 安全归零——这意味着<strong>一道题只要全做对或全做错，这一步就不会产生任何策略梯度</strong>（纯浪费采样算力！这直接催生了模块 4 中 Kimi k1.5 的难度筛选与 \((1-s_i)\) 课程采样，以及后来 DAPO 的动态过滤采样）。</li>
+  <li><strong>情形 2：为什么要监控 <code>non_stop_rate</code>（<code>fr != "stop"</code>）？</strong> 当模型回复撞到最大生成长度 <code>max_tokens</code> 被强行截断（<code>finish_reason == "length"</code>）时，<code>non_stop_rate</code> 上升。这不仅意味着模型还没来得及写出最终答案就拿了 0 分，更是监测 <strong>GRPO 长度失控膨胀</strong> 的头号晴雨表！</li>
+</ul>
+
+<hr>
+
+<h2 id="sec-baseline-theorem">4 · 回归 Sutton &amp; Barto 第一性原理：为何除以 \(\std\) 破坏了基线无偏性？</h2>
+
+<p>看到这里，\(\GRPO\) 似乎已经简洁到无懈可击了——几十行代码、省一半显存、效果打爆 \(\RFT\)。但从 <a class="chip" href="../../lecture_16.pdf#page=22">PDF p.22</a> 开始，Tatsu 放慢脚步，带着研究生级别的数学洁癖提出了一个极具穿透力的反问：<strong>“Thinking carefully about the GRPO objective.. The key difference in GRPO vs PPO: the advantage \(A_i = \frac{r_i - \mean(\{r_1,\dots,r_G\})}{\std(\{r_1,\dots,r_G\})}\). Is this good? A minor RL detour..”</strong></p>
+
+<h3>4.1 Sutton &amp; Barto 13.4 节：什么样的基线才保持策略梯度无偏？</h3>
+
+<p><a class="chip" href="../../lecture_16.pdf#page=22">PDF p.22</a> 直接截屏了强化学习圣经 <strong>Sutton &amp; Barto《Reinforcement Learning: An Introduction》第 13.4 节（REINFORCE with Baseline）</strong> 的经典定理（Eq. 13.10 与 Eq. 13.11）：</p>
+
+<div class="formula">\[
+  \nabla_{\theta} J(\theta) \propto \sum_{s} \mu(s) \sum_{a} \bigl(q_{\pi}(s, a) - b(s)\bigr)\,\nabla_{\theta} \pitheta(a \mid s) \qquad \text{(Sutton \& Barto Eq. 13.10)}
+\]<small>对应的带基线 REINFORCE 更新规则（Eq. 13.11）为 \(\theta_{t+1} \doteq \theta_t + \alpha\bigl(G_t - b(S_t)\bigr)\frac{\nabla \pitheta(A_t \mid S_t)}{\pitheta(A_t \mid S_t)}\)。</small></div>
+
+<p>为什么我们可以在奖励中<strong>任意减去</strong>一个只依赖于状态 \(s\)（在语言模型中即题目 \(q\)）的函数 \(b(s)\)——哪怕 \(b(s)\) 本身是一个只要不依赖于当前动作 \(a\) 的随机变量——而<strong>完全不改变期望梯度的方向与大小</strong>？证明只有一行，却美得令人窒息：</p>
+
+<div class="formula">\[
+  \sum_{a} b(s)\,\nabla_{\theta} \pitheta(a \mid s)
+  = b(s)\,\nabla_{\theta}\!\left(\sum_{a} \pitheta(a \mid s)\right)
+  = b(s)\,\nabla_{\theta} (1)
+  = 0
+\]<small>关键条件只有一个：<strong>\(b(s)\) 必须作为加性减项出现，且不能依赖动作 \(a\)</strong>，才能把它提到对动作 \(a\) 的求和号（或期望号）之外，从而利用概率归一恒等式 \(\sum_a \pitheta(a \mid s) \equiv 1\) 的导数为零将其彻底消掉！</small></div>
+
+<h3>4.2 缺陷一（Flaw 1）：除以 \(\std(\mathbf{r})\) 不是合法基线，而是隐式篡改了题目权重！</h3>
+
+<p>现在把放大镜对准 \(\GRPO\) 的优势公式（<a class="chip" href="../../lecture_16.pdf#page=23">PDF p.23</a>：<em>GRPO doesn't use a “valid” baseline — The division by the stdev term is not a valid baseline that preserves unbiasedness.</em>）：</p>
+
+<ul>
+  <li><strong>减掉均值（\(- \mean(\mathbf{r})\)）是合法的减方差基线</strong>；</li>
+  <li><strong>但除以标准差（\(/ \std(\mathbf{r})\)）根本不是加法基线，而是一个依赖题目 \(q\) 的乘法缩放因子 \(\frac{1}{\hat{\sigma}(q)}\)！</strong></li>
+</ul>
+
+<p>当你在外部还要对不同题目 \(q \sim P(Q)\) 求平均时，给每道题的梯度乘上一个各不相同的因子 \(\frac{1}{\sigma(q)}\)，彻底破坏了原始目标函数 \(J(\theta) = \E_{q \sim P(Q)} \E_{o \sim \pitheta(\cdot \mid q)}[R(q, o)]\) 的无偏梯度！实际上，\(\GRPO\) 在背后偷偷把你的优化目标篡改成了<strong>按题目标准差倒数加权的扭曲目标</strong>：</p>
+
+<div class="formula">\[
+  \nabla_{\theta} \mathcal{J}_{\GRPO}^{\text{eff}}(\theta) \;\approx\; \E_{q \sim P(Q)}\!\left[\frac{1}{\sigma(q)}\;\nabla_{\theta}\,\E_{o \sim \pitheta(\cdot \mid q)}\!\bigl[R(q, o)\bigr]\right]
+\]<small>假设可验证奖励是二值的 \(R(q, o) \in \{0, 1\}\)，策略在题目 \(q\) 上的真实答对概率为 \(p_q = \Pr(R(q,o)=1 \mid q)\)。那么该题的奖励服从伯努利分布 \(\mathrm{Bernoulli}(p_q)\)，其理论标准差恰好是 \(\sigma(q) = \sqrt{p_q(1 - p_q)}\)！</small></div>
+
+<p>把 \(\sigma(q) = \sqrt{p_q(1 - p_q)}\) 倒过来画在坐标轴上，你会大吃一惊——这正是 <a class="chip" href="../../lecture_16.pdf#page=24">PDF p.24</a> 顶部那句直击要害的诊断：<strong>“Stdev – upweights too easy or hard questions.”</strong> 请看下面这张让人瞬间清醒的定量权重表：</p>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>题目类型</th>
+        <th>当前策略答对率 \(p_q\)</th>
+        <th>奖励标准差 \(\sigma(q) = \sqrt{p_q(1-p_q)}\)</th>
+        <th>\(\GRPO\) 隐式梯度权重 \(1/\sigma(q)\)</th>
+        <th>相对中等题（\(p=0.5\)）的放大倍数</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>信息最丰富的中等难度题</strong></td>
+        <td>\(p_q = 0.50\)</td>
+        <td>\(0.500\)（极大值！）</td>
+        <td>\(2.00\)</td>
+        <td><strong>\(1.00\times\)（反而被压到最低！）</strong></td>
+      </tr>
+      <tr>
+        <td>偏容易 / 偏难的题</td>
+        <td>\(p_q = 0.80\) 或 \(0.20\)</td>
+        <td>\(0.400\)</td>
+        <td>\(2.50\)</td>
+        <td>\(1.25\times\)</td>
+      </tr>
+      <tr>
+        <td>太简单 / 太难的题</td>
+        <td>\(p_q = 0.90\) 或 \(0.10\)</td>
+        <td>\(0.300\)</td>
+        <td>\(3.33\)</td>
+        <td>\(1.67\times\)</td>
+      </tr>
+      <tr>
+        <td>几乎必对 / 几乎无解题</td>
+        <td>\(p_q = 0.95\) 或 \(0.05\)</td>
+        <td>\(0.218\)</td>
+        <td>\(4.59\)</td>
+        <td>\(2.29\times\)</td>
+      </tr>
+      <tr>
+        <td>极端偶然题（如 64 次蒙对 1 次）</td>
+        <td>\(p_q = 0.99\) 或 \(0.01\)</td>
+        <td>\(0.0995\)</td>
+        <td>\(10.05\)</td>
+        <td><strong>\(5.03\times\)（剧烈放大噪声！）</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p>直觉上这有多荒唐？假设一道极难的竞赛题，模型抽样 \(G = 16\) 次错了 15 次，只有 1 次歪打正着蒙对了最终数字（推理过程甚至可能含糊不清），此时样本均值 \(\bar{r} = 1/16 = 0.0625\)，样本标准差 \(\hat{\sigma} = \sqrt{\frac{1}{16}\cdot\frac{15}{16}} \approx 0.242\)，于是这条偶然撞大运的轨迹拿到了高达 \((1 - 0.0625) / 0.242 \approx \mathbf{+3.87}\) 的巨额正向优势！反观一道正处于模型能力边界、一半对一半错（8 对 8 错）的黄金学习题，每条正确轨迹只拿到 \((1 - 0.5)/0.5 = \mathbf{+1.00}\) 的优势！<strong>除以 \(\std\) 等于系统性地把梯度预算从“最值得学的中等题”抽走，疯狂砸向“几乎已经会了的送分题”和“偶尔蒙对一次的超高方差难题”！</strong></p>
+
+<div class="note">
+  <span class="tag">深入追问 · 为什么 Tatsu 说去掉 \(\std\) 后“非常接近 REINFORCE Leave-One-Out (RLOO)”？（PDF p.23 底部）</span>
+  细心的同学一定会追问一个更深的数学问题：在 \(\DrGRPO\) 去掉分母 \(\std\) 后，优势变成 \(A_i = r_i - \bar{r}\)，其中组均值 \(\bar{r} = \frac{1}{G}\sum_{j=1}^G r_j\) <strong>包含了 \(r_i\) 自己</strong>——这不就依赖动作 \(o_i\) 了吗？它还能满足 Sutton &amp; Barto 的无偏基线定理吗？<br>
+  答案极其巧妙！让我们把 \(\bar{r}\) 拆成“自己 \(r_i\)”与“留一均值（Leave-One-Out Baseline）” \(\bar{r}_{-i} = \frac{1}{G-1}\sum_{j \neq i} r_j\)：
+  \[
+    r_i - \bar{r}
+    = r_i - \frac{1}{G} r_i - \frac{G-1}{G}\left(\frac{1}{G-1}\sum_{j \neq i} r_j\right)
+    = \frac{G-1}{G}\,\bigl(r_i - \bar{r}_{-i}\bigr)!
+  \]
+  请欣赏这个完美的代数恒等式！留一均值 \(\bar{r}_{-i}\) <strong>完全不依赖第 \(i\) 条回复 \(o_i\)</strong>（因为 \(G\) 条采样在给定 \(q\) 下条件独立），因此 \(r_i - \bar{r}_{-i}\)（即 Ahmadian et al., 2024 的 <strong>RLOO</strong>）严格满足 Sutton &amp; Barto 定理、期望梯度 100% 无偏；而减去全组均值 \(r_i - \bar{r}\) 与 RLOO 仅仅相差一个<strong>与题目 \(q\) 和回复 \(o_i\) 均无关的全局常数因子 \(\frac{G-1}{G}\)</strong>（可被学习率直接吸收）！所以只要删掉分母 \(\std(\mathbf{r})\)，全组均值基线就已经是严格无偏的策略梯度估计器！
+</div>
+
+<hr>
+
+<h2 id="sec-length-bias-drgrpo">5 · 响应级长度偏置与 \(\DrGRPO\) 外科修正：揭开“错答变长”之谜</h2>
+
+<div class="paper-card">
+  <h3>论文精读 · \(\DrGRPO\)（GRPO Done Right）：对 R1-Zero 范式的冷静数学审视</h3>
+  <div class="paper-meta">
+    <span class="org">Sea AI Lab · 新加坡国立大学（NUS）· 新加坡管理大学（SMU）</span> · Zichen Liu, Changyu Chen, Wenjun Li, Penghui Qi, Tianyu Pang, Chao Du, Wee Sun Lee, Min Lin (2025, arXiv:2503.20783) — <em>Understanding R1-Zero-Like Training: A Critical Perspective</em>
+  </div>
+  <div class="tldr">
+    <strong>一句话精华：</strong>用第一性原理拆解 \(\GRPO\) 目标函数，指认出其暗藏的两大数学偏置——<strong>问题级难度偏置（<code>/std</code>）</strong>与<strong>响应级长度偏置（<code>1/|o_i|</code>）</strong>；删去这两项得到的 <strong>\(\DrGRPO\)</strong> 彻底根治了错误回答越写越长的恶性膨胀，用约一半的生成 token 拿下了同等甚至更高的推理准确率。
+  </div>
+  <h4>两刀外科手术式修改（PDF p.23 对比框）</h4>
+  <ul>
+    <li><strong>手术一：删掉优势分母 <code>std(r)</code></strong> \(\longrightarrow\) 消除问题级难度偏置，恢复严格无偏的策略梯度基线（等价于缩放 \(\frac{G-1}{G}\) 倍的 RLOO）。</li>
+    <li><strong>手术二：删掉序列级长度归一化 <code>1/|o_i|</code></strong>（在工程实现中改为除以固定常数最大长度 \(L_{\max}\) 或全批 token 总数，见 p.23 框图） \(\longrightarrow\) 消除响应级长度偏置，让正确与错误序列的每一个词元都在统一尺度下接受策略梯度更新！</li>
+  </ul>
+  <div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=4">PDF p.4</a> <a class="chip" href="../../lecture_16.pdf#page=23">PDF p.23</a> <a class="chip" href="../../lecture_16.pdf#page=24">PDF p.24</a></div>
+</div>
+
+<h3>5.1 缺陷二（Flaw 2）：为什么 <code>1/|o_i|</code> 会系统性怂恿模型“答错了还狂写废话”？</h3>
+
+<p>如果说去掉 <code>/std</code> 是经典 RL 理论的必然要求，那么 <a class="chip" href="../../lecture_16.pdf#page=24">PDF p.24</a> 揭示的<strong>响应级长度偏置（Response-level length bias）</strong>则是 2025 年整个推理模型界最令人拍案叫绝的发现之一。让我们对照 <a class="chip" href="../../lecture_16.pdf#page=24">PDF p.24</a> 原文引述，把在线单步更新下第 \(i\) 条回复对参数的梯度显式写出来：</p>
+
+<div class="formula">\[
+  \nabla_{\theta} \mathcal{J}_{\GRPO}^{(i)}(\theta)
+  = \frac{1}{G}\,\cdot\,\frac{\Ahat_i}{|o_i|} \sum_{t=1}^{|o_i|} \nabla_{\theta} \log \pitheta(o_{i,t} \mid q, o_{i,\lt t})
+  = \frac{1}{G} \sum_{t=1}^{|o_i|} \underbrace{\left(\frac{\Ahat_i}{|o_i|}\right)}_{\text{每个 token 受到的梯度权重}} \nabla_{\theta} \log \pitheta(o_{i,t} \mid q, o_{i,\lt t})
+\]<small>而正确无偏的轨迹级策略梯度应当是 \(\nabla_{\theta} \log \pitheta(o_i \mid q) \cdot \Ahat_i = \Ahat_i \sum_{t=1}^{|o_i|} \nabla_{\theta} \log \pitheta(o_{i,t} \mid q, o_{i,\lt t})\)——每个词元的权重就是 \(\Ahat_i\) 本身（或统一除以固定常数 \(L_{\max}\)），绝不应当除以随回复变化的长度 \(|o_i|\)！</small></div>
+
+<p>现在请看分母上的 \(|o_i|\) 如何根据 \(\Ahat_i\) 的正负号，制造出<strong>完全不对称的诡异行为激励</strong>（假设同一组内，一条短回复长 \(|o_{\mathrm{short}}| = 200\) tokens，一条长回复长 \(|o_{\mathrm{long}}| = 2000\) tokens）：</p>
+
+<ul>
+  <li><strong>情况 A · 正优势回复（\(\Ahat_i = +1.0 > 0\)，答对了！）</strong>：
+    <ul>
+      <li>短正确回复（200 tokens）：每个词元获得的正向梯度推动力为 \(+\frac{1.0}{200} = \mathbf{+0.0050}\)；</li>
+      <li>长正确回复（2000 tokens）：每个词元获得的正向梯度推动力被稀释了 10 倍，仅剩 \(+\frac{1.0}{2000} = \mathbf{+0.0005}\)！</li>
+      <li><strong>后果</strong>：在答对的轨迹里，\(\GRPO\) <strong>偏爱简短回复（favor brevity in correct answers）</strong>。</li>
+    </ul>
+  </li>
+  <li><strong>情况 B · 负优势回复（\(\Ahat_i = -1.0 < 0\)，答错了！）</strong>：
+    <ul>
+      <li>短错误回复（200 tokens）：每个词元受到的负向惩罚力度高达 \(-\frac{1.0}{200} = \mathbf{-0.0050}\)；</li>
+      <li>长错误回复（2000 tokens）：每个词元受到的负向惩罚力度同样被分母稀释了 10 倍，仅剩 \(-\frac{1.0}{2000} = \mathbf{-0.0005}\)！</li>
+      <li><strong>后果</strong>：在答错的轨迹里，写得越短死得越惨，<strong>写得越长每个错词受到的惩罚反而越轻！</strong>由于策略梯度在概率单纯形上做相对质量重新分配，对短错答的重罚与对长错答的轻罚合在一起，直接等价于<strong>系统性鼓励模型在不会做/做错的题目上拼命拉长输出、胡言乱语直到塞满上下文窗口！</strong></li>
+    </ul>
+  </li>
+</ul>
+
+<div class="diagram-box">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 355" role="img" aria-label="GRPO 两大数学偏置可视化：难度权重曲线与响应级长度偏置不对称性">
+    <defs>
+      <marker id="arr-b3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#2a251d"/>
+      </marker>
+    </defs>
+
+    <!-- 左侧面板：Flaw 1 难度权重 U 型曲线 -->
+    <rect x="12" y="12" width="388" height="330" rx="12" fill="#faf4e1" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="206" y="38" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#8b691c">偏置 1（/std）：问题难度权重 U 型扭曲</text>
+    <text x="206" y="56" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">隐式权重 w(p) = 1 / √(p(1−p)) 放大极难与极易题</text>
+
+    <!-- 左坐标系 -->
+    <line x1="60" y1="268" x2="368" y2="268" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-b3)"/>
+    <line x1="60" y1="268" x2="60" y2="76" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-b3)"/>
+    <text x="214" y="294" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4c4636">题目答对概率 p_q（0.01 → 0.5 → 0.99）</text>
+    <text x="32" y="172" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4c4636" transform="rotate(-90 32 172)">相对梯度放大倍数</text>
+
+    <!-- X 轴刻度 -->
+    <text x="78" y="282" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10" fill="#78705d">0.05</text>
+    <text x="214" y="282" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10" fill="#1f5a4c" font-weight="700">0.50</text>
+    <text x="348" y="282" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10" fill="#78705d">0.95</text>
+
+    <!-- Dr. GRPO 水平无偏线（y=228 对应 1.0x） -->
+    <line x1="62" y1="228" x2="360" y2="228" stroke="#1f5a4c" stroke-width="2.4" stroke-dasharray="6 4"/>
+
+    <!-- GRPO U 型曲线 -->
+    <path d="M 74 96 C 90 176, 132 224, 214 228 C 296 224, 338 176, 354 96" fill="none" stroke="#a1522c" stroke-width="3"/>
+    <circle cx="214" cy="228" r="4.5" fill="#1f5a4c"/>
+    <circle cx="84" cy="148" r="4" fill="#a1522c"/>
+    <circle cx="344" cy="148" r="4" fill="#a1522c"/>
+
+    <!-- 不透明标签胶囊 -->
+    <rect x="134" y="92" width="160" height="38" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1"/>
+    <text x="214" y="108" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">GRPO（除以 std）</text>
+    <text x="214" y="123" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">p=0.01/0.99 权重暴涨 5×</text>
+
+    <rect x="130" y="236" width="168" height="24" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="214" y="252" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">Dr. GRPO：全难度等权 1.0×</text>
+
+    <rect x="28" y="306" width="356" height="26" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+    <text x="206" y="323" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">极易/极难题方差小 → 1/σ 巨大 → 压抑黄金中等题（p=0.5）</text>
+
+    <!-- 右侧面板：Flaw 2 响应级长度偏置柱状对比 -->
+    <rect x="416" y="12" width="392" height="330" rx="12" fill="#f0edf8" stroke="#d5cee8" stroke-width="1.2"/>
+    <text x="612" y="38" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#605690">偏置 2（1/|o_i|）：单 Token 梯度力度的正负不对称</text>
+    <text x="612" y="56" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">短答 200 tokens vs 长答 2000 tokens（|A_i| = 1.0）</text>
+
+    <!-- 中线 y = 182（梯度 = 0） -->
+    <line x1="448" y1="182" x2="784" y2="182" stroke="#2a251d" stroke-width="1.5"/>
+    <text x="444" y="186" text-anchor="end" font-family="-apple-system, sans-serif" font-size="10.5" fill="#4c4636">0</text>
+    <text x="444" y="106" text-anchor="end" font-family="-apple-system, sans-serif" font-size="10" fill="#1f5a4c">正向</text>
+    <text x="444" y="262" text-anchor="end" font-family="-apple-system, sans-serif" font-size="10" fill="#a1522c">惩罚</text>
+
+    <!-- 左半组：正确回复 A > 0（向上柱） -->
+    <rect x="476" y="92" width="56" height="90" rx="4" fill="#1f5a4c"/>
+    <text x="504" y="84" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">+0.0050</text>
+    <text x="504" y="199" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">短正确</text>
+    <text x="504" y="213" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="9.5" fill="#78705d">(200 tok)</text>
+
+    <rect x="546" y="168" width="56" height="14" rx="3" fill="#7db3a2"/>
+    <text x="574" y="161" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10.5" font-weight="600" fill="#1f5a4c">+0.0005</text>
+    <text x="574" y="199" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">长正确</text>
+    <text x="574" y="213" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="9.5" fill="#78705d">(2000 tok)</text>
+
+    <rect x="464" y="232" width="146" height="44" rx="6" fill="#ffffff" stroke="#1f5a4c"/>
+    <text x="537" y="250" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">答对（A &gt; 0）偏好短</text>
+    <text x="537" y="266" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#4c6b60">短答单 token 奖励 10×</text>
+
+    <!-- 分隔虚线 -->
+    <line x1="622" y1="74" x2="622" y2="286" stroke="#c0b8d6" stroke-width="1.2" stroke-dasharray="4 3"/>
+
+    <!-- 右半组：错误回复 A < 0（向下柱） -->
+    <rect x="642" y="182" width="56" height="90" rx="4" fill="#a1522c"/>
+    <text x="670" y="286" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10.8" font-weight="700" fill="#a1522c">−0.0050</text>
+    <text x="670" y="172" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">短错误</text>
+    <text x="670" y="159" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="9.5" fill="#78705d">(200 tok)</text>
+
+    <rect x="712" y="182" width="56" height="14" rx="3" fill="#e29d80"/>
+    <text x="740" y="211" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10.5" font-weight="600" fill="#a1522c">−0.0005</text>
+    <text x="740" y="172" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#2a251d">长错误</text>
+    <text x="740" y="159" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="9.5" fill="#78705d">(2000 tok)</text>
+
+    <rect x="634" y="88" width="146" height="44" rx="6" fill="#ffffff" stroke="#a1522c"/>
+    <text x="707" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#a1522c">答错（A &lt; 0）偏好长！</text>
+    <text x="707" y="122" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">写得越长，每词受罚越轻</text>
+
+    <rect x="434" y="306" width="356" height="26" rx="6" fill="#ffffff" stroke="#d5cee8"/>
+    <text x="612" y="323" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#605690">Dr. GRPO 用固定常数 1/L_max 替代 1/|o_i| → 彻底消除长度不对称</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 2-2 · \(\GRPO\) 两大隐蔽数学偏置的机制解剖（对应 <a class="chip" href="../../lecture_16.pdf#page=23">PDF p.23</a>–<a class="chip" href="../../lecture_16.pdf#page=24">p.24</a>）。</strong>左图：除以 \(\std(\mathbf{r})\) 导致二值奖励题目的隐式权重按 \(1/\sqrt{p_q(1-p_q)}\) 呈 U 型扭曲；右图：除以单条回复长度 \(|o_i|\) 导致正确回复偏向简短、错误回复反而在越长时受到越轻的逐词惩罚，成为错误答案长度恶性膨胀的数学引擎。</div>
+</div>
+
+<h3>5.2 铁证如山：精读 \(\DrGRPO\) 全部六张实证诊断图（PDF p.23–24）</h3>
+
+<p>理论推导预测得如此精准，真实跑实验的结果是否印证了这一预言？翻看 <a class="chip" href="../../lecture_16.pdf#page=23">PDF p.23</a> 右侧的 <strong>Token Efficiency</strong> 散点轨迹图，以及 <a class="chip" href="../../lecture_16.pdf#page=24">PDF p.24</a> 底部的<strong>五联诊断面板</strong>（横轴为策略迭代步数 \(0\) 到 \(150\) 步，暗红线为 <strong>\(\DrGRPO\)</strong>，灰线为原版 <strong>\(\GRPO\)</strong>），结果堪称教科书级的“一针见血”：</p>
+
+<div class="formula">\[
+  \mathcal{J}_{\DrGRPO}(\theta) = \E_{\substack{q \sim P(Q) \\ \{o_i\}_{i=1}^{G} \sim \piold(O \mid q)}}\!\left[
+    \frac{1}{G} \sum_{i=1}^{G} \frac{1}{L_{\max}} \sum_{t=1}^{|o_i|}
+    \min\!\left(
+      \rho_{i,t}(\theta)\,\Ahat_{i,t},\;
+      \clip\!\bigl(\rho_{i,t}(\theta),\, 1-\epsilon,\, 1+\epsilon\bigr)\,\Ahat_{i,t}
+    \right)
+  \right], \qquad
+  \Ahat_{i,t} = R(q, o_i) - \mean\!\bigl(\{R(q, o_1), \dots, R(q, o_G)\}\bigr)
+\]<small>完全对应 <a class="chip" href="../../lecture_16.pdf#page=23">PDF p.23</a> 对比框（图中将常数归一化因子 \(1/L_{\max}\) 省去直接写对 \(t=1\dots|o_i|\) 求和，因为固定常数因子不影响最优解，仅等效于缩放学习率）。</small></div>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>实验面板（PDF p.23–24）</th>
+        <th>原版 \(\GRPO\)（灰线）</th>
+        <th>修正版 \(\DrGRPO\)（暗红线）</th>
+        <th>决定性诊断结论</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Token Efficiency（p.23 右）</strong></td>
+        <td>奖励爬到 \(\approx 0.60\) 时，输出长度一路拉长到 <strong>\(\approx 1000\) tokens</strong></td>
+        <td>奖励爬到略高的 <strong>\(\approx 0.62\)</strong> 时，输出长度仅 <strong>\(\approx 510\) tokens</strong></td>
+        <td>\(\DrGRPO\) 的 <strong>Token 效率接近翻倍（省掉 ~50% 推理成本！）</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Panel 1 · Training Reward（p.24）</strong></td>
+        <td>0 → 150 步从 \(\approx 0.08\) 升至 \(\approx 0.60\)</td>
+        <td>0 → 150 步从 \(\approx 0.08\) 升至 \(\approx 0.62\text{–}0.63\)</td>
+        <td>去掉 <code>/std</code> 与 <code>1/|o_i|</code> 后训练奖励不但没降，反而略占上风</td>
+      </tr>
+      <tr>
+        <td><strong>Panel 2 · Training Output Length（p.24）</strong></td>
+        <td>从 \(\approx 300\) 一路无休止攀升至 <strong>\(> 1050\) tokens</strong></td>
+        <td>从 \(\approx 300\) 温和涨至 <strong>\(\approx 500\) tokens</strong> 后平稳横盘</td>
+        <td>原版 \(\GRPO\) 呈现典型的“长度持续失控”，\(\DrGRPO\) 自然收敛到合理推理长度</td>
+      </tr>
+      <tr>
+        <td><strong>Panel 3 · Eval Output Length (Correct)（p.24）</strong></td>
+        <td>从 \(\approx 150\) 稳步增至 <strong>\(\approx 430\) tokens</strong></td>
+        <td>从 \(\approx 150\) 稳步增至 <strong>\(\approx 425\) tokens</strong></td>
+        <td><strong>关键对照：对于做对的题目，两者思维链长度几乎一模一样！</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Panel 4 · Eval Output Length (Incorrect)（p.24）</strong></td>
+        <td>从 \(\approx 1.0\text{k}\) 疯狂暴涨至 <strong>\(> 1.9\text{k}\) tokens（翻近一倍！）</strong></td>
+        <td>仅初期微抬至 \(1.25\text{k}\)，随后稳定回落至 <strong>\(\approx 1.0\text{k}\) tokens</strong></td>
+        <td><strong>确凿铁证（Smoking Gun）！</strong>原版 \(\GRPO\) 表面上“越训越长”，暴涨出来的长度几乎全部来自<strong>答错时的无效啰嗦</strong>！</td>
+      </tr>
+      <tr>
+        <td><strong>Panel 5 · Eval Avg Benchmark Score (%)（p.24）</strong></td>
+        <td>从 \(\approx 2\%\) 升至 <strong>\(\approx 23\%\text{–}25\%\)</strong></td>
+        <td>从 \(\approx 2\%\) 升至 <strong>\(\approx 23\%\text{–}25\%\)</strong>（全程紧贴/微超）</td>
+        <td>说明 \(\GRPO\) 多花的那 900 个错误答案 token 对泛化准确率<strong>零贡献</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="diagram-box">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 325" role="img" aria-label="Dr. GRPO vs GRPO 实证轨迹剖析：正确长度持平而错误长度膨胀被根治">
+    <defs>
+      <marker id="arr-d1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#2a251d"/>
+      </marker>
+    </defs>
+
+    <!-- 顶标题 -->
+    <text x="410" y="26" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">Dr. GRPO vs GRPO 决定性诊断：答对时一样长，答错时彻底分道扬镳（PDF p.24）</text>
+
+    <!-- 左面板：Panel 3 正确回复长度 -->
+    <rect x="14" y="42" width="386" height="270" rx="12" fill="#e9f2ee" stroke="#c8ddd4"/>
+    <text x="207" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#1f5a4c">评估 Panel 3 · 答对回复长度（Correct）</text>
+
+    <line x1="64" y1="252" x2="372" y2="252" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-d1)"/>
+    <line x1="64" y1="252" x2="64" y2="86" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-d1)"/>
+    <text x="218" y="276" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4c4636">策略迭代步数（0 → 150）</text>
+    <text x="36" y="168" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4c4636" transform="rotate(-90 36 168)">平均 Token 长度</text>
+
+    <!-- Y 刻度 -->
+    <text x="58" y="248" text-anchor="end" font-family="-apple-system, sans-serif" font-size="10" fill="#78705d">150</text>
+    <text x="58" y="182" text-anchor="end" font-family="-apple-system, sans-serif" font-size="10" fill="#78705d">300</text>
+    <text x="58" y="114" text-anchor="end" font-family="-apple-system, sans-serif" font-size="10" fill="#78705d">450</text>
+
+    <!-- GRPO 灰线 & Dr. GRPO 暗红线几乎重合 -->
+    <path d="M 68 244 L 96 142 L 154 134 L 222 126 L 290 120 L 360 116" fill="none" stroke="#8b8780" stroke-width="2.6"/>
+    <path d="M 68 244 L 100 162 L 154 142 L 222 138 L 290 128 L 360 122" fill="none" stroke="#9e2a2b" stroke-width="3"/>
+
+    <!-- 不透明说明胶囊 -->
+    <rect x="136" y="176" width="218" height="44" rx="7" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="245" y="194" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">两条曲线几乎重合（~150 → ~425）</text>
+    <text x="245" y="210" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#4c6b60">有效推理长度自然增长，不受删项影响</text>
+
+    <!-- 右面板：Panel 4 错误回复长度 -->
+    <rect x="420" y="42" width="386" height="270" rx="12" fill="#fbf0e5" stroke="#e5cfbe"/>
+    <text x="613" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.5" font-weight="700" fill="#a1522c">评估 Panel 4 · 答错回复长度（Incorrect）</text>
+
+    <line x1="470" y1="252" x2="778" y2="252" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-d1)"/>
+    <line x1="470" y1="252" x2="470" y2="86" stroke="#2a251d" stroke-width="1.4" marker-end="url(#arr-d1)"/>
+    <text x="624" y="276" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4c4636">策略迭代步数（0 → 150）</text>
+    <text x="442" y="168" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#4c4636" transform="rotate(-90 442 168)">平均 Token 长度</text>
+
+    <!-- Y 刻度 -->
+    <text x="464" y="236" text-anchor="end" font-family="-apple-system, sans-serif" font-size="10" fill="#78705d">1.0k</text>
+    <text x="464" y="176" text-anchor="end" font-family="-apple-system, sans-serif" font-size="10" fill="#78705d">1.4k</text>
+    <text x="464" y="114" text-anchor="end" font-family="-apple-system, sans-serif" font-size="10" fill="#78705d">1.8k</text>
+
+    <!-- GRPO 错误回复狂飙（灰线） -->
+    <path d="M 476 232 L 510 176 L 560 144 L 620 132 L 688 106 L 736 112 L 768 100" fill="none" stroke="#8b8780" stroke-width="3"/>
+    <!-- Dr. GRPO 错误回复稳定回落（暗红线） -->
+    <path d="M 476 232 L 512 204 L 542 196 L 600 226 L 672 220 L 728 240 L 768 232" fill="none" stroke="#9e2a2b" stroke-width="3"/>
+
+    <!-- 标签胶囊 -->
+    <rect x="598" y="82" width="166" height="24" rx="6" fill="#ffffff" stroke="#8b8780" stroke-width="1.2"/>
+    <text x="681" y="98" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#5c5852">GRPO：错答暴涨至 &gt;1.9k！</text>
+
+    <rect x="572" y="160" width="194" height="40" rx="6" fill="#ffffff" stroke="#9e2a2b" stroke-width="1.2"/>
+    <text x="669" y="177" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#9e2a2b">Dr. GRPO：错答锁死 ~1.0k</text>
+    <text x="669" y="193" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">同时保持同等 23%–25% 基准高分</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 2-3 · \(\DrGRPO\) 实证诊断核心对比（重绘自 <a class="chip" href="../../lecture_16.pdf#page=24">PDF p.24</a> Panel 3 与 Panel 4）。</strong>原版 \(\GRPO\) 训练中看似神奇的“输出长度持续飙升”，拆解开来会发现答对样本长度并无额外优势，真正剧烈膨胀的是答错样本（\(1.0\text{k} \to >1.9\text{k}\)）；这正是下一模块重新审视 DeepSeek-R1-Zero “长思维链与 Aha Moment 奇迹”时不可或缺的科学标尺！</div>
+</div>
+
+<p>至此，第一部分“核心算法深剖”完美闭环：我们从 \(\RLHF\) 代理过优化走进 \(\RLVR\)，从 37 个细节的真实 \(\PPO\) 源码走向极简无 Critic 的 \(\GRPO\)，再用 Sutton &amp; Barto 基线定理和梯度长度拆解发现了 \(\DrGRPO\) 的两项外科级修复。带着这套锋利的数学解剖刀，让我们正式迈入第二部分（模块 3）——<strong>解剖引爆 2025 年全球 AI 社区的 DeepSeek-R1-Zero 与 DeepSeek-R1 全流程！</strong></p>
+
+<hr>
+
+<h2 id="sec-quiz">6 · 分层自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary><strong>[基础 · 架构权衡]</strong> 对照 <a class="chip" href="../../lecture_16.pdf#page=17">PDF p.17</a>–<a class="chip" href="../../lecture_16.pdf#page=18">p.18</a>，为什么说在 \(\RLVR\) 任务下 \(\GRPO\) 比 \(\PPO\) 更省显存，又为什么它比 \(\DPO\) 更贴合可验证奖励的数据形态？\(\GRPO\) 省下来的显存是用什么资源换来的？</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p>1. <strong>相比 \(\PPO\) 省显存</strong>：\(\PPO\) 必须维护一个与策略同等规模的可训练 Critic（价值模型），使其可训练权重、梯度与 Adam 优化器状态几乎翻倍；\(\GRPO\) 彻底移除 Critic，用同一题目采样 \(G\) 条输出的经验均值作为基线，直接省掉约一半训练显存，也省掉了 Critic 初始化、预热与双边裁剪的调参地狱。</p>
+      <p>2. <strong>相比 \(\DPO\) 更贴合 \(\RLVR\)</strong>：\(\DPO\) 面向离线成对偏好（Bradley–Terry 比较模型），而 \(\RLVR\) 验证器直接给出逐条回复的绝对二值/标量分，且需要持续的在线探索刷新策略分布。</p>
+      <p>3. <strong>代价置换</strong>：\(\GRPO\) 是用<strong>外层采样期的并行推理算力</strong>（每道题需要多生成 \(G\) 条候选轨迹以压低组内基线方差），置换了训练期沉重的 Critic 显存与反向传播开销。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary><strong>[数学证明 · Schulman <code>k3</code>]</strong> 设单样本密度比 \(w = \frac{\piref(o \mid q)}{\pitheta(o \mid q)}\)，\(\GRPO\) 使用的 <code>k3</code> 估计器为 \(\mathrm{k3}(w) = w - \log w - 1\)。请严格证明：(a) 对任意可能的样本 \(o\)，恒有 \(\mathrm{k3}(w) \ge 0\)；(b) 当 \(o \sim \pitheta(\cdot \mid q)\) 时，\(\E[\mathrm{k3}(w)] = \DKL(\pitheta \| \piref)\)；(c) 为何这比模块 1 AlpacaFarm 的 <code>clamp(logp - ref_logp, min=0)</code> 更优越？</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p><strong>(a) 非负性</strong>：令 \(f(w) = w - \log w - 1\)（\(w > 0\)），求导得 \(f'(w) = 1 - \frac{1}{w}\)，二阶导 \(f''(w) = \frac{1}{w^2} > 0\)。函数严格凸，在唯一驻点 \(w = 1\) 处取得全局最小值 \(f(1) = 1 - 0 - 1 = 0\)，因此对所有 \(w > 0\) 恒有 \(\mathrm{k3}(w) \ge 0\)。</p>
+      <p><strong>(b) 无偏性</strong>：在 \(o \sim \pitheta\) 下，
+      \[
+        \E_{o \sim \pitheta}\!\left[\frac{\piref(o)}{\pitheta(o)} - \log\frac{\piref(o)}{\pitheta(o)} - 1\right]
+        = \sum_{o} \pitheta(o)\frac{\piref(o)}{\pitheta(o)} + \E_{o \sim \pitheta}\!\left[\log\frac{\pitheta(o)}{\piref(o)}\right] - 1
+        = 1 + \DKL(\pitheta \,\|\, \piref) - 1
+        = \DKL(\pitheta \,\|\, \piref).
+      \]</p>
+      <p><strong>(c) 优越性</strong>：AlpacaFarm 把负的 \(\log \pitheta - \log \piref\) 强行截断为 \(0\)，虽然防止了负 \(\KL\) 奖励引发发散，但丢掉了所有负半轴样本导致期望<strong>系统性高估真实 \(\KL\)</strong>；而 <code>k3</code> 同时兼得<strong>逐样本非负（防发散）</strong>、<strong>期望严格无偏</strong>以及<strong>极低方差</strong>三大优良性质。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary><strong>[代码审计 · Tiny GRPO]</strong> 精读 <code>nano-aha-moment</code> 源码（<a class="chip" href="../../lecture_16.pdf#page=19">PDF p.19</a>–<a class="chip" href="../../lecture_16.pdf#page=20">p.20</a>）：(a) 如果把 <code>(rewards - rewards.mean()) / (rewards.std() + 1e-4)</code> 里的 <code>+ 1e-4</code> 删掉，什么时候程序会崩？加上之后，全对或全错的题目对策略梯度贡献多少？(b) 为什么 <code>compute_pg_loss</code> 里既没有 <code>torch.clamp(ratio, ...)</code>，又没有显式除以单条序列长度 <code>|o_i|</code>？</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p><strong>(a)</strong> 当某道题的 \(G\) 条采样回复全部做对（如 <code>[1,1,1,1]</code>）或全部做错（如 <code>[0,0,0,0]</code>）时，<code>rewards.std() == 0.0</code>，删掉 <code>1e-4</code> 会产生 <code>0.0 / 0.0 = NaN</code>，反向传播后瞬间污染整张模型权重！加上 <code>1e-4</code> 后，由于分子仍严格为 <code>0.0</code>，整组优势为 <code>0.0</code>，对策略梯度的贡献严格为<strong>零</strong>（不报错，但也浪费了这组采样算力）。</p>
+      <p><strong>(b)</strong> 第一，<code>nano-aha-moment</code> 每批采样后只做 1 步纯在线梯度更新（\(\pitheta = \piold\)），此时重要性比率恒为 \(1\)，裁剪不触发，因此直接用 <code>-logps * advantages</code> 即可；第二，它用全批总回复词元数 <code>/ total_response_len</code> 做全局 token 级平均，反倒天然避开了原版 \(\GRPO\) 逐序列除以 <code>|o_i|</code> 带来的响应级长度偏置！</p>
+    </div>
+  </details>
+
+  <details>
+    <summary><strong>[定量推导 · 难度偏置与 RLOO]</strong> (a) 假设在二值奖励下，题 A 的答对率为 \(p_A = 0.50\)，题 B 的答对率为 \(p_B = 0.96\)。在原版 \(\GRPO\) 中，题 B 的梯度权重相对题 A 被放大了多少倍？(b) 试严格证明：在 \(\DrGRPO\) 去掉标准差除法后，优势 \(A_i = r_i - \frac{1}{G}\sum_{j=1}^G r_j\) 与无偏留一基线（RLOO）优势 \(A_i^{\mathrm{RLOO}} = r_i - \frac{1}{G-1}\sum_{j \neq i} r_j\) 之间存在精确的常数比例关系。</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p><strong>(a) 放大倍数计算</strong>：二值奖励标准差为 \(\sigma(p) = \sqrt{p(1-p)}\)。
+      \[
+        \sigma(p_A) = \sqrt{0.50 \times 0.50} = 0.50, \qquad
+        \sigma(p_B) = \sqrt{0.96 \times 0.04} = \sqrt{0.0384} \approx 0.1960.
+      \]
+      因此题 B 相对题 A 的隐式梯度权重放大倍数为 \(\frac{\sigma(p_A)}{\sigma(p_B)} = \frac{0.50}{0.1960} \approx \mathbf{2.55\text{ 倍}}\)！模型把两倍半以上的梯度重心砸在了已经 96% 稳对的简单题上。</p>
+      <p><strong>(b) RLOO 精确恒等式</strong>：将全组均值中的第 \(i\) 项分离出来：
+      \[
+        r_i - \frac{1}{G}\sum_{j=1}^{G} r_j
+        = \left(1 - \frac{1}{G}\right) r_i - \frac{1}{G}\sum_{j \neq i} r_j
+        = \frac{G-1}{G}\left(r_i - \frac{1}{G-1}\sum_{j \neq i} r_j\right)
+        = \frac{G-1}{G}\,A_i^{\mathrm{RLOO}}.
+      \]
+      因为 \(\frac{G-1}{G}\) 是与题目 \(q\) 和回复 \(o_i\) 无关的全局常数，而 \(A_i^{\mathrm{RLOO}}\) 的基线独立于 \(o_i\)、满足 Sutton &amp; Barto 定理（Eq. 13.10），所以 \(\DrGRPO\) 去掉 <code>/std</code> 后严格恢复了策略梯度的无偏性！</p>
+    </div>
+  </details>
+
+  <details>
+    <summary><strong>[综合诊断 · 长度偏置拆解]</strong> 同一道数学题在某次 \(\GRPO\) 组采样中产生了两条<strong>错误</strong>回复（优势均为 \(\Ahat = -0.8\)）：回复 1 长 \(|o_1| = 200\) tokens，回复 2 长 \(|o_2| = 1600\) tokens。(a) 分别计算原版 \(\GRPO\) 与 \(\DrGRPO\)（设 \(L_{\max} = 2048\)）下，这两条错误回复中<strong>每个词元</strong>受到的梯度惩罚系数；(b) 解释为何 <a class="chip" href="../../lecture_16.pdf#page=24">PDF p.24</a> 的 Panel 3（答对长度）与 Panel 4（答错长度）合在一起构成了这一机制的决定性实证铁证。</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p><strong>(a) 单词元梯度惩罚系数对比</strong>：</p>
+      <ul>
+        <li><strong>原版 \(\GRPO\)（除以 \(|o_i|\)）</strong>：回复 1 每词元受罚 \(\frac{-0.8}{200} = \mathbf{-0.0040}\)；回复 2 每词元仅受罚 \(\frac{-0.8}{1600} = \mathbf{-0.0005}\)——长度拉长 8 倍，单个错误词元的惩罚竟直接暴跌为原来的 <strong>1/8</strong>！优化器在压制错误答案时狠揍短错答、轻拍长错答，系统性驱使策略把做错的题越写越长。</li>
+        <li><strong>\(\DrGRPO\)（统一除以常数 \(L_{\max}=2048\)）</strong>：回复 1 与回复 2 的每个词元均承受完全一致的惩罚系数 \(\frac{-0.8}{2048} \approx \mathbf{-0.000391}\)——而且整条 1600-token 错误回复的累计负梯度反而是 200-token 回复的 8 倍，彻底掐死了“靠写废话稀释惩罚”的漏洞！</li>
+      </ul>
+      <p><strong>(b) 实证铁证</strong>：在 <a class="chip" href="../../lecture_16.pdf#page=24">PDF p.24</a> 的评估结果中，Panel 3 显示 \(\GRPO\) 与 \(\DrGRPO\) 在<strong>答对题目</strong>上的平均输出长度几乎完全重合（均从 ~150 增至 ~425 tokens），且 Panel 5 基准总分持平（23%–25%）；但 Panel 4 显示在<strong>答错题目</strong>上，原版 \(\GRPO\) 的长度从 1.0k 疯涨到 &gt;1.9k，而 \(\DrGRPO\) 稳稳控制在 ~1.0k。这完美隔离并证实了：原版 \(\GRPO\) 额外多出来的约 50% 输出长度并非“深度思考”，而恰恰是 <code>1/|o_i|</code> 对负优势样本制造的长度偏置副产品！</p>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_01.html"><span class="dir">← 上一模块</span>1 · 从 GPT-3.5 到 o1/R1：RLVR 动机与 PPO 真实代码剖析</a>
+  <a class="next" href="module_03.html"><span class="dir">下一模块 →</span>3 · DeepSeek-R1-Zero 与 R1 全流程解密：Aha Moment、蒸馏与失败复盘</a>
+</div>
+
+</div></main>
+</body>
+</html>

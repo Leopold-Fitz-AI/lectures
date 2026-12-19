@@ -1,0 +1,842 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · Kimi k1.5 算法解密：镜像下降 RL、长度惩罚与课程采样 · CS336 Lecture 16</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L16</a><span>后训练 2：可验证奖励强化学习（RLVR）深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 核心算法深剖：PPO 实战代码、GRPO 与 Dr. GRPO</div>
+    <a href="module_01.html">1 · 从 GPT-3.5 到 o1/R1：RLVR 动机与 PPO 真实代码剖析</a>
+    <a href="module_02.html">2 · GRPO 原理与 Dr. GRPO 数学修正：去 Critic、基线与长度偏置</a>
+    <div class="nav-group">第二部分 · 标杆推理模型案例：DeepSeek-R1 与 Kimi k1.5</div>
+    <a href="module_03.html">3 · DeepSeek-R1-Zero 与 R1 全流程解密：Aha Moment、蒸馏与失败复盘</a>
+    <a href="module_04.html" class="active">4 · Kimi k1.5 算法解密：镜像下降 RL、长度惩罚与课程采样</a>
+    <a href="module_05.html">5 · 大规模 RL 系统架构、扩展曲线与负梯度消融（Kimi Infra）</a>
+    <div class="nav-group">第三部分 · Qwen 3 混合思考、智能体 RL 与全讲总复盘</div>
+    <a href="module_06.html">6 · Qwen 3 推理后训练全景：思考模式融合与测试时扩展</a>
+    <a href="module_07.html">7 · 前沿跃迁：Qwen 3 Coder Next 与大规模 Agentic RL 工程</a>
+    <a href="module_08.html">8 · RLVR 全局纵览：算法与模型总对照、核心定律与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 16 (Tatsu Hashimoto)<br><a href="../../lecture_16.pdf">原始 PDF · 61 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a> · <a href="../site_l15/index.html">L15</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 16 · 模块 4（PDF p.39–44）</div>
+<h1>Kimi k1.5 算法解密：镜像下降 RL、长度惩罚与课程采样</h1>
+<p class="lede">读完 DeepSeek-R1（模块 3）后，敏锐的读者一定会感到意犹未尽：DeepSeek 慷慨公开了模型权重与宏观四阶段蓝图，但对<strong>“RL 题库到底怎么筛、选择题该不该放进去、有没有既不需要 Critic 又天然免疫 GRPO 长度偏置的策略梯度目标、怎样把一万字的长思维链优雅压缩又不损智商、以及数学答案等价性到底怎么判”</strong>等决定成败的实战细节却惜墨如金。恰好就在 2025 年 1 月 20 日——与 DeepSeek-R1 几乎同一天——月之暗面（Moonshot AI）发布了 <strong>Kimi k1.5</strong> 技术报告，不仅同样用 \(\RLVR\) 在数学、代码与多模态视觉推理上追平并局部超越 OpenAI o1，更把上述所有缺失的算法拼图一一摊开在阳光下！本模块严格锚定 <a class="chip" href="../../lecture_16.pdf#page=39">PDF p.39</a> 至 <a class="chip" href="../../lecture_16.pdf#page=44">PDF p.44</a>，带你逐行推导 Kimi 令人拍案叫绝的<strong>在线镜像下降（Online Policy Mirror Descent）平方代理 \(\RL\) 目标</strong>（看它如何从 Lecture 15 的 \(\DPO\) 闭式解出发，一步化简出“无偏均值基线策略梯度 + 平方对数比信任域正则”！），吃透精准奖励“短而对”、惩罚“长而错”的<strong>分段长度奖励公式与 Long2Short 压缩体系</strong>，并剖析 <code>best-of-8</code> / 10 次采样难度评估、<strong>按 \((1 - s_i)\) 优先采样课程</strong>以及用 <strong>80 万样本将数学裁判准确率从 84.4% 拉到 98.5% 的思维链奖励模型（CoT RM）</strong>！</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-kimi-overview">Kimi k1.5 全景定位：同期匹敌 o1 的多模态推理策略（PDF p.39–40）</a></li>
+    <li><a href="#sec-kimi-data-sft">RLVR 数据工程铁律：禁绝选择题、难度过滤与长 CoT 热身（PDF p.41）</a></li>
+    <li><a href="#sec-kimi-rl">零跳步数学推导：Kimi 在线镜像下降 RL 目标与 PyTorch 实现（PDF p.42）</a></li>
+    <li><a href="#sec-length-control">显式长度控制（len_reward）与 Long2Short 推理压缩（PDF p.43）</a></li>
+    <li><a href="#sec-curriculum-rewards">课程学习、(1 - s_i) 优先采样与 98.5% 数学 CoT 裁判（PDF p.44）</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-kimi-overview">1 · Kimi k1.5 全景定位：同期匹敌 o1 的多模态推理策略</h2>
+
+<p>翻开 <a class="chip" href="../../lecture_16.pdf#page=39">PDF p.39</a>，Tatsu 开门见山给出了精读 <strong>Kimi k1.5</strong> 的两大理由：（1）<strong>与 DeepSeek-R1 几乎同期发布</strong>（独立路线同时验证了长思维链 \(\RLVR\) 的普适规律，而非某一家实验室的玄学巧合）；（2）<strong>同样依靠大规模强化学习在核心推理榜单上打平乃至超越 OpenAI o1</strong>，而且与纯文本的 R1 不同，Kimi k1.5 从设计之初就覆盖了<strong>文本 + 图像多模态联合推理</strong>，并且详细公开了 R1 隐去的数据治理、策略优化推导、显式长度控制、课程采样与大规模 \(\RL\) 系统架构（后者将在模块 5 专章解剖）。</p>
+
+<div class="paper-card" id="paper-kimi-k15">
+  <h3>Kimi k1.5: Scaling Reinforcement Learning with LLMs</h3>
+  <div class="paper-meta">
+    Kimi Team（Moonshot AI）· <span class="org">月之暗面（2025 年 1 月发布）</span> · arXiv:2501.12599 · 幻灯片锚点：<a class="chip" href="../../lecture_16.pdf#page=39">PDF p.39</a> <a class="chip" href="../../lecture_16.pdf#page=40">PDF p.40</a> <a class="chip" href="../../lecture_16.pdf#page=41">PDF p.41</a> <a class="chip" href="../../lecture_16.pdf#page=42">PDF p.42</a> <a class="chip" href="../../lecture_16.pdf#page=43">PDF p.43</a> <a class="chip" href="../../lecture_16.pdf#page=44">PDF p.44</a>
+  </div>
+  <div class="tldr">核心突破：提出一套极简却极严谨的<strong>长上下文（最高扩展至 128K）在线镜像下降 \(\RLVR\) 框架</strong>——无需蒙特卡洛树搜索、无需价值函数 Critic、无需过程奖励模型，仅靠严格的去选择题/按通过率筛难的题库构建、以 DPO 闭式解推导出的<strong>无偏均基线 + 平方对数比正则策略梯度</strong>、训练后期介入的<strong>组内分段长度惩罚</strong>、按 \((1 - s_i)\) 动态聚焦未解题的<strong>课程优先采样</strong>，以及 <strong>98.5% 准确率的思维链数学验证裁判</strong>，在数学、编程与视觉推理三大赛道同步逼近或超越 OpenAI o1！</div>
+
+  <h4>从 <a class="chip" href="../../lecture_16.pdf#page=40">PDF p.40</a> 看 Kimi k1.5 长思维链策略的三大支柱与基准总览</h4>
+  <p><a class="chip" href="../../lecture_16.pdf#page=40">PDF p.40</a> 将 Kimi k1.5 的长 \(\CoT\) 训练路线提炼为环环相扣的三步：（1）<strong>数据集构建与难度过滤（Dataset construction &amp; difficulty filtering）</strong>；（2）<strong>长思维链冷启动监督微调（SFT for long CoT）</strong>；（3）<strong>自研在线镜像下降策略梯度强化学习（RL with their own policy gradient loss）</strong>。幻灯片顶部的三大领域柱状图直接交出了 <code>Kimi k1.5 long-CoT</code> 与 <code>OpenAI o1</code>、<code>OpenAI o1-mini</code>、<code>QVQ-72B-Preview</code> 及 <code>QwQ-32B Preview</code> 的硬核成绩单：</p>
+</div>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>评测赛道</th>
+      <th>基准测试（PDF p.40 原图精确读数）</th>
+      <th><strong>Kimi k1.5 long-CoT</strong></th>
+      <th>OpenAI o1</th>
+      <th>OpenAI o1-mini</th>
+      <th>QwQ-32B Preview / QVQ-72B</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="2"><strong>Math<br>数学推理</strong></td>
+      <td><code>AIME 2024 (Pass@1)</code></td>
+      <td><strong>77.5</strong></td>
+      <td>74.4</td>
+      <td>63.6</td>
+      <td>50（QwQ-32B）</td>
+    </tr>
+    <tr>
+      <td><code>MATH 500 (EM)</code></td>
+      <td><strong>96.2</strong></td>
+      <td>94.8</td>
+      <td>90</td>
+      <td>90.6（QwQ-32B）</td>
+    </tr>
+    <tr>
+      <td rowspan="2"><strong>Code<br>代码竞赛</strong></td>
+      <td><code>Codeforces (Percentile)</code></td>
+      <td><strong>94</strong></td>
+      <td><strong>94</strong></td>
+      <td>88</td>
+      <td>62（QwQ-32B）</td>
+    </tr>
+    <tr>
+      <td><code>LiveCodeBench v5 24.12–25.2 (Pass@1)</code></td>
+      <td>62.5</td>
+      <td><strong>67.2</strong></td>
+      <td>53.1</td>
+      <td>40.6（QwQ-32B）</td>
+    </tr>
+    <tr>
+      <td rowspan="2"><strong>Vision<br>多模态视觉</strong></td>
+      <td><code>MathVista (Pass@1)</code></td>
+      <td><strong>74.9</strong></td>
+      <td>71</td>
+      <td>-</td>
+      <td>71.4（QVQ-72B）</td>
+    </tr>
+    <tr>
+      <td><code>MMMU (Pass@1)</code></td>
+      <td>70</td>
+      <td><strong>77.3</strong></td>
+      <td>-</td>
+      <td>70.3（QVQ-72B）</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>注意对比这张表与模块 3 中的 DeepSeek-R1：Kimi k1.5 在 <code>AIME 2024</code>（<strong>77.5</strong> vs 74.4）、<code>MATH 500</code>（<strong>96.2</strong> vs 94.8）和视觉数学推理 <code>MathVista</code>（<strong>74.9</strong> vs 71）三项全面领先 OpenAI o1，在 <code>Codeforces</code> 百分位上与 o1 精确打平（<strong>94</strong> vs 94），仅在最新防污染代码窗口 <code>LiveCodeBench v5</code>（62.5 vs 67.2）与综合视觉百科 <code>MMMU</code>（70 vs 77.3）上略逊一筹。它用一套完全不同于 \(\GRPO\) 的算法与工程配方走到了同一座珠峰之巅！</p>
+
+<h2 id="sec-kimi-data-sft">2 · RLVR 数据工程铁律：禁绝选择题、难度过滤与长 CoT 热身</h2>
+
+<p>许多初学者跑 \(\RLVR\) 时把全部注意力都花在调学习率和换损失函数上，却忘了强化学习的黄金信条：<strong>Garbage Prompts In, Reward Hacking Out！</strong><a class="chip" href="../../lecture_16.pdf#page=41">PDF p.41</a> 浓缩了 Kimi k1.5 在构建高质量 \(\RL\) 提示词集（RL Prompt Set）时总结出的三条铁律——每一条都是踩过真实大坑后换来的血泪经验：</p>
+
+<ol>
+  <li><strong>铁律一 · 跨学科均衡覆盖与自动易评筛选（Diverse Coverage &amp; Topic Balancing）</strong>：
+    通过自动化过滤器专门遴选同时满足两个条件的问题——<em>需要丰富深度推理</em>、且<em>答案清晰易于客观评估</em>。语料横跨 STEM 理工科、各类学科竞赛与通用逻辑推理，并原生囊括<strong>纯文本</strong>与<strong>图文多模态问答</strong>两大形态；更重要的是，团队建立了一套细粒度的领域/学科标签系统（借鉴 M. Li et al., 2023 与 W. Liu et al., 2023），强制平衡各学科占比，避免模型被海量同质化的初中代数题刷成“偏科生”。
+  </li>
+  <li><strong>铁律二 · 严厉剔除选择题与判断题（Exclude Multiple-Choice &amp; True/False Questions）</strong>：
+    这是最容易被新手忽略、却对 \(\RLVR\) 最具毁灭性的陷阱！为什么看似“极其好判分”的四选一选择题和是非判断题，反而被 Kimi 团队一刀切出局？因为它们会制造海量的<strong>假阳性（False Positives / 蒙对奖励黑客）</strong>！
+    <ul>
+      <li>在一道二选一判断题上，哪怕模型胡言乱语、逻辑全错，随机蒙对的概率也高达 <strong>50%</strong>；四选一选择题也有 <strong>25%</strong>！</li>
+      <li>在结果验证强化学习中，验证器只看最终选项字母对不对——一旦一条胡说八道的错误思维链碰巧蒙中了选项 <code>C</code>，策略梯度就会给整条错误逻辑发一张满分正奖励（\(r = 1\)），把胡扯行为狠狠强化进去！</li>
+      <li>因此，实战中要么彻底剔除选择题/判断题，要么将其改写为<strong>开放式精确填空/计算求解题</strong>（把随机蒙对率压低到接近 0%），让模型只能凭真本事推导出答案。</li>
+    </ul>
+  </li>
+  <li><strong>铁律三 · 与模型自身能力对齐的自适应难度过滤（Model-Based Difficulty Filtering）</strong>：
+    题目太简单（模型闭着眼全对）不仅浪费昂贵的 Rollout 算力，更会导致组内所有采样奖励全为 1（\(r_j - \bar{r} \equiv 0\)），彻底丧失有效梯度！如何科学定义“一道题对当前模型难不难”？<a class="chip" href="../../lecture_16.pdf#page=41">PDF p.41</a> 展示了 Kimi 的实操方案：
+    <ul>
+      <li><strong>高温度多路采样测通过率</strong>：利用当前的 \(\SFT\) 模型自身，对每道候选题目以较高采样温度生成 <strong>10 次解答</strong>（幻灯片顶部总结要点中 Tatsu 也概括了其筛除简单题的实战门槛——只保留模型在 <code>best-of-8</code> 仍未能轻松攻克的题目），直接统计每道题的<strong>通过率（Pass Rate）</strong>作为与模型内在能力严丝合缝对齐的难度代理指标：<strong>通过率越低，难度越高</strong>！</li>
+      <li>借助这套自适应难度标签，Kimi 一举两得：既在训前批量剔除了毫无训练价值的平庸送分题（trivial cases），又为第 5 节的“由易到难课程学习”与 \((1 - s_i)\) 优先采样打好了精准的地基。</li>
+    </ul>
+  </li>
+</ol>
+
+<p>至于 <a class="chip" href="../../lecture_16.pdf#page=41">PDF p.41</a> 底部的 <strong>Long-CoT SFT 热身阶段</strong>，Tatsu 敏锐地指出了一个和 DeepSeek-R1（模块 3 <a class="chip" href="../../lecture_16.pdf#page=32">PDF p.32</a>）如出一辙的微妙细节：Kimi 论文用极少篇幅把长思维链冷启动 \(\SFT\) 数据的构造过程一笔带过，只笼统称其通过“提示工程（prompt engineering）”构造出少量包含规划、反思、回溯与验证示范的长 \(\CoT\) 样本，让模型先学会“怎么思考的骨架”，而 Tatsu 在旁边打了个耐人寻味的括号问号 <code>(distillation?)</code>——提醒所有研究者：在读前沿商业机构的技术报告时，要永远留意冷启动种子数据背后未明说的来源边界！</p>
+
+<h2 id="sec-kimi-rl">3 · 零跳步数学推导：Kimi 在线镜像下降 RL 目标与 PyTorch 实现</h2>
+
+<p>接下来迎来本模块最璀璨的数学明珠——<a class="chip" href="../../lecture_16.pdf#page=42">PDF p.42</a>（<em>Kimi RL</em>）！前两讲我们反复看到两种主流路线：一边是带比率裁剪的在线策略优化（\(\PPO\) / \(\GRPO\)），另一边是 Lecture 15 模块 6 里惊艳世人的离线闭式推导（\(\DPO\)）。Kimi 团队的天才之处在于：<strong>把 \(\DPO\) 式的非参数变分闭式推导，完美嫁接到了在线可验证奖励（Reference-Based Verifiable Reward）的迭代策略优化之中！</strong></p>
+
+<p>请拿好纸笔，我们严格对齐 <a class="chip" href="../../lecture_16.pdf#page=42">PDF p.42</a> 上的全部四个公式（保留原论文记号：输入提示词 \(x\)、标准参考答案 \(y^*\)、模型生成的隐式思维链 \(z\) 与最终答案 \(y\)、以及参考答案驱动的可验证奖励 \(r(x, y, y^*) \in \{0, 1\}\)），完成从头到尾的<strong>零跳步四幕推导</strong>：</p>
+
+<h3>第一幕 · 在线 KL 正则化镜像下降目标（Online Policy Mirror Descent）</h3>
+<p>在第 \(i\) 轮迭代中，设上一轮得到的参考策略为 \(\pi_{\theta_i}\)（注意：它<strong>不是</strong>永远冻结在开头的初始 \(\piref\)，而是<strong>随迭代同步滚动更新的当前旧策略 \(\pi_{\theta_i}\)</strong>！）。我们希望更新参数 \(\theta\)，在最大化期望可验证奖励的同时，控制新策略 \(\pitheta\) 与上一轮策略 \(\pi_{\theta_i}\) 之间的 \(\KL\) 散度步长（由正则系数 \(\tau &gt; 0\) 控制）：</p>
+
+<div class="formula">
+  \[
+    \max_{\theta}\; \E_{(x, y^*) \sim \mathcal{D}} \left[ \E_{(y, z) \sim \pitheta(\cdot \mid x)}\bigl[r(x, y, y^*)\bigr] - \tau\,\DKL\!\bigl(\pitheta(\cdot \mid x) \,\|\, \pi_{\theta_i}(\cdot \mid x)\bigr) \right]
+  \]
+  <small>PDF p.42 公式 (1)：在优化理论中，以每一步的上一代策略 \(\pi_{\theta_i}\) 为 KL 锚点的迭代更新被称为<strong>在线策略镜像下降（Online Policy Mirror Descent, OPMD）</strong>。</small>
+</div>
+
+<h3>第二幕 · 非参数闭式最优解与隐式奖励反解（DPO-Type Derivation）</h3>
+<p>把策略空间暂时放宽到无参数限制的任意合法概率分布（Nonparametric Assumption）。直接复用 Lecture 15 模块 6 的 \(\KL\) 配方法与 Gibbs 不等式，上述正则化最大化问题存在<strong>唯一全局闭式最优策略 \(\pistar\)</strong>：</p>
+
+<div class="formula">
+  \[
+    \pistar(y, z \mid x) = \frac{1}{Z}\,\pi_{\theta_i}(y, z \mid x)\exp\!\left(\frac{r(x, y, y^*)}{\tau}\right),
+    \qquad
+    Z \equiv Z(x, y^*) = \sum_{y', z'} \pi_{\theta_i}(y', z' \mid x)\exp\!\left(\frac{r(x, y', y^*)}{\tau}\right)
+  \]
+</div>
+
+<p>两边同时除以 \(\pi_{\theta_i}(y, z \mid x)\)、取自然对数再乘以 \(\tau\)，立刻把奖励函数 \(r\) 与配分函数 \(Z\) 解到等式左边——这正是 <a class="chip" href="../../lecture_16.pdf#page=42">PDF p.42</a> 的第二个核心方程：</p>
+
+<div class="formula">
+  \[
+    r(x, y, y^*) - \tau \log Z = \tau \log \frac{\pistar(y, z \mid x)}{\pi_{\theta_i}(y, z \mid x)}
+  \]
+  <small>PDF p.42 公式 (2)：关键分叉点！在偏好学习 DPO 中我们没有绝对标量 \(r\)，只好靠成对作差消去 \(\tau\log Z\)；但在 RLVR 中我们手握精确标量奖励 \(r(x, y, y^*)\)，可以直接把这条恒等式当成回归目标来拟合！</small>
+</div>
+
+<h3>第三幕 · 构造平方误差代理损失（Squared-Error Surrogate Loss）</h3>
+<p>既然全局最优策略 \(\pistar\) 在每一条轨迹 \((y, z)\) 上都必须严格满足等式左端等于右端，那么我们只需把参数化策略 \(\pitheta\) 代入 \(\pistar\) 的位置，直接最小化左右两端在当前采样分布 \((y, z) \sim \pi_{\theta_i}\) 下的<strong>均方误差（Squared-Error Surrogate）</strong>（<a class="chip" href="../../lecture_16.pdf#page=42">PDF p.42</a> 公式 (3)）：</p>
+
+<div class="formula">
+  \[
+    L(\theta) = \E_{(x, y^*) \sim \mathcal{D}} \left[ \E_{(y, z) \sim \pi_{\theta_i}} \left[ \left( r(x, y, y^*) - \tau \log Z - \tau \log \frac{\pitheta(y, z \mid x)}{\pi_{\theta_i}(y, z \mid x)} \right)^2 \right] \right]
+  \]
+</div>
+
+<p>等等，配分函数里的 \(\tau \log Z\) 涉及对全部可能序列 \((y', z')\) 求和，怎么算？这里 Kimi 亮出了极其实用的近似：当我们在当前迭代中对同一问题 \(x\) 从 \(\pi_{\theta_i}\) 独立采样 \(k\) 条轨迹 \(\{(y_j, z_j)\}_{j=1}^k\) 时，利用 \(\tau \log Z = \tau \log \E_{\pi_{\theta_i}}[\exp(r/\tau)] \approx \E_{\pi_{\theta_i}}[r]\) 的一阶近似（注：由 Jensen 不等式，严格来说 \(\tau \log \E[e^{r/\tau}] = \E[r] + \frac{1}{2\tau}\Var(r) + \mathcal{O}(\tau^{-2}) \ge \E[r]\)，当奖励幅度较小或 \(\tau\) 适中时，组内平均奖励是一阶精准且零偏置的基线估计），直接用<strong>组内经验均值奖励</strong>替换 \(\tau \log Z\)：</p>
+
+<div class="formula">
+  \[
+    \tau \log Z \;\approx\; \bar{r} = \frac{1}{k}\sum_{j=1}^{k} r(x, y_j, y^*)
+  \]
+</div>
+
+<h3>第四幕 · 神奇的代数坍缩：平方回归梯度 \(\equiv\) 无偏基线策略梯度 + 平方对数比信任域！</h3>
+<p>现在请屏住呼吸，看最惊艳的一步求导！对上述样本经验损失 \(\hat{L}(\theta) = \frac{1}{k}\sum_{j=1}^k \left(r_j - \bar{r} - \tau \log \frac{\pitheta(y_j, z_j \mid x)}{\pi_{\theta_i}(y_j, z_j \mid x)}\right)^2\) 关于 \(\theta\) 求梯度。记 \(r_j = r(x, y_j, y^*)\)，因为采样策略 \(\pi_{\theta_i}\) 在本轮参数更新中是冻结常数（\(\nabla_\theta \log \pi_{\theta_i} = 0\)），我们有恒等式 \(\nabla_\theta \log \frac{\pitheta}{\pi_{\theta_i}} = \nabla_\theta \log \pitheta\)。由链式法则：</p>
+
+<div class="formula">
+  \[
+    \begin{aligned}
+      \nabla_{\theta} \hat{L}(\theta)
+      &= \frac{1}{k}\sum_{j=1}^{k} 2\left(r_j - \bar{r} - \tau \log \frac{\pitheta(y_j, z_j \mid x)}{\pi_{\theta_i}(y_j, z_j \mid x)}\right)\cdot \bigl(-\tau\,\nabla_{\theta}\log \pitheta(y_j, z_j \mid x)\bigr) \\
+      &= -2\tau \cdot \frac{1}{k}\sum_{j=1}^{k} \left[ \nabla_{\theta}\log \pitheta(y_j, z_j \mid x)\,(r_j - \bar{r}) - \tau \left(\log \frac{\pitheta(y_j, z_j \mid x)}{\pi_{\theta_i}(y_j, z_j \mid x)}\right)\nabla_{\theta}\log \frac{\pitheta(y_j, z_j \mid x)}{\pi_{\theta_i}(y_j, z_j \mid x)} \right]
+    \end{aligned}
+  \]
+</div>
+
+<p>再用一次反向链式法则 \(u \nabla_\theta u = \frac{1}{2}\nabla_\theta (u^2)\)，并将整体除以正系数 \(2\tau\) 取负号（即沿 \(-\frac{1}{2\tau}\nabla_\theta \hat{L}(\theta)\) 做梯度上升方向），瞬间得到 <a class="chip" href="../../lecture_16.pdf#page=42">PDF p.42</a> 最底部那行让所有 \(\RL\) 学者拍案叫绝的终极更新梯度（<em>Baselined policy gradient w/ regularization</em>）：</p>
+
+<div class="formula">
+  \[
+    -\frac{1}{2\tau}\nabla_{\theta}\hat{L}(\theta)
+    \;=\;
+    \frac{1}{k}\sum_{j=1}^{k} \left(
+      \underbrace{\nabla_{\theta}\log \pitheta(y_j, z_j \mid x)\,\bigl(r(x, y_j, y^*) - \bar{r}\bigr)}_{\text{项一：严格无偏的组内均值基线策略梯度（零 std 畸变、零长度偏置！）}}
+      \;-\;
+      \underbrace{\frac{\tau}{2}\nabla_{\theta}\!\left(\log \frac{\pitheta(y_j, z_j \mid x)}{\pi_{\theta_i}(y_j, z_j \mid x)}\right)^2}_{\text{项二：天然光滑的平方对数比在线信任域正则！}}
+    \right)
+  \]
+  <small>PDF p.42 公式 (4)：一个看似朴素的平方回归代理损失，求完导之后竟严丝合缝地等价于“无偏基线 REINFORCE + 平方对数概率比信任域惩罚”！</small>
+</div>
+
+<div class="insight">
+  <span class="tag">导师细品这行公式的四大几何与工程奇迹</span>
+  <ol>
+    <li><strong>奇迹一 · 彻底免疫 \(\GRPO\) 的两大数学偏置</strong>：对比模块 2 揭露的 \(\GRPO\) 痛点——Kimi 的第一项优势直接就是 \((r_j - \bar{r})\)，<strong>既没有除以组内标准差 \(\std(\mathbf{r})\)</strong>（严格满足 Sutton &amp; Barto 无偏基线定理，不会扭曲放大极易/极难题权重），<strong>也没有在梯度前乘以轨迹长度倒数 \(\frac{1}{|o_j|}\)</strong>（天然零响应长度偏置，不会悄悄纵容错误答案越写越长！这与 \(\DrGRPO\) 殊途同归，甚至早于 \(\DrGRPO\) 论文发表！）。</li>
+    <li><strong>奇迹二 · 无需硬性比率裁剪（Clip-Free Trust Region）</strong>：\(\PPO\) 与 \(\GRPO\) 为了防止单次迭代更新迈步过大，必须使用带硬折点的 \(\clip(\rho, 1-\epsilon, 1+\epsilon)\)。而在 Kimi 的第二项里，惩罚项是光滑二次函数 \(\frac{\tau}{2}(\log \pitheta - \log \pi_{\theta_i})^2\)：在每轮迭代刚起步时（\(\theta = \theta_i\)），对数比等于 \(0\)，正则项梯度恰好为 \(0\)，策略全速响应奖励信号；一旦经过若干小批量步 \(\theta\) 偏离 \(\pi_{\theta_i}\) 过远，二次惩罚的恢复力 \(\tau \log(\pitheta/\pi_{\theta_i})\) 线性增强，柔和而坚定地把新策略拉回信任域内！</li>
+    <li><strong>奇迹三 · 滚动参考点避免锚死在弱初始策略上</strong>：由于 \(\pi_{\theta_i}\) 每轮更新都会滚动刷新为上一轮策略（镜像下降），模型不会被死死拴在早已落后的初始 \(\SFT\) 模型 \(\piref\) 上，从而能够支撑超长周期、跨越数万步的大规模推理能力跃迁。</li>
+    <li><strong>奇迹四 · 对偶视角下的“去 Critic 极简实现”</strong>：和 \(\GRPO\) 一样，完全不需要维护与 Actor 等大的价值网络（Value/Critic），省去一半训练显存与全部 \(\GAE\) 超参调试！</li>
+  </ol>
+</div>
+
+<!-- 原创高清 SVG 4-1：Kimi k1.5 在线镜像下降四步推导 vs GRPO 缺陷对比图 -->
+<div class="diagram-box">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 400" width="100%" role="img" aria-label="Kimi k1.5 在线镜像下降 RL 四步闭式推导与 GRPO 缺陷对比架构图">
+    <defs>
+      <marker id="arr-k1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L9,5 L0,9 z" fill="#1f5a4c"/>
+      </marker>
+      <marker id="arr-k2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L9,5 L0,9 z" fill="#9c7a2a"/>
+      </marker>
+    </defs>
+
+    <rect x="8" y="8" width="864" height="384" rx="12" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+    <text x="440" y="34" text-anchor="middle" font-size="15.5" font-weight="700" fill="#2a251d" font-family="sans-serif">Kimi k1.5 在线镜像下降 RL 四步推导（PDF p.42）vs GRPO 核心机制对照</text>
+
+    <!-- 左列：Kimi 四步推导链 -->
+    <rect x="24" y="52" width="490" height="324" rx="10" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="269" y="75" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1f5a4c" font-family="sans-serif">Kimi k1.5 镜像下降 RL 闭式坍缩路径</text>
+
+    <!-- Step 1 -->
+    <rect x="42" y="88" width="454" height="54" rx="7" fill="#f3efe5" stroke="#78705d" stroke-width="1.2"/>
+    <text x="56" y="108" font-size="11.5" font-weight="700" fill="#2a251d" font-family="sans-serif">Step 1 · 在线 KL 正则化目标（锚定上一轮策略 π_θᵢ）</text>
+    <text x="56" y="129" font-size="11.5" fill="#4d4736" font-family="monospace">max E[ r(x, y, y*) ] − τ · KL( π_θ(·|x) || π_θᵢ(·|x) )</text>
+
+    <line x1="269" y1="142" x2="269" y2="160" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-k1)"/>
+
+    <!-- Step 2 -->
+    <rect x="42" y="164" width="454" height="54" rx="7" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+    <text x="56" y="184" font-size="11.5" font-weight="700" fill="#9c7a2a" font-family="sans-serif">Step 2 · 非参数闭式解反解隐式奖励（类 DPO 变分恒等式）</text>
+    <text x="56" y="205" font-size="11.5" fill="#4d4736" font-family="monospace">r(x, y, y*) − τ·log Z  =  τ · log( π*(y,z|x) / π_θᵢ(y,z|x) )</text>
+
+    <line x1="269" y1="218" x2="269" y2="236" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-k1)"/>
+
+    <!-- Step 3 -->
+    <rect x="42" y="240" width="454" height="54" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+    <text x="56" y="260" font-size="11.5" font-weight="700" fill="#605690" font-family="sans-serif">Step 3 · 平方误差代理损失（近似 τ·log Z ≈ 组均值 r̄）</text>
+    <text x="56" y="281" font-size="11.5" fill="#4d4736" font-family="monospace">L(θ) = (1/k) ∑ [ rⱼ − r̄ − τ · log( π_θ / π_θᵢ ) ]²</text>
+
+    <line x1="269" y1="294" x2="269" y2="312" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-k1)"/>
+
+    <!-- Step 4 -->
+    <rect x="42" y="316" width="454" height="50" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.6"/>
+    <text x="56" y="335" font-size="11.5" font-weight="700" fill="#1f5a4c" font-family="sans-serif">Step 4 · 等价梯度 = 无偏基线 PG − 平方对数比信任域正则</text>
+    <text x="56" y="354" font-size="11.2" font-weight="700" fill="#2a251d" font-family="monospace">(1/k)∑ [ ∇log π_θ · (rⱼ − r̄) − (τ/2)·∇(log π_θ/π_θᵢ)² ]</text>
+
+    <!-- 右列：与 GRPO 的四维正面交锋 -->
+    <rect x="530" y="52" width="326" height="324" rx="10" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="693" y="75" text-anchor="middle" font-size="13.5" font-weight="700" fill="#a1522c" font-family="sans-serif">与原始 GRPO 的四大本质差异</text>
+
+    <!-- 对比卡 1 -->
+    <rect x="546" y="90" width="294" height="62" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+    <text x="558" y="109" font-size="11.5" font-weight="700" fill="#1f5a4c" font-family="sans-serif">1. 无偏基线（无 /std 畸变）</text>
+    <text x="558" y="126" font-size="10.5" fill="#4d4736" font-family="sans-serif">Kimi：纯 (rⱼ − r̄) 满足 Sutton–Barto 无偏性</text>
+    <text x="558" y="142" font-size="10.5" fill="#a1522c" font-family="sans-serif">GRPO：除以 std(r) 畸变放大极易/极难题</text>
+
+    <!-- 对比卡 2 -->
+    <rect x="546" y="160" width="294" height="62" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+    <text x="558" y="179" font-size="11.5" font-weight="700" fill="#1f5a4c" font-family="sans-serif">2. 零长度偏置（无 1/|oᵢ| 缩放）</text>
+    <text x="558" y="196" font-size="10.5" fill="#4d4736" font-family="sans-serif">Kimi：序列级对数概率直接求导，零虚胖</text>
+    <text x="558" y="212" font-size="10.5" fill="#a1522c" font-family="sans-serif">GRPO：1/|oᵢ| 纵容错误轨迹越写越长</text>
+
+    <!-- 对比卡 3 -->
+    <rect x="546" y="230" width="294" height="62" rx="7" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.1"/>
+    <text x="558" y="249" font-size="11.5" font-weight="700" fill="#9c7a2a" font-family="sans-serif">3. 光滑信任域（无需硬性 Clip）</text>
+    <text x="558" y="266" font-size="10.5" fill="#4d4736" font-family="sans-serif">Kimi：二次惩罚 (τ/2)(log π_θ/π_θᵢ)² 柔和约束</text>
+    <text x="558" y="282" font-size="10.5" fill="#78705d" font-family="sans-serif">GRPO：依赖 PPO 式 clip(ρ, 1−ε, 1+ε)</text>
+
+    <!-- 对比卡 4 -->
+    <rect x="546" y="300" width="294" height="62" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+    <text x="558" y="319" font-size="11.5" font-weight="700" fill="#605690" font-family="sans-serif">4. 滚动锚点（Online Mirror Descent）</text>
+    <text x="558" y="336" font-size="10.5" fill="#4d4736" font-family="sans-serif">Kimi：每轮锚定上一代 π_θᵢ，探索天花板更高</text>
+    <text x="558" y="352" font-size="10.5" fill="#78705d" font-family="sans-serif">GRPO：通常显式外加 k3 KL 锚定冻结 π_ref</text>
+  </svg>
+  <div class="diagram-cap">图 4-1 · Kimi k1.5 在线镜像下降 RL 的完整四步数学推导（左侧，严格对齐 PDF p.42）及其与原始 GRPO 的四大结构性优势对照（右侧）。</div>
+</div>
+
+<p>把全讲至今出现的四大核心 \(\RLVR\) 优化器放到同一张手术台上横向对比，你就能一眼看清算法演进的完整逻辑链：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>算法</th>
+      <th>需要 Critic？</th>
+      <th>基线无偏性</th>
+      <th>题目难度权重</th>
+      <th>响应长度偏置</th>
+      <th>信任域 / 正则机制</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>经典 \(\PPO\)</strong><br>（模块 1）</td>
+      <td>需要（双倍显存）</td>
+      <td>有偏但低方差（\(\GAE\)）</td>
+      <td>相对均匀</td>
+      <td>无固有偏置</td>
+      <td>硬比率裁剪 + 逐 token \(\KL\) 惩罚</td>
+    </tr>
+    <tr>
+      <td><strong>原始 \(\GRPO\)</strong><br>（模块 2–3）</td>
+      <td><strong>不需要</strong></td>
+      <td><strong>被 <code>/std</code> 破坏</strong></td>
+      <td>放大极易/极难题（\(\propto \frac{1}{\sqrt{p(1-p)}}\)）</td>
+      <td><strong>有偏（\(1/|o_i|\) 纵容错长）</strong></td>
+      <td>硬比率裁剪 + k3 显式 \(\KL(\pitheta \| \piref)\)</td>
+    </tr>
+    <tr>
+      <td><strong>\(\DrGRPO\)</strong><br>（模块 2–3）</td>
+      <td><strong>不需要</strong></td>
+      <td><strong>严格无偏（去 <code>/std</code>）</strong></td>
+      <td>均匀无畸变</td>
+      <td><strong>已消除（固定常数归一）</strong></td>
+      <td>硬比率裁剪（可配轻量 \(\KL\)）</td>
+    </tr>
+    <tr>
+      <td><strong>Kimi k1.5 镜像下降 \(\RL\)</strong><br>（本模块 p.42）</td>
+      <td><strong>不需要</strong></td>
+      <td><strong>严格无偏（\(r_j - \bar{r}\)）</strong></td>
+      <td>均匀无畸变（另靠课程调节）</td>
+      <td><strong>天然为零（序列级对数概率）</strong></td>
+      <td><strong>无需硬裁剪！光滑二次项 \(\frac{\tau}{2}(\log\frac{\pitheta}{\pi_{\theta_i}})^2\)</strong></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>为了让你真正把 Kimi 的算法落到指尖，先来看一组<strong>直观数值对比算例</strong>：假设同一道高难度数学题采样 \(k = 4\) 条轨迹，其中只有 1 条短轨迹答对（\(r_1 = 1,\; |o_1| = 500\) tokens），其余 3 条更长的轨迹答错（\(r_2 = r_3 = r_4 = 0,\; |o_2| = 1000,\; |o_3| = 2000,\; |o_4| = 4000\) tokens）。此时组内均值 \(\bar{r} = 0.25\)，标准差 \(\std(\mathbf{r}) = \sqrt{0.25 \times 0.75} \approx 0.433\)。请对比<strong>原始 \(\GRPO\)</strong>与<strong>Kimi 镜像下降 \(\RL\)</strong>在首步更新（\(\theta = \theta_i\)，此时二次正则梯度恰为 0）中施加给每条轨迹上<strong>单个 token</strong>的策略梯度权重：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>轨迹样本</th>
+      <th>结果与长度</th>
+      <th>原始 \(\GRPO\) 单 token 权重：<br>\(\frac{r_j - \bar{r}}{(\std + 10^{-4}) \cdot |o_j|}\)</th>
+      <th>Kimi 镜像下降单 token 权重：<br>\(r_j - \bar{r}\)（序列级求和直接导）</th>
+      <th>诊断结论</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>轨迹 1</strong></td>
+      <td>对（\(r=1\)），500 tok</td>
+      <td>\(+1.732 / 500 = \mathbf{+3.46 \times 10^{-3}}\)</td>
+      <td>\(\mathbf{+0.75}\)（每 token 均等）</td>
+      <td>GRPO 对短正例给极高单 token 权重，易早熟压缩正确思考。</td>
+    </tr>
+    <tr>
+      <td><strong>轨迹 2</strong></td>
+      <td>错（\(r=0\)），1,000 tok</td>
+      <td>\(-0.577 / 1000 = \mathbf{-5.77 \times 10^{-4}}\)</td>
+      <td>\(\mathbf{-0.25}\)（每 token 均等）</td>
+      <td>两者均惩罚中等长度错误轨迹。</td>
+    </tr>
+    <tr>
+      <td><strong>轨迹 3</strong></td>
+      <td>错（\(r=0\)），2,000 tok</td>
+      <td>\(-0.577 / 2000 = \mathbf{-2.89 \times 10^{-4}}\)</td>
+      <td>\(\mathbf{-0.25}\)（每 token 均等）</td>
+      <td>GRPO 的单 token 惩罚已经减半！</td>
+    </tr>
+    <tr>
+      <td><strong>轨迹 4</strong></td>
+      <td>错（\(r=0\)），4,000 tok</td>
+      <td>\(-0.577 / 4000 = \mathbf{-1.44 \times 10^{-4}}\)（仅为轨迹 2 的 1/4！）</td>
+      <td>\(\mathbf{-0.25}\)（总序列负压是轨迹 2 的 4 倍！）</td>
+      <td><strong>铁证！</strong>GRPO 放过了 4,000 tok 废话错解；Kimi 对长错解施加与长度成正比的严厉总惩罚，彻底杜绝虚胖！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>紧接着，下面给出严格对应 <a class="chip" href="../../lecture_16.pdf#page=42">PDF p.42</a> 与 <a class="chip" href="../../lecture_16.pdf#page=43">PDF p.43</a> 的 30 行核心 PyTorch 参考实现（包含序列回复对数概率聚合、分段长度奖励与镜像下降损失）：</p>
+
+<pre class="code-block"><code>import torch
+
+def compute_kimi_length_reward(
+    correct: torch.Tensor,   # [K] 二值验证奖励 r(x, y_j, y*) ∈ {0.0, 1.0}
+    lengths: torch.Tensor,   # [K] 每条回复 (z_j, y_j) 的有效 token 长度
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """严格对应 PDF p.43 的组内分段长度奖励 len_reward(i)"""
+    min_len = lengths.min()
+    max_len = lengths.max()
+    # 若组内所有采样长度完全一致，则不施加额外长度区分
+    if (max_len - min_len) &lt; eps:
+        return torch.zeros_like(correct)
+    lam = 0.5 - (lengths - min_len) / (max_len - min_len)   # 范围 [-0.5, +0.5]
+    # 对的拿全额 lam（越短越奖，越长越罚）；错的拿 min(0, lam)（绝不奖励“短而错”！）
+    return torch.where(correct &gt; 0.5, lam, torch.clamp(lam, max=0.0))
+
+def kimi_mirror_descent_loss(
+    policy_seq_logp: torch.Tensor,   # [B, K] sum_{t in (z,y)} log pi_theta(t | ctx)
+    old_seq_logp: torch.Tensor,      # [B, K] sum_{t in (z,y)} log pi_{theta_i}(t | ctx) (detach)
+    rewards: torch.Tensor,           # [B, K] r(x, y_j, y*) + alpha_len * len_reward(j)
+    tau: float = 0.01,               # 镜像下降 KL 步长系数 tau &gt; 0
+):
+    """严格对应 PDF p.42：均方代理损失（等价于无偏均值基线 PG + 二次对数比信任域）"""
+    r_bar = rewards.mean(dim=-1, keepdim=True)              # 近似 tau * log Z ≈ r_bar
+    log_ratio = policy_seq_logp - old_seq_logp.detach()     # log(pi_theta / pi_{theta_i})
+    # 方式 A：直接最小化平方代理 L(theta) = E[(r - r_bar - tau * log_ratio)^2] / (2 * tau)
+    # 注意其梯度严格等于 -(nabla log pi_theta * (r - r_bar) - (tau/2) * nabla(log_ratio^2))
+    surrogate = 0.5 * ((rewards - r_bar - tau * log_ratio) ** 2) / tau
+    loss = surrogate.mean()
+    with torch.no_grad():
+        stats = {
+            "kimi_loss": loss.item(),
+            "mean_reward": rewards.mean().item(),
+            "mean_abs_log_ratio": log_ratio.abs().mean().item(),
+        }
+    return loss, stats</code></pre>
+
+<h2 id="sec-length-control">4 · 显式长度控制（len_reward）与 Long2Short 推理压缩</h2>
+
+<p>读懂第 3 节的推导后，翻到 <a class="chip" href="../../lecture_16.pdf#page=43">PDF p.43</a>，你会对开篇第一句话会心一笑：<strong>“Kimi 的优化目标并不存在与 GRPO 相同的长度偏置问题……但他们仍希望进一步主动压缩思维链长度！”</strong></p>
+
+<p>原因非常现实：哪怕算法本身完全无偏，只要模型发现“多验算三遍能让正确率提高 0.5%”，推理长度依然会自然拉长到数千乃至上万 token——在真实线上服务中，过长的思考链意味着高昂的 GPU 推理成本和漫长的首字等待延迟（TTFT）。为了在不扼杀深度推理的前提下精准削掉“废话与冗余绕圈”，Kimi k1.5 在每个问题采样出的同一批（batch / group）轨迹内部，设计了一套构思极其精巧的<strong>组内分段长度奖励（Length Reward）</strong>（<a class="chip" href="../../lecture_16.pdf#page=43">PDF p.43</a>）：</p>
+
+<div class="formula">
+  \[
+    \mathrm{len\_reward}(i) =
+    \begin{cases}
+      \lambda, & \text{if } r(x, y_i, y^*) = 1 \\[4pt]
+      \min(0, \lambda), & \text{if } r(x, y_i, y^*) = 0
+    \end{cases},
+    \qquad
+    \text{where}\quad
+    \lambda = 0.5 - \frac{\mathrm{len}(i) - \mathrm{min\_len}}{\mathrm{max\_len} - \mathrm{min\_len}}
+  \]
+  <small>PDF p.43 原公式。注：原始幻灯片文字说明中有两处小笔误——将 \(\lambda\) 的区间按“从短到长”倒写成了 <code>[0.5, -0.5]</code>（标准数学升序区间为 \([-0.5, 0.5]\)），且末尾括号将 <code>training</code> 误拼为 <code>traning</code>，此处一并核对注明。</small>
+</div>
+
+<p>千万别小看这短短两行分段函数！把每一种边界情况代入算一遍，你就能体会设计者防 Reward Hacking 的老辣功力：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>轨迹在同组采样中的相对长度位置</th>
+      <th>缩放系数 \(\lambda\)</th>
+      <th>若答对 \(r = 1\)：<br>\(\mathrm{len\_reward}(i) = \lambda\)</th>
+      <th>若答错 \(r = 0\)：<br>\(\mathrm{len\_reward}(i) = \min(0, \lambda)\)</th>
+      <th>背后的策略引导意图</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>组内最短</strong>（\(\mathrm{len}(i) = \mathrm{min\_len}\)）</td>
+      <td>\(+0.50\)</td>
+      <td><strong>\(+0.50\)</strong>（最高加分！）</td>
+      <td><strong>\(0.00\)</strong>（绝不加分！）</td>
+      <td>大力奖励“一针见血、简短答对”；同时封死“直接吐 1 个字蒙错骗长度分”的漏洞！</td>
+    </tr>
+    <tr>
+      <td><strong>前半短区</strong>（例如 25% 分位）</td>
+      <td>\(+0.25\)</td>
+      <td>\(+0.25\)</td>
+      <td>\(0.00\)</td>
+      <td>鼓励答对者精炼；对简短的尝试性错误不额外落井下石。</td>
+    </tr>
+    <tr>
+      <td><strong>组内中点</strong>（\(\frac{\mathrm{min\_len} + \mathrm{max\_len}}{2}\)）</td>
+      <td>\(0.00\)</td>
+      <td>\(0.00\)</td>
+      <td>\(0.00\)</td>
+      <td>中性分界线。</td>
+    </tr>
+    <tr>
+      <td><strong>后半长区</strong>（例如 75% 分位）</td>
+      <td>\(-0.25\)</td>
+      <td>\(-0.25\)</td>
+      <td>\(-0.25\)</td>
+      <td>超过中点即开始扣分，不论对错都抑制冗余兜圈子。</td>
+    </tr>
+    <tr>
+      <td><strong>组内最长</strong>（\(\mathrm{len}(i) = \mathrm{max\_len}\)）</td>
+      <td>\(-0.50\)</td>
+      <td>\(-0.50\)（总奖降至 \(0.5\)）</td>
+      <td><strong>\(-0.50\)</strong>（总奖降至 \(-0.5\)！）</td>
+      <td><strong>最严厉打击“长篇大论还算错”</strong>——把原始 GRPO 纵容“错长轨迹”的弊病彻底反转过来！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>尤其要牢记 <a class="chip" href="../../lecture_16.pdf#page=43">PDF p.43</a> 底部那条极其关键的实战调度经验：<strong>长度惩罚只在训练中后期才逐步开启（Late Activation / Warm-up），绝不能从第 0 步就全额拉满！</strong>为什么？因为在 \(\RL\) 初期，模型还在摸索如何用多步分解、试错和验算去攻克难题；如果一上来就惩罚长回复，模型会在学会真正解题之前就被吓回“短平快瞎猜模式”，导致最终推理准确率天花板严重塌缩！正确的节奏永远是：<strong>前期零长度惩罚，放手让思维链充分舒展、把准确率冲上去；后期再平滑接入长度惩罚，把冗余水分挤干、保留精华推理密度！</strong></p>
+
+<div class="note">
+  <span class="tag">技术报告延伸 · Kimi k1.5 的 Long2Short 四大迁移压缩武器</span>
+  除了在长 CoT 训练后期直接加 <code>len_reward</code> 之外，Kimi k1.5 技术报告还系统验证了如何把强悍的长思考模型（Long-CoT）的能力迁移给轻快省钱的短思考模型（Short-CoT），称为 <strong>Long2Short</strong>（注：此节为原论文技术报告对 <a class="chip" href="../../lecture_16.pdf#page=43">PDF p.43</a> 长度控制思想的延伸展开）：
+  <ol>
+    <li><strong>模型权重融合（Model Merging）</strong>：直接将 Long-CoT 模型与 Short-CoT 模型的参数做线性加权平均——几乎零训练成本就能立刻提升短思考模型的推理词元效率！</li>
+    <li><strong>最短拒绝采样（Shortest Rejection Sampling）</strong>：对每道题让 Long-CoT 模型采样 \(n\) 次，从所有答对的轨迹中<strong>只挑选最短的那一条</strong>收集起来做 \(\SFT\) 微调。</li>
+    <li><strong>基于长度偏好的 \(\DPO\)</strong>：以“最短的正确回复”为胜出样本 \(y_w\)，以“过长（哪怕答对）或答错的回复”为落败样本 \(y_l\)，构造偏好对直接做 \(\DPO\) 压缩。</li>
+    <li><strong>Long2Short 强化学习</strong>：以融合或微调后的模型为起点，设定更紧凑的最大生成长度上限，直接叠加上述 <code>len_reward</code> 再跑一轮精调 \(\RL\)，在极短输出预算下逼近长思维链的准确率！</li>
+  </ol>
+</div>
+
+<h2 id="sec-curriculum-rewards">5 · 课程学习、(1 - s_i) 优先采样与 98.5% 数学 CoT 裁判</h2>
+
+<p>当数据洗干净、算法无偏、长度可控之后，如何让每一块 GPU 卡的算力都精准砸在“最能涨分”的题目上，又如何确保数学和代码奖励本身不出错？<a class="chip" href="../../lecture_16.pdf#page=44">PDF p.44</a> 给出了 Kimi k1.5 最后两块含金量极高的拼图：<strong>动态课程采样</strong>与<strong>高精度验证器工程</strong>。</p>
+
+<h3>5.1 两层调度：由易到难课程 + 按 \((1 - s_i)\) 前沿优先采样</h3>
+<p>在传统预训练与 \(\SFT\) 里，大家习惯把所有数据均匀打乱（Uniform Shuffling）喂给模型；但在大规模在线 \(\RLVR\) 中，<strong>均匀采样是一种巨大的算力浪费！</strong>原因直白得令人心痛：随着训练推进，题库里越来越多曾经的中等题被模型彻底吃透（成功率 \(s_i \to 1\)）。一旦某道题的组内 \(k\) 次采样全部答对（\(r_1 = \dots = r_k = 1\)），组内均值 \(\bar{r} = 1\)，于是每条样本的优势 \(r_j - \bar{r} \equiv 0\)——<strong>GPU 辛辛苦苦自回归生成了几万个 token，反向传播算出来的策略梯度竟然全为零！</strong></p>
+
+<p>为此，Kimi k1.5 在 <a class="chip" href="../../lecture_16.pdf#page=44">PDF p.44</a> 部署了双层采样策略：</p>
+<ul>
+  <li><strong>第一层 · 静态难度课程（Curriculum Sampling：Easy → Hard）</strong>：利用第 2 节为每道题打好的难度标签，在训练初期先从较容易的题目起步，让模型稳稳建立起正确的长思维链格式与高频正向反馈，随后逐步引入竞赛级高难题，防止早期因为题目太难（全组全错 \(s_i = 0\) 同样是零梯度！）而原地踏步。</li>
+  <li><strong>第二层 · 动态优先采样（Prioritized Sampling：\(P(i) \propto 1 - s_i\)）</strong>：在训练全过程实时追踪每道题 \(i\) 的历史成功率 \(s_i\)（<code>success_rate</code>），动态按照未解决率分配采样概率：
+    <div class="formula">
+      \[
+        P(\text{采样题目 } i) \;\propto\; 1 - s_i, \qquad s_i \in [0, 1]
+      \]
+      <small>PDF p.44：题目越接近被彻底掌握（\(s_i \to 1\)），被重复抽到的概率自动衰减至 0，把宝贵的 Rollout 算力源源不断集中到尚未攻克的“学习前沿（Frontier）”题目上！</small>
+    </div>
+  </li>
+</ul>
+
+<!-- 原创高清 SVG 4-2：Kimi 分段长度惩罚曲线 + (1-s_i) 优先采样与梯度信号区双面板 -->
+<div class="diagram-box">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 392" width="100%" role="img" aria-label="Kimi k1.5 分段长度奖励函数与 (1 - s_i) 优先采样机制双面板图解">
+    <defs>
+      <marker id="arr-m4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L9,5 L0,9 z" fill="#4d4736"/>
+      </marker>
+    </defs>
+
+    <rect x="8" y="8" width="864" height="376" rx="12" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.5"/>
+    <text x="440" y="34" text-anchor="middle" font-size="15.5" font-weight="700" fill="#2a251d" font-family="sans-serif">Kimi k1.5 显式长度奖励分段函数（PDF p.43）与 (1 − sᵢ) 优先采样机制（PDF p.44）</text>
+
+    <!-- 左面板：len_reward(i) 分段函数 -->
+    <rect x="24" y="52" width="414" height="316" rx="10" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="231" y="75" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1f5a4c" font-family="sans-serif">分段长度奖励 len_reward(i)（组内归一化位置）</text>
+
+    <!-- 网格与坐标轴：y=0 在 y=198，+0.5 在 y=118，-0.5 在 y=278；x 从 86 (min_len) 到 402 (max_len)，中点 244 -->
+    <g stroke="#ece7da" stroke-width="1">
+      <line x1="86" y1="118" x2="402" y2="118"/>
+      <line x1="86" y1="158" x2="402" y2="158"/>
+      <line x1="86" y1="238" x2="402" y2="238"/>
+      <line x1="86" y1="278" x2="402" y2="278"/>
+      <line x1="244" y1="100" x2="244" y2="296" stroke-dasharray="4,3"/>
+    </g>
+    <!-- X 轴 (y=0) 与 Y 轴 -->
+    <line x1="86" y1="198" x2="416" y2="198" stroke="#4d4736" stroke-width="1.5" marker-end="url(#arr-m4)"/>
+    <line x1="86" y1="296" x2="86" y2="96" stroke="#4d4736" stroke-width="1.5" marker-end="url(#arr-m4)"/>
+
+    <!-- Y 轴刻度 -->
+    <g font-size="10.5" fill="#78705d" text-anchor="end" font-family="sans-serif">
+      <text x="78" y="122">+0.5</text>
+      <text x="78" y="162">+0.25</text>
+      <text x="78" y="202">0.0</text>
+      <text x="78" y="242">−0.25</text>
+      <text x="78" y="282">−0.5</text>
+    </g>
+    <text x="42" y="198" text-anchor="middle" font-size="11.5" font-weight="600" fill="#4d4736" font-family="sans-serif" transform="rotate(-90 42 198)">长度奖励 len_reward</text>
+
+    <!-- X 轴刻度 -->
+    <g font-size="10.5" fill="#4d4736" text-anchor="middle" font-family="sans-serif">
+      <text x="96" y="314">min_len</text>
+      <text x="244" y="314">组内中点</text>
+      <text x="394" y="314">max_len</text>
+    </g>
+    <text x="244" y="336" text-anchor="middle" font-size="11" font-weight="600" fill="#4d4736" font-family="sans-serif">相对序列长度位置 (len − min) / (max − min)</text>
+
+    <!-- 正确样本曲线 r = 1：从 (86, 118) 直线到 (402, 278) -->
+    <line x1="86" y1="118" x2="402" y2="278" stroke="#1f5a4c" stroke-width="3.2"/>
+    <circle cx="86" cy="118" r="4.8" fill="#1f5a4c"/>
+    <circle cx="244" cy="198" r="4.5" fill="#1f5a4c"/>
+    <circle cx="402" cy="278" r="4.8" fill="#1f5a4c"/>
+
+    <!-- 错误样本曲线 r = 0：从 (86, 198) 水平贴零到 (244, 198)，再与斜线重合斜降至 (402, 278) -->
+    <polyline points="86,195 244,195 402,275" fill="none" stroke="#a1522c" stroke-width="3" stroke-dasharray="7,4"/>
+    <circle cx="86" cy="195" r="4.5" fill="#a1522c"/>
+
+    <!-- 清晰不透明标注胶囊（零重叠） -->
+    <rect x="206" y="96" width="212" height="34" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+    <text x="312" y="111" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1f5a4c" font-family="sans-serif">答对 (r = 1)：全额 λ ∈ [−0.5, +0.5]</text>
+    <text x="312" y="124" text-anchor="middle" font-size="10" fill="#4d4736" font-family="sans-serif">越短奖励越高，越长适度扣分</text>
+    <line x1="206" y1="118" x2="152" y2="148" stroke="#1f5a4c" stroke-width="1.1"/>
+
+    <rect x="94" y="214" width="176" height="34" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.1"/>
+    <text x="182" y="229" text-anchor="middle" font-size="10.8" font-weight="700" fill="#a1522c" font-family="sans-serif">答错 (r = 0)：min(0, λ) ≤ 0</text>
+    <text x="182" y="242" text-anchor="middle" font-size="10" fill="#4d4736" font-family="sans-serif">严防“短而错”骗分！超中点即罚</text>
+    <line x1="158" y1="214" x2="158" y2="198" stroke="#a1522c" stroke-width="1.1"/>
+
+    <rect x="192" y="344" width="234" height="18" rx="4" fill="#faf4e1"/>
+    <text x="309" y="357" text-anchor="middle" font-size="10" font-weight="600" fill="#9c7a2a" font-family="sans-serif">工程要点：仅在训练后期启用，避免扼杀早期探索</text>
+
+    <!-- 右面板：(1 - s_i) 优先采样权重 vs 梯度有效方差 s(1-s) -->
+    <rect x="452" y="52" width="404" height="316" rx="10" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+    <text x="654" y="75" text-anchor="middle" font-size="13.5" font-weight="700" fill="#605690" font-family="sans-serif">优先采样 P(i) ∝ (1 − sᵢ) 与前沿梯度信号</text>
+
+    <!-- 坐标轴：x=508 (s=0) 到 x=824 (s=1)，y=290 (0) 到 y=110 (1.0) -->
+    <g stroke="#ece7da" stroke-width="1">
+      <line x1="508" y1="110" x2="824" y2="110"/>
+      <line x1="508" y1="155" x2="824" y2="155"/>
+      <line x1="508" y1="200" x2="824" y2="200"/>
+      <line x1="508" y1="245" x2="824" y2="245"/>
+      <line x1="666" y1="110" x2="666" y2="290" stroke-dasharray="4,3"/>
+    </g>
+
+    <!-- 背景分区：前沿黄金区 (s in [0.15, 0.75]) 与已掌握零梯度区 (s > 0.85) -->
+    <rect x="556" y="110" width="188" height="180" fill="#e9f2ee" fill-opacity="0.5"/>
+    <rect x="776" y="110" width="48" height="180" fill="#fbf0e5" fill-opacity="0.65"/>
+
+    <line x1="508" y1="290" x2="836" y2="290" stroke="#4d4736" stroke-width="1.5" marker-end="url(#arr-m4)"/>
+    <line x1="508" y1="290" x2="508" y2="96" stroke="#4d4736" stroke-width="1.5" marker-end="url(#arr-m4)"/>
+
+    <!-- Y 轴刻度 -->
+    <g font-size="10.5" fill="#78705d" text-anchor="end" font-family="sans-serif">
+      <text x="500" y="114">1.0</text>
+      <text x="500" y="204">0.5</text>
+      <text x="500" y="293">0.0</text>
+    </g>
+    <text x="470" y="198" text-anchor="middle" font-size="11.5" font-weight="600" fill="#4d4736" font-family="sans-serif" transform="rotate(-90 470 198)">采样权重 / 奖励方差</text>
+
+    <!-- X 轴刻度 -->
+    <g font-size="10.5" fill="#4d4736" text-anchor="middle" font-family="sans-serif">
+      <text x="508" y="308">0.0 (全错)</text>
+      <text x="666" y="308">0.5 (黄金前沿)</text>
+      <text x="820" y="308">1.0 (全对)</text>
+    </g>
+    <text x="666" y="330" text-anchor="middle" font-size="11" font-weight="600" fill="#4d4736" font-family="sans-serif">题目历史成功率 sᵢ（success_rate）</text>
+
+    <!-- 优先采样直线 w = 1 - s：从 (508, 110) 到 (824, 290) -->
+    <line x1="508" y1="110" x2="824" y2="290" stroke="#605690" stroke-width="3"/>
+    <circle cx="508" cy="110" r="4.5" fill="#605690"/>
+    <circle cx="824" cy="290" r="4.5" fill="#605690"/>
+
+    <!-- 奖励方差参考弧线（归一到峰值 0.8 以清晰展示）：4*s*(1-s)*0.8 -->
+    <path d="M 508 290 Q 666 42 824 290" fill="none" stroke="#1f5a4c" stroke-width="2.2" stroke-dasharray="5,4"/>
+
+    <!-- 标注胶囊 -->
+    <rect x="592" y="92" width="196" height="24" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.1"/>
+    <text x="690" y="108" text-anchor="middle" font-size="10.8" font-weight="700" fill="#605690" font-family="sans-serif">Kimi 优先采样权重：w = 1 − sᵢ</text>
+    <line x1="628" y1="116" x2="588" y2="155" stroke="#605690" stroke-width="1.1"/>
+
+    <rect x="536" y="238" width="176" height="34" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.1"/>
+    <text x="624" y="253" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f5a4c" font-family="sans-serif">梯度信息最丰富区</text>
+    <text x="624" y="266" text-anchor="middle" font-size="9.8" fill="#4d4736" font-family="sans-serif">奖励方差 sᵢ(1−sᵢ) 最大，边学边涨</text>
+
+    <rect x="716" y="128" width="128" height="36" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.1"/>
+    <text x="780" y="143" text-anchor="middle" font-size="10.2" font-weight="700" fill="#a1522c" font-family="sans-serif">sᵢ → 1：已掌握题</text>
+    <text x="780" y="157" text-anchor="middle" font-size="9.8" fill="#4d4736" font-family="sans-serif">r−r̄=0，采样降为 0</text>
+    <line x1="802" y1="164" x2="812" y2="274" stroke="#a1522c" stroke-width="1.1"/>
+
+    <rect x="478" y="344" width="354" height="18" rx="4" fill="#f0edf8"/>
+    <text x="655" y="357" text-anchor="middle" font-size="10" font-weight="600" fill="#605690" font-family="sans-serif">配合难度标签由易到难课程：先建能力，再动态清零已解题</text>
+  </svg>
+  <div class="diagram-cap">图 4-2 · 左图精确绘制 PDF p.43 的分段长度奖励函数（对比 r=1 与 r=0 的不对称封顶设计）；右图展示 PDF p.44 的 (1 − sᵢ) 动态优先采样如何自动清零已掌握题的算力浪费并聚焦梯度信息最丰沛的前沿区间。</div>
+</div>
+
+<h3>5.2 奖励验证器工程：代码自动扩增测试用例与 98.5% 数学 CoT 裁判（PDF p.44）</h3>
+
+<p>哪怕有了最完美的算法和采样策略，如果最后一步“判卷老师”经常判错，整个 \(\RLVR\) 训练依然会功亏一篑！<a class="chip" href="../../lecture_16.pdf#page=44">PDF p.44</a> 揭示了工业界在打造<strong>代码</strong>与<strong>数学</strong>两大核心验证器时的硬核工程手艺：</p>
+
+<ul>
+  <li><strong>代码验证器：借“标准参考解”自动批量生成新测试用例</strong>：
+    网上公开的编程题常常只附带寥寥 3–5 个公开样例输入，聪明的大模型很快就能学会用 <code>if-else</code> 硬编码样例或者写一个存在边界 Bug 的解法骗过测试！Kimi 的破局之道非常巧妙：<strong>挑选带有已验证标准答案代码（Ground-Truth Solutions）的编程题，自动编写数据生成器合成大批覆盖极端边界的新测试输入，用标准答案代码跑出对应输出作为真值，从而批量锻造防作弊的强化测试套件！</strong>
+  </li>
+  <li><strong>数学验证器：从 Classic RM（84.4%）跃升至 Chain-of-Thought RM（98.5%）</strong>：
+    为什么数学题不能只靠简单字符串比对或 SymPy 符号解析就万事大吉？因为复杂数学答案的等价形式千变万化——比如 \(\frac{\sqrt{3}}{3}\) 与 \(\frac{1}{\sqrt{3}}\)、区间表示 \((-\infty, 0) \cup (1, +\infty)\) 与不等式 \(x &lt; 0 \text{ or } x &gt; 1\)、或者带单位与多重条件的分情况答案，纯规则解析器往往会出现大量漏判（把对的判错）！<br>
+    为此，Kimi 收集了 <strong>80 万条（800k）数学答卷核对样本</strong>，专门训练了一个<strong>参考答案驱动的思维链奖励模型（Chain-of-Thought RM）</strong>——在给定题目 \(x\)、模型输出 \(y\) 和标准参考答案 \(y^*\) 时，它不是直接吐出一个黑盒二分类分数，而是<strong>先用思维链逐步推演验证 \(y\) 与 \(y^*\) 在数学上是否严格等价，再给出最终对错判定！</strong>请看 <a class="chip" href="../../lecture_16.pdf#page=44">PDF p.44</a> 底部人工抽检结果那组触目惊心的数字对比：
+  </li>
+</ul>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>数学等价性裁判类型（PDF p.44 原文抽检数据）</th>
+      <th>训练数据规模</th>
+      <th>人工抽检判定准确率</th>
+      <th>错误反馈噪声率</th>
+      <th>对大规模 RLVR 训练的实际影响</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>经典直接分类裁判（Classic RM）</strong></td>
+      <td>800k</td>
+      <td><strong>84.4%</strong></td>
+      <td>高达 <strong>15.6%</strong>！</td>
+      <td>每 6–7 道题就判错 1 道！持续向策略注入严重反向梯度噪声，极易带偏推理探索。</td>
+    </tr>
+    <tr>
+      <td><strong>思维链等价裁判（Chain-of-Thought RM）</strong></td>
+      <td>800k</td>
+      <td><strong>98.5%</strong>（<strong>+14.1 pp！</strong>）</td>
+      <td>仅 <strong>1.5%</strong>！</td>
+      <td>把误判噪声压低整整 10 倍，为百万步在线 RL 提供近乎神谕（Oracle）级的干净反馈！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="warn">
+  <span class="tag">深入理解 Kimi k1.5 算法与数据工程时的 4 个高频认知误区</span>
+  <ul>
+    <li><strong>误区一：“既然 Kimi 的 RL 公式是从 DPO 推导出来的，那它本质上就是用离线 DPO 来训数学推理。”</strong><br>
+      <em>纠偏</em>：完全相反！Kimi 只借用了 \(\DPO\) 论文中“非参数 \(\KL\) 正则最优策略的闭式反解”这一步数学工具；在算法本质上它与离线 \(\DPO\) 有三大根本区别：（1）Kimi 是<strong>完全在线（On-Policy）</strong>的，每轮用最新策略 \(\pi_{\theta_i}\) 现场采样 \(k\) 条轨迹并滚动更新参考锚点 \(\pi_{\theta_i}\)；（2）它优化的是<strong>标量可验证奖励的均方回归代理</strong>，而非成对偏好 Bradley–Terry 交叉熵；（3）求导后它严格等价于<strong>无偏基线策略梯度 + 二次对数比信任域正则</strong>！</li>
+    <li><strong>误区二：“为了省算力，应该从 RL 训练第 0 步就开启 <code>len_reward</code> 长度惩罚，让模型从头就学着精简作答。”</strong><br>
+      <em>纠偏</em>：惨痛的踩坑操作！正如 <a class="chip" href="../../lecture_16.pdf#page=43">PDF p.43</a> 专门提醒的，Kimi 刻意把长度惩罚推迟到<strong>训练中后期才开启</strong>。因为早期模型解难题本来就步履维艰，一旦过早施加长度扣分，最容易学到的捷径是“少想几步、早早结束”，彻底扼杀长思维链带来的高天花板推理能力。正确口诀是：<strong>先放长线钓高准确率，再收短线提词元效率！</strong></li>
+    <li><strong>误区三：“Kimi 用了 80 万样本训练神经 CoT 奖励模型给数学判分，这岂不是退回了 Lecture 15 容易被 Reward Hacking 的神经 RLHF 代理奖励老路？”</strong><br>
+      <em>纠偏</em>：一定要分清<strong>开放偏好裁判（Reference-Free Subjective RM）</strong>与<strong>参考答案核对裁判（Reference-Based Equivalence Verifier）</strong>的天壤之别！RLHF 奖励模型是在没有标准答案的情况下凭主观印象打分（所以策略可以靠堆列表、写长文、装自信来刷高分）；而 Kimi 的 CoT RM 手里捏着<strong>唯一的客观标准答案 \(y^*\)</strong>，只负责做“\(y\) 与 \(y^*\) 是否数学等价”的客观核验（且本身带思维链推理验证，准确率高达 98.5%），几乎不存在靠文风或长度欺骗它的空间！</li>
+    <li><strong>误区四：“既然优先采样 \(P(i) \propto (1 - s_i)\) 能避开已经全对的简单题，那是不是把全错题（\(s_i = 0\)）采样权重拉到最大就一定最优？”</strong><br>
+      <em>纠偏</em>：千万留神硬币的另一面！当一道题超过当前模型能力太多、导致组内 \(k\) 次采样<strong>全部答错</strong>（\(s_i = 0\)）时，组内所有样本 \(r_j = 0\)、\(\bar{r} = 0\)，优势 \(r_j - \bar{r}\) <strong>同样恒等于零</strong>（一丁点有效梯度都没有！）。正因如此，Kimi 才绝不单独使用 \((1 - s_i)\)，而是必须把它与<strong>前期难度过滤 + 由易到难的课程学习（Curriculum）</strong>绑定在一起——确保模型总是按阶梯稳步推进，把大量算力落在既有挑战又能偶尔做对的“黄金前沿区间（\(0 &lt; s_i &lt; 1\)）”！</li>
+  </ul>
+</div>
+
+<h2 id="sec-quiz">6 · 分层自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [数据工程诊断 · 禁绝选择题与自适应难度筛题] 对照 PDF p.41，回答：(1) 为什么在 RLVR 题库构建中必须明确剔除选择题（MCQ）和判断题（True/False）？(2) Kimi 如何用模型自身实现“自适应难度评估”，它与人工主观标难度相比有什么核心优势？</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>剔除选择题/判断题的根因（防假阳性蒙对黑客）</strong>：判断题有 50% 随机蒙对率、四选一选择题有 25% 蒙对率。由于结果验证器只核验最终选项，逻辑完全错误的思维链有很高概率“歪打正着”拿满分奖励，导致策略梯度不断强化胡说八道的错误推导，严重污染推理能力。</li>
+        <li><strong>模型自适应难度评估</strong>：用当前 \(\SFT\) 模型本身对每道题在高采样温度下独立生成多次（技术报告为 10 次；幻灯片亦点出剔除 <code>best-of-8</code> 即能轻松做对的简单题），以经验通过率（Pass Rate）的反面作为难度指标（通过率越低难度越高）。相比人工主观标难度，它<strong>精确对齐当前待训模型的真实能力边界</strong>，既能剔除无梯度的送分题，又能直接驱动后续的课程调度。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [完整数学推导 · 从 Kimi 镜像下降闭式解到无偏基线策略梯度] 给定第 \(i\) 轮 KL 正则化目标 \(\max_\theta \E_{(y,z)\sim\pitheta}[r(x,y,y^*)] - \tau \DKL(\pitheta \| \pi_{\theta_i})\)，请不跳步地：(1) 写出非参数最优解反解出的隐式奖励等式；(2) 用 \(\bar{r} = \frac{1}{k}\sum_{j=1}^k r_j\) 近似 \(\tau \log Z\) 写出经验平方代理损失 \(\hat{L}(\theta)\)；(3) 显式求导证明 \(-\frac{1}{2\tau}\nabla_\theta \hat{L}(\theta) = \frac{1}{k}\sum_{j=1}^k \left[\nabla_\theta \log \pitheta(y_j,z_j\mid x)(r_j - \bar{r}) - \frac{\tau}{2}\nabla_\theta\left(\log\frac{\pitheta(y_j,z_j\mid x)}{\pi_{\theta_i}(y_j,z_j\mid x)}\right)^2\right]\)，并指出其相对原始 GRPO 消除了哪两大偏置。</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ol>
+        <li><strong>闭式反解</strong>：由 Gibbs 不等式，非参数最优解为 \(\pistar(y,z\mid x) = \frac{1}{Z}\pi_{\theta_i}(y,z\mid x)\exp(r(x,y,y^*)/\tau)\)，两边取对数乘 \(\tau\) 得：
+          \[
+            r(x,y,y^*) - \tau \log Z = \tau \log \frac{\pistar(y,z\mid x)}{\pi_{\theta_i}(y,z\mid x)}
+          \]</li>
+        <li><strong>平方代理损失</strong>：以 \(\bar{r}\) 近似 \(\tau\log Z\)，对从 \(\pi_{\theta_i}\) 采样的 \(k\) 条轨迹构造均方误差：
+          \[
+            \hat{L}(\theta) = \frac{1}{k}\sum_{j=1}^k \left(r_j - \bar{r} - \tau \log \frac{\pitheta(y_j,z_j\mid x)}{\pi_{\theta_i}(y_j,z_j\mid x)}\right)^2
+          \]</li>
+        <li><strong>求导证明</strong>：记 \(u_j(\theta) = \log \frac{\pitheta(y_j,z_j\mid x)}{\pi_{\theta_i}(y_j,z_j\mid x)}\)。因 \(\pi_{\theta_i}\) 与 \(\theta\) 无关，故 \(\nabla_\theta u_j = \nabla_\theta \log \pitheta(y_j,z_j\mid x)\)。直接求导：
+          \[
+            \nabla_\theta \hat{L}(\theta) = \frac{1}{k}\sum_{j=1}^k 2(r_j - \bar{r} - \tau u_j)(-\tau \nabla_\theta u_j)
+            = -2\tau \cdot \frac{1}{k}\sum_{j=1}^k \left[(r_j - \bar{r})\nabla_\theta \log \pitheta - \tau u_j \nabla_\theta u_j\right]
+          \]
+          利用 \(u_j \nabla_\theta u_j = \frac{1}{2}\nabla_\theta (u_j^2)\) 并两边同除以 \(-2\tau\)，即得证！</li>
+        <li><strong>消除的两大 GRPO 偏置</strong>：（a）无 <code>/std(r)</code> 除法，恢复 Sutton &amp; Barto 无偏基线，不再扭曲放大极易/极难题权重；（b）无 <code>1/|o_i|</code> 序列长度归一化，天然零响应长度偏置（且用光滑二次信任域项替代了硬性比率裁剪）。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [精确数值计算 · 分段长度奖励 len_reward(i)] 某道数学题在同组中采样出 4 条轨迹，长度与验证对错分别为：轨迹 A（1,000 tokens，对）、轨迹 B（2,000 tokens，错）、轨迹 C（3,000 tokens，对）、轨迹 D（5,000 tokens，错）。请按 PDF p.43 公式计算每条轨迹的 \(\lambda\)、\(\mathrm{len\_reward}(i)\)，以及若按直接相加 \(R_{\text{tot}} = r + \mathrm{len\_reward}\) 得到的总奖励与组内优势 \(R_{\text{tot}} - \bar{R}\)，并说明轨迹 B 为何没有拿到正长度分！</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <p>首先确定组内极值：\(\mathrm{min\_len} = 1000\)，\(\mathrm{max\_len} = 5000\)，极差 \(\mathrm{max\_len} - \mathrm{min\_len} = 4000\)，中点为 \(3000\) tokens。</p>
+      <ul>
+        <li><strong>轨迹 A（1,000 tok，\(r=1\)）</strong>：\(\lambda = 0.5 - \frac{1000-1000}{4000} = +0.50\)；因 \(r=1\)，\(\mathrm{len\_reward} = \mathbf{+0.50}\)；总奖 \(R_{\text{tot}} = 1 + 0.50 = \mathbf{1.50}\)。</li>
+        <li><strong>轨迹 B（2,000 tok，\(r=0\)）</strong>：\(\lambda = 0.5 - \frac{2000-1000}{4000} = +0.25\)；因 \(r=0\)，\(\mathrm{len\_reward} = \min(0, +0.25) = \mathbf{0.00}\)；总奖 \(R_{\text{tot}} = 0 + 0 = \mathbf{0.00}\)。</li>
+        <li><strong>轨迹 C（3,000 tok，\(r=1\)）</strong>：\(\lambda = 0.5 - \frac{3000-1000}{4000} = 0.00\)；因 \(r=1\)，\(\mathrm{len\_reward} = \mathbf{0.00}\)；总奖 \(R_{\text{tot}} = 1 + 0 = \mathbf{1.00}\)。</li>
+        <li><strong>轨迹 D（5,000 tok，\(r=0\)）</strong>：\(\lambda = 0.5 - \frac{5000-1000}{4000} = -0.50\)；因 \(r=0\)，\(\mathrm{len\_reward} = \min(0, -0.50) = \mathbf{-0.50}\)；总奖 \(R_{\text{tot}} = 0 - 0.50 = \mathbf{-0.50}\)。</li>
+      </ul>
+      <p>组内总奖励均值 \(\bar{R} = (1.50 + 0.00 + 1.00 - 0.50)/4 = \mathbf{0.50}\)，故四条轨迹的相对优势 \(R_{\text{tot}} - \bar{R}\) 分别为：<strong>A = +1.00（强鼓励“短而对”）</strong>、<strong>C = +0.50（适度鼓励“中长而对”）</strong>、<strong>B = -0.50（温和抑制“短错”）</strong>、<strong>D = -1.00（重拳打击“长篇大论还算错”）</strong>！轨迹 B 虽比中点短（\(\lambda = +0.25 &gt; 0\)），但被 \(\min(0, \lambda)\) 严密封顶在 0，防止模型靠“写极短的错误废话”骗取正向长度奖励。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [算力效率诊断 · 为什么均匀采样浪费 GPU？(1 - s_i) 如何与课程互补？] 在组基线 RL（无论 Kimi 还是 Dr. GRPO）中，试从梯度公式出发解释：为什么随着训练推进，均匀采样（Uniform Sampling）的有效 GPU 利用率会越来越差？为什么 Kimi 需要把“由易到难课程”与“按 \((1 - s_i)\) 优先采样”联合使用，而不是只用其中之一？</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ul>
+        <li><strong>均匀采样算力黑洞的数学根因</strong>：当某道题被模型彻底学透（\(s_i \to 1\)）时，同一组采样出的 \(k\) 条回复几乎全对（\(r_1 = \dots = r_k = 1\)），导致 \(\bar{r} = 1\) 且每条轨迹的策略梯度权重 \(r_j - \bar{r} \equiv 0\)。整组昂贵的自回归 Rollout 算力全部白费！</li>
+        <li><strong>两者为何必须互补</strong>：
+          <ul>
+            <li><em>仅用 \((1 - s_i)\) 不用课程</em>：训练极早期大量难题全错（\(s_i = 0\)），此时 \(1 - s_i = 1\) 权重最高，采样器会把算力狂砸在当前模型根本做不对的超纲题上——而全错题同样 \(r_j - \bar{r} \equiv 0\)，导致冷启动卡死！</li>
+            <li><em>仅用难度课程不用 \((1 - s_i)\)</em>：在当前难度阶段内，已经掌握的那批题会持续被重复抽取浪费算力。</li>
+          </ul>
+          两者强强联手——由易到难课程确保每阶段题目落在可攻克区，\((1 - s_i)\) 动态清零已学会的题目——才能把算力始终钉死在奖励方差 \(s_i(1-s_i)\) 最丰沛的学习前沿！</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [验证器架构辩论 · 84.4% vs 98.5% 背后的工程哲学] 你的团队正在为开放解答数学题搭建 RLVR 验证器，现有三个候选方案：(A) 纯正则表达式字符串匹配；(B) 用 800k 样本训练直接输出 0/1 概率的 Classic RM；(C) 用 800k 样本训练带参考答案 \(y^*\) 的 Chain-of-Thought RM。请结合 PDF p.44 的定量证据比较三者优劣，并解释为何方案 (C) 的噪声率下降了 10 倍，同时却不像 RLHF 奖励模型那样容易被 Reward Hacking。</summary>
+    <div class="answer"><span class="tag">解析</span>
+      <ul>
+        <li><strong>方案 (A) 纯正则匹配</strong>：成本最低、零假阳性，但对代数等价变换（如 \(\frac{\sqrt{2}}{2}\) vs \(\frac{1}{\sqrt{2}}\)、多元集合与区间写法）漏判严重，产生大量<strong>假阴性</strong>，无辜惩罚模型正确的推导，严重拖慢收敛。</li>
+        <li><strong>方案 (B) Classic RM（84.4% 准确率）</strong>：单次前向分类难以完成复杂符号化简等价判定，高达 <strong>15.6% 的误判噪声</strong>在数万步在线 RL 中会不断向策略灌输错误梯度。</li>
+        <li><strong>方案 (C) 参考答案驱动的 Chain-of-Thought RM（98.5% 准确率，胜出！）</strong>：通过让裁判模型先展开逐步等价化简思维链再判 0/1，准确率跃升 <strong>+14.1 个百分点</strong>，错误率从 15.6% 暴跌至 <strong>1.5%（压缩超 10 倍！）</strong>。</li>
+        <li><strong>为何不易遭遇 RLHF 式 Reward Hacking？</strong>因为它是<strong>参考答案锚定（Reference-Based）的客观等价验证器</strong>——输入端永远锁着唯一真值 \(y^*\)，任务被严格限定在数学等价核验而非主观“好看/长短”评分，策略极难靠迎合表面风格去欺骗一个对照真值一步步验算的 CoT 裁判。</li>
+      </ul>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_03.html"><span class="dir">← 上一模块</span>3 · DeepSeek-R1-Zero 与 R1 全流程解密：Aha Moment、蒸馏与失败复盘</a>
+  <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>5 · 大规模 RL 系统架构、扩展曲线与负梯度消融（Kimi Infra）</a>
+</div>
+
+</div></main>
+</body>
+</html>

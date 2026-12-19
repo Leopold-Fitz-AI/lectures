@@ -1,0 +1,927 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 1 · 从 GPT-3.5 到 o1/R1：RLVR 动机与 PPO 真实代码剖析 · CS336 Lecture 16</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L16</a><span>后训练 2：可验证奖励强化学习（RLVR）深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 核心算法深剖：PPO 实战代码、GRPO 与 Dr. GRPO</div>
+    <a href="module_01.html" class="active">1 · 从 GPT-3.5 到 o1/R1：RLVR 动机与 PPO 真实代码剖析</a>
+    <a href="module_02.html">2 · GRPO 原理与 Dr. GRPO 数学修正：去 Critic、基线与长度偏置</a>
+    <div class="nav-group">第二部分 · 标杆推理模型案例：DeepSeek-R1 与 Kimi k1.5</div>
+    <a href="module_03.html">3 · DeepSeek-R1-Zero 与 R1 全流程解密：Aha Moment、蒸馏与失败复盘</a>
+    <a href="module_04.html">4 · Kimi k1.5 算法解密：镜像下降 RL、长度惩罚与课程采样</a>
+    <a href="module_05.html">5 · 大规模 RL 系统架构、扩展曲线与负梯度消融（Kimi Infra）</a>
+    <div class="nav-group">第三部分 · Qwen 3 混合思考、智能体 RL 与全讲总复盘</div>
+    <a href="module_06.html">6 · Qwen 3 推理后训练全景：思考模式融合与测试时扩展</a>
+    <a href="module_07.html">7 · 前沿跃迁：Qwen 3 Coder Next 与大规模 Agentic RL 工程</a>
+    <a href="module_08.html">8 · RLVR 全局纵览：算法与模型总对照、核心定律与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 16 (Tatsu Hashimoto)<br><a href="../../lecture_16.pdf">原始 PDF · 61 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a> · <a href="../site_l15/index.html">L15</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 16 · 模块 1（PDF p.1–16）</div>
+<h1>从 GPT-3.5 到 o1/R1：\(\RLVR\) 动机与 \(\PPO\) 真实代码剖析</h1>
+
+<p class="lede">在上一讲（Lecture 15）结束时，预训练加 \(\SFT\) 加 \(\RLHF\) 这套“经典三段式”已经把我们送到了 GPT-3.5 / ChatGPT 的时代门口。但翻开 Lecture 16（<a class="chip" href="../../lecture_16.pdf#page=1">PDF p.1</a>–<a class="chip" href="../../lecture_16.pdf#page=3">p.3</a>），Tatsu Hashimoto 立刻抛出了一个根本性的追问：<strong>既然 \(\RLHF\) 在奖励过度优化（Overoptimization）面前根本无法干净地扩展算力，那么从 GPT-3.5 跃迁到 OpenAI o1 与 DeepSeek-R1 的真正钥匙是什么？</strong>答案正是<strong>可验证奖励强化学习（\(\RLVR\)，Reinforcement Learning from Verifiable Rewards）</strong>——把强化学习聚焦到能够“精确优化我们真正想要的目标”的领域（数学证明、单元测试代码、形式化验证、棋类与分子折叠），用客观验证器取代容易被钻空子的代理奖励模型。然而，有了无作弊漏洞的奖励信号之后，第一个拦路虎立刻浮出水面：<strong>算法与工程实现究竟长什么样？</strong>本模块前半部分建立 \(\RLHF \to \RLVR\) 的范式跃迁直觉；后半部分则拒绝停留在黑板伪代码，而是跟随 Tatsu 直接打开 <code>tatsu-lab/alpaca_farm</code> 的真实 <code>ppo_trainer.py</code> 源码截图（<a class="chip" href="../../lecture_16.pdf#page=10">PDF p.10</a>–<a class="chip" href="../../lecture_16.pdf#page=16">p.16</a>），逐行法医级解剖外层采样循环、内层多轮小批量更新、双裁剪损失（策略裁剪 + 价值裁剪）、\(\KL\) 下界截断稳压阀、Bandit 设定下 \(\GAE\) 在 \(\gamma=\lambda=1\) 时的奇妙退化，以及健康 \(\PPO\) 训练曲线的真实长相——唯有亲手摸清真实 \(\PPO\) 的每一处脆弱关节，才能在下一模块真正看懂 \(\GRPO\) 为何横空出世。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-rlhf-to-rlvr">从 GPT-3.5 到 o1/R1：\(\RLHF\) 过优化死结与 \(\RLVR\) 范式跃迁（PDF p.1–4）</a></li>
+    <li><a href="#sec-ppo-theory-reality">\(\PPO\) 从理论阶梯到工程现实：37 个实现细节与语言模型形式化（PDF p.5–9）</a></li>
+    <li><a href="#sec-alpacafarm-overview">代码深潜前奏：AlpacaFarm 基准与外/内层双循环结构（PDF p.10–11）</a></li>
+    <li><a href="#sec-alpacafarm-loss-rollout">损失计算与 Rollout 工程解剖：<code>compute_loss</code> 与 <code>rollout</code> 逐行精读（PDF p.12–13）</a></li>
+    <li><a href="#sec-reward-shaping-gae">奖励塑形与 Bandit 场景下的 \(\GAE\)：两处最反直觉的实战细节（PDF p.14–15）</a></li>
+    <li><a href="#sec-ppo-diagnostics">\(\PPO\) 健康训练曲线诊断：在 Bandit 设定下你应该看到什么（PDF p.16）</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-rlhf-to-rlvr">1 · 从 GPT-3.5 到 o1/R1：\(\RLHF\) 过优化死结与 \(\RLVR\) 范式跃迁</h2>
+
+<p>开篇幻灯片（<a class="chip" href="../../lecture_16.pdf#page=2">PDF p.2</a>，<em>The class thus far</em>）用一组极具戏剧张力的视觉对照，标定了本讲在整门 CS336 课程地图中的历史坐标：<em>“Pre-training + RLHF gets you to ~ GPT3.5... Today we'll get all the way to o1/r1.”</em> 画面左侧是 2022 年底至 2023 年初 ChatGPT 刚引爆公众舆论时的两张经典剪报——OpenAI 官方博客 <em>ChatGPT: Optimizing Language Models for Dialogue</em> 与媒体头条 <em>“OMG! What Will Happen When A.I. Makes BuzzFeed Quizzes?”</em>；彼时的语言模型虽然学会了流畅对话与写趣味测验，却几乎不具备深度多步推理能力，更无法通过增加思考时间持续变强。而画面右侧则是 OpenAI o1 发布时的标志性曲线 <strong>o1 AIME accuracy at test time</strong>：横轴为对数尺度的测试时计算量（<code>test-time compute (log scale)</code>），纵轴为高难度美国数学邀请赛 AIME 的 <code>pass@1 accuracy</code>，散点从约 20% 一路沿着近乎笔直的对数线性轨迹飙升至约 75%！</p>
+
+<p>这种天壤之别的根源是什么？为什么不能把 Lecture 15 的 \(\RLHF\) 流水线直接加大 100 倍强化学习算力，一路训出 o1？<a class="chip" href="../../lecture_16.pdf#page=3">PDF p.3</a>（<em>The goal – expand the scope and power of RL</em>）用两张实证曲线与三个领域图标给出了斩钉截铁的诊断：<strong>“With RLHF: we can't cleanly scale out due to overoptimization.”</strong></p>
+
+<ul>
+  <li><strong>左图证据（Gao et al., 2022 代理奖励过优化缩放律）</strong>：纵轴是奖励模型分数（<code>RM Score</code>），横轴是强化学习微调策略与初始参考策略之间的 \(\KL\) 距离（\(0\) 到 \(100\)），图例涵盖参数量从 <code>3M</code> 到 <code>3B</code> 的不同规模代理奖励模型（Proxy RM，虚线）与对应的黄金标注器分数（Gold RM，实线）。规律冷酷而一致：随着 \(\RL\) 优化步数和 \(\KL\) 散度增大，所有规模的 <strong>Proxy 分数都单调无止境攀升</strong>，但 <strong>Gold 真实人类质量分数无一例外先升后降</strong>——3M/12M 小型代理 \(\RM\) 在 \(\KL \approx 20\) 之后迅速崩盘，哪怕 3B 代理 \(\RM\) 也在高 \(\KL\) 区间饱和回落。你在 \(\RLHF\) 上砸入的算力越多，策略越擅长“迎合奖励模型的统计偏癖”（例如堆砌华丽套话、拉长废话清单、迎合特定格式），而不是真正提升回答质量。</li>
+  <li><strong>右图证据（人类偏好实测胜率退化）</strong>：横轴是在人类偏好 \(p_{\mathrm{human}}\) 上训练出的代理奖励分数（\(0.5\) 至 \(1.65\)），纵轴是真实人类评估胜率（<code>Eval win-rate on p_human</code>）。可以清晰看到三种方法的命运：<strong>\(\PPO\)</strong>（绿色曲线）在代理分从约 \(0.6\) 升至 \(1.22\) 时人类胜率升至约 \(0.55\) 的峰值，但继续优化把代理分推高到 \(1.35\) 后，真实人类胜率反而断崖式跌回 \(0.51\)；<strong>Best-of-\(n\)</strong>（橙色曲线）同样在代理分超过 \(1.3\) 后胜率从 \(0.51\) 跌至 \(0.46\)；<strong>Expert Iteration</strong>（蓝色曲线）虽较保守，却卡在约 \(0.455\) 停滞不前。这正是 <strong>Goodhart 定律（Goodhart's Law）</strong> 在主观人类偏好上的铁律：<em>当一个代理度量成为高强度优化的目标时，它就不再是一个好的度量。</em></li>
+  <li><strong>破局之道（<a class="chip" href="../../lecture_16.pdf#page=3">PDF p.3</a> 下半部分）</strong>：既然问题出在“代理奖励与真实目标之间存在无法消除的缝隙”，那么能不能反过来问：<strong>“Can we work in domains where RL excels? Where we optimize <em>exactly</em> what we want.”</strong> 幻灯片底部并列摆出了三个在人工智能历史上让强化学习大放异彩的标杆图标：
+    <ol>
+      <li><strong>AlphaGo（围棋）</strong>：胜负由确定性的棋盘规则裁决，没有模糊的主观偏好，自我对弈算力砸得越多，棋力越强；</li>
+      <li><strong>分子 / 蛋白质结构（AlphaFold / 生物分子折叠）</strong>：三维能量函数、几何约束与实验结构可精确核验；</li>
+      <li><strong>LEAN（形式化定理证明器）</strong>：一段数学证明能否通过类型检查器（Type Checker）是 100% 确定性的二值事实——哪怕模型绞尽脑汁，也绝不可能靠“花言巧语”骗过 Lean 编译器！</li>
+    </ol>
+  </li>
+</ul>
+
+<p>这就是 <strong>\(\RLVR\)（Reinforcement Learning from Verifiable Rewards，可验证奖励强化学习）</strong>的核心哲学：把语言模型的强化学习算力投入到<strong>存在客观、确定、难以被语言风格欺骗的自动验证器</strong>的任务域中——竞赛数学（比对符号等价的最终答案）、程序合成与软件工程（在容器沙盒中跑通全部单元测试）、形式化推理与逻辑谜题。在这些领域里，代理奖励与真实目标合二为一：</p>
+
+<div class="formula">\[
+  R_{\mathrm{proxy}}(x, y) \equiv R_{\mathrm{gold}}(x, y) \in \{0, 1\} \quad \Longrightarrow \quad \text{Proxy--Gold 过优化鸿沟在目标度量上消失}
+\]<small>注意边界：\(\RLVR\) 消除了“靠废话骗过高分”的传统 \(\RM\) 过优化，但并非免疫一切作弊（Reward Hacking）。如果单元测试写得过于薄弱（例如只测了两组输入）或允许模型修改测试文件，模型依然会钻验证器的空子——这也是模块 4（Kimi k1.5 排除选择题/判断题）与模块 7（80 万自动化 SWE 测试环境校验）必须严防死守的工程焦点。</small></div>
+
+<div class="diagram-box">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 350" role="img" aria-label="RLHF 代理过优化与 RLVR 可验证扩展范式对比">
+    <defs>
+      <marker id="arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#2a251d"/>
+      </marker>
+      <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#1f5a4c"/>
+      </marker>
+    </defs>
+
+    <!-- 背景面板 -->
+    <rect x="12" y="12" width="384" height="326" rx="12" fill="#fbf0e5" stroke="#e5dfd0" stroke-width="1.2"/>
+    <rect x="424" y="12" width="384" height="326" rx="12" fill="#e9f2ee" stroke="#c8ddd4" stroke-width="1.2"/>
+
+    <!-- 左面板标题 -->
+    <text x="204" y="40" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#a1522c">RLHF 时代（GPT-3.5）：代理奖励过优化天花板</text>
+    <text x="204" y="60" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" fill="#78705d">R_proxy(x, y) ≠ R_gold(x, y) · 优化越狠，背离越远</text>
+
+    <!-- 左面板坐标系 -->
+    <line x1="60" y1="265" x2="365" y2="265" stroke="#2a251d" stroke-width="1.5" marker-end="url(#arr-dark)"/>
+    <line x1="60" y1="265" x2="60" y2="85" stroke="#2a251d" stroke-width="1.5" marker-end="url(#arr-dark)"/>
+    <text x="215" y="288" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4c4636">RL 优化算力 / KL 散度 D_KL(π_θ ‖ π_ref)</text>
+    <text x="34" y="175" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4c4636" transform="rotate(-90 34 175)">奖励分数</text>
+
+    <!-- 左面板曲线：Proxy 单调上涨 -->
+    <path d="M 62 252 C 120 180, 210 130, 355 96" fill="none" stroke="#9c7a2a" stroke-width="2.6" stroke-dasharray="7 4"/>
+    <!-- 左面板曲线：Gold 先升后降 -->
+    <path d="M 62 252 C 115 190, 165 150, 200 155 C 245 162, 295 205, 355 248" fill="none" stroke="#a1522c" stroke-width="3"/>
+
+    <!-- 左面板过优化红区竖线 -->
+    <line x1="196" y1="90" x2="196" y2="265" stroke="#a1522c" stroke-width="1.2" stroke-dasharray="3 3"/>
+
+    <!-- 左面板标签胶囊（不透明底色防遮挡） -->
+    <rect x="215" y="84" width="142" height="22" rx="6" fill="#ffffff" stroke="#9c7a2a" stroke-width="1"/>
+    <text x="286" y="99" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#7a5e1d">Proxy RM（持续虚高）</text>
+
+    <rect x="215" y="182" width="144" height="36" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1"/>
+    <text x="287" y="197" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">Gold 真实质量回落</text>
+    <text x="287" y="212" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">Goodhart 过优化区</text>
+
+    <rect x="74" y="142" width="112" height="22" rx="6" fill="#ffffff" stroke="#c8b89a" stroke-width="1"/>
+    <text x="130" y="157" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">必须早停 + 强 KL 约束</text>
+
+    <!-- 左底部总结条 -->
+    <rect x="30" y="300" width="348" height="26" rx="6" fill="#ffffff" stroke="#e5dfd0"/>
+    <text x="204" y="317" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#78705d">典型瓶颈：奖励模型规模有限、风格作弊、难扩展 RL 算力</text>
+
+    <!-- 右面板标题 -->
+    <text x="616" y="40" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="15" font-weight="700" fill="#1f5a4c">RLVR 时代（o1 / R1）：精确验证器打开缩放通道</text>
+    <text x="616" y="60" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" fill="#4c6b60">R_verifier(x, y) ≡ 真实正确性 · 算力与思维链持续收益</text>
+
+    <!-- 右面板坐标系 -->
+    <line x1="472" y1="265" x2="778" y2="265" stroke="#2a251d" stroke-width="1.5" marker-end="url(#arr-dark)"/>
+    <line x1="472" y1="265" x2="472" y2="85" stroke="#2a251d" stroke-width="1.5" marker-end="url(#arr-dark)"/>
+    <text x="625" y="288" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4c4636">训练时 RL 算力 &amp; 测试时思考算力（对数尺度）</text>
+    <text x="446" y="175" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#4c4636" transform="rotate(-90 446 175)">pass@1 准确率</text>
+
+    <!-- 右面板曲线：单调对数线性上升 -->
+    <path d="M 484 242 L 535 218 L 590 188 L 648 158 L 705 128 L 762 102" fill="none" stroke="#1f5a4c" stroke-width="3"/>
+    <circle cx="484" cy="242" r="4" fill="#1f5a4c"/>
+    <circle cx="535" cy="218" r="4" fill="#1f5a4c"/>
+    <circle cx="590" cy="188" r="4" fill="#1f5a4c"/>
+    <circle cx="648" cy="158" r="4" fill="#1f5a4c"/>
+    <circle cx="705" cy="128" r="4" fill="#1f5a4c"/>
+    <circle cx="762" cy="102" r="4" fill="#1f5a4c"/>
+
+    <!-- 右面板标签胶囊 -->
+    <rect x="492" y="96" width="160" height="38" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="572" y="112" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#1f5a4c">o1 AIME 测试时扩展</text>
+    <text x="572" y="127" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c6b60">pass@1：约 20% → 75%</text>
+
+    <rect x="612" y="198" width="166" height="52" rx="6" fill="#ffffff" stroke="#605690" stroke-width="1"/>
+    <text x="695" y="214" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#605690">三大精确验证域</text>
+    <text x="695" y="230" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">数学答案 / 单元测试 / Lean</text>
+    <text x="695" y="244" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">AlphaGo · 蛋白折叠 · SWE</text>
+
+    <!-- 右底部总结条 -->
+    <rect x="442" y="300" width="348" height="26" rx="6" fill="#ffffff" stroke="#c8ddd4"/>
+    <text x="616" y="317" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" fill="#1f5a4c">核心解锁：无主观代理失真，RL 与推理长度同步扩展</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 1-1 · 从 \(\RLHF\) 到 \(\RLVR\) 的范式跃迁（综合 <a class="chip" href="../../lecture_16.pdf#page=2">PDF p.2</a>–<a class="chip" href="../../lecture_16.pdf#page=3">p.3</a>）。</strong>左图概括 Gao et al. (2022) 与人类偏好实测揭示的代理奖励过优化（Proxy 虚高而 Gold 回落）；右图刻画精确验证器下 OpenAI o1 在 AIME 竞赛上随测试时计算量呈对数线性爬升的扩展红利。</div>
+</div>
+
+<p>确立了“向可验证领域进军”的总目标后，<a class="chip" href="../../lecture_16.pdf#page=4">PDF p.4</a>（<em>The lecture today</em>）亮出了整场 Lecture 16 的两大主轴与五篇核心文献：</p>
+<ol>
+  <li><strong>核心算法（Core algorithms）</strong>：从经典 \(\PPO\) 实战解剖出发，过渡到 DeepSeekMath 提出的 <strong>\(\GRPO\)</strong>（Shao et al., 2024），再到剖析 \(\GRPO\) 数学偏置的变体 <strong>\(\DrGRPO\)</strong>（Liu et al., 2025, <em>Understanding R1-Zero-Like Training: A Critical Perspective</em>）——这正是模块 1 与模块 2 的全部核心内容；</li>
+  <li><strong>标杆案例研究（Case studies）</strong>：横向拆解 2025 年最具代表性的三大开源推理与智能体训练报告——<strong>DeepSeek-R1</strong>（模块 3）、<strong>Kimi k1.5</strong>（模块 4 与模块 5）与 <strong>Qwen 3 / Qwen 3 Coder Next</strong>（模块 6 与模块 7）。</li>
+</ol>
+
+<div class="note">
+  <span class="tag">原始幻灯片排版细节核对（PDF p.4）</span>
+  细读原始 PDF 文本层（<code>lecture16_source.txt</code>）时，你会发现在 <a class="chip" href="../../lecture_16.pdf#page=4">PDF p.4</a> 的画布可见区之外，还残留着一栏被隐藏/裁切在页面底部的草稿目录：“<code>2. Phenomena — Long-COT / SFT vs RL?</code>”（且编号与上方的 “<code>2. Case studies</code>” 重复）。虽然视觉页面上只展示了 1 与 2 两大板块，但“长思维链（Long-CoT）涌现”与“\(\SFT\) 还是 \(\RL\)”这两大现象问题实际上贯穿了后面全部案例分析（详见模块 3 与模块 5）。
+</div>
+
+<hr>
+
+<h2 id="sec-ppo-theory-reality">2 · \(\PPO\) 从理论阶梯到工程现实：37 个实现细节与语言模型形式化</h2>
+
+<p>在谈任何新算法（\(\GRPO\)、\(\DrGRPO\)、Kimi 镜像下降）之前，为什么必须先回头啃透 \(\PPO\)？因为所有现代在线语言模型强化学习算法，本质上都是对 \(\PPO\) 某一块痛点的定向手术。<a class="chip" href="../../lecture_16.pdf#page=5">PDF p.5</a>（<em>Recap: PPO in theory</em>）用极为凝练的三步阶梯，把策略梯度理论压缩进了一页幻灯片：</p>
+
+<div class="formula">\[
+  \begin{aligned}
+    \textbf{Attempt 1（REINFORCE 策略梯度）：}\quad & \nabla_{\theta} \E_{p_{\theta}}\!\bigl[R(z)\bigr] = \E_{p_{\theta}}\!\bigl[R(z)\,\nabla_{\theta} \log p_{\theta}(z)\bigr] \qquad \text{（无偏，但方差过高）} \\[6pt]
+    \textbf{Attempt 2（\(\TRPO\) 信任域线性化）：}\quad & \max_{\theta}\; \hat{\E}_{t}\!\left[\frac{\pitheta(a_t \mid s_t)}{\piold(a_t \mid s_t)}\,\Ahat_t\right] \quad \text{s.t.}\quad \hat{\E}_{t}\!\Bigl[\KL\!\bigl[\piold(\cdot \mid s_t),\,\pitheta(\cdot \mid s_t)\bigr]\Bigr] \le \delta \\[6pt]
+    \textbf{Attempt 3（\(\PPO\) 裁剪代理目标）：}\quad & L(s, a, \theta_k, \theta) = \min\!\left(\frac{\pitheta(a \mid s)}{\pi_{\theta_k}(a \mid s)}\,A^{\pi_{\theta_k}}(s, a),\; \clip\!\left(\frac{\pitheta(a \mid s)}{\pi_{\theta_k}(a \mid s)},\, 1-\epsilon,\, 1+\epsilon\right) A^{\pi_{\theta_k}}(s, a)\right)
+  \end{aligned}
+\]<small>完全忠实于 <a class="chip" href="../../lecture_16.pdf#page=5">PDF p.5</a> 原图记号。其中 \(\TRPO\) 借助重要性采样比率 \(\rho_t(\theta) = \pitheta(a_t \mid s_t) / \piold(a_t \mid s_t)\) 将策略优化问题在当前策略 \(\piold\) 附近局部线性化，但二阶 Fisher 矩阵共轭梯度求解极其昂贵；\(\PPO\) 用一阶裁剪（Clipping）把信任域约束塞进目标函数内部，既能用普通 Adam 做多轮小批量更新，又防止单步更新把策略拉飞。</small></div>
+
+<p>在传统连续控制与游戏智能体领域，\(\PPO\) 的江湖地位无可撼动。<a class="chip" href="../../lecture_16.pdf#page=6">PDF p.6</a> 放出了 \(\PPO\) 的两张高光名片：左侧是 <strong>2017 年 OpenAI PPO 发布博客</strong>里在绿茵场上踉跄奔跑的 MuJoCo 人形机器人（Schulman et al., 2017）；右侧则是 <strong>2019 年 OpenAI Five</strong> 在大型电竞舞台上以大规模分布式 \(\PPO\) 击败 Dota 2 世界冠军战队的经典现场。如果只看 <a class="chip" href="../../lecture_16.pdf#page=7">PDF p.7</a> 引自 OpenAI SpinningUp 的 <strong>Algorithm 1 PPO-Clip</strong> 伪代码，\(\PPO\) 简直优雅得像教科书习题——总共只有 8 行：</p>
+
+<ol>
+  <li>输入初始策略参数 \(\theta_0\) 与初始价值函数参数 \(\phi_0\)；</li>
+  <li>外层迭代 \(k = 0, 1, 2, \dots\)：用当前策略 \(\pi_k = \pi(\theta_k)\) 与环境交互，采集轨迹集合 \(\mathcal{D}_k = \{\tau_i\}\)；</li>
+  <li>计算每一步的未来累积回报（rewards-to-go）\(\hat{R}_t\)；</li>
+  <li>基于当前价值网络 \(V_{\phi_k}\) 计算优势估计 \(\Ahat_t\)；</li>
+  <li>用 Adam 最大化裁剪代理目标 \(\theta_{k+1} = \argmax_{\theta} \frac{1}{|\mathcal{D}_k| T} \sum_{\tau \in \mathcal{D}_k} \sum_{t=0}^{T} \min\bigl(\frac{\pitheta(a_t \mid s_t)}{\pi_{\theta_k}(a_t \mid s_t)} A^{\pi_{\theta_k}}(s_t, a_t),\, g(\epsilon, A^{\pi_{\theta_k}}(s_t, a_t))\bigr)\)，其中分段上界函数 \(g(\epsilon, A) = (1+\epsilon)A\)（若 \(A \ge 0\)）或 \((1-\epsilon)A\)（若 \(A < 0\)）；</li>
+  <li>通过均方误差回归拟合价值网络：\(\phi_{k+1} = \argmin_{\phi} \frac{1}{|\mathcal{D}_k| T} \sum_{\tau \in \mathcal{D}_k} \sum_{t=0}^{T} \bigl(V_{\phi}(s_t) - \hat{R}_t\bigr)^2\)。</li>
+</ol>
+
+<p>看着 <a class="chip" href="../../lecture_16.pdf#page=7">PDF p.7</a> 这 8 行伪代码，Tatsu 半开玩笑地写道：<em>“The objective is basically all there is to it at a conceptual level.”</em>——然后话锋一转，翻到 <a class="chip" href="../../lecture_16.pdf#page=8">PDF p.8</a>，直接把两份让无数强化学习工程师背脊发凉的经典文献糊在了屏幕上，并配了一句大实话：<strong>“You know you're in for a bad time if there's a blog post like this... We need to look at a live implementation when talking about PPO.”</strong></p>
+
+<div class="paper-card">
+  <h3>文献深读 · 代码级细节决定成败：PPO 实战脆弱性的两份里程碑审计</h3>
+  <div class="paper-meta">
+    <span class="org">MIT &amp; Two Sigma</span> · Logan Engstrom, Andrew Ilyas, Shibani Santurkar, Dimitris Tsipras, Firdaus Janoos, Larry Rudolph, Aleksander Madry (ICLR 2020) — <em>Implementation Matters in Deep Policy Gradients: A Case Study on PPO and TRPO</em><br>
+    <span class="org">ICLR Blog Track</span> · Shengyi Huang, Rousslan Fernand Julien Dossa, Antonin Raffin, Anssi Kanervisto, Weixun Wang (2022) — <em>The 37 Implementation Details of Proximal Policy Optimization</em>
+  </div>
+  <div class="tldr">
+    <strong>一句话精华：</strong>纸面上 8 行优雅的 PPO-Clip 公式只是冰山一角；Engstrom 等人证明 PPO 相对 TRPO 的大部分实测收益其实来自论文正文只字未提的“代码级优化（code-level optimizations）”，而 Huang 等人则把各大开源库里暗藏的 37 处关键实现细节逐一挖了出来。
+  </div>
+  <h4>核心发现与工程启示</h4>
+  <ul>
+    <li><strong>算法归因错觉（Engstrom et al., 2020）</strong>：把 OpenAI <code>baselines</code> 的 PPO 代码里的辅助技巧（价值函数裁剪、观测/奖励归一化、正交初始化、学习率退火、全局梯度裁剪等）剥离后，裸 PPO 的表现大幅滑坡；反过来把这些代码技巧移植给 TRPO，TRPO 的性能竟能追平甚至反超 PPO。这意味着<strong>“论文算法”与“能跑通的代码”之间存在巨大落差</strong>。</li>
+    <li><strong>37 处魔鬼细节（Huang et al., 2022）</strong>：对比 <code>Baselines (ppo1/ppo2)</code>、<code>Stable-Baselines3</code>、<code>CleanRL</code>、<code>Tianshou</code>、<code>Ray/RLlib</code>、<code>SpinningUp</code> 与 <code>ChainerRL</code> 在 Atari/MuJoCo（如 Walker2d、HalfCheetah）上的复现差异，发现哪怕是看似微小的细节——如<strong>优势值是在整个 rollout 批上白化还是在每个 minibatch 上白化、价值损失是否加 0.5 系数并做双边裁剪、Adam 的数值稳定项 <code>eps</code> 设为 <code>1e-5</code> 还是 <code>1e-8</code>、遇到最大长度截断时 <code>done</code> 标志是否引导下一状态价值</strong>——都能让训练曲线从稳步起飞变成彻底发散。</li>
+    <li><strong>为何对 CS336 至关重要</strong>：把 PPO 搬到大语言模型后，这些敏感性还会与<strong>自回归变长序列、pad/eos 掩码对齐、FSDP 混合精度、Dropout 随机性与多模型显存协同</strong>叠加放大。因此，只背公式永远调不通 LLM PPO，必须像外科医生一样解剖真实可复现的线上代码库。</li>
+  </ul>
+  <div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=8">PDF p.8</a></div>
+</div>
+
+<p>那么，从 MuJoCo 机器人搬到大语言模型，\(\PPO\) 的理论图景发生了什么变化？<a class="chip" href="../../lecture_16.pdf#page=9">PDF p.9</a>（<em>PPO – idealization (?) for language models</em>）引用了复旦大学 NLP 组经典技术报告 <strong>Zheng et al. (2023)</strong> <em>Secrets of RLHF in Large Language Models Part I: PPO</em> 的全景架构图，首次把大语言模型生成严格映射成强化学习要素：</p>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>强化学习概念</th>
+        <th>大语言模型设定（Zheng et al., 2023 · PDF p.9）</th>
+        <th>关键结构特征与工程含义</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>状态 \(s_t\)</strong></td>
+        <td>提示词与已生成前缀的拼接：\(s_t = (x,\, y_1, y_2, \dots, y_{t-1})\)</td>
+        <td>状态空间是离散词元序列，且每一步的转移是<strong>完全确定性的</strong>（拼上新 token 即可）</td>
+      </tr>
+      <tr>
+        <td><strong>动作 \(a_t\)</strong></td>
+        <td>第 \(t\) 步从词表 \(\mathcal{V}\) 中采样的下一个词元 \(a_t = y_t\)</td>
+        <td>动作空间高达 \(|\mathcal{V}| \sim 32\text{K}\text{–}150\text{K}\)，远超传统机器人控制</td>
+      </tr>
+      <tr>
+        <td><strong>转移与轨迹</strong></td>
+        <td>旧策略 \(\pi_{\theta_{\mathrm{old}}}^{\mathrm{RL}}\) 自回归采样出完整回复 \(y = (y_1, \dots, y_T)\)</td>
+        <td>没有外部环境随机动力学（单轮对话 / 推理本质上是<strong>上下文多臂老虎机 / Bandit</strong> 的序列展开）</td>
+      </tr>
+      <tr>
+        <td><strong>即时奖励 \(r(s_t, a_t)\)</strong></td>
+        <td>中间步只有逐 token \(\KL\) 惩罚；末尾步叠加整句标量奖励 \(r(x, y)\)</td>
+        <td>Tatsu 原话：<em>“Actions operate over tokens, big dense reward at the very end operating on full sequence”</em></td>
+      </tr>
+      <tr>
+        <td><strong>四模型协同</strong></td>
+        <td>策略 \(\pi_{\theta}^{\mathrm{RL}}\)、冻结参考 \(\pi^{\mathrm{SFT}}\)、奖励 \(r(x, y)\)、价值 \(V_{\phi}(s_t)\)</td>
+        <td>在 \(\RLVR\) 中奖励模型换成了规则/沙盒验证器（省掉 1 份大模型），但 \(\PPO\) 仍必须维护昂贵的价值模型 \(V_{\phi}\)！</td>
+      </tr>
+      <tr>
+        <td><strong>三项训练损失</strong></td>
+        <td>策略 <code>PPO-clip Loss</code> + 可选预训练 <code>LM Loss</code>（PPO-ptx）+ 价值 <code>MSE Loss</code></td>
+        <td>经验池（Experience Buffer）缓存 \((s_t, a_t, \pi_{\theta_{\mathrm{old}}}^{\mathrm{RL}}, \Ahat(s_t, a_t), \hat{R}_t)\) 供多轮更新</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p>请注意 <a class="chip" href="../../lecture_16.pdf#page=9">PDF p.9</a> 标题里 Tatsu 悄悄打上的那个问号——<em>“PPO – idealization <strong>(?)</strong> for language models”</em>。为什么打问号？因为 Zheng et al. 这张图看起来依然非常整洁规范，但当你真正打开生产级开源代码库时，你会发现魔鬼全躲在那些图纸上画不出来的张量操作、截断保护与注释警告里。接下来，我们就直接进入全模块最硬核的部分：逐行拆解 <strong>AlpacaFarm PPO</strong> 的真实源码。</p>
+
+<hr>
+
+<h2 id="sec-alpacafarm-overview">3 · 代码深潜前奏：AlpacaFarm 基准与外/内层双循环结构</h2>
+
+<p>Tatsu 选择 <strong>AlpacaFarm</strong>（Dubois et al., 2023，斯坦福自家开源的 <code>tatsu-lab/alpaca_farm</code>）作为活体解剖样本（<a class="chip" href="../../lecture_16.pdf#page=10">PDF p.10</a>）。这份代码库绝非玩具 Demo：一方面它在统一 7B LLaMA 底座上跑出了扎实的实证胜率，另一方面它被后续多篇知名对齐论文（如图中展示的 MIT-IBM / CMU / UMass 的 <strong>SALMON</strong> 以及 UC Berkeley / MSR 等的 <strong>Factually Augmented Multimodal RLHF</strong>）直接拿去改造成了多模态与可指令奖励模型底座。先看 <a class="chip" href="../../lecture_16.pdf#page=10">PDF p.10</a> 给出的 AlpacaFarm 核心基准对比表：</p>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>方法（Method）</th>
+        <th>模拟评估胜率 Simulated Win-rate (%)</th>
+        <th>真实人类胜率 Human Win-rate (%)</th>
+        <th>核心观察</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>GPT-4*†</strong></td>
+        <td>\(79.0 \pm 1.4\)</td>
+        <td>\(69.8 \pm 1.6\)</td>
+        <td>闭源前沿参考上限</td>
+      </tr>
+      <tr>
+        <td><strong>ChatGPT*†</strong></td>
+        <td>\(61.4 \pm 1.7\)</td>
+        <td>\(52.9 \pm 1.7\)</td>
+        <td>商用对话对齐标杆</td>
+      </tr>
+      <tr>
+        <td><strong>\(\PPO\)（AlpacaFarm 实现）</strong></td>
+        <td>\(46.8 \pm 1.8\)</td>
+        <td><strong>\(55.1 \pm 1.7\)</strong></td>
+        <td>人类胜率反超 ChatGPT（比 SFT 52k 暴涨 +14.4 个百分点！）</td>
+      </tr>
+      <tr>
+        <td><strong>\(\DPO\)</strong></td>
+        <td>\(46.8 \pm 1.7\)</td>
+        <td>—</td>
+        <td>模拟胜率与 \(\PPO\) 持平</td>
+      </tr>
+      <tr>
+        <td><strong>Best-of-1024</strong></td>
+        <td>\(45.0 \pm 1.7\)</td>
+        <td>\(50.7 \pm 1.8\)</td>
+        <td>推理期砸 1024 倍采样算力，人类胜率仍低于在线 \(\PPO\)</td>
+      </tr>
+      <tr>
+        <td><strong>Expert Iteration</strong></td>
+        <td>\(41.9 \pm 1.7\)</td>
+        <td>\(45.7 \pm 1.7\)</td>
+        <td>仅模仿正向高分样本，显著落后于带负优势压制的 \(\PPO\)</td>
+      </tr>
+      <tr>
+        <td><strong>\(\SFT\) 52k</strong></td>
+        <td>\(39.2 \pm 1.7\)</td>
+        <td>\(40.7 \pm 1.7\)</td>
+        <td>纯监督微调起跑线</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p>确信这份代码是真的“能打仗”的工业级实现后，我们翻到 <a class="chip" href="../../lecture_16.pdf#page=11">PDF p.11</a>，直接查看 <code>src/alpaca_farm/rl/ppo_trainer.py</code> 中负责内层优化的核心方法 <code>step_with_rollouts</code>。整套 \(\PPO\) 训练是一个清晰的<strong>两层嵌套循环</strong>：<strong>外层循环</strong>负责拿着当前冻结的旧策略 \(\pi_{\theta_{\mathrm{old}}}\) 批量生成一大批 <code>rollouts</code>（包含回复序列、旧对数概率、旧价值预测、奖励与优势）；<strong>内层循环</strong>则把这批固定 <code>rollouts</code> 塞进 <code>step_with_rollouts</code>，反复遍历 <code>noptepochs</code> 轮，按小批量（minibatch）多次更新当前策略参数 \(\theta\)：</p>
+
+<pre class="code-block"><code>def step_with_rollouts(self, rollouts):
+    """Based on fixed rollouts, run PPO for multiple epochs."""
+    assert isinstance(self.optimizer, AcceleratedOptimizer), (
+        "'optimizer' must be pushed through 'accelerator.prepare'. "
+        "Otherwise the 'accelerator.accumulate' context manager won't correctly disable 'zero_grad' or 'step'."
+    )
+    rollouts_dataloader = self.get_rollouts_dataloader(rollouts=rollouts)
+    stats_list = []
+    for epoch_idx in range(self.args.noptepochs):
+        for batch_idx, rollouts_batch in tqdm.tqdm(
+            enumerate(rollouts_dataloader, 1), disable=not self.accelerator.is_main_process, desc="gradstep"
+        ):
+            with self.accelerator.accumulate(self.policy):
+                ppo_loss, stats_for_this_step = self.compute_loss(rollouts_batch)
+                self.accelerator.backward(ppo_loss)
+                if self.accelerator.sync_gradients:
+                    # Gradient norm almost blows up at some point, but stabilizes eventually, even w/o clipping.
+                    if self.args.max_grad_norm is not None:
+                        self.accelerator.clip_grad_norm_(self.policy.parameters(), self.args.max_grad_norm)
+                    stats_for_this_step["loss/grad_norm"] = self._compute_grad_norm()
+                    stats_list.append(stats_for_this_step)
+                self.optimizer.step()
+                self.optimizer.zero_grad(set_to_none=True)
+    return common.merge_dict(stats_list, torch.stack)  # list of dict -&gt; dict: str -&gt; 1-D tensor</code></pre>
+
+<p>这段短短 22 行的代码里，至少藏着三个让老手会心一笑、让新手踩坑半周的工程精髓：</p>
+<ol>
+  <li><strong>为什么必须有 <code>noptepochs</code> 内层多轮复用？</strong> 在大语言模型中，外层自回归采样（Rollout）是极度受显存带宽限制的慢操作（回想 Lecture 10 的 KV Cache 访存瓶颈！），生成 512 条回复的时间往往远超一次前反向传播。如果只做 1 步梯度更新就把这批昂贵的轨迹扔掉，算力利用率极低。\(\PPO\) 的重要性采样比率 \(\rho_t(\theta) = \pitheta / \piold\) 与裁剪机制，正是为了允许你在同一批 <code>rollouts</code> 上安全地跑 <code>noptepochs</code> 轮（通常 \(1\) 到 \(4\) 轮）小批量梯度下降——越往后走，\(\pitheta\) 偏离 \(\piold\) 越远，裁剪机制会自动锁死超界的 token 梯度。</li>
+  <li><strong>为什么开篇死磕 <code>AcceleratedOptimizer</code> 断言？</strong> 大模型单卡塞不下整个 PPO 有效批大小（例如 512 条序列），必须做梯度累积（Gradient Accumulation）。在 Hugging Face Accelerate 里，如果你忘了把原始 PyTorch 优化器过一遍 <code>accelerator.prepare</code>，那么 <code>with self.accelerator.accumulate(self.policy):</code> 上下文管理器就无法拦截中间微批次的 <code>optimizer.step()</code> 与 <code>zero_grad()</code>——结果你的有效批大小悄无声息缩水十几倍，策略一步就把 \(\KL\) 踢飞！</li>
+  <li><strong>那行极具历史感的真实注释</strong>：第 17 行写着 <code># Gradient norm almost blows up at some point, but stabilizes eventually, even w/o clipping.</code>。作者在调试 7B LLaMA 的 PPO 时，亲眼目睹过训练中途梯度范数突然飙高、几乎要炸掉的惊魂时刻；加上 <code>clip_grad_norm_</code> 并持续记录 <code>loss/grad_norm</code>，正是“37 个实现细节”里保命的标配防线。</li>
+</ol>
+
+<div class="diagram-box">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 380" role="img" aria-label="AlpacaFarm PPO 外层采样与内层多轮小批量更新全链路数据流">
+    <defs>
+      <marker id="arr-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#4c4636"/>
+      </marker>
+      <marker id="arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#1f5a4c"/>
+      </marker>
+      <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#a1522c"/>
+      </marker>
+    </defs>
+
+    <!-- 外层大框：Rollout 阶段 -->
+    <rect x="16" y="16" width="788" height="156" rx="12" fill="#f3efe5" stroke="#d5ccb8" stroke-width="1.3"/>
+    <rect x="30" y="26" width="290" height="24" rx="6" fill="#1f5a4c"/>
+    <text x="175" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">外层循环 · rollout(queries_data)（eval 无 Dropout）</text>
+
+    <!-- 外层 4 个步骤盒 -->
+    <rect x="30" y="64" width="166" height="90" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="113" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">1. 采样与双前向</text>
+    <text x="113" y="104" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">π_old.respond(T) 生成 y</text>
+    <text x="113" y="121" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">记录 old_logprob, values</text>
+    <text x="113" y="138" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">π_ref 前向得 ref_logprobs</text>
+
+    <line x1="196" y1="109" x2="222" y2="109" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-m)"/>
+
+    <rect x="226" y="64" width="168" height="90" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.2"/>
+    <text x="310" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#8b691c">2. 重分词与打分</text>
+    <text x="310" y="104" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">batch_decode → 重分词</text>
+    <text x="310" y="121" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">（适配不同 RM 词表）</text>
+    <text x="310" y="138" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">reward_model → 标量 R</text>
+
+    <line x1="394" y1="109" x2="420" y2="109" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-m)"/>
+
+    <rect x="424" y="64" width="174" height="90" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+    <text x="511" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">3. _shape_reward</text>
+    <text x="511" y="104" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">kl = clamp(Δlogp, min=0)</text>
+    <text x="511" y="121" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">每 token: −β·kl</text>
+    <text x="511" y="138" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">末尾有效位 += R，卸至 CPU</text>
+
+    <line x1="598" y1="109" x2="624" y2="109" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-m)"/>
+
+    <rect x="628" y="64" width="162" height="90" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.2"/>
+    <text x="709" y="84" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">4. 全批 GAE 估计</text>
+    <text x="709" y="104" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">合并全批 rollouts (cat)</text>
+    <text x="709" y="121" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">反向递归算 A_hat, returns</text>
+    <text x="709" y="138" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">全批白化 advantages</text>
+
+    <!-- 连接箭头：外层 → 内层 -->
+    <path d="M 709 154 L 709 196 L 670 196" fill="none" stroke="#1f5a4c" stroke-width="2" marker-end="url(#arr-acc)"/>
+    <rect x="462" y="182" width="198" height="24" rx="12" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+    <text x="561" y="198" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#7a5e1d">固定经验池 rollouts（CPU 暂存）</text>
+    <path d="M 462 194 L 410 194 L 410 218" fill="none" stroke="#1f5a4c" stroke-width="2" marker-end="url(#arr-acc)"/>
+
+    <!-- 内层大框：Optimization 阶段 -->
+    <rect x="16" y="220" width="788" height="144" rx="12" fill="#f0edf8" stroke="#cfc8e6" stroke-width="1.3"/>
+    <rect x="30" y="230" width="356" height="24" rx="6" fill="#605690"/>
+    <text x="208" y="246" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">内层循环 · step_with_rollouts（noptepochs 轮 × 小批量）</text>
+
+    <!-- 内层 3 个步骤盒 -->
+    <rect x="30" y="266" width="224" height="84" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.2"/>
+    <text x="142" y="286" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">A. 当前策略前向（同温度 T）</text>
+    <text x="142" y="305" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">outputs = self.policy(q, mask, y, T)</text>
+    <text x="142" y="322" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">同时输出新 logprob 与新 vpred</text>
+    <text x="142" y="339" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">ratio = exp(logprob − old_logprob)</text>
+
+    <line x1="254" y1="308" x2="284" y2="308" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-m)"/>
+
+    <rect x="288" y="266" width="246" height="84" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+    <text x="411" y="286" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">B. 双悲观裁剪损失（cliprange=0.2）</text>
+    <text x="411" y="305" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">pg_loss = max(−A·r, −A·clip(r, 0.8, 1.2))</text>
+    <text x="411" y="322" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">vf_loss = 0.5·max((v−R)², (v_clip−R)²)</text>
+    <text x="411" y="339" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">loss = pg_loss + vf_coef · vf_loss</text>
+
+    <line x1="534" y1="308" x2="564" y2="308" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-m)"/>
+
+    <rect x="568" y="266" width="222" height="84" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.2"/>
+    <text x="679" y="286" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">C. 梯度累积与参数更新</text>
+    <text x="679" y="305" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">accelerator.backward(loss)</text>
+    <text x="679" y="322" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">sync 时裁剪 max_grad_norm</text>
+    <text x="679" y="339" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" fill="#4c4636">optimizer.step() → 下一轮 π_old</text>
+
+    <!-- 回环虚线：更新后回到下一轮 rollout -->
+    <path d="M 790 286 L 812 286 L 812 38 L 326 38" fill="none" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#arr-warn)"/>
+    <rect x="652" y="24" width="144" height="22" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1"/>
+    <text x="724" y="39" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600" fill="#a1522c">更新后权重同步为新 π_old</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 1-2 · AlpacaFarm \(\PPO\) 外层采样与内层多轮小批量更新全链路数据流（对应 <a class="chip" href="../../lecture_16.pdf#page=11">PDF p.11</a>–<a class="chip" href="../../lecture_16.pdf#page=15">p.15</a> 真实代码）。</strong>外层完成采样、重分词打分、\(\KL\) 奖励塑形、CPU 卸载与全批 \(\GAE\) 白化；内层在不重新采样的前提下，通过双悲观裁剪损失对策略与价值网络执行多轮小批量更新。</div>
+</div>
+
+<hr>
+
+<h2 id="sec-alpacafarm-loss-rollout">4 · 损失计算与 Rollout 工程解剖：<code>compute_loss</code> 与 <code>rollout</code> 逐行精读</h2>
+
+<h3>4.1 <code>compute_loss</code>：为什么论文写 \(\min\)，代码写 <code>torch.maximum</code>？（PDF p.12）</h3>
+
+<p>翻开 <a class="chip" href="../../lecture_16.pdf#page=12">PDF p.12</a>（<em>PPO in practice – loss computation</em>），Tatsu 展示了 <code>PPOTrainer.compute_loss</code> 的完整源码，并在右下角特别标出了最常用的超参值 <code>Cliprange=0.2</code>。先一字不差地看原始代码：</p>
+
+<pre class="code-block"><code>class PPOTrainer(rl_trainer.RLTrainer):
+
+    def compute_loss(self, rollouts: Dict[str, Tensor]) -&gt; Tuple[Tensor, Dict]:
+        values, old_logprob, returns, advantages, queries, query_attn_masks, responses = common.prepare_inputs(
+            common.unpack_dict(
+                rollouts,
+                keys=("values", "logprobs", "returns", "advantages", "queries", "query_attn_masks", "responses"),
+            ),
+            device=self.accelerator.device,
+        )
+        outputs = self.policy(queries, query_attn_masks, responses, temperature=self.args.temperature)
+
+        vpred = outputs["values"]
+        vpredclipped = torch.clamp(
+            vpred,
+            min=values - self.args.cliprange_value,
+            max=values + self.args.cliprange_value,
+        )
+        vf_losses1 = (vpred - returns) ** 2.0
+        vf_losses2 = (vpredclipped - returns) ** 2.0
+        vf_loss = 0.5 * torch.maximum(vf_losses1, vf_losses2).mean()
+        vf_clipfrac = (vf_losses2 &gt; vf_losses1).to(torch.get_default_dtype()).mean()
+
+        logprob = outputs["logprobs"]
+        ratio = torch.exp(logprob - old_logprob)
+        # When current policy is close to the old policy, the KL component of this advantage is approximately correct.
+        pg_losses = -advantages * ratio
+        pg_losses2 = -advantages * torch.clamp(ratio, min=1.0 - self.args.cliprange, max=1.0 + self.args.cliprange)
+        pg_loss = torch.maximum(pg_losses, pg_losses2).mean()
+        pg_clipfrac = (pg_losses2 &gt; pg_losses).to(torch.get_default_dtype()).mean()  # noqa
+
+        loss = pg_loss + self.args.vf_coef * vf_loss</code></pre>
+
+<p>请逐行用放大镜审视这份代码里的五个核心细节——每一处都是面试与工程排错的高频深水区：</p>
+
+<ol>
+  <li><strong>温度参数必须前后一致（<code>temperature=self.args.temperature</code>）</strong>：<code>self.policy(...)</code> 在计算当前对数概率 <code>logprob</code> 时，显式传入了采样温度 \(T\)，即对 logits 先除以 \(T\) 再取 <code>log_softmax</code>。为什么？因为外层采样生成 <code>responses</code> 时用的是带温度分布 \(\pi_{\theta_{\mathrm{old}}}^{(T)}(y_t \mid s_t) \propto \exp(z_t / T)\)。如果内层计算新 <code>logprob</code> 时忘了除以 \(T\)，那么哪怕内层第 1 步参数完全没动（\(\theta = \theta_{\mathrm{old}}\)），<code>ratio = exp(logprob - old_logprob)</code> 也不会等于 \(1.0\)，裁剪机制会瞬间乱套！</li>
+  <li><strong>策略与价值共享前向封装（<code>outputs["values"]</code> 与 <code>outputs["logprobs"]</code>）</strong>：在 AlpacaFarm 中，<code>self.policy</code> 内部同时封装了 Actor（语言模型）和 Critic（价值模型/价值头），一次调用同时返回两个分支的输出；两者通过 <code>loss = pg_loss + self.args.vf_coef * vf_loss</code> 联合反向传播。</li>
+  <li><strong>教科书里经常省略的“价值函数双边裁剪”（<code>vf_loss</code>）</strong>：按 SpinningUp 伪代码（<a class="chip" href="../../lecture_16.pdf#page=7">PDF p.7</a>），价值损失只是简单的 \((V_{\phi}(s_t) - \hat{R}_t)^2\)。但真实代码里却把新的价值预测 <code>vpred</code> 限制在旧预测 <code>values</code> 的 \(\pm \text{cliprange value}\) 邻域内得到 <code>vpredclipped</code>，然后取<strong>未裁剪与裁剪后平方误差的较大值</strong>：
+    <div class="formula">\[
+      \mathcal{L}_{\mathrm{VF}} = \frac{1}{2}\,\E\!\left[\max\!\Bigl(\bigl(V_{\phi}(s_t) - \hat{R}_t\bigr)^2,\; \bigl(\clip(V_{\phi}(s_t),\, V_{\mathrm{old}} - \epsilon_v,\, V_{\mathrm{old}} + \epsilon_v) - \hat{R}_t\bigr)^2\Bigr)\right]
+    \]<small>与策略裁剪一样，这是一种<strong>悲观上界（Pessimistic Bound）</strong>：若某次更新试图把价值预测拉到旧值邻域之外，裁剪后的误差反而更大时，梯度会被锁死在边界上，防止价值网络在多轮内层更新中剧烈震荡。这正是 Engstrom et al. (2020) 与“37 个实现细节”中反复点名的核心代码技巧之一。</small></div>
+  </li>
+  <li><strong>为什么论文目标是 \(\min\)，代码却是 <code>torch.maximum</code>？</strong> 论文定义的是要<strong>最大化</strong>的效用目标 \(J(\theta) = \E[\min(\rho_t \Ahat_t,\, \clip(\rho_t, 1-\epsilon, 1+\epsilon)\Ahat_t)]\)。PyTorch 优化器默认做<strong>最小化</strong>，因此必须整体取负号变为损失 \(\mathcal{L}_{\mathrm{PG}}(\theta) = -J(\theta)\)。根据恒等式
+    \[
+      -\min(a, b) = \max(-a, -b),
+    \]
+    取负后的两个分支 <code>pg_losses = -advantages * ratio</code> 与 <code>pg_losses2 = -advantages * clamp(ratio, 0.8, 1.2)</code> 之间必须用 <code>torch.maximum</code>！让我们用数字验证它的正确性（设 \(\epsilon = 0.2\)）：
+    <ul>
+      <li><strong>好动作（\(\Ahat_t = +1.0 > 0\)）</strong>：策略想提高它的概率，把 \(\rho_t\) 推到 \(1.35 > 1.2\)。此时 <code>pg_losses = -1.35</code>，<code>pg_losses2 = -1.20</code>。取 <code>maximum</code> 选中较“悲观”（损失更大）的 <code>-1.20</code>——因为常数 \(-1.20\) 对 \(\theta\) 导数为 \(0\)，于是<strong>停止继续往上推高概率</strong>；而如果 \(\rho_t\) 跌到了 \(0.7 < 0.8\)，<code>pg_losses = -0.70</code> 大于 <code>pg_losses2 = -0.80</code>，选中未裁剪分支，<strong>允许大力把好动作的概率拉回来</strong>！</li>
+      <li><strong>坏动作（\(\Ahat_t = -1.0 < 0\)）</strong>：策略想压低它的概率，把 \(\rho_t\) 压到 \(0.65 < 0.8\)。此时 <code>pg_losses = +0.65</code>，<code>pg_losses2 = +0.80</code>。取 <code>maximum</code> 选中 <code>+0.80</code>（导数为 \(0\)），<strong>阻止一次把坏动作概率砍到零而引发数值塌缩</strong>；反之若坏动作概率反而涨到了 \(\rho_t = 1.3 > 1.2\)，<code>pg_losses = +1.30</code> 大于 <code>pg_losses2 = +1.20</code>，选中未裁剪分支，<strong>允许全力惩罚</strong>！</li>
+    </ul>
+  </li>
+  <li><strong>注意：这里没有显式熵奖励（No Entropy Bonus）！</strong> 传统 Atari / MuJoCo 的 PPO 损失里通常还有第三项 \(-c_2 \mathcal{H}(\pitheta)\) 用来鼓励探索，但在 AlpacaFarm 的最终一行 <code>loss = pg_loss + self.args.vf_coef * vf_loss</code> 中并不存在显式熵奖励。原因很直观：对于已经在数万亿词元上预训练好的语言模型，保持分布不过早坍塌的职责已经交给了<strong>奖励塑形中的逐 token \(\KL\) 惩罚</strong>（把 \(\pitheta\) 锚定在本身具有丰富熵的 \(\piref\) 附近）。</li>
+</ol>
+
+<div class="insight">
+  <span class="tag">源码注释里的微妙近似（PDF p.12 第 25 行）</span>
+  留意 <code>compute_loss</code> 中紧跟在 <code>ratio</code> 下面的一行精辟注释：<code># When current policy is close to the old policy, the KL component of this advantage is approximately correct.</code> 为什么说“近似正确”？因为在 AlpacaFarm（以及 InstructGPT）的经典做法里，\(\KL\) 惩罚是在外层采样时作为 <code>non_score_rewards</code> 写死在 <code>advantages</code> 里的，计算时用的是 \(\log \piold - \log \piref\) 而不是内层动态更新的 \(\log \pitheta - \log \piref\)！只要 \(\pitheta\) 仍贴近 \(\piold\)（由 <code>cliprange=0.2</code> 保证），这个近似足够好；但到了模块 2 的 <strong>\(\GRPO\)</strong>，DeepSeek 选择直接把 \(\KL\) 从奖励里拆出来，放进损失函数里对 \(\pitheta\) 显式求导，彻底消除了这层近似。
+</div>
+
+<h3>4.2 <code>rollout</code>：Dropout 陷阱、双分词器与 CPU 显存卸载（PDF p.13）</h3>
+
+<p>看完内层损失，再把镜头拉回外层采样函数 <code>rollout(self, queries_data)</code>（<a class="chip" href="../../lecture_16.pdf#page=13">PDF p.13</a>，原始文件第 102–196 行）。虽然字号很小，但仔细逐行精读左右两栏源码截图，能挖出 <strong>5 条决定大模型 RL 能否跑通的实战铁律</strong>：</p>
+
+<pre class="code-block"><code>def rollout(self, queries_data) -&gt; Dict[str, Tensor]:
+    # 1. 全局关闭 Dropout，防止 old_logprob 与内层 logprob 随机错位
+    self.policy.eval()
+    self._make_fsdp_happy()
+    unwrapped_policy = self.accelerator.unwrap_model(self.policy, keep_fp32_wrapper=True)
+    self.ref_policy.eval()
+    self.reward_model.eval()
+
+    rollouts = []
+    for batch_idx, batch in tqdm.tqdm(enumerate(queries_data), ...):
+        queries, query_attn_masks = common.unpack_dict(
+            common.prepare_inputs(batch, device=self.accelerator.device),
+            keys=("queries", "query_attn_masks"),
+        )
+        # 2. 用 unwrapped 模型自回归采样，再切回 wrapped 模型算 logprobs/values
+        respond_outputs = unwrapped_policy.respond(queries, query_attn_masks, temperature=self.args.temperature)
+        (responses,) = common.unpack_dict(respond_outputs, ("responses",))
+
+        rollouts_batch = {"queries": queries, "query_attn_masks": query_attn_masks, "responses": responses}
+        policy_outputs = self.policy(**rollouts_batch, temperature=self.args.temperature)
+        ref_policy_outputs = self.ref_policy(**rollouts_batch, temperature=self.args.temperature)
+        # 缓存 logprobs, values, entropies 以及 ref_logprobs, ref_entropies
+        ...
+        # 3. 解码文本再重分词（应对策略模型与奖励模型词表不一致的历史包袱）
+        text_queries, text_responses = tuple(
+            self.tokenizer.batch_decode(tensor, skip_special_tokens=True, clean_up_tokenization_spaces=True)
+            for tensor in (queries, responses)
+        )
+        del queries, responses  # Prevent mistakes.
+        text_sequences = [q + r for q, r in utils.zip_(text_queries, text_responses)]
+        sequences, responses = tuple(
+            self.tokenizer(text, return_tensors="pt", padding=True, truncation=True)
+            for text in (text_sequences, text_responses)
+        )
+        reward_outputs = self.reward_model(**sequences)
+        reward_outputs = self.post_reward(reward_outputs, responses.input_ids)
+        ...
+        # 4. 奖励塑形并立刻卸载到 CPU，释放宝贵 GPU 显存
+        shape_reward_outputs = self._shape_reward(
+            rewards=rollouts_batch["rewards"], responses=rollouts_batch["responses"],
+            logprobs=rollouts_batch["logprobs"], ref_logprobs=rollouts_batch["ref_logprobs"],
+        )
+        rollouts_batch_cpu = {key: value.cpu() for key, value in rollouts_batch.items()}
+        rollouts.append(rollouts_batch_cpu)
+
+    # 5. 在循环外合并全批 rollouts，再统一计算 GAE 与优势白化
+    rollouts = common.merge_dict(rollouts, merge_fn=torch.cat)
+    # Estimating advantages outside the loop gives more samples for reward normalization.
+    advantages = self._estimate_advantage(
+        rewards=rollouts["shaped_rewards"].to(self.accelerator.device),
+        values=rollouts["values"].to(self.accelerator.device),
+    )
+    advantages = {key: value.cpu() for key, value in advantages.items()}
+    return {**rollouts, **advantages}</code></pre>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>源码行号（PDF p.13）</th>
+        <th>关键工程手法</th>
+        <th>如果不这么做会出什么事故？</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>L115–125</td>
+        <td><code># Give up dropout throughout</code>：全程 <code>eval()</code>，包括内层训练前向</td>
+        <td>若开启 Dropout，同一条序列在采样时与内层更新第 1 步随机失活的神经元不同，导致 \(\theta = \theta_{\mathrm{old}}\) 时 <code>ratio != 1.0</code>，引入虚假裁剪与方差噪声！现代 LLM RL（PPO/GRPO）几乎一律全局关闭 Dropout。</td>
+      </tr>
+      <tr>
+        <td>L117–122</td>
+        <td><code>_make_fsdp_happy()</code> + <code>unwrap_model(..., keep_fp32_wrapper=True)</code></td>
+        <td>FSDP（全分片数据并行）包装后的模型直接调 <code>.generate()</code>/<code>.respond()</code> 容易触发分片状态死锁或丢掉混合精度 autocast 包装器；所以仅在自回归采样时解包，算 <code>logprobs</code> 时立刻切回 wrapped 模型。</td>
+      </tr>
+      <tr>
+        <td>L155–173</td>
+        <td>先 <code>batch_decode</code> 成纯文本，再重新分词送入 <code>reward_model</code></td>
+        <td>如果策略与奖励模型来自不同词表，必须重分词；但源码里的 <code>TODO(lxuechen)</code> 也警告了它的副作用——像 OPT 这类 tokenizer 会在重分词时自动前置 <code>&lt;bos_token&gt;</code>，稍不留神就会让 token 位置错位。</td>
+      </tr>
+      <tr>
+        <td>L185–186</td>
+        <td>每生成完一个子批立即 <code>value.cpu()</code> 卸载到主机内存</td>
+        <td>7B 模型同时驻留 4 份权重外加 KV Cache，GPU 显存捉襟见肘；把大批次 rollout 张量暂存在 CPU RAM 里，内层按需搬运小批量回 GPU，是单机 8 卡跑通 LLM PPO 的必备生存技。</td>
+      </tr>
+      <tr>
+        <td>L189–196</td>
+        <td>在 rollout 循环<strong>外部</strong>合并全批，再调用 <code>_estimate_advantage</code></td>
+        <td>源码注释一针见血：<em>“Estimating advantages outside the loop gives more samples for reward normalization.”</em> 小批量上算均值方差噪声太大，汇总整个 rollout 批次（如 512 条轨迹）再做白化，方差估计才稳。</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<h2 id="sec-reward-shaping-gae">5 · 奖励塑形与 Bandit 场景下的 \(\GAE\)：两处最反直觉的实战细节</h2>
+
+<p>如果说前面的代码还属于“工程苦力活”，那么 <a class="chip" href="../../lecture_16.pdf#page=14">PDF p.14</a> 与 <a class="chip" href="../../lecture_16.pdf#page=15">PDF p.15</a> 展示的两个短短十几行的函数——<code>_shape_reward</code> 与 <code>_estimate_advantage</code>——则是整个 \(\PPO\) 数学直觉与工程魔改碰撞得最剧烈的地方。</p>
+
+<h3>5.1 <code>_shape_reward</code>：为什么把负的 \(\KL\) 硬生生截断成 \(0\)？（PDF p.14）</h3>
+
+<p>先看 <a class="chip" href="../../lecture_16.pdf#page=14">PDF p.14</a>（<em>PPO in practice – reward shaping</em>）展示的原始代码（第 67–78 行），特别留意那两行直白得令人拍案叫绝的开发者注释：</p>
+
+<pre class="code-block"><code>def _shape_reward(
+    self, rewards: Tensor, responses: Tensor, logprobs: Tensor, ref_logprobs: Tensor
+) -&gt; Dict[str, Tensor]:
+    # For some reason, line below doesn't work.
+    # kl = (logits.softmax(dim=-1) * (logits.log_softmax(dim=-1) - ref_logits.log_softmax(dim=-1))).sum(dim=-1)
+    kl = torch.clamp(logprobs - ref_logprobs, min=0.0)
+    non_score_rewards = -self.kl_ctl.value * kl
+    shaped_rewards = non_score_rewards.clone()
+    # This introduces a small index off by one bug if pad_token_id == eos_token_id.
+    terminal_positions = (responses != self.tokenizer.pad_token_id).sum(dim=1) - 1
+    shaped_rewards[list(range(rewards.size(0))), terminal_positions] += rewards
+    return dict(shaped_rewards=shaped_rewards, non_score_rewards=non_score_rewards, kl=kl)</code></pre>
+
+<p>这段 12 行代码把“理论 \(\KL\)”与“实战 \(\KL\)”之间的沟壑暴露得一览无余：</p>
+
+<ol>
+  <li><strong>宏观结构（High level）</strong>：对长度为 \(T\) 的生成序列 \(y = (y_1, \dots, y_T)\)，每个时间步 \(t\) 先放入逐 token 的 \(\KL\) 惩罚 <code>non_score_rewards</code>，再把完整的序列级标量奖励 <code>rewards</code>（来自 \(\RM\) 或 \(\RLVR\) 验证器）<strong>仅仅加在最后一个非填充词元的位置</strong> <code>terminal_positions</code> 上：
+    <div class="formula">\[
+      r_t^{\mathrm{shaped}} = -\beta\,\mathrm{kl}_t + \mathbb{I}[t = T_{\mathrm{end}}]\cdot R(x, y), \qquad \text{其中 } \mathrm{kl}_t = \max\!\bigl(\log \piold(y_t \mid s_t) - \log \piref(y_t \mid s_t),\; 0\bigr)
+    \]<small>顺便看第 75 行的“坦诚 Bug 注释”：如果 tokenizer 没有单独设置 <code>pad_token_id</code> 而是复用了 <code>eos_token_id</code>（早期 LLaMA/GPT-2 词表极常见！），<code>(responses != pad_token_id).sum(dim=1) - 1</code> 就会把真正的结束符 <code>&lt;eos&gt;</code> 也当成 padding 过滤掉，导致完整奖励 <code>rewards</code> 错位加在了 <code>&lt;eos&gt;</code> 前面一个 token 上！这就是为什么真实代码里通常要为 padding 分配专用 token ID，或基于真实生成长度掩码定位。</small></div>
+  </li>
+  <li><strong>灵魂拷问：为什么要加 <code>torch.clamp(..., min=0.0)</code>？</strong>
+    从定义上看，给定序列 \(y \sim \piold\)，逐 token 的无偏单样本蒙特卡洛 \(\KL\) 估计器是 \(k_1 = \log \piold(y_t \mid s_t) - \log \piref(y_t \mid s_t)\)（其期望确实等于 \(\DKL(\piold \| \piref) \ge 0\)）。然而，<strong>期望非负不代表单个样本非负！</strong>只要在某个词元位置上新策略给出的概率低于参考策略（\(\piold(y_t \mid s_t) < \piref(y_t \mid s_t)\)），差值 \(\log \piold - \log \piref\) 就会变成<strong>负数</strong>。
+    <br>灾难就在这时埋下了伏笔：前面还要乘一个负号 <code>-self.kl_ctl.value * kl</code>！如果不做 <code>min=0.0</code> 截断，负负得正，<strong>策略反而会因为“生成了参考模型认为很常见、但自己给概率极低的词元”而白赚一笔正奖励！</strong>更可怕的是 Tatsu 在幻灯片底部指出的失稳场景（<em>“Helps with stability? If we blow up our model, this prevents kl from diverging”</em>）：假设某次梯度更新把模型权重震坏了，策略开始输出接近均匀随机的乱码，但某些常见停用词（如 <code>the</code>、<code>.</code>）的 \(\log \piold\) 远低于 \(\log \piref\)，不截断的 <code>-beta * (logp - ref_logp)</code> 会给这些崩坏轨迹源源不断发放巨额“反向 \(\KL\) 正奖励”，直接把模型推入不可逆的发散深渊！
+  </li>
+  <li><strong>代价与后续演进</strong>：把负数硬截断成 \(0\)（<code>torch.clamp(..., min=0.0)</code>）确实像一只极其好用的熔断保险丝，保住了稳定，但也让 \(\KL\) 估计变得<strong>有偏（系统性高估真实 \(\KL\)）</strong>。有没有一种估计器，既保证<strong>逐样本处处非负（永不发散）</strong>，又保持<strong>数学期望严格无偏</strong>？请记住这个悬念——在下一模块的 \(\GRPO\) 里，Schulman 的 <code>k3</code> 估计器 \(\frac{\piref}{\pitheta} - \log \frac{\piref}{\pitheta} - 1 \ge 0\) 将给出堪称艺术品的完美答案！</li>
+</ol>
+
+<h3>5.2 <code>_estimate_advantage</code>：Bandit 问题为何还在跑完整 \(\GAE\)，且 \(\gamma=\lambda=1\) 发生了什么？（PDF p.15）</h3>
+
+<p>拿到逐 token 的 <code>shaped_rewards</code> 与 Critic 预测的逐 token 状态价值 <code>values</code> 之后，下一步是计算每个词元位置 \(t\) 应该拿到的优势估计 \(\Ahat_t\)。<a class="chip" href="../../lecture_16.pdf#page=15">PDF p.15</a>（<em>PPO in practice – generalized advantage estimate</em>）直接贴出了 Schulman et al. (2015, arXiv:1506.02438) 的广义优势估计（\(\GAE\)）公式与 AlpacaFarm 第 80–99 行的真实代码：</p>
+
+<div class="formula">\[
+  \Ahat_{t}^{\mathrm{GAE}(\gamma, \lambda)} := \sum_{l=0}^{T-1-t} (\gamma \lambda)^{l}\,\delta_{t+l}^{V}, \qquad \text{其中时序差分残差（TD Error）}\quad \delta_{t}^{V} = r_t + \gamma V(s_{t+1}) - V(s_t)
+\]<small>与 <a class="chip" href="../../lecture_16.pdf#page=15">PDF p.15</a> 公式一致（有限长度 \(T\) 的序列在 \(t \ge T\) 处定义 \(V(s_T) = 0\)）。代码通过从后往前的单次线性扫描即可在 \(\mathcal{O}(T)\) 时间内算完所有时间步的 \(\GAE\)。</small></div>
+
+<pre class="code-block"><code>def _estimate_advantage(self, rewards: Tensor, values: Tensor) -&gt; Dict[str, Tensor]:
+    """Generalized advantage estimation. Reference: https://arxiv.org/abs/1506.02438"""
+    if self.args.whiten_rewards:
+        rewards = torch_ops.whiten(rewards, shift_mean=False)
+    lastgaelam = 0
+    advantages_reversed = []
+    gen_length = self.args.response_len
+    for t in reversed(range(gen_length)):
+        nextvalues = values[:, t + 1] if t &lt; gen_length - 1 else 0.0
+        delta = rewards[:, t] + self.args.gamma * nextvalues - values[:, t]
+        lastgaelam = delta + self.args.gamma * self.args.lam * lastgaelam
+        advantages_reversed.append(lastgaelam)
+    advantages = torch.stack(advantages_reversed[::-1], dim=1)
+    returns = advantages + values
+    advantages = torch_ops.whiten(advantages, shift_mean=True)
+    return dict(returns=returns, advantages=advantages)</code></pre>
+
+<p>请特别注意这两处令人拍案叫绝的细节：</p>
+<ul>
+  <li><strong>两次白化（<code>whiten</code>）为何一个 <code>shift_mean=False</code>、一个 <code>shift_mean=True</code>？</strong>
+    <ul>
+      <li>第 87 行对 <code>rewards</code> 只缩放方差、<strong>不减均值</strong>（<code>shift_mean=False</code>）：如果把逐 token 奖励全部减去均值，会凭空改变每一步的相对回报（例如给所有中间空奖励位置强行加上一个常数偏置，扭曲长度偏好！）；</li>
+      <li>第 98 行对最终 <code>advantages</code> 既减均值又除标准差（<code>shift_mean=True</code>）：保证送进策略梯度的优势值严格零均值、单位方差，稳定不同训练阶段与不同任务尺度下的梯度步长。注意第 97 行 <code>returns = advantages + values</code> 必须在优势白化<strong>之前</strong>算出，否则 Critic 回归的目标 \(\hat{R}_t\) 就会被白化扭曲！</li>
+    </ul>
+  </li>
+  <li><strong>Tatsu 的神来之笔（<a class="chip" href="../../lecture_16.pdf#page=15">PDF p.15</a> 底部原话）</strong>：<em>“Funny detail – this is a bandit problem and gamma=lambda=1 works – this is the reward-to-go vs the value.”</em></li>
+</ul>
+
+<p>这句话值得我们亲手做一次干净利落的代数展开！把 \(\gamma = 1, \lambda = 1\) 代入上面的 \(\GAE\) 求和公式，奇迹立刻发生——这是一个完美的<strong>望远镜求和（Telescoping Sum）</strong>：</p>
+
+<div class="formula">\[
+  \begin{aligned}
+    \Ahat_{t}^{\mathrm{GAE}(1, 1)} &= \sum_{l=0}^{T-1-t} \bigl(r_{t+l} + V(s_{t+l+1}) - V(s_{t+l})\bigr) \\[4pt]
+    &= \bigl(r_t + V(s_{t+1}) - V(s_t)\bigr) + \bigl(r_{t+1} + V(s_{t+2}) - V(s_{t+1})\bigr) + \cdots + \bigl(r_{T-1} + \underbrace{V(s_T)}_{=\,0} - V(s_{T-1})\bigr) \\[4pt]
+    &= \underbrace{\sum_{k=t}^{T-1} r_k}_{\text{未来累积回报 Reward-to-Go } G_t} - \; V(s_t) \\[6pt]
+    &= \Bigl(R(x, y) - \beta \sum_{k=t}^{T-1} \mathrm{kl}_k\Bigr) - V(s_t)
+  \end{aligned}
+\]<small>所有中间状态价值 \(V(s_{t+1}), V(s_{t+2}), \dots, V(s_{T-1})\) 一正一负<strong>精确两两抵消</strong>！当 \(\gamma=\lambda=1\) 时，看似神秘的多步时序差分 \(\GAE\) 瞬间退化成了最纯粹的蒙特卡洛“未来总回报减去当前基线” \(G_t - V(s_t)\)，而且对应的价值回归目标 \(\hat{R}_t = \Ahat_t + V(s_t) = G_t\) 就是从第 \(t\) 步到结尾的真实无偏回报！</small></div>
+
+<p>这个推导彻底捅破了大语言模型里 \(\GAE\) 的窗户纸：</p>
+<ul>
+  <li><strong>为什么 \(\gamma = 1\) 很自然？</strong> 语言生成没有“越早拿到奖励越值钱”的时间折现（你绝不希望模型为了早点拿到结尾的 1 分而胡乱截断推理步骤！），因此几乎所有 LLM RL 实现都固定 \(\gamma = 1.0\)。</li>
+  <li><strong>\(\lambda = 1\) vs \(\lambda = 0.95\) 的真实权衡是什么？</strong>
+    <ul>
+      <li>当 \(\lambda = 1\) 时，优势估计 \(\Ahat_t = G_t - V(s_t)\) <strong>对价值模型误差完全零偏差</strong>（只把 \(V(s_t)\) 当作 Sutton &amp; Barto 意义下的状态基线来减方差），哪怕 Critic 在训练初期还没学准，也不会用错误的自举目标去毒害策略更新！代价是方差稍大。</li>
+      <li>当 \(\lambda < 1\)（例如 InstructGPT / 部分开源实现用的 \(\lambda = 0.95\)）时，中间步的 \(V(s_{t+1})\) 无法完全抵消，相当于在“无偏高方差的蒙特卡洛（\(\lambda=1\)）”与“有偏低方差的单步 TD（\(\lambda=0\)）”之间做指数加权折中。在长思维链（几千 token）上，若 \(\lambda = 0.95\)，经过 100 步后末尾奖励的直接权重 \((0.95)^{100} \approx 0.0059\) 就衰减得几乎看不见了，信用分配完全依赖 Critic 准不准——这也是为什么在长推理 \(\RLVR\) 任务里，训练一个能准确评估几千步前缀价值的 Critic 变得异常困难！</li>
+    </ul>
+  </li>
+</ul>
+
+<div class="diagram-box">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 335" role="img" aria-label="Token 级奖励塑形与 Bandit 场景下 GAE 信用反向传播图解">
+    <defs>
+      <marker id="arr-b1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#605690"/>
+      </marker>
+      <marker id="arr-b2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#1f5a4c"/>
+      </marker>
+    </defs>
+
+    <!-- 顶栏标题 -->
+    <text x="410" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">Token 级奖励塑形（_shape_reward）与 γ = λ = 1 望远镜信用传播</text>
+
+    <!-- 顶部奖励流区域 -->
+    <rect x="20" y="42" width="780" height="82" rx="10" fill="#faf4e1" stroke="#e5dfd0"/>
+    <text x="36" y="62" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#8b691c">逐 Token 塑形奖励 r_t（中间仅 KL 惩罚，末尾叠加完整结果奖 R）</text>
+
+    <!-- Token 节点行 -->
+    <!-- Prompt -->
+    <rect x="36" y="146" width="112" height="44" rx="8" fill="#f3efe5" stroke="#a49a83" stroke-width="1.3"/>
+    <text x="92" y="166" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#4c4636">Prompt x</text>
+    <text x="92" y="182" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">（掩码忽略）</text>
+
+    <!-- y_1 -->
+    <rect x="170" y="146" width="100" height="44" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="220" y="166" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">Token y₁</text>
+    <text x="220" y="182" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">V(s₁)</text>
+
+    <!-- y_2 -->
+    <rect x="296" y="146" width="100" height="44" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="346" y="166" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">Token y₂</text>
+    <text x="346" y="182" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">V(s₂)</text>
+
+    <!-- 省略号 -->
+    <text x="434" y="173" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="18" font-weight="700" fill="#78705d">…</text>
+
+    <!-- y_{T-1} -->
+    <rect x="470" y="146" width="110" height="44" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="525" y="166" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">Token y_{T−1}</text>
+    <text x="525" y="182" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#4c4636">V(s_{T−1})</text>
+
+    <!-- y_T (terminal) -->
+    <rect x="606" y="146" width="174" height="44" rx="8" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="2"/>
+    <text x="693" y="166" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" font-weight="700" fill="#1f5a4c">末尾有效 Token y_T</text>
+    <text x="693" y="182" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#1f5a4c">V(s_T) · 后继 V(s_{T+1}) = 0</text>
+
+    <!-- 奖励胶囊与向下箭头 -->
+    <rect x="172" y="74" width="96" height="36" rx="6" fill="#ffffff" stroke="#a1522c"/>
+    <text x="220" y="90" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">r₁ = −β·kl₁</text>
+    <text x="220" y="104" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">kl₁ ≥ 0</text>
+    <line x1="220" y1="110" x2="220" y2="142" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-b2)"/>
+
+    <rect x="298" y="74" width="96" height="36" rx="6" fill="#ffffff" stroke="#a1522c"/>
+    <text x="346" y="90" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">r₂ = −β·kl₂</text>
+    <text x="346" y="104" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">kl₂ ≥ 0</text>
+    <line x1="346" y1="110" x2="346" y2="142" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-b2)"/>
+
+    <rect x="472" y="74" width="106" height="36" rx="6" fill="#ffffff" stroke="#a1522c"/>
+    <text x="525" y="90" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#a1522c">r_{T−1} = −β·kl</text>
+    <text x="525" y="104" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">中间无结果奖</text>
+    <line x1="525" y1="110" x2="525" y2="142" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr-b2)"/>
+
+    <rect x="606" y="66" width="174" height="48" rx="7" fill="#1f5a4c"/>
+    <text x="693" y="86" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">r_T = −β·kl_T + R(x, y)</text>
+    <text x="693" y="104" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#d9efe6">完整 RM / 验证器标量奖励</text>
+    <line x1="693" y1="114" x2="693" y2="142" stroke="#1f5a4c" stroke-width="2" marker-end="url(#arr-b2)"/>
+
+    <!-- 底部反向 GAE 传播区域 -->
+    <rect x="20" y="212" width="780" height="108" rx="10" fill="#f0edf8" stroke="#cfc8e6"/>
+    <text x="36" y="233" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#605690">GAE 反向递归（for t in reversed(range(T))）</text>
+
+    <!-- 反向传播大箭头 -->
+    <line x1="740" y1="256" x2="184" y2="256" stroke="#605690" stroke-width="2.2" marker-end="url(#arr-b1)"/>
+    <rect x="330" y="242" width="276" height="26" rx="13" fill="#ffffff" stroke="#605690" stroke-width="1.2"/>
+    <text x="468" y="259" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="600" fill="#605690">lastgaelam = δ_t + (γ·λ)·lastgaelam</text>
+
+    <!-- 底部左右两张结论卡 -->
+    <rect x="36" y="276" width="360" height="34" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="216" y="297" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="600" fill="#1f5a4c">γ = λ = 1：中间 V 精确抵消 → A_hat_t = G_t − V(s_t)（无偏）</text>
+
+    <rect x="414" y="276" width="370" height="34" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1"/>
+    <text x="599" y="297" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="600" fill="#a1522c">λ &lt; 1（如 0.95）：长 CoT 末尾奖励指数衰减，高度依赖 Critic</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 1-3 · Token 级奖励塑形与 \(\GAE\) 信用反向传播机制（对应 <a class="chip" href="../../lecture_16.pdf#page=14">PDF p.14</a>–<a class="chip" href="../../lecture_16.pdf#page=15">p.15</a>）。</strong>在 Bandit 化的语言生成设定下，全部结果奖励集中在末尾有效 token <code>y_T</code>；当 \(\gamma=\lambda=1\) 时，\(\GAE\) 递归退化为末尾奖励无衰减回传至每个词元，仅用当前 Critic 估值 \(V(s_t)\) 作基线减方差。</div>
+</div>
+
+<hr>
+
+<h2 id="sec-ppo-diagnostics">6 · \(\PPO\) 健康训练曲线诊断：在 Bandit 设定下你应该看到什么</h2>
+
+<p>终于到了把训练脚本丢上集群跑起来的一刻。很多初学者调传统 Atari / 机器人 PPO 时习惯了“曲线大起大落、甚至中途腰斩”的过山车体验，但在语言模型 \(\PPO\) 里，Tatsu 在 <a class="chip" href="../../lecture_16.pdf#page=16">PDF p.16</a>（<em>What do you expect to see in PPO?</em>）给出了一个极其令人安心的工程判断：<strong>“This is a bandit setting, you expect reasonable training curves.”</strong>——因为没有复杂的环境状态跃迁与稀疏探索迷宫，只要代码没写错、超参没炸，语言模型 \(\PPO\) 的核心监控指标应当呈现出非常平滑、可解释的趋势！</p>
+
+<p>让我们仔细核对 <a class="chip" href="../../lecture_16.pdf#page=16">PDF p.16</a> 上截取的三张真实 Weights &amp; Biases（W&amp;B）运行曲线（对应 7B LLaMA 的两组 3-epoch 对照实验 <code>rlhf_llama_7b_regen_v7_3ep_v5</code> 蓝线与 <code>v6</code> 绿线，横轴约 0–400 步）：</p>
+
+<div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>面板位置（PDF p.16）</th>
+        <th>W&amp;B 真实指标名与幻灯片顶标</th>
+        <th>健康轨迹数值读数（0 → 400 步）</th>
+        <th>背后物理含义与对比观察</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>左图</strong></td>
+        <td>W&amp;B：<code>objective/kl_sum_seq</code><br>（注：幻灯片顶标写 <em>Increasing overall rewards</em>，与下方实贴的序列累计 \(\KL\) 图略有错配）</td>
+        <td>蓝线（v5）：\(0 \to \approx 14\text{–}15\) 平稳横盘；<br>绿线（v6）：\(0 \to \approx 50\text{–}60\) 并在 150 步后进入高位震荡平台</td>
+        <td>序列总 \(\KL\) 散度 \(\sum_t \mathrm{kl}_t\) 从零平滑抬升并受控收敛——说明策略确实在偏离 \(\piref\) 去学新行为，同时 <code>kl_ctl</code> 与截断稳压阀成功阻止了 \(\KL\) 指数爆炸（绿线 \(\KL\) 约束较松，因此探索步子比蓝线更大）。</td>
+      </tr>
+      <tr>
+        <td><strong>中图</strong></td>
+        <td>W&amp;B：<code>objective/rewards</code><br>顶标：<em>Incl. reward model</em></td>
+        <td>起点约 \(2.3\)；<br>蓝线（v5）稳步爬升至约 \(3.2\)；<br>绿线（v6）稳步爬升至约 \(3.8\text{–}4.0\)</td>
+        <td>原始奖励模型打分持续、单调、低噪地上涨。对照左图可见典型的 \(\KL\)–Reward 帕累托权衡：允许更大 \(\KL\) 预算的绿线（v6）换来了更高的代理奖励分（当然在 \(\RLHF\) 中需警惕高 \(\KL\) 下的过优化，而在 \(\RLVR\) 中则意味着真实解题率持续攀升）。</td>
+      </tr>
+      <tr>
+        <td><strong>右图</strong></td>
+        <td>W&amp;B：<code>objective/non_score_rewards</code><br>顶标：<em>Negative KL rewards</em></td>
+        <td>起点 \(0\)；<br>蓝线（v5）快速下探至约 \(-1.3 \sim -1.5\) 后企稳；<br>绿线（v6）平滑下探至约 \(-1.0 \sim -1.1\) 后企稳</td>
+        <td>这就是 <code>_shape_reward</code> 输出的逐序列负 \(\KL\) 惩罚项 \(-\beta \sum_t \mathrm{kl}_t\)（因为经过了 <code>min=0.0</code> 截断，所以整条曲线严格位于 \(0\) 轴下方！）。注意蓝线虽然 \(\KL\) 散度更小，但负惩罚更深，说明蓝线使用了更大的 \(\KL\) 惩罚系数 \(\beta\)。</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="warn">
+  <span class="tag">工程排错手册 · 当你的 PPO 曲线“长歪了”，第一时间查什么？</span>
+  如果你在复现 \(\PPO\) 时没有看到上面那种平滑稳健的 Bandit 曲线，可以按以下四条症状秒级定位根因：
+  <ol>
+    <li><strong>症状 1：<code>kl_sum_seq</code> 垂直起飞突破几百，<code>non_score_rewards</code> 砸穿地板，模型开始吐乱码</strong> → 检查学习率是否过大（LLM PPO 学习率通常极小，在 \(10^{-6}\) 量级）、检查 <code>_shape_reward</code> 是否漏了非负保护或用了不稳定的单样本 \(k_1\) 估计器、检查内层 <code>noptepochs</code> 是否过多导致策略单轮漂移过远。</li>
+    <li><strong>症状 2：第 1 步 <code>pg_clipfrac</code> 就高达 <code>0.3–0.8</code>（健康值通常在 <code>0.02–0.15</code>）</strong> → 99% 是工程对齐 Bug！立刻检查：是否忘了全局 <code>eval()</code> 关闭 Dropout？外层采样与内层前向的 <code>temperature</code> 是否一致？padding 位置的掩码（<code>mask</code>）是不是把无效 token 算进了 <code>ratio</code>？</li>
+    <li><strong>症状 3：<code>objective/rewards</code> 长期躺平不动，同时 <code>vf_loss</code> 居高不下</strong> → Critic（价值模型）初始化太差（比如用随机初始化的线性头直接配合大步长更新），导致早期优势 \(\Ahat_t\) 全是噪声，把策略的预训练能力先给冲毁了！实战中常用奖励模型权重初始化 Critic，或在策略解锁前先单独预热（warmup）若干步 Critic。</li>
+    <li><strong>症状 4：<code>objective/rewards</code> 突然脉冲飙升，但人工抽检回复全是重复短语或截断废话</strong> → 检查 <code>terminal_positions</code> 定位是否遇到 <code>pad_token_id == eos_token_id</code> 越界、检查未正常结束（超过最大长度）的回复是否没有施以惩罚（AlpacaFarm 的 <code>post_reward</code> 会专门处理截断样本！）。</li>
+  </ol>
+</div>
+
+<p>至此，我们已经把真实世界里的 \(\PPO\) 从头到脚拆了个底朝天。你此刻应该能切身体会到 Tatsu 在讲义中的复杂心情：一方面，\(\PPO\) 在 Bandit 设定下只要调通就能跑出极其漂亮、胜率超过 ChatGPT 的曲线；但另一方面，为了撑起这台精密机器，你必须维护一套极其娇气的<strong>价值网络（Critic）</strong>——它吃掉与策略同等量级的显存和计算量、需要单独预热和双边裁剪、在长思维链上还要纠结 \(\GAE\) 的 \(\lambda\) 偏差方差权衡，外加几十个稍不留神就会炸锅的实现细节。<strong>能不能把那个又重又难侍候的价值模型彻底砍掉，只保留干净的在线策略梯度？</strong>这正是下一模块 <strong>\(\GRPO\) 与 \(\DrGRPO\)</strong> 要掀起的算法革命！</p>
+
+<hr>
+
+<h2 id="sec-quiz">7 · 分层自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary><strong>[基础 · 范式动机]</strong> 结合 <a class="chip" href="../../lecture_16.pdf#page=2">PDF p.2</a>–<a class="chip" href="../../lecture_16.pdf#page=3">p.3</a>，为什么说“把 \(\RLHF\) 算力加大 100 倍”也训不出 o1/R1，而 \(\RLVR\) 却能让训练算力与测试时思考算力同步扩展？\(\RLVR\) 是否就绝对不存在 Reward Hacking？</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p>1. <strong>\(\RLHF\) 的死结在于 Proxy–Gold 过优化（Goodhart 定律）</strong>：Gao et al. (2022) 证明，任何有限参数量的代理奖励模型 \(r_{\phi}\) 都只是人类真实偏好的粗糙近似；当 \(\RL\) 优化把策略推向高 \(\KL\) 区域时，Proxy 分数单调上升，但真实 Gold 质量先升后降，策略学会的是利用奖励模型的盲区（如啰嗦格式、阿谀奉承）而非提升推理水平。</p>
+      <p>2. <strong>\(\RLVR\) 的突破在于精确验证器</strong>：在数学、代码、形式化证明（Lean）、围棋等领域，验证器直接给出与真实任务目标一致的确定性信号 \(R_{\mathrm{verifier}} \equiv R_{\mathrm{gold}}\)，策略无法靠语言风格糊弄过关，只能通过发展更深的思维链、验算与纠错来拿分，因此训练算力和测试时思考算力（如 o1 在 AIME 上从 20% 升至 75%）都能干净扩展。</p>
+      <p>3. <strong>边界提醒</strong>：\(\RLVR\) 并非绝对免疫 Reward Hacking。如果题目是选择题/判断题（模型可猜答案碰运气，见模块 4 Kimi k1.5）或者代码单元测试不完备、沙盒隔离不严（模型硬编码测试用例甚至篡改测试脚本），策略依然会寻找捷径钻空子。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary><strong>[代码审计 · 损失与掩码]</strong> 在 AlpacaFarm 的 <code>compute_loss</code>（<a class="chip" href="../../lecture_16.pdf#page=12">PDF p.12</a>）与 <code>rollout</code>（<a class="chip" href="../../lecture_16.pdf#page=13">PDF p.13</a>）中：(a) 为什么策略损失用 <code>torch.maximum</code> 而论文目标用 \(\min\)？(b) 为什么全程执行 <code>self.policy.eval()</code> 关闭 Dropout？(c) 为什么 <code>loss</code> 里没有传统 RL 的显式熵奖励项？</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p><strong>(a)</strong> 论文中的 PPO-Clip 是要<strong>最大化</strong>的目标 \(L = \min(\rho A,\, \clip(\rho, 1-\epsilon, 1+\epsilon)A)\)。PyTorch 优化器执行<strong>最小化</strong>，对目标整体取负号后利用恒等式 \(-\min(a, b) = \max(-a, -b)\)，所以代码中必须对 <code>-advantages * ratio</code> 与 <code>-advantages * clamp(ratio, ...)</code> 取 <code>torch.maximum</code>，确保当动作概率朝着优势方向越过裁剪边界时选中梯度为零的悲观分支。</p>
+      <p><strong>(b)</strong> Dropout 在每次前向传播时随机置零不同神经元。如果开启 Dropout，即使内层第 1 步策略参数完全等于旧参数（\(\theta = \theta_{\mathrm{old}}\)），重新算出的 <code>logprob</code> 也会与外层缓存的 <code>old_logprob</code> 不同，使得 \(\rho_t = \exp(\log p - \log p_{\mathrm{old}}) \neq 1\)，直接触发虚假裁剪并注入大量梯度噪声。</p>
+      <p><strong>(c)</strong> 在大语言模型后训练中，模型从预训练/SFT 继承了极高熵的语言分布，且奖励塑形中已包含指向参考策略 \(\piref\) 的逐 token \(\KL\) 惩罚，天然起到了防止策略过早坍塌到单一输出的作用，因此通常省略传统从零训练 RL 所需的显式熵奖励项。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary><strong>[定量分析 · KL 截断稳压阀]</strong> 假设某步采样到了一个低概率词元，使得当前策略 \(\log \piold(y_t \mid s_t) = -8.0\)，而参考策略 \(\log \piref(y_t \mid s_t) = -2.0\)，\(\KL\) 系数 \(\beta = 0.05\)。对比<strong>不截断</strong>的 <code>-beta * (logp - ref_logp)</code> 与 AlpacaFarm <code>_shape_reward</code>（<a class="chip" href="../../lecture_16.pdf#page=14">PDF p.14</a>）的 <code>-beta * clamp(logp - ref_logp, min=0.0)</code> 给出的奖励值，并解释这为何关系到训练生死。</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p>此处 \(\log \piold - \log \piref = -8.0 - (-2.0) = -6.0 < 0\)。</p>
+      <ul>
+        <li><strong>若不截断</strong>：该词元获得的“\(\KL\) 奖励”为 \(-0.05 \times (-6.0) = \mathbf{+0.30}\)！也就是说，仅仅因为新策略在这个词元上把概率搞得比参考模型低了 \(e^{6} \approx 403\) 倍，系统竟然<strong>反过来奖赏了它 \(+0.30\) 分</strong>！如果模型权重因大梯度震荡开始崩坏并吐出乱码，大量词元都会出现 \(\log \piold \ll \log \piref\)，不截断的负 \(\KL\) 惩罚会变成巨大的正奖励黑洞，加速策略彻底发散。</li>
+        <li><strong>AlpacaFarm 截断后</strong>：<code>clamp(-6.0, min=0.0) = 0.0</code>，该处惩罚为 \(\mathbf{0.0}\)，绝不会发放“反向奖励”。代价是该单样本估计器有偏（系统性偏高）；而在模块 2 的 \(\GRPO\) 中，Schulman <code>k3</code> 估计器 \(e^{6} - 6 - 1 \approx 396.4 \ge 0\) 将同时做到“严格非负”与“期望无偏”。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary><strong>[代数推导 · GAE 退化与白化顺序]</strong> 已知长度为 \(T\) 的序列仅在末步 \(t = T-1\) 收到外部标量奖励 \(R\)，每步收到 \(\KL\) 惩罚 \(-\beta \mathrm{kl}_t\)，且末步之后 \(V(s_T) = 0\)。(a) 证明当 \(\gamma = \lambda = 1\) 时，\(\Ahat_t^{\mathrm{GAE}(1,1)}\) 与所有中间步 Critic 预测 \(V(s_{t+1}), \dots, V(s_{T-1})\) 完全无关；(b) 解释 AlpacaFarm 的 <code>_estimate_advantage</code>（<a class="chip" href="../../lecture_16.pdf#page=15">PDF p.15</a>）为何必须先算 <code>returns = advantages + values</code> 再做 <code>advantages = whiten(advantages, shift_mean=True)</code>？</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p><strong>(a) 望远镜相消证明</strong>：代入 \(\gamma = 1, \lambda = 1\)，有 \(\delta_{t+l}^V = r_{t+l} + V(s_{t+l+1}) - V(s_{t+l})\)，故
+      \[
+        \Ahat_t^{\mathrm{GAE}(1,1)} = \sum_{l=0}^{T-1-t} r_{t+l} + \sum_{l=0}^{T-1-t}\bigl(V(s_{t+l+1}) - V(s_{t+l})\bigr) = \Bigl(R - \beta \sum_{k=t}^{T-1}\mathrm{kl}_k\Bigr) + V(s_T) - V(s_t) = G_t - V(s_t).
+      \]
+      所有中间项 \(+V(s_{k})\) 与 \(-V(s_k)\)（\(k = t+1, \dots, T-1\)）精确抵消，因此只剩当前步的价值基线 \(V(s_t)\)！</p>
+      <p><strong>(b) 白化顺序的致命性</strong>：Critic 的回归目标必须是<strong>原始物理尺度下的真实回报估计</strong> \(\hat{R}_t = \Ahat_t^{\text{raw}} + V(s_t)\)（当 \(\gamma=\lambda=1\) 时就是真实的 \(G_t\)）。如果颠倒顺序、先把 <code>advantages</code> 白化成了均值 0 方差 1 的无量纲 z-score 再加回 <code>values</code>，那么 \(\hat{R}_t\) 就不再逼近真实回报 \(G_t\)，Critic 会把一个量纲完全错乱的目标当成真值去拟合，导致价值网络彻底失真。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary><strong>[综合排错 · 曲线诊断]</strong> 一名同学复现 7B 模型 \(\PPO\) 时观察到以下异常：第 1 个外层步刚进内层优化，<code>pg_clipfrac</code> 就立刻冲到 <code>0.45</code>，紧接着第 10 步后 <code>objective/kl_sum_seq</code> 垂直冲破 <code>300</code>，并且 <code>objective/rewards</code> 反而急剧跌向负值。结合本模块解剖的全部 AlpacaFarm 源码，请列出最可能的 3 个工程 Bug 及对应的定位检查项。</summary>
+    <div class="answer">
+      <span class="tag">解析</span>
+      <p>第 1 个外层步刚进入内层优化时，\(\pitheta\) 与 \(\piold\) 理论上几乎完全相同，健康运行的 <code>pg_clipfrac</code> 在第 1 个 minibatch 必须严格等于 <code>0.0</code>（整轮下来也通常 \(< 0.15\)）。一上来就飙到 <code>0.45</code> 说明 <code>ratio = exp(logprob - old_logprob)</code> 在参数尚未更新时就已经严重偏离 \(1.0\)，最可能的三大工程 Bug 为：</p>
+      <ol>
+        <li><strong>温度参数不匹配</strong>：外层 <code>respond()</code> 用了 <code>temperature=0.7</code> 或 <code>1.0</code> 采样并算 <code>old_logprob</code>，而内层 <code>compute_loss</code> 算新 <code>logprob</code> 时漏传了 <code>temperature</code>（默认按 \(1.0\) 算），导致每个 token 的 <code>logprob - old_logprob</code> 出现系统性偏移。</li>
+        <li><strong>未全局关闭 Dropout 或 padding 掩码错位</strong>：内层把 <code>self.policy</code> 切回了 <code>train()</code> 模式开启了 Dropout，或者算 <code>pg_loss</code> 与 <code>pg_clipfrac</code> 时没有用 response 掩码屏蔽 prompt 与 pad 位置。</li>
+        <li><strong>梯度累积失效 / 学习率过大</strong>：忘了把优化器过 <code>accelerator.prepare</code> 导致每个微批次都在偷偷 <code>optimizer.step()</code>，使得实际步数暴增、策略在单轮内层循环里剧烈漂移，进而引发 \(\KL\) 失控突破 300 且奖励崩盘。</li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="index.html"><span class="dir">← 返回总览</span>⌂ 总览与路线</a>
+  <a class="next" href="module_02.html"><span class="dir">下一模块 →</span>2 · GRPO 原理与 Dr. GRPO 数学修正：去 Critic、基线与长度偏置</a>
+</div>
+
+</div></main>
+</body>
+</html>

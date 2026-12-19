@@ -1,0 +1,1017 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · 大规模 RL 系统架构、扩展曲线与负梯度消融（Kimi Infra） · CS336 Lecture 16</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L16</a><span>后训练 2：可验证奖励强化学习（RLVR）深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 核心算法深剖：PPO 实战代码、GRPO 与 Dr. GRPO</div>
+    <a href="module_01.html">1 · 从 GPT-3.5 到 o1/R1：RLVR 动机与 PPO 真实代码剖析</a>
+    <a href="module_02.html">2 · GRPO 原理与 Dr. GRPO 数学修正：去 Critic、基线与长度偏置</a>
+    <div class="nav-group">第二部分 · 标杆推理模型案例：DeepSeek-R1 与 Kimi k1.5</div>
+    <a href="module_03.html">3 · DeepSeek-R1-Zero 与 R1 全流程解密：Aha Moment、蒸馏与失败复盘</a>
+    <a href="module_04.html">4 · Kimi k1.5 算法解密：镜像下降 RL、长度惩罚与课程采样</a>
+    <a href="module_05.html" class="active">5 · 大规模 RL 系统架构、扩展曲线与负梯度消融（Kimi Infra）</a>
+    <div class="nav-group">第三部分 · Qwen 3 混合思考、智能体 RL 与全讲总复盘</div>
+    <a href="module_06.html">6 · Qwen 3 推理后训练全景：思考模式融合与测试时扩展</a>
+    <a href="module_07.html">7 · 前沿跃迁：Qwen 3 Coder Next 与大规模 Agentic RL 工程</a>
+    <a href="module_08.html">8 · RLVR 全局纵览：算法与模型总对照、核心定律与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 16 (Tatsu Hashimoto)<br><a href="../../lecture_16.pdf">原始 PDF · 61 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a> · <a href="../site_l15/index.html">L15</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 16 · 模块 5（PDF p.45–48）</div>
+<h1>大规模 RL 系统架构、扩展曲线与负梯度消融（Kimi Infra）</h1>
+<p class="lede">学完模块 4 的 Kimi k1.5 镜像下降 \(\RL\) 公式、长度奖励与课程采样后，纸面上的算法似乎已经足够优雅——只要给够算力，不断采样、判分、算梯度，模型就能学会 32K 甚至 128K token 的长思维链？<strong>如果你真的把这套公式直接丢进千卡集群裸跑，90% 的 GPU 算力会在第一天就白白烧在“空转等待”上！</strong>在 \(\RLVR\) 时代，<strong>系统吞吐与利用率本身就是算法扩展律的天花板</strong>：同策略（On-policy）强化学习强迫训练集群在每一步都停下来做极慢的自回归解码，训练框架（Megatron）与推理引擎（vLLM）的内存布局水火不容，而一条动辄 30,000 token 的超长思维链“拖油瓶（Straggler）”足以让几百张 GPU 集体干等！本模块逐页解剖 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45–48</a>，深入 Kimi k1.5 工业级 \(\RL\) 基础设施的心脏——<strong>部分展开（Partial Rollout）</strong>、<strong>Megatron ↔ vLLM 混合部署与 Mooncake 权重闪传（Hybrid Deployment + Checkpoint Engine）</strong>，再通过小模型纯数学 \(\RL\) 缩放曲线见证“算力—长度—跨学科推理泛化”的惊人协同，最后用一组针锋相对的消融实验回答强化学习最根本的方法论拷问：<strong>我们能否扔掉棘手的 \(\RL\) 负梯度，只靠模仿正确样本（专家迭代 / ReST / \(\RFT\)）达到同样高度？</strong></p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-bottlenecks">为何大规模在线 RL 系统极难跑满算力？四大系统瓶颈深剖（PDF p.45）</a></li>
+    <li><a href="#sec-partial-rollout">Kimi k1.5 破局一：异步 Master 调度与部分展开（Partial Rollout）消除长尾气泡（PDF p.45）</a></li>
+    <li><a href="#sec-hybrid-deploy">Kimi k1.5 破局二：Megatron ↔ vLLM 混合部署、Checkpoint Engine 与 Mooncake 闪传（PDF p.46）</a></li>
+    <li><a href="#sec-scaling">RL 扩展律与跨领域泛化奇迹：纯数学小模型的 8 项基准缩放曲线（PDF p.47）</a></li>
+    <li><a href="#sec-ablation">终极方法论消融：在线 RL 负梯度 vs 专家迭代（ReST / RFT）（PDF p.48）</a></li>
+    <li><a href="#sec-quiz">本模块分级自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-bottlenecks">1 · 为何大规模在线 RL 系统极难跑满算力？四大系统瓶颈深剖</h2>
+
+<p>翻开 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a>（<em>RL Infra</em>），Tatsu Hashimoto 开宗明义地写下一句在学术论文里常常被一笔带过、在前沿实验室却决定生死的话：<strong>“Systems and utilization aspects of RL are very important.”</strong>（强化学习的系统与集群利用率层面至关重要。）如果说预训练（Pretraining）和监督微调（\(\SFT\)）的工程核心是把一个规则、致密、计算密集（Compute-bound）的大矩阵乘法流水线压榨到 50%+ MFU（模型算力利用率），那么<strong>长思维链在线 \(\RLVR\)</strong> 几乎把预训练系统的所有友好假设全部掀翻了！</p>
+
+<p>对照 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a> 列出的核心痛点，再结合 Kimi k1.5 论文中异步奖励验证的实际负载，我们可以把大规模在线 \(\RL\) 的效率地狱精准拆解为<strong>四大系统瓶颈</strong>：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>系统瓶颈</th>
+      <th>底层硬件与算法物理根源</th>
+      <th>量化灾难后果（为何 MFU 暴跌）</th>
+      <th>串联前序课程与 Kimi 破局手段</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>瓶颈一：同策略 Rollout = 极慢的自回归推理</strong><br><small>On-policy = rollouts → slow inference</small></td>
+      <td>预训练一次前向可以并行处理全部 \(L\) 个 token（计算密集型）；而在线 \(\RL\) 必须用最新策略 \(\pi_{\theta_k}\) <strong>逐 token 自回归生成</strong>完整思维链。每吐出 1 个 token，GPU 都要把整个模型参数（数百 GB）与不断膨胀的 KV Cache 从 HBM 搬进 SRAM 一遍！</td>
+      <td>算术强度（Arithmetic Intensity）极低，彻底落入<strong>显存带宽瓶颈（Memory-bandwidth bound）</strong>。在典型长 \(\CoT\) \(\RL\) 训练中，<strong>70%–85% 的总墙钟时间（Wall-clock time）都耗费在 Rollout 采样阶段</strong>，而非反向传播！</td>
+      <td>直连 <a href="../site_l10/index.html">Lecture 10（推理系统）</a>：必须调用专用高性能推理引擎（vLLM / PagedAttention / Continuous Batching / FP8 KV Cache），绝不能用原生训练代码 <code>model.generate()</code> 硬跑！</td>
+    </tr>
+    <tr>
+      <td><strong>瓶颈二：长思维链导致极端的“木桶长尾等待”</strong><br><small>Long CoTs make batches very uneven</small></td>
+      <td>在数学与竞赛代码推理中，同一批题目（甚至同一题目的 \(G\) 条采样！）的回答长度方差极大：简单题 500–2,000 token 就结束，少数极难题或陷入反复回溯的轨迹会一路狂飙到 <strong>16,000–32,000+ token</strong>（见后文 p.47 橙色阴影带！）。</td>
+      <td>在标准同步 \(\RL\) 循环中，所有 GPU 必须等待当前 batch 里<strong>最长那一条轨迹（Straggler）</strong>吐完 <code>&lt;/eos&gt;</code> 后才能统一进入训练更新。若 95% 样本在 3K token 结束、1 条拖尾跑满 32K token，后 90% 的采样时间里集群都在低批量空转！</td>
+      <td>Kimi k1.5 标志性创新：<strong>部分展开（Partial Rollout）</strong> + 重复早停检测（Repeat Early Stop），用硬性迭代长度预算把超长轨迹跨轮切分续跑！</td>
+    </tr>
+    <tr>
+      <td><strong>瓶颈三：训练与推理双引擎割裂与显存/权重切换开销</strong><br><small>Switching training ↔ rollouts = different frameworks</small></td>
+      <td>分布式训练依赖 <strong>Megatron-LM</strong>（张量并行 TP + 流水线并行 PP + 数据并行 DP + ZeRO 优化器分片）；高吞吐推理依赖 <strong>vLLM / SGLang</strong>（不同的权重切分格式、PagedAttention 显存池、CUDA Graph）。两套系统无法直接共用同一套内存布局！</td>
+      <td>若双引擎同时常驻 GPU，显存直接爆掉（Policy + Ref + Gradients + AdamW + KV Cache）；若通过磁盘落盘检查点（Checkpoint to Disk）切换，千亿参数每次同步动辄耗时数分钟，彻底杀死在线 \(\RL\) 迭代频率！</td>
+      <td>Kimi k1.5 <strong>混合部署框架（Hybrid Deployment）</strong>：Megatron Offload → vLLM <code>Dummy Start</code> → <strong>Checkpoint Engine + Shared Memory / Mooncake RDMA</strong> 毫秒/秒级直传权重！</td>
+    </tr>
+    <tr>
+      <td><strong>瓶颈四：异构外部验证器与沙盒长尾延迟</strong><br><small>Heterogeneous Reward Models &amp; Sandboxes</small></td>
+      <td>\(\RLVR\) 的奖励并非简单查表：数学题可能要调用 800k 精训的 \(\CoT\) 等价判题模型（见模块 4 p.44），视觉/K-12 需要多模态评估，代码题更必须在<strong>隔离容器沙盒</strong>里编译并执行几十上百个单元测试（且可能遇到死循环、OOM、恶意系统调用）。</td>
+      <td>如果把代码编译/沙盒执行同步阻塞在 GPU Rollout 进程中，昂贵的 H100/H800 GPU 会为了等 CPU 沙盒跑 5 秒 Python 超时而大面积闲置！</td>
+      <td><strong>解耦异步奖励服务集群</strong>：Master 节点将轨迹通过异步 <code>eval request</code> 派发给独立的 CPU 代码沙盒执行池与专用 Reward Models 服务，GPU 零阻塞！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="insight">
+  <span class="tag">定量直觉 · 算一笔“木桶长尾气泡（Straggler Bubble）”的算力账</span>
+  <p>假设一次在线 \(\RL\) 迭代要生成 \(B = 1024\) 条轨迹，其中绝大部分轨迹在均值 \(\bar{L} = 3{,}000\) token 左右自然结束，但因为长尾分布（例如重尾的自我验证或死胡同反复试错），有 3 条轨迹一路跑到了上限 \(L_{\max} = 32{,}000\) token。在没有部分展开（Partial Rollout）的同步批处理下，如果假设解码吞吐受限于尾端极小并发度，整个采样阶段的时间由最慢轨迹决定，近似正比于 \(L_{\max}\)，而集群完成的真实有效 token 总量正比于 \(B \cdot \bar{L}\)。我们来估算极端同步等待下的<strong>理想吞吐利用率上限</strong>：</p>
+  <div class="formula">
+    \[
+    \text{Sync Rollout Utilization} \;\approx\; \frac{\bar{L}}{L_{\max}} \;=\; \frac{3{,}000}{32{,}000} \;\approx\; 9.4\%
+    \]
+    <small>即使把 Continuous Batching 带来的后期单 token 加速算进去，只要一条 32K 长尾轨迹独占着时间轴后 90% 的步数，整个集群的训练端 GPU 也必须原地干等，<strong>超过 70%–85% 的计算周期都会蒸发在长尾气泡里！</strong></small>
+  </div>
+  <p>这正是为什么 Tatsu 在 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a> 一针见血地指出：<strong>你把算法里的梯度公式改得再花哨，如果系统利用率只有 10%，你就比系统利用率 80% 的对手慢了整整 8 倍——在同样的 GPU 预算下，对手能多跑 8 倍的 \(\RL\) 迭代步数！</strong></p>
+</div>
+
+<h2 id="sec-partial-rollout">2 · Kimi k1.5 破局一：异步 Master 调度与部分展开（Partial Rollout）消除长尾气泡</h2>
+
+<p>为了把上述四大瓶颈逐一击破，Kimi k1.5 设计了一套高度解耦的<strong>中心协调式异步 \(\RL\) 架构</strong>，并发明了后来被几乎所有主流开源 \(\RL\) 框架（如 verl、OpenRLHF、AReaL）奉为圭臬的核心技术——<strong>部分展开（Partial Rollout）</strong>。让我们严格对照 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a> 下方的原图 <strong>(a) System overview</strong> 与 <strong>(b) Partial Rollout</strong>，把每一个组件与箭头彻底读透！</p>
+
+<h3>2.1 全局数据流与控制流剖析（PDF p.45 图 a）</h3>
+<ul>
+  <li><strong>Trainer Workers（训练工作节点组）</strong>：内部维护可更新的 <strong>Policy Model</strong>（策略模型 \(\pitheta\)）与冻结的 <strong>Reference Model</strong>（参考模型 \(\piref\)，用于 Kimi 镜像下降目标中的 \(\KL\) 正则项；参见模块 4）。它们接收来自 Master 的已打分 <code>training data</code>，执行本地 <code>gradient update</code>，再沿加粗实线 <code>weight flow</code> 将最新策略权重高效广播给 <code>Rollout Workers</code>。</li>
+  <li><strong>Rollout Workers（采样推理工作节点组）</strong>：专注运行高吞吐自回归解码，产出 <code>rollout trajectories</code> 并沿细实线 <code>data flow</code> 汇报给中心调度器 <code>Master</code>。</li>
+  <li><strong>Master（中央调度大脑）与 Replay Buffer（回放缓冲区）</strong>：Master 是整个系统的流量枢纽，双向连接 <strong>Replay Buffer</strong>（既暂存尚未跑完的半成品轨迹，也按课程学习权重 \((1 - \text{success rate})\) 组织待训完整轨迹），并负责把完成生成的轨迹组装成 <code>training data</code> 喂给 Trainer Workers。</li>
+  <li><strong>Reward Models（多模态/多领域异构奖励验证服务）</strong>：仔细看 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a> 左下角方框内的四个蓝底模块——<strong><code>Code</code>、<code>Math</code>、<code>K-12</code>、<code>Vision</code></strong>！这提醒我们 Kimi k1.5 是原生多模态推理模型：Master 发出异步 <code>eval request</code> 后，代码题进入独立容器沙盒执行测试用例，数学题进入规则验证器 + 800k \(\CoT\) 等价判题器，K-12 与视觉题进入对应专用验证管线，全程与 GPU 解耦！</li>
+</ul>
+
+<h3>2.2 部分展开（Partial Rollout）机制详解（PDF p.45 图 b）</h3>
+<p>既然“一条 32K 长尾轨迹拖垮整个同步批次”是最大罪魁祸首，Kimi k1.5 的破局思路既大胆又优雅：<strong>不要强迫一条超长推理链必须在单次迭代里一口气生成完毕！</strong>相反，我们为每次迭代（<code>iteration N</code>）设定一个<strong>固定的单轮展开长度上限（Rollout Token Budget，例如 8K 或 16K token）</strong>。请严格对照 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a> 右下角原图 (b) 的三种终止标记（同时留意原图左侧一处微小拼写笔误：论文原图将 <em>prompt set</em> 误拼为 <code>promt set</code>）：</p>
+
+<ol>
+  <li><strong>入口双源混合</strong>：进入第 \(N\) 轮 <code>rollout worker</code> 的任务来自两条管道——一部分是新抽样的题目（<code>from prompt set</code>），另一部分则是上一轮（Iteration \(N-1\)）没跑完、暂存在 <code>Replay Buffer</code> 里的<strong>半成品前缀（<code>partial rollout</code>）</strong>！</li>
+  <li><strong>轨迹的三种命运（严格对照图例三符号）</strong>：
+    <ul>
+      <li><strong><code>● normal stop</code>（正常结束）</strong>：轨迹在单轮预算内顺利生成了 <code>&lt;/eos&gt;</code>，完整推理链立即送往 Master → Reward Models 判分并进入本轮训练批！</li>
+      <li><strong><code>× repeat, early stop</code>（重复早停）</strong>：推理系统实时监测到模型陷入无意义的复读机死循环（Repetition collapse），不等它白烧完 32K 预算，<strong>当场强行掐断终止</strong>，立刻释放显存槽位并直接判负分或剔除，节省巨量无效算力！</li>
+      <li><strong><code>◇ cut by length</code>（达预算截断，存为部分展开）</strong>：一条正在认真深入思考的高难度长轨迹撞到了本轮预算天花板，仍未输出最终答案！此时系统<strong>既不丢弃它，也不让全集群苦等它</strong>，而是沿着虚线 <code>save for partial rollout</code> 把它当前已生成的 token 序列（前缀状态）安全存入 <code>Replay Buffer</code>；等到第 \(N+1\) 轮权重更新完毕后，把它重新捞回 Rollout Worker 当作 prompt 前缀，用最新策略继续向后生成，直到后续某一轮遇到 <code>● normal stop</code> 为止！</li>
+    </ul>
+  </li>
+</ol>
+
+<!-- 原创高清 SVG 5-1：Kimi k1.5 全局异步系统架构与 Partial Rollout 消除气泡对比图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 840 445" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Kimi k1.5 大规模 RL 系统总览与 Partial Rollout 消除长尾气泡对照图">
+    <defs>
+      <marker id="arr51-w" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#1f5a4c"/>
+      </marker>
+      <marker id="arr51-d" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#4c4636"/>
+      </marker>
+      <marker id="arr51-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#a1522c"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="840" height="445" rx="10" fill="#faf8f3"/>
+    <text x="420" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">Kimi k1.5 大规模 RL 系统总览与 Partial Rollout 长尾气泡消除机制</text>
+    <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">严格对照 PDF p.45 原图 (a) System Overview 与 (b) Partial Rollout，并直观对比传统同步批处理的 GPU 空转气泡</text>
+
+    <!-- 左侧卡片：(a) System Overview -->
+    <rect x="18" y="55" width="405" height="350" rx="9" fill="#ffffff" stroke="#d9d1bf" stroke-width="1.3"/>
+    <text x="220" y="76" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">(a) Kimi k1.5 异步解耦系统总览</text>
+
+    <!-- Rollout Workers 堆叠效果 -->
+    <rect x="44" y="102" width="114" height="58" rx="7" fill="#f3eee1" stroke="#c7bea8" stroke-width="1"/>
+    <rect x="38" y="96" width="114" height="58" rx="7" fill="#faf6ec" stroke="#b5aa91" stroke-width="1.2"/>
+    <rect x="32" y="90" width="114" height="58" rx="7" fill="#fffdf7" stroke="#9c7a2a" stroke-width="1.5"/>
+    <text x="89" y="115" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#5c4d22">Rollout Workers</text>
+    <text x="89" y="133" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#78705d">vLLM 推理采样池</text>
+
+    <!-- Trainer Workers 堆叠效果 -->
+    <rect x="234" y="102" width="144" height="64" rx="7" fill="#dceaf7" stroke="#8eb3d9" stroke-width="1"/>
+    <rect x="228" y="96" width="144" height="64" rx="7" fill="#e7f1fa" stroke="#5b91c7" stroke-width="1.2"/>
+    <rect x="222" y="90" width="144" height="64" rx="7" fill="#eef6fc" stroke="#2b6cb0" stroke-width="1.5"/>
+    <text x="294" y="106" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#1e4e8c">Trainer Workers (Megatron)</text>
+    <rect x="230" y="114" width="60" height="33" rx="4" fill="#d9efe8" stroke="#1f5a4c" stroke-width="1"/>
+    <text x="260" y="129" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#1f5a4c">Policy π_θ</text>
+    <text x="260" y="141" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#1f5a4c">可训权重</text>
+    <rect x="298" y="114" width="60" height="33" rx="4" fill="#ece8f6" stroke="#605690" stroke-width="1"/>
+    <text x="328" y="129" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#4c427a">Ref π_ref</text>
+    <text x="328" y="141" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#4c427a">KL 锚点</text>
+
+    <!-- 自环：gradient update -->
+    <path d="M 374 106 C 408 92, 412 148, 376 142" fill="none" stroke="#2b6cb0" stroke-width="1.5" marker-end="url(#arr51-d)"/>
+    <text x="394" y="122" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#1e4e8c">梯度</text>
+    <text x="394" y="132" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#1e4e8c">更新</text>
+
+    <!-- 权重同步箭头 Trainer -> Rollout -->
+    <line x1="222" y1="118" x2="150" y2="118" stroke="#1f5a4c" stroke-width="2.4" marker-end="url(#arr51-w)"/>
+    <rect x="163" y="102" width="46" height="14" rx="3" fill="#e9f2ee"/>
+    <text x="186" y="112" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" font-weight="700" fill="#1f5a4c">权重闪传</text>
+
+    <!-- Master 节点 -->
+    <rect x="242" y="216" width="104" height="36" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+    <text x="294" y="238" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">Master 调度器</text>
+
+    <!-- Replay Buffer -->
+    <rect x="228" y="290" width="132" height="40" rx="7" fill="#fdece5" stroke="#a1522c" stroke-width="1.5"/>
+    <text x="294" y="308" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#a1522c">Replay Buffer</text>
+    <text x="294" y="322" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#7c3d1e">完整样本 + 未完前缀</text>
+
+    <!-- Reward Models (Code / Math / K-12 / Vision) -->
+    <rect x="32" y="266" width="152" height="84" rx="8" fill="#f5f8f6" stroke="#6c8c80" stroke-width="1.4"/>
+    <text x="108" y="284" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">异构奖励 / 沙盒服务池</text>
+    <rect x="42" y="294" width="60" height="20" rx="4" fill="#d9e8f7" stroke="#2b6cb0" stroke-width="0.9"/>
+    <text x="72" y="308" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#1e4e8c">Code 沙盒</text>
+    <rect x="112" y="294" width="62" height="20" rx="4" fill="#d9e8f7" stroke="#2b6cb0" stroke-width="0.9"/>
+    <text x="143" y="308" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#1e4e8c">Math 判题</text>
+    <rect x="42" y="320" width="60" height="20" rx="4" fill="#d9e8f7" stroke="#2b6cb0" stroke-width="0.9"/>
+    <text x="72" y="334" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#1e4e8c">K-12 学科</text>
+    <rect x="112" y="320" width="62" height="20" rx="4" fill="#d9e8f7" stroke="#2b6cb0" stroke-width="0.9"/>
+    <text x="143" y="334" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#1e4e8c">Vision 多模</text>
+
+    <!-- 箭头连线 -->
+    <path d="M 89 154 C 89 216, 150 228, 238 228" fill="none" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr51-d)"/>
+    <rect x="108" y="198" width="96" height="16" rx="3" fill="#ffffff"/>
+    <text x="156" y="209" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" font-weight="600" fill="#4c4636">rollout trajectories</text>
+
+    <path d="M 242 240 C 168 240, 128 246, 114 264" fill="none" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr51-d)"/>
+    <rect x="146" y="236" width="76" height="15" rx="3" fill="#ffffff"/>
+    <text x="184" y="247" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" font-weight="600" fill="#4c4636">eval request</text>
+
+    <line x1="294" y1="216" x2="294" y2="164" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr51-d)"/>
+    <rect x="298" y="180" width="62" height="16" rx="3" fill="#ffffff"/>
+    <text x="329" y="191" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" font-weight="600" fill="#4c4636">training data</text>
+
+    <line x1="294" y1="254" x2="294" y2="288" stroke="#a1522c" stroke-width="1.5" marker-start="url(#arr51-p)" marker-end="url(#arr51-p)"/>
+
+    <!-- 左下角图例 -->
+    <rect x="200" y="352" width="208" height="40" rx="6" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1"/>
+    <line x1="212" y1="365" x2="244" y2="365" stroke="#1f5a4c" stroke-width="2.4" marker-end="url(#arr51-w)"/>
+    <text x="252" y="369" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#2a251d">weight flow（权重同步流）</text>
+    <line x1="212" y1="382" x2="244" y2="382" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr51-d)"/>
+    <text x="252" y="386" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#2a251d">data flow（轨迹/评判数据流）</text>
+
+    <!-- 右侧卡片：(b) 传统同步气泡 vs Partial Rollout 对比 -->
+    <rect x="435" y="55" width="387" height="350" rx="9" fill="#ffffff" stroke="#d9d1bf" stroke-width="1.3"/>
+    <text x="628" y="76" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.8" font-weight="700" fill="#2a251d">(b) 传统同步批处理 vs Kimi Partial Rollout</text>
+
+    <!-- 上半区：传统同步批处理 -->
+    <rect x="450" y="88" width="357" height="106" rx="7" fill="#fdf6f2" stroke="#e8c3b0" stroke-width="1.1"/>
+    <text x="462" y="105" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" font-weight="700" fill="#a1522c">传统同步 Rollout：1 条 32K 拖尾轨迹锁死整个集群！</text>
+    <!-- 4 条轨迹条 -->
+    <rect x="462" y="114" width="66" height="12" rx="3" fill="#2b6cb0"/>
+    <rect x="528" y="114" width="252" height="12" rx="3" fill="#f3e3da" stroke="#d99a7c" stroke-dasharray="3,2"/>
+    <text x="654" y="123" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" fill="#a1522c">GPU 槽位空转气泡（Bubble）</text>
+
+    <rect x="462" y="131" width="95" height="12" rx="3" fill="#2b6cb0"/>
+    <rect x="557" y="131" width="223" height="12" rx="3" fill="#f3e3da" stroke="#d99a7c" stroke-dasharray="3,2"/>
+    <text x="668" y="140" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" fill="#a1522c">干等同步栅栏</text>
+
+    <rect x="462" y="148" width="48" height="12" rx="3" fill="#2b6cb0"/>
+    <rect x="510" y="148" width="270" height="12" rx="3" fill="#f3e3da" stroke="#d99a7c" stroke-dasharray="3,2"/>
+
+    <rect x="462" y="165" width="318" height="12" rx="3" fill="#a1522c"/>
+    <text x="621" y="174" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#ffffff">Straggler 拖尾长链（32K tokens）</text>
+    <line x1="780" y1="110" x2="780" y2="184" stroke="#a1522c" stroke-width="1.6" stroke-dasharray="3,2"/>
+    <text x="795" y="150" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" font-weight="700" fill="#a1522c" transform="rotate(-90 795 150)">同步栅栏</text>
+
+    <!-- 下半区：Kimi Partial Rollout -->
+    <rect x="450" y="206" width="357" height="186" rx="7" fill="#f3f9f6" stroke="#9ac2b2" stroke-width="1.2"/>
+    <text x="462" y="223" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" font-weight="700" fill="#1f5a4c">Kimi Partial Rollout（Iteration N 硬性预算截断 + 跨轮续跑）</text>
+
+    <!-- Rollout Worker 框 -->
+    <rect x="510" y="235" width="186" height="84" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="603" y="247" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" font-weight="700" fill="#1f5a4c">Iteration N · Rollout Worker (硬预算 L_cap)</text>
+
+    <!-- 左侧来源标注 -->
+    <text x="480" y="264" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#4c4636">来自</text>
+    <text x="480" y="275" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#4c4636">题目池</text>
+
+    <!-- 轨道 1: prompt -> normal stop at budget -->
+    <line x1="498" y1="258" x2="692" y2="258" stroke="#2b6cb0" stroke-width="2"/>
+    <circle cx="692" cy="258" r="3.8" fill="#1f5a4c"/>
+
+    <!-- 轨道 2: prompt -> normal stop early -> pull partial from buffer -> cut by length -->
+    <line x1="498" y1="276" x2="550" y2="276" stroke="#2b6cb0" stroke-width="2"/>
+    <circle cx="550" cy="276" r="3.8" fill="#1f5a4c"/>
+    <!-- 从 buffer 续跑的轨迹 -->
+    <path d="M 556 346 L 556 276 L 635 276" fill="none" stroke="#9c7a2a" stroke-width="2"/>
+    <circle cx="635" cy="276" r="3.8" fill="#1f5a4c"/>
+    <path d="M 642 346 L 642 276 L 692 276" fill="none" stroke="#9c7a2a" stroke-width="2"/>
+    <polygon points="692,271 697,276 692,281 687,276" fill="#ffffff" stroke="#a1522c" stroke-width="1.8"/>
+
+    <!-- 轨道 3: prompt -> repeat early stop -> pull partial -> normal stop -> cut by length -->
+    <line x1="498" y1="298" x2="588" y2="298" stroke="#a1522c" stroke-width="2"/>
+    <text x="590" y="302" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="800" fill="#a1522c">×</text>
+    <path d="M 602 346 L 602 298 L 664 298" fill="none" stroke="#9c7a2a" stroke-width="2"/>
+    <circle cx="664" cy="298" r="3.8" fill="#1f5a4c"/>
+    <line x1="670" y1="298" x2="692" y2="298" stroke="#2b6cb0" stroke-width="2"/>
+    <polygon points="692,293 697,298 692,303 687,298" fill="#ffffff" stroke="#a1522c" stroke-width="1.8"/>
+
+    <!-- 虚线回存 Replay Buffer -->
+    <path d="M 697 276 L 722 276 L 722 362 L 664 362" fill="none" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arr51-p)"/>
+    <line x1="697" y1="298" x2="722" y2="298" stroke="#a1522c" stroke-width="1.5" stroke-dasharray="4,3"/>
+    <rect x="727" y="274" width="74" height="32" rx="4" fill="#ffffff" stroke="#e8c3b0" stroke-width="0.9"/>
+    <text x="764" y="288" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#a1522c">存为半成品</text>
+    <text x="764" y="300" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#78705d">下轮无缝续跑</text>
+
+    <!-- Replay Buffer 小框 -->
+    <rect x="540" y="346" width="120" height="34" rx="6" fill="#fdece5" stroke="#a1522c" stroke-width="1.3"/>
+    <text x="600" y="361" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">Replay Buffer</text>
+    <text x="600" y="373" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" fill="#7c3d1e">暂存 Partial Rollout</text>
+
+    <!-- 右下角三符号图例 -->
+    <rect x="676" y="330" width="124" height="54" rx="5" fill="#ffffff" stroke="#d9d1bf" stroke-width="1"/>
+    <circle cx="688" cy="343" r="3.4" fill="#1f5a4c"/>
+    <text x="698" y="346" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#2a251d">normal stop（正常完成）</text>
+    <polygon points="688,354 692,358 688,362 684,358" fill="#ffffff" stroke="#a1522c" stroke-width="1.6"/>
+    <text x="698" y="361" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#2a251d">cut by length（超预算存）</text>
+    <text x="688" y="377" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="800" fill="#a1522c">×</text>
+    <text x="698" y="376" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#2a251d">repeat early stop（早停）</text>
+
+    <!-- 底部要点条 -->
+    <text x="420" y="427" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">核心收益：Partial Rollout 将 32K/128K 超长轨迹切分为多轮定长片段接力完成，彻底消除同步长尾气泡，且单步微漂移仍近似在策略！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 5-1</strong> · 严格复刻 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a> 的 Kimi k1.5 系统总览（左）与部分展开机制（右）。一旦某条轨迹在当前迭代触及硬性长度上限（菱形 <code>◇</code>），即刻保存至 Replay Buffer 等待下一迭代续跑；一旦出现重复死循环（叉号 <code>×</code>）立刻早停释放算力，使 Rollout Worker 在整轮迭代内始终保持满载高吞吐。</div>
+</div>
+
+<div class="warn">
+  <span class="tag">深度追问 · Partial Rollout 不会破坏“同策略（On-policy）”假设吗？</span>
+  <p>敏锐的同学看到图 5-1 立刻会提出一个极其硬核的算法问题：<em>“如果一条 32K 轨迹的前 16K token 是用第 \(k\) 轮的策略 \(\pi_{\theta_k}\) 生成的，后 16K token 是用第 \(k+1\) 轮的策略 \(\pi_{\theta_{k+1}}\) 续写的，那这条拼出来的完整轨迹还是严格意义上的 On-policy 吗？算梯度时不会出错吗？”</em></p>
+  <p>答案体现了工业级强化学习的务实智慧：<strong>它变成了“近同策略（Near-on-policy）”！</strong>在 Kimi k1.5 的在线镜像下降框架下，相邻两轮更新受限于极小的学习率与 \(\tau \DKL(\pi_{\theta_{k+1}} \| \pi_{\theta_k})\) 正则约束，策略分布单步变化极微小。Kimi 在反向传播时有两种常见工程处理：（1）对完整拼接轨迹直接应用当前轮参考锚点，利用 \(\tau\DKL\) 抑制微小离策略偏差；或（2）只对<strong>最新迭代续写的后缀段（或按重要度采样加权）</strong>精确反传梯度。实证表明，跨 1–2 轮的轻微离策略代价几乎可忽略不计，却换来了<strong>数倍的集群吞吐暴涨</strong>——这正是系统与算法联合设计（Co-design）的典范！</p>
+</div>
+
+<div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a></div>
+
+<h2 id="sec-hybrid-deploy">3 · Kimi k1.5 破局二：Megatron ↔ vLLM 混合部署、Checkpoint Engine 与 Mooncake 闪传</h2>
+
+<p>解决了长尾气泡，下一个拦路虎更加致命：<strong>如何在同一批宝贵的 GPU 集群上，优雅地运行截然不同的两套重型引擎——训练侧的 Megatron-LM 与推理侧的 vLLM？</strong></p>
+
+<p>工业界对大规模 \(\RL\) 集群部署通常有两条架构路线：</p>
+<ul>
+  <li><strong>路线 A · 分离部署（Disaggregated Deployment）</strong>：把千卡集群硬拆成两拨——比如 700 张卡永远只跑 vLLM 采样，300 张卡永远只跑 Megatron 训练。优点是无需来回倒腾显存；致命缺点是<strong>静态配比极难调平</strong>——训练初期轨迹短（Rollout 快、Trainer 忙），训练后期思维链变长 5 倍（Rollout 慢成龟、Trainer 大面积闲置），而且任何时候两拨卡总有一边在等另一边！</li>
+  <li><strong>路线 B · 混合同卡部署（Hybrid Co-located Deployment，Kimi k1.5 方案）</strong>：<strong>让 Megatron 和 vLLM 共享全部 GPU 集群，按时间片交替独占 100% HBM 显存！</strong>采样阶段全集群 100% 算力拉满跑 vLLM，训练阶段全集群 100% 算力拉满跑 Megatron，彻底告别静态配比失衡！</li>
+</ul>
+
+<p>然而，“同卡时分复用”听起来美好，实现起来全是硬骨头：怎么在几秒内清空数百 GB 的 Megatron 显存？怎么避免 vLLM 每次重启都从硬盘慢吞吞地反序列化几百 GB 权重？翻开 <a class="chip" href="../../lecture_16.pdf#page=46">PDF p.46</a>（<em>Kimi’s RL setup in detail</em>），原图 <strong>Figure 4: Hybrid Deployment Framework</strong> 及其三段核心说明给出了教科书级的系统解法！</p>
+
+<div class="paper-card">
+  <h3>Kimi k1.5 混合部署框架（Hybrid Deployment Framework）逐模块法医解剖</h3>
+  <div class="paper-meta">
+    <strong>Kimi Team (Moonshot AI)</strong> · <span class="org">Kimi k1.5 Technical Report, Section 2.6 · 集成 Megatron (Shoeybi+ 2020) · vLLM (Kwon+ 2023) · Mooncake (Qin+ 2024)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_16.pdf#page=46">PDF p.46</a>
+  </div>
+  <div class="tldr">核心机制：在每一个计算节点（Kubernetes <code>pod</code>）内，把 <strong>Megatron Sidecar</strong> 与 <strong>vLLM Sidecar</strong> 放进两个独立容器隔离依赖，再用一个名为 <strong><code>checkpoint-engine</code></strong> 的垫片进程（Shim Process）统一编排显存卸载/重载、<strong>空权重假启动（<code>Dummy Start</code>）</strong>，以及通过<strong>本地共享内存（Shared Memory）+ Mooncake RDMA 网络</strong>直传最新权重！</div>
+
+  <h4>严格对照 PDF p.46 原文的三阶段状态机闭环</h4>
+  <ol>
+    <li><strong>阶段一 · 训练阶段（Training Phase）</strong>：
+      <ul>
+        <li>初始时，<code>Megatron</code>（Shoeybi et al., 2020）与 <code>vLLM</code>（Kwon et al., 2023）运行在同一个 Pod 内的两个独立 Sidecar 容器中，外层由垫片守护进程 <strong><code>checkpoint-engine</code></strong> 统一接管生命周期。</li>
+        <li>Megatron 独占全部 GPU 显存执行 <code>Train</code>（前向、反向、AdamW 梯度更新）。</li>
+        <li>本轮训练步完成后，Megatron 执行两项关键动作：一方面将并行分片的最新策略参数 <code>Convert HF</code> 转换为 HuggingFace 标准张量分片并交给本地 <code>checkpoint-engine</code> 执行 <code>Register Shard</code>（注册分片元数据到分布式协调服务 <strong><code>etcd</code></strong>）；另一方面执行 <strong><code>Offload</code></strong>——将 Megatron 的模型权重、梯度与庞大的 AdamW 优化器状态全部卸载到主机 CPU 内存（Host RAM），随后进入 <code>Wait rollout</code> 休眠态，<strong>把整张 GPU 的 HBM 显存干净地腾空到接近 0%！</strong></li>
+      </ul>
+    </li>
+    <li><strong>阶段二 · 推理采样阶段（Inference Phase）</strong>：
+      <ul>
+        <li>检测到 Megatron 完成 <code>Offload</code> 后，右侧 <code>vLLM Sidecar</code> 内的 <code>checkpoint-engine</code> 执行 <code>Start vLLM</code>。</li>
+        <li><strong>绝妙加速技巧 —— <code>Dummy Start</code>（虚拟空权重启动）</strong>：如果让 vLLM 按常规流程从分布式存储读取几百 GB 的 safetensors 权重文件，启动就要耗费数十秒甚至数分钟！Kimi 让 vLLM 直接用<strong>随机/虚拟空权重（dummy model weights）</strong>秒级完成引擎初始化、显存块预分配（PagedAttention KV Cache Pool）与张量并行通信组建立。</li>
+        <li><strong>毫秒/秒级权重闪传 —— <code>Update Weight</code> via Shared Memory &amp; Mooncake RDMA</strong>：一旦 vLLM 骨架就绪，<code>checkpoint-engine</code> 通过 <code>etcd</code> 查表，同机内走 <strong><code>Shared Memory</code></strong>、跨节点（<code>Other Pods</code>）走月之暗面自研的高速分布式传输引擎 <strong>Mooncake（Qin et al., 2024）的 RDMA 直连通道</strong>，直接将 Megatron 刚刚转换好的最新权重覆盖写入 vLLM 的 GPU 显存！</li>
+        <li>权重落位后，vLLM 全速执行 <code>Rollout</code>（配合 Partial Rollout 填满所有槽位）；本轮采样预算耗尽后，执行 <code>Terminate</code> → <code>Terminate vLLM</code>，<code>checkpoint-engine</code> 干脆利落地终止全部 vLLM 进程，<strong>彻底回收 100% 的 GPU 显存与 KV Cache（防止 PyTorch/CUDA 显存碎片残留）！</strong></li>
+      </ul>
+    </li>
+    <li><strong>阶段三 · 后续训练阶段（Subsequent Training Phase）</strong>：
+      <ul>
+        <li>一旦 vLLM 占用的 GPU 显存完全释放，左侧 <code>Megatron Sidecar</code> 立刻从 <code>Wait rollout</code> 唤醒执行 <strong><code>Onload</code></strong>——通过 PCIe / NVLink 高速将主机内存里的权重与优化器状态搬回 GPU HBM，无缝开启下一轮 <code>Train</code>！</li>
+      </ul>
+    </li>
+  </ol>
+</div>
+
+<!-- 原创高清 SVG 5-2：Kimi k1.5 Hybrid Deployment Framework（PDF p.46 Figure 4 完整还原 + GPU 显存时分复用条） -->
+<div class="diagram-box">
+  <svg viewBox="0 0 840 465" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Kimi k1.5 混合部署框架（Hybrid Deployment Framework）单 Pod 状态机与 GPU 显存时分复用图">
+    <defs>
+      <marker id="arr52-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#2b6cb0"/>
+      </marker>
+      <marker id="arr52-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#1f5a4c"/>
+      </marker>
+      <marker id="arr52-k" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#4c4636"/>
+      </marker>
+      <marker id="arr52-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#605690"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="840" height="465" rx="10" fill="#faf8f3"/>
+    <text x="420" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">Kimi k1.5 混合部署框架（Hybrid Deployment）：Megatron ↔ vLLM 同卡时分复用</text>
+    <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">严格复刻 PDF p.46 Figure 4：Pod 内双 Sidecar 容器隔离 + Checkpoint Engine 编排 + Dummy Start + Mooncake RDMA 权重直传</text>
+
+    <!-- 外层 Pod 框 -->
+    <rect x="26" y="54" width="788" height="258" rx="11" fill="#ffffff" stroke="#4c4636" stroke-width="1.5"/>
+    <rect x="386" y="47" width="68" height="16" rx="4" fill="#4c4636"/>
+    <text x="420" y="59" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">GPU Pod</text>
+
+    <!-- 左侧：Megatron Sidecar -->
+    <rect x="42" y="68" width="332" height="232" rx="9" fill="#eef5fc" stroke="#5b91c7" stroke-width="1.4" stroke-dasharray="5,3"/>
+    <text x="208" y="86" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#1e4e8c">Megatron Sidecar（训练容器）</text>
+
+    <!-- Megatron 内部节点 -->
+    <rect x="148" y="96" width="84" height="30" rx="5" fill="#2b6cb0"/>
+    <text x="190" y="115" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">1. Train</text>
+
+    <rect x="266" y="96" width="90" height="30" rx="5" fill="#ffffff" stroke="#2b6cb0" stroke-width="1.4"/>
+    <text x="311" y="115" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1e4e8c">6. Onload</text>
+
+    <rect x="148" y="150" width="84" height="30" rx="5" fill="#ffffff" stroke="#2b6cb0" stroke-width="1.4"/>
+    <text x="190" y="169" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1e4e8c">2. Offload</text>
+
+    <rect x="266" y="150" width="90" height="30" rx="5" fill="#f7f4eb" stroke="#9c7a2a" stroke-width="1.3"/>
+    <text x="311" y="169" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#5c4d22">Wait Rollout</text>
+
+    <rect x="54" y="148" width="76" height="34" rx="5" fill="#ffffff" stroke="#605690" stroke-width="1.3"/>
+    <text x="92" y="163" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#4c427a">Convert HF</text>
+    <text x="92" y="175" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#78705d">格式转换</text>
+
+    <!-- Megatron 侧 Checkpoint Engine -->
+    <rect x="64" y="204" width="286" height="84" rx="7" fill="#f3effa" stroke="#605690" stroke-width="1.3" stroke-dasharray="4,2"/>
+    <text x="207" y="280" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#4c427a">Checkpoint Engine（垫片进程）</text>
+
+    <rect x="82" y="218" width="98" height="38" rx="5" fill="#ffffff" stroke="#605690" stroke-width="1.3"/>
+    <text x="131" y="235" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#4c427a">Register Shard</text>
+    <text x="131" y="248" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#78705d">注册分片元数据</text>
+
+    <rect x="220" y="218" width="112" height="38" rx="5" fill="#605690"/>
+    <text x="276" y="235" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#ffffff">Update Weight</text>
+    <text x="276" y="248" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#ece8f6">写入共享内存/发送</text>
+
+    <!-- Megatron 箭头 -->
+    <line x1="190" y1="126" x2="190" y2="147" stroke="#2b6cb0" stroke-width="1.6" marker-end="url(#arr52-b)"/>
+    <line x1="232" y1="165" x2="263" y2="165" stroke="#2b6cb0" stroke-width="1.6" marker-end="url(#arr52-b)"/>
+    <line x1="311" y1="150" x2="311" y2="129" stroke="#2b6cb0" stroke-width="1.6" marker-end="url(#arr52-b)"/>
+    <line x1="266" y1="111" x2="235" y2="111" stroke="#2b6cb0" stroke-width="1.6" marker-end="url(#arr52-b)"/>
+    <path d="M 148 111 L 92 111 L 92 145" fill="none" stroke="#605690" stroke-width="1.5" marker-end="url(#arr52-p)"/>
+    <path d="M 92 182 L 92 215" fill="none" stroke="#605690" stroke-width="1.5" marker-end="url(#arr52-p)"/>
+    <line x1="180" y1="237" x2="217" y2="237" stroke="#605690" stroke-width="1.5" marker-end="url(#arr52-p)"/>
+
+    <!-- 中央桥梁：Shared Memory -->
+    <rect x="384" y="216" width="72" height="44" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.6"/>
+    <text x="420" y="235" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#5c4d22">Shared</text>
+    <text x="420" y="249" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#5c4d22">Memory</text>
+
+    <line x1="332" y1="237" x2="381" y2="237" stroke="#605690" stroke-width="1.8" marker-end="url(#arr52-p)"/>
+
+    <!-- 右侧：vLLM Sidecar -->
+    <rect x="466" y="68" width="332" height="232" rx="9" fill="#edf7f2" stroke="#5ea084" stroke-width="1.4" stroke-dasharray="5,3"/>
+    <text x="632" y="86" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#1f5a4c">vLLM Sidecar（推理采样容器）</text>
+
+    <!-- vLLM 顶部节点 -->
+    <rect x="580" y="96" width="102" height="30" rx="5" fill="#1f5a4c"/>
+    <text x="631" y="115" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">4. Rollout</text>
+
+    <rect x="482" y="132" width="90" height="34" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="527" y="147" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" font-weight="700" fill="#1f5a4c">3. Dummy Start</text>
+    <text x="527" y="159" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#78705d">空权重秒启占坑</text>
+
+    <rect x="692" y="132" width="90" height="34" rx="5" fill="#fdece5" stroke="#a1522c" stroke-width="1.3"/>
+    <text x="737" y="147" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" font-weight="700" fill="#a1522c">5. Terminate</text>
+    <text x="737" y="159" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#7c3d1e">停采样释显存</text>
+
+    <!-- vLLM 侧 Checkpoint Engine -->
+    <rect x="480" y="178" width="304" height="110" rx="7" fill="#f3effa" stroke="#605690" stroke-width="1.3" stroke-dasharray="4,2"/>
+    <text x="632" y="280" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#4c427a">Checkpoint Engine（垫片进程）</text>
+
+    <rect x="576" y="186" width="110" height="34" rx="5" fill="#605690"/>
+    <text x="631" y="201" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#ffffff">Update Weight</text>
+    <text x="631" y="213" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.5" fill="#ece8f6">Mooncake 热覆盖</text>
+
+    <rect x="492" y="232" width="84" height="32" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+    <text x="534" y="252" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">Start vLLM</text>
+
+    <rect x="692" y="232" width="84" height="32" rx="5" fill="#ffffff" stroke="#a1522c" stroke-width="1.3"/>
+    <text x="734" y="252" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">Terminate vLLM</text>
+
+    <!-- vLLM 内部与 Shared Memory 箭头 -->
+    <path d="M 456 238 L 468 238 L 468 270 L 631 270 L 631 223" fill="none" stroke="#605690" stroke-width="1.8" marker-end="url(#arr52-p)"/>
+    <line x1="534" y1="232" x2="534" y2="169" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr52-g)"/>
+    <path d="M 527 132 L 527 111 L 577 111" fill="none" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr52-g)"/>
+    <line x1="631" y1="186" x2="631" y2="129" stroke="#605690" stroke-width="1.7" marker-end="url(#arr52-p)"/>
+    <path d="M 682 111 L 737 111 L 737 129" fill="none" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr52-k)"/>
+    <line x1="737" y1="166" x2="737" y2="229" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr52-k)"/>
+
+    <!-- Pod 外部：etcd 与 Other Pods (Mooncake RDMA) -->
+    <rect x="372" y="332" width="96" height="30" rx="6" fill="#d9efe8" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="420" y="351" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">etcd 协调中心</text>
+    <path d="M 372 347 L 207 347 L 207 315" fill="none" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr52-g)"/>
+    <path d="M 468 347 L 632 347 L 632 315" fill="none" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr52-g)"/>
+
+    <rect x="652" y="330" width="154" height="34" rx="6" fill="#f7f4eb" stroke="#9c7a2a" stroke-width="1.4"/>
+    <text x="729" y="346" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#5c4d22">Other Pods（跨节点集群）</text>
+    <text x="729" y="358" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#78705d">Mooncake 高速 RDMA 传输</text>
+    <path d="M 790 330 L 790 203 L 689 203" fill="none" stroke="#9c7a2a" stroke-width="1.7" marker-end="url(#arr52-p)"/>
+    <rect x="752" y="302" width="60" height="15" rx="3" fill="#faf4e1"/>
+    <text x="782" y="313" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#5c4d22">RDMA</text>
+
+    <!-- 底部：GPU HBM 显存时分复用甘特条 -->
+    <rect x="26" y="378" width="788" height="74" rx="8" fill="#ffffff" stroke="#d9d1bf" stroke-width="1.2"/>
+    <text x="42" y="396" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#2a251d">单卡 GPU HBM 显存 100% 时分复用时间轴（零静态拆分浪费，全集群同频共振）：</text>
+
+    <rect x="42" y="406" width="170" height="28" rx="4" fill="#2b6cb0"/>
+    <text x="127" y="424" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">Phase 1: Megatron 训练</text>
+
+    <rect x="216" y="406" width="84" height="28" rx="4" fill="#605690"/>
+    <text x="258" y="418" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#ffffff">Offload +</text>
+    <text x="258" y="429" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#ffffff">Mooncake 闪传</text>
+
+    <rect x="304" y="406" width="240" height="28" rx="4" fill="#1f5a4c"/>
+    <text x="424" y="424" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">Phase 2: vLLM 全集群满载 Partial Rollout</text>
+
+    <rect x="548" y="406" width="84" height="28" rx="4" fill="#a1522c"/>
+    <text x="590" y="418" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#ffffff">Kill vLLM +</text>
+    <text x="590" y="429" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#ffffff">Onload 回显存</text>
+
+    <rect x="636" y="406" width="164" height="28" rx="4" fill="#2b6cb0"/>
+    <text x="718" y="424" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">Phase 3: 下轮 Megatron 训练</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 5-2</strong> · 严格还原 <a class="chip" href="../../lecture_16.pdf#page=46">PDF p.46</a> Figure 4 的 Kimi k1.5 混合部署框架。通过双 Sidecar 容器隔离软件栈、<code>Dummy Start</code> 绕过慢速磁盘加载、<code>Mooncake RDMA / Shared Memory</code> 直传权重以及 <code>Terminate vLLM</code> 彻底清零 CUDA 显存碎片，使全集群 GPU 在高吞吐训练与高吞吐采样之间以极低切换开销无缝接力。</div>
+</div>
+
+<h3>3.1 为什么“<code>Terminate vLLM</code>（彻底杀进程）”比“留在显存里睡大觉”更工程化？</h3>
+<p>许多第一次写 \(\RL\) 训练框架的工程师会想：<em>“反复启动和关闭 vLLM 难道不麻烦吗？我直接让 vLLM 进程常驻，把它的权重移到 CPU 不就行了吗？”</em> Kimi k1.5 团队（以及后来众多百亿/千亿集群实践）踩过的血泪坑给出了反直觉的答案：</p>
+<ul>
+  <li><strong>CUDA 内存池碎片与上下文开销</strong>：vLLM 为了把推理延迟压到极限，会在启动时预先锁死高达 80%–90% GPU 显存用于 PagedAttention KV Cache 与 CUDA Graph 捕获。即使手动 <code>torch.cuda.empty_cache()</code>，NCCL 通信缓冲区、CUDA Context 与碎片化显存块依然可能残留数 GB，导致 Megatron <code>Onload</code> 巨型优化器状态时莫名其妙触发 OOM（显存溢出）！</li>
+  <li><strong><code>Terminate vLLM</code> + <code>Dummy Start</code> 组合拳的绝配之处</strong>：直接 <code>Terminate vLLM</code> 进程，由操作系统和 CUDA 驱动保证 <strong>100.0% 零泄漏回收所有显存与上下文</strong>；而 <code>Dummy Start</code> + <code>Mooncake RDMA</code> 把重新拉起 vLLM 并灌入最新权重的时间压缩到仅仅几秒钟！在动辄持续几分钟到十几分钟的一轮长 \(\CoT\) Rollout 面前，几秒钟的重启切换成本不到 <strong>1%–2%</strong>，却换来了千卡集群 7×24 小时零 OOM 稳定运行！</li>
+</ul>
+
+<pre class="code-block"><code># Kimi k1.5 Hybrid Deployment + Partial Rollout 顶层调度伪代码（工程机制对照）
+def kimi_rl_iteration(iter_idx, prompt_pool, replay_buffer, cfg):
+    # 1) Phase 1: Megatron Sidecar 独占 GPU 执行镜像下降 RL 梯度更新
+    if iter_idx &gt; 0:
+        batch = replay_buffer.sample_completed_batch(cfg.batch_size)
+        megatron_sidecar.onload_to_gpu()                    # 从 Host RAM 拉回权重+AdamW
+        megatron_sidecar.train_mirror_descent_step(batch)   # 更新 Policy π_θ
+        hf_shards = megatron_sidecar.convert_to_hf_shards()
+        ckpt_engine.register_shards_to_etcd(hf_shards)      # 注册分片路由至 etcd
+        megatron_sidecar.offload_to_host_ram()              # 腾空 100% GPU HBM
+
+    # 2) Phase 2: vLLM Sidecar 秒启并接管全集群 GPU 执行 Partial Rollout
+    vllm_sidecar.start_with_dummy_weights()                 # Dummy Start: 零磁盘 IO
+    vllm_sidecar.update_weights_via_mooncake_rdma_shm()     # Shared Mem + Mooncake RDMA
+
+    # 混合上轮未完的 partial 前缀与新抽样题目，按固定 token 预算 L_cap 展开
+    active_jobs = replay_buffer.pop_partial_rollouts() + prompt_pool.sample_weighted()
+    finished, truncated_partials, repeated_killed = vllm_sidecar.rollout_with_cap(
+        active_jobs,
+        max_new_tokens_this_iter=cfg.rollout_budget_cap,    # 斩断 32K Straggler 长尾!
+        detect_repetition_early_stop=True                   # × repeat, early stop
+    )
+    replay_buffer.push_partials(truncated_partials)         # ◇ cut by length → 下轮续跑
+
+    # 3) 异步派发给解耦的 Code 沙盒 / Math CoT 判题 / K-12 / Vision 奖励服务池
+    reward_service_async.submit_eval(finished, callback=replay_buffer.store_scored)
+
+    # 4) 彻底释放 vLLM 进程与 CUDA 上下文，为下轮 Megatron Onload 零碎片让路
+    ckpt_engine.terminate_all_vllm_processes()</code></pre>
+
+<div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=46">PDF p.46</a></div>
+
+<h2 id="sec-scaling">4 · RL 扩展律与跨领域泛化奇迹：纯数学小模型的 8 项基准缩放曲线</h2>
+
+<p>当 Kimi k1.5 把这套每秒吞吐惊人的混合 \(\RL\) 基础设施搭建完毕后，他们跑出了一组足以写进深度学习教科书的缩放实验。翻开 <a class="chip" href="../../lecture_16.pdf#page=47">PDF p.47</a>（<em>Scaling results</em>），Tatsu Hashimoto 写道：<em>“We already know this roughly matches / beats o1. Other interesting results..”</em>（我们已经知道大模型版本追平并超越了 o1，这里更有趣的结果是——）然后把目光定格在幻灯片最下方的一行小字：<strong>“For a small model on just the math data”</strong>（一个<strong>仅在纯数学数据上</strong>做 \(\RL\) 训练的小模型！）。</p>
+
+<p>请仔细逐图审视 <a class="chip" href="../../lecture_16.pdf#page=47">PDF p.47</a> 展示的 2×4 八张曲线图（横轴均为 <code>Iterations</code> 从 0 到 150+，左侧蓝色圆点折线为准确率 <code>Performance</code>，右侧橙色方点折线与浅橙色阴影带分别为平均与分布范围的 <code>Token Length</code>），其中蕴含着<strong>三个颠覆性的科学发现</strong>：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>评测基准（PDF p.47 原图 8 子图）</th>
+      <th>领域属性</th>
+      <th>准确率跃升（Iter 0 → 150）</th>
+      <th>平均 Token 长度演进（橙线）</th>
+      <th>长尾分布上界（橙色阴影）</th>
+      <th>核心洞见</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong><code>total@temp_1.0</code></strong></td>
+      <td>综合数学总榜</td>
+      <td><strong>0.58 → 0.80</strong>（+22 pt）</td>
+      <td>~2,000 → <strong>~8,500</strong></td>
+      <td>最高飙至 <strong>~22,000</strong></td>
+      <td>准确率与思维链长度呈近乎平滑的单调同步爬升，150 步仍未饱和！</td>
+    </tr>
+    <tr>
+      <td><strong><code>OMNI-MATH500</code></strong></td>
+      <td>超高难奥数综合</td>
+      <td><strong>0.32 → 0.61</strong>（翻近一倍）</td>
+      <td>~2,500 → <strong>~15,000</strong></td>
+      <td>触顶 <strong>~30,000</strong></td>
+      <td>极难题自发分配最高思考长度（均值 15K、尾端 30K）</td>
+    </tr>
+    <tr>
+      <td><strong><code>MATH500</code></strong></td>
+      <td>经典竞赛数学</td>
+      <td><strong>0.775 → 0.93+</strong>（+16 pt）</td>
+      <td>~1,000 → <strong>~7,000</strong></td>
+      <td>最高 <strong>~16,000</strong></td>
+      <td>前期快速拉升至 0.90，随后稳步磨砺难题边界</td>
+    </tr>
+    <tr>
+      <td><strong><code>AIMO2024</code></strong></td>
+      <td>AI 数学奥赛</td>
+      <td><strong>0.05 → 0.40–0.50</strong></td>
+      <td>~2,500 → <strong>~20,000</strong></td>
+      <td>触顶 <strong>~30,000</strong></td>
+      <td>题目少故曲线抖动，但长度自适应暴涨至 20K 支撑高难突破</td>
+    </tr>
+    <tr>
+      <td><strong><code>AIME2024</code></strong></td>
+      <td>美国数学邀请赛</td>
+      <td><strong>0.13 → 0.45–0.53</strong>（+35 pt）</td>
+      <td>~3,000 → <strong>~18,000</strong></td>
+      <td>触顶 <strong>~32,000</strong></td>
+      <td>小模型仅靠纯数学 RL 就在 AIME24 上翻了 3–4 倍！</td>
+    </tr>
+    <tr>
+      <td><strong><code>ChatGLMMath</code></strong></td>
+      <td>中文/综合数学</td>
+      <td><strong>0.66 → 0.92</strong>（+26 pt）</td>
+      <td>~1,000 → <strong>~8,500</strong></td>
+      <td>最高 <strong>~17,500</strong></td>
+      <td>极为规整的线性上升斜率，几乎无平台期</td>
+    </tr>
+    <tr>
+      <td><strong><code>GAOKAO</code></strong></td>
+      <td>中国高考数学</td>
+      <td><strong>0.81 → 0.94–0.95</strong></td>
+      <td>~1,000 → <strong>~7,500</strong></td>
+      <td>最高 <strong>~16,000</strong></td>
+      <td>稳步逼近满分天花板，中等长度（7.5K）即可解决</td>
+    </tr>
+    <tr>
+      <td><strong><code>GPQA</code>（重磅跨界！）</strong></td>
+      <td><strong>博士级物理/化学/生物科学问答（非数学！）</strong></td>
+      <td><strong>0.11 → 0.50</strong>（<strong>暴涨近 40 pt！</strong>）</td>
+      <td>~1,000 → <strong>~11,000</strong></td>
+      <td>最高 <strong>~20,000</strong></td>
+      <td><strong>全程未见过任何科学 RL 题</strong>，却凭纯数学 RL 学到的通用思维策略横扫博士级科学推理！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>4.1 从 p.47 曲线提炼三大核心规律</h3>
+<ol>
+  <li><strong>独立于预训练的“RL 扩展律（RL Scaling Law）”</strong>：过去大模型界坚信“能力天花板只能靠扩预训练参数量 \(N\) 与预训练数据 \(D\)”。p.47 的曲线雄辩地证明，即使固定一个<strong>参数规模不大的小模型</strong>，只要不断投入在线 \(\RL\) 训练算力（迭代步数与上下文展开上限 4K → 8K → 16K → 32K → 128K 协同放开），模型的推理准确率就会沿着测试时计算长度（Token Length）同步攀升，开辟了与预训练正交的第二条缩放维度！</li>
+  <li><strong>自发涌现的“按难度动态分配测试时算力（Adaptive Compute Allocation）”</strong>：没有任何人手工规定“AIME 题要写 18,000 字、MATH500 题要写 7,000 字”，但对比表中的橙色曲线就能发现：模型在 <code>MATH500</code> / <code>GAOKAO</code> 上平均只花 <strong>7K–7.5K token</strong>，一遇到 <code>AIME2024</code> / <code>AIMO2024</code> / <code>OMNI-MATH500</code> 就自动拉长到 <strong>15K–20K token</strong>（尾端飙至 30K+）！更关键的是，再回头看那片从 1.5K 横跨到 30K 的<strong>巨大浅橙色阴影带</strong>——它就是你在工程现场用肉眼看到的 <strong>Straggler 方差</strong>，直接从实证层面解释了为什么上一节的 <code>Partial Rollout</code> 不是锦上添花，而是跑通 p.47 曲线的绝对前提！</li>
+  <li><strong>惊人的跨学科推理迁移（Math-Only RL → GPQA 暴涨 4.5 倍！）</strong>：最令研究者震撼的子图位于右下角的 <strong><code>GPQA</code></strong>。该实验明确只喂了数学题，可模型在毫无交集的物理、有机化学、分子生物学博士级难题上，准确率居然从 <strong>~11% 一路狂飙到 ~50%</strong>，思考长度也同步从 1K 涨到了 11K！这彻底粉碎了“\(\RLVR\) 只是把模型过拟合成了数学刷题机器”的质疑——纯数学 \(\RL\) 真正内化给模型的，是<strong>通用的元认知推理技能（Meta-Reasoning Skills）</strong>：问题拆解、假设提出、反证检验、边界条件核查与长程工作记忆调度！</li>
+</ol>
+
+<div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=47">PDF p.47</a></div>
+
+<h2 id="sec-ablation">5 · 终极方法论消融：在线 RL 负梯度 vs 专家迭代（ReST / RFT）</h2>
+
+<p>读到这里，几乎每一位受过 \(\PPO\) / 镜像下降 / 集群混部折磨的工程师，心底都会冒出一个极度诱人的逃生想法——这正是 Tatsu Hashimoto 写在 <a class="chip" href="../../lecture_16.pdf#page=48">PDF p.48</a>（<em>Ablation / comparison to expert iteration</em>）最底部的灵魂拷问：</p>
+
+<div class="formula formula-quote">
+  “Could we avoid RL-style negative gradients and just learn from positives?”<br>
+  <small>（我们能不能彻底绕开强化学习那种不稳定、容易训崩的<strong>负梯度</strong>，干脆只从采样出来的<strong>正确样本（Positives）</strong>上做监督学习？）</small>
+</div>
+
+<p>这个想法在学术界有一个响亮的名字：<strong>专家迭代（Expert Iteration）</strong>，在大模型文献中又常被称为 <strong>拒绝采样微调（Rejection Sampling Fine-Tuning, \(\RFT\)）</strong> 或 <strong>ReST（Reinforced Self-Training）</strong>——还记得 Lecture 15 模块 7 的 Llama 3 吗？Llama 3 的 SFT 阶段就用到了拒绝采样！其操作极其简单、工程零风险：</p>
+<ol>
+  <li>用当前策略 \(\pi_{\theta_k}\) 对每道题采样 \(G\) 条轨迹 \(\{o_1, \dots, o_G\}\)；</li>
+  <li>用可验证奖励判分 \(r(q, o_i) \in \{0, 1\}\)；</li>
+  <li><strong>直接扔掉所有答错的轨迹（\(r_i = 0\)）</strong>，只留下答对的轨迹（\(r_i = 1\)），用最普通、最稳定的交叉熵最大似然（\(\SFT\)）去拟合这些正样本！</li>
+</ol>
+
+<p>看起来又稳又简单，既不需要裁剪比率，也不用担心负梯度把词表概率推崩——<strong>那它在真实推理缩放战场上的表现究竟如何？</strong></p>
+
+<h3>5.1 PDF p.48 十二项基准正面交锋：ReST（纯正梯度）全线溃败于 Ours（含负梯度在线 RL）</h3>
+<p>仔细阅读 <a class="chip" href="../../lecture_16.pdf#page=48">PDF p.48</a> 的 3×4 共 12 张对比曲线（横轴 <code>Step</code> 0 → 50，蓝色虚线圆点为 <strong><code>ReST</code></strong> 专家迭代，橙色虚线方点为 <strong><code>Ours</code></strong> Kimi 在线 \(\RL\)）。结果毫无悬念——<strong>包含负梯度的 <code>Ours</code> 在全部 12 项基准上形成一边倒的压制，而且步数越多、差距越拉越大！</strong></p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>基准名称（PDF p.48 全部 12 子图）</th>
+      <th>起点（Step 0）</th>
+      <th><code>ReST</code> 专家迭代（Step 50，纯正梯度）</th>
+      <th><code>Ours</code> Kimi RL（Step 50，含负梯度）</th>
+      <th>50 步净胜幅度与趋势特征</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong><code>OMNI-MATH500</code></strong></td>
+      <td>~0.32</td>
+      <td>~0.36（增长极慢）</td>
+      <td><strong>~0.46</strong>（早早在 Step 25 突破 0.47）</td>
+      <td><strong>约 +10 pt</strong> · 难题差距悬殊</td>
+    </tr>
+    <tr>
+      <td><strong><code>MATH500</code></strong></td>
+      <td>~0.78</td>
+      <td>~0.81（几乎原地踏步）</td>
+      <td><strong>~0.90</strong>（一路单调攀升）</td>
+      <td><strong>约 +9 pt</strong> · ReST 严重早停饱和</td>
+    </tr>
+    <tr>
+      <td><strong><code>AIMO2024</code></strong></td>
+      <td>~0.05–0.10</td>
+      <td>~0.10（多步跌回 0.00）</td>
+      <td><strong>~0.30</strong>（多次触及 0.30）</td>
+      <td><strong>约 +20 pt</strong> · 高难奥赛纯正梯度无力突破</td>
+    </tr>
+    <tr>
+      <td><strong><code>AIME2024</code></strong></td>
+      <td>~0.13</td>
+      <td>~0.17（停滞在起点附近）</td>
+      <td><strong>~0.40</strong>（翻三倍跃迁！）</td>
+      <td><strong>约 +23 pt</strong> · 最震撼的竞赛分化！</td>
+    </tr>
+    <tr>
+      <td><strong><code>ChatGLMMath</code></strong></td>
+      <td>~0.67</td>
+      <td>~0.71</td>
+      <td><strong>~0.79</strong></td>
+      <td><strong>约 +8 pt</strong> · 持续发散拉开</td>
+    </tr>
+    <tr>
+      <td><strong><code>GAOKAO_bmk</code></strong></td>
+      <td>~0.77–0.81</td>
+      <td>~0.83</td>
+      <td><strong>~0.87–0.89</strong></td>
+      <td><strong>约 +5 pt</strong> · 全程稳压</td>
+    </tr>
+    <tr>
+      <td><strong><code>GPQA</code></strong></td>
+      <td>~0.12–0.15</td>
+      <td>~0.16–0.18</td>
+      <td><strong>~0.23</strong></td>
+      <td><strong>约 +6 pt</strong> · 跨学科泛化同样需要负梯度</td>
+    </tr>
+    <tr>
+      <td><strong><code>k12-biology</code></strong></td>
+      <td>~0.71–0.74</td>
+      <td>~0.73（反降不升）</td>
+      <td><strong>~0.77–0.78</strong></td>
+      <td><strong>约 +4–5 pt</strong> · 稳定压制</td>
+    </tr>
+    <tr>
+      <td><strong><code>k12-chemistry</code></strong></td>
+      <td>~0.49–0.52</td>
+      <td>~0.53</td>
+      <td><strong>~0.56–0.57</strong></td>
+      <td><strong>约 +3–4 pt</strong> · 峰值高达 0.57+</td>
+    </tr>
+    <tr>
+      <td><strong><code>k12-physics</code></strong></td>
+      <td>~0.57–0.62</td>
+      <td>~0.56（震荡走低）</td>
+      <td><strong>~0.61–0.63</strong></td>
+      <td><strong>约 +5 pt</strong> · 保持领先</td>
+    </tr>
+    <tr>
+      <td><strong><code>KAOYAN</code>（考研数学）</strong></td>
+      <td>~0.63–0.68</td>
+      <td>~0.70</td>
+      <td><strong>~0.82</strong></td>
+      <td><strong>约 +12 pt</strong> · 典型长步骤推演大胜</td>
+    </tr>
+    <tr>
+      <td><strong><code>Total</code>（总均分）</strong></td>
+      <td>~0.51–0.53</td>
+      <td>~0.59</td>
+      <td><strong>~0.65</strong>（且未见平台）</td>
+      <td><strong>约 +6 pt（且仍在扩大！）</strong></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<!-- 原创高清 SVG 5-3：p.47 缩放曲线 + p.48 负梯度消融双栏对照可视化 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 840 405" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Kimi k1.5 两大实证结果对照图：左侧为小模型纯数学 RL 缩放与 GPQA 跨领域迁移曲线，右侧为在线 RL 负梯度对比 ReST 专家迭代消融曲线">
+    <rect x="0" y="0" width="840" height="405" rx="10" fill="#faf8f3"/>
+    <text x="420" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">Kimi k1.5 两大核心实证：纯数学 RL 扩展/跨界迁移（p.47）与负梯度不可替代性（p.48）</text>
+    <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">基于 PDF p.47–48 原图精确趋势重绘，直观呈现算力—长度协同增长与 Ours vs ReST 的持续拉锯分化</text>
+
+    <!-- 左面板：p.47 Scaling + GPQA Cross-Domain Transfer -->
+    <rect x="18" y="54" width="394" height="302" rx="9" fill="#ffffff" stroke="#d9d1bf" stroke-width="1.3"/>
+    <text x="215" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">左图 · 小模型纯数学 RL 缩放与 GPQA 跨界迁移（p.47）</text>
+
+    <!-- 左图坐标系：x in [64, 364] (0->150 iter), y in [96, 306] (0.0->0.90 acc; right axis 0->24K len) -->
+    <line x1="64" y1="306" x2="364" y2="306" stroke="#4c4636" stroke-width="1.2"/>
+    <line x1="64" y1="96" x2="64" y2="306" stroke="#2b6cb0" stroke-width="1.2"/>
+    <line x1="364" y1="96" x2="364" y2="306" stroke="#c0732a" stroke-width="1.2"/>
+
+    <!-- 水平网格线 -->
+    <line x1="64" y1="259" x2="364" y2="259" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="64" y1="212" x2="364" y2="212" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="64" y1="166" x2="364" y2="166" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="64" y1="119" x2="364" y2="119" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+
+    <!-- 左 Y 轴刻度 (Accuracy 0.0 -> 0.9) -->
+    <text x="58" y="309" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#2b6cb0">0.0</text>
+    <text x="58" y="262" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#2b6cb0">0.2</text>
+    <text x="58" y="215" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#2b6cb0">0.4</text>
+    <text x="58" y="169" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#2b6cb0">0.6</text>
+    <text x="58" y="122" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#2b6cb0">0.8</text>
+    <text x="34" y="202" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#2b6cb0" transform="rotate(-90 34 202)">准确率 Accuracy</text>
+
+    <!-- 右 Y 轴刻度 (Token Length 0 -> 24K) -->
+    <text x="370" y="309" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#c0732a">0K</text>
+    <text x="370" y="256" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#c0732a">6K</text>
+    <text x="370" y="204" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#c0732a">12K</text>
+    <text x="370" y="151" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#c0732a">18K</text>
+    <text x="370" y="99" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#c0732a">24K</text>
+    <text x="398" y="202" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="700" fill="#c0732a" transform="rotate(90 398 202)">Token 长度（阴影=长尾分布）</text>
+
+    <!-- X 轴刻度 -->
+    <text x="64" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">0</text>
+    <text x="164" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">50</text>
+    <text x="264" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">100</text>
+    <text x="364" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">150</text>
+    <text x="214" y="336" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="600" fill="#4c4636">RL 训练迭代步数（Iterations）</text>
+
+    <!-- 橙色长尾分布阴影带 (Token Length spread: ~1K-22K) -->
+    <polygon points="64,296 114,242 164,195 214,158 264,132 314,120 364,114 364,292 264,294 164,295 64,300" fill="#f7cfa0" fill-opacity="0.38"/>
+
+    <!-- 橙色均值长度线 (total@temp_1.0 mean: 2K -> 8.5K) -->
+    <polyline points="64,289 114,274 164,262 214,252 264,244 314,238 364,231" fill="none" stroke="#c0732a" stroke-width="2.1" stroke-dasharray="5,3"/>
+    <circle cx="64" cy="289" r="2.8" fill="#c0732a"/>
+    <circle cx="214" cy="252" r="2.8" fill="#c0732a"/>
+    <circle cx="364" cy="231" r="2.8" fill="#c0732a"/>
+
+    <!-- 蓝线：total@temp_1.0 Acc (0.58 -> 0.80) -->
+    <polyline points="64,171 114,154 164,142 214,133 264,126 314,122 364,119" fill="none" stroke="#2b6cb0" stroke-width="2.4"/>
+    <circle cx="64" cy="171" r="3.2" fill="#2b6cb0"/>
+    <circle cx="164" cy="142" r="3.2" fill="#2b6cb0"/>
+    <circle cx="264" cy="126" r="3.2" fill="#2b6cb0"/>
+    <circle cx="364" cy="119" r="3.2" fill="#2b6cb0"/>
+
+    <!-- 绿线：GPQA Acc (0.11 -> 0.50, 跨领域迁移！) -->
+    <polyline points="64,280 114,268 164,255 214,240 264,224 314,209 364,189" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+    <circle cx="64" cy="280" r="3.2" fill="#1f5a4c"/>
+    <circle cx="164" cy="255" r="3.2" fill="#1f5a4c"/>
+    <circle cx="264" cy="224" r="3.2" fill="#1f5a4c"/>
+    <circle cx="364" cy="189" r="3.2" fill="#1f5a4c"/>
+
+    <!-- 不透明药丸标签，零重叠 -->
+    <rect x="74" y="100" width="144" height="17" rx="4" fill="#ffffff" fill-opacity="0.94" stroke="#2b6cb0" stroke-width="0.9"/>
+    <text x="146" y="112" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" font-weight="700" fill="#2b6cb0">total@temp_1.0: 0.58 → 0.80</text>
+
+    <rect x="206" y="172" width="146" height="17" rx="4" fill="#ffffff" fill-opacity="0.94" stroke="#1f5a4c" stroke-width="0.9"/>
+    <text x="279" y="184" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" font-weight="700" fill="#1f5a4c">GPQA 跨界: 0.11 → 0.50!</text>
+
+    <rect x="206" y="256" width="146" height="17" rx="4" fill="#ffffff" fill-opacity="0.94" stroke="#c0732a" stroke-width="0.9"/>
+    <text x="279" y="268" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#c0732a">均长 2K→8.5K (尾端 22K+)</text>
+
+    <!-- 右面板：p.48 Ours (RL) vs ReST (Positive-only Expert Iteration) -->
+    <rect x="428" y="54" width="394" height="302" rx="9" fill="#ffffff" stroke="#d9d1bf" stroke-width="1.3"/>
+    <text x="625" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">右图 · 在线 RL（Ours）vs 专家迭代（ReST）消融（p.48）</text>
+
+    <!-- 右图坐标系：x in [474, 792] (Step 0->50), y in [96, 306] (0.10->0.95 acc) -->
+    <line x1="474" y1="306" x2="792" y2="306" stroke="#4c4636" stroke-width="1.2"/>
+    <line x1="474" y1="96" x2="474" y2="306" stroke="#4c4636" stroke-width="1.2"/>
+
+    <line x1="474" y1="256" x2="792" y2="256" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="474" y1="207" x2="792" y2="207" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="474" y1="158" x2="792" y2="158" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="474" y1="108" x2="792" y2="108" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+
+    <!-- Y 刻度 -->
+    <text x="468" y="309" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">0.10</text>
+    <text x="468" y="259" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">0.30</text>
+    <text x="468" y="210" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">0.50</text>
+    <text x="468" y="161" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">0.70</text>
+    <text x="468" y="111" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">0.90</text>
+
+    <!-- X 刻度 -->
+    <text x="474" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">0</text>
+    <text x="538" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">10</text>
+    <text x="601" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">20</text>
+    <text x="665" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">30</text>
+    <text x="728" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">40</text>
+    <text x="792" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">50</text>
+    <text x="633" y="336" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="600" fill="#4c4636">消融训练步数（Step 0 → 50）</text>
+
+    <!-- MATH500: Ours (0.78 -> 0.90) vs ReST (0.78 -> 0.81) -->
+    <polyline points="474,138 538,128 601,119 665,112 728,113 792,108" fill="none" stroke="#d96b27" stroke-width="2.4"/>
+    <polyline points="474,138 538,140 601,136 665,134 728,132 792,131" fill="none" stroke="#2b6cb0" stroke-width="2" stroke-dasharray="5,3"/>
+    <circle cx="792" cy="108" r="3.2" fill="#d96b27"/>
+    <circle cx="792" cy="131" r="3.2" fill="#2b6cb0"/>
+
+    <!-- Total: Ours (0.51 -> 0.65) vs ReST (0.53 -> 0.59) -->
+    <polyline points="474,205 538,187 601,182 665,176 728,171 792,170" fill="none" stroke="#d96b27" stroke-width="2.4"/>
+    <polyline points="474,200 538,200 601,193 665,190 728,187 792,185" fill="none" stroke="#2b6cb0" stroke-width="2" stroke-dasharray="5,3"/>
+    <circle cx="792" cy="170" r="3.2" fill="#d96b27"/>
+    <circle cx="792" cy="185" r="3.2" fill="#2b6cb0"/>
+
+    <!-- AIME2024: Ours (0.13 -> 0.40) vs ReST (0.13 -> 0.17) -->
+    <polyline points="474,299 538,290 601,260 665,244 728,240 792,232" fill="none" stroke="#d96b27" stroke-width="2.4"/>
+    <polyline points="474,299 538,290 601,290 665,292 728,288 792,289" fill="none" stroke="#2b6cb0" stroke-width="2" stroke-dasharray="5,3"/>
+    <circle cx="792" cy="232" r="3.2" fill="#d96b27"/>
+    <circle cx="792" cy="289" r="3.2" fill="#2b6cb0"/>
+
+    <!-- 清晰药丸标签 -->
+    <rect x="486" y="88" width="160" height="17" rx="4" fill="#ffffff" fill-opacity="0.95" stroke="#d96b27" stroke-width="0.9"/>
+    <text x="566" y="100" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#d96b27">橙实线 = Ours（在线 RL 含负梯度）</text>
+    <rect x="652" y="88" width="154" height="17" rx="4" fill="#ffffff" fill-opacity="0.95" stroke="#2b6cb0" stroke-width="0.9"/>
+    <text x="729" y="100" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#2b6cb0">蓝虚线 = ReST（纯正样本 SFT）</text>
+
+    <rect x="676" y="114" width="108" height="15" rx="3" fill="#fffdf7" stroke="#d9d1bf" stroke-width="0.8"/>
+    <text x="730" y="124" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#2a251d">MATH500 (+9 pt)</text>
+
+    <rect x="676" y="151" width="108" height="15" rx="3" fill="#fffdf7" stroke="#d9d1bf" stroke-width="0.8"/>
+    <text x="730" y="161" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#2a251d">Total 总均分 (+6 pt)</text>
+
+    <rect x="652" y="253" width="132" height="26" rx="4" fill="#fdece5" stroke="#a1522c" stroke-width="0.9"/>
+    <text x="718" y="264" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#a1522c">AIME24 净胜 +23 pt!</text>
+    <text x="718" y="275" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#7c3d1e">ReST 卡死在 0.17 无法突破</text>
+
+    <!-- 底部结论栏 -->
+    <text x="420" y="384" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#5c4d22">核心定律：负梯度绝非“可有可无的噪音源”，它是主动修剪错误直觉、把概率质量逼向新推理路径的探索引擎！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 5-3</strong> · 左图整合 <a class="chip" href="../../lecture_16.pdf#page=47">PDF p.47</a> 的纯数学小模型 \(\RL\) 缩放曲线与 GPQA 跨领域迁移证据（仅训数学却让博士级科学题从 0.11 飙升至 0.50）；右图提炼 <a class="chip" href="../../lecture_16.pdf#page=48">PDF p.48</a> 中在线 \(\RL\)（<code>Ours</code>）对阵纯正样本专家迭代（<code>ReST</code>）在 50 步内的核心分化，高难竞赛题（<code>AIME2024</code>）差距高达 23 个百分点。</div>
+</div>
+
+<h3>5.2 数学深解：为什么“显式负梯度”在推理学习中不可替代？</h3>
+<p>让我们剥开现象，从策略梯度的更新动力学看穿 <strong>ReST（纯正样本模仿）</strong> 与 <strong>在线 \(\RL\)（正负梯度并举）</strong> 之间三条不可逾越的数学鸿沟：</p>
+
+<div class="formula">
+  \[
+  \underbrace{g_{\mathrm{ReST}} = \frac{1}{|S^+|}\sum_{o_i \in S^+} \nabla_\theta \log \pitheta(o_i \mid q)}_{\text{仅拉高正样本：对失败轨迹 } r_i=0 \text{ 零信号！}}
+  \quad\text{vs.}\quad
+  \underbrace{g_{\RL} = \frac{1}{G}\sum_{i=1}^{G} \big(r_i - \bar{r}\big)\,\nabla_\theta \log \pitheta(o_i \mid q) - \tau \nabla_\theta \DKL(\pitheta \| \piold)}_{\text{双极驱动：答对 }(r_i-\bar{r}&gt;0)\text{ 拉高，答错 }(r_i-\bar{r}&lt;0)\text{ 精准打压！}}
+  \]
+  <small>其中 \(S^+ = \{i : r_i = 1\}\) 为正确轨迹子集，\(\bar{r} = \frac{1}{G}\sum_j r_j\) 为该题的组内通过率。注意当题目较难（例如 16 条采样仅 2 条答对，\(\bar{r} = 1/8\)）或中等难度（\(\bar{r} = 0.5\)）时，两种梯度的信息量与方向天壤之别！</small>
+</div>
+
+<ol>
+  <li><strong>机制一 · 精准修剪“高置信度错误直觉（Seductive Wrong Shortcuts）”</strong>：
+    在大模型解数学题时，往往存在极具迷惑性的错误思路（例如把条件概率误当联合概率、漏掉分类讨论的边界分支）。在 <code>ReST</code> 下，即使某道题 16 次采样里 14 次都掉进了同一个错误陷阱、只有 2 次绕开做对，<code>ReST</code> 也只是机械地扔掉那 14 条失败轨迹，<strong>从未直接告诉模型“那一步推导是错的”</strong>！而在在线 \(\RL\) 中，这 14 条失败轨迹在分叉点（错误发生的关键 token）上都会收到<strong>明确的负梯度</strong>，直接把错误动作的 logit 向下压低——从而极其高效地帮模型“戒掉”系统性思维惯性！</li>
+  <li><strong>机制二 · Softmax 概率守恒定律驱动“被迫探索（Forced Exploration）”</strong>：
+    在任意时间步 \(t\)，语言模型在词表 \(\mathcal{V}\) 上输出的是归一化概率分布 \(\sum_{v \in \mathcal{V}} \pitheta(v \mid s_t) = 1\)。对一个高概率的错误 token \(v_{\text{bad}}\) 施加负梯度，等价于在 logit 空间把它拉低——<strong>根据 Softmax 梯度恒等式，这会自动把原本被 \(v_{\text{bad}}\) 霸占的概率质量重新分配给其他尚未充分尝试的候选推导路径！</strong>相反，<code>ReST</code> 只不断加强模型<em>已经会走</em>的那少数几条幸运正路径，极快引发<strong>策略熵坍塌（Entropy Collapse）</strong>——模型越训越固执，在 <code>AIME2024</code> 这种需要多路径试错的硬骨头上彻底锁死在 ~17% 动弹不得！</li>
+  <li><strong>机制三 · 隐含反事实信用分配（Implicit Counterfactual Credit Assignment）</strong>：
+    设想同一道题的两条采样共享了前 800 个正确的审题与设元 token，但在第 801 个 token 发生分岔：正样本 \(o^+\) 选择了正确的因式分解，负样本 \(o^-\) 选错了符号。当两者在组内对称出现时（\(r^+ - \bar{r} &gt; 0\)、\(r^- - \bar{r} &lt; 0\)）：
+    <ul>
+      <li>前 800 个<strong>共有前缀 token</strong> 上，正样本的正梯度与负样本的负梯度<strong>自动相互抵消</strong>！</li>
+      <li>而第 801 个<strong>关键决策分岔点</strong>及其后续步骤上，正负梯度形成刀锋般犀利的对比信号！</li>
+    </ul>
+    而在 <code>ReST</code> 里，因为没有任何负样本来抵消共有前缀，梯度会被均匀浪费在大量平庸的模板化前缀词上，信用分配效率远逊于带基线的双向策略梯度！</li>
+</ol>
+
+<div class="note">
+  <span class="tag">风险平衡 · 负梯度虽强，为何也最危险？（串联 Kimi 镜像下降与 PPO 裁剪）</span>
+  <p>既然负梯度如此强大，为什么大家一开始都怕它？因为对交叉熵而言，正梯度（最大化 \(\log p\)）是有界平滑的，而<strong>无约束的负梯度（最小化 \(\log p\)）会把概率往 0 推向无穷远</strong>，极易把非目标概率质量挤进乱码、中英混杂或重复词里（所谓 <em>Likelihood Collapse / Gibberish Drift</em>）！因此，现代 \(\RLVR\) 的真正艺术不是“逃避负梯度”（退回 ReST），而是<strong>“驯服负梯度”</strong>——这正是模块 1 的 \(\PPO\) 比率裁剪、模块 2 的 \(\DrGRPO\) 无偏去噪，以及模块 4 的 Kimi 镜像下降显式 \(\tau\DKL\) 正则存在的根本意义！</p>
+</div>
+
+<div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=48">PDF p.48</a></div>
+
+<h2 id="sec-quiz">6 · 本模块分级自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [系统诊断 · 定量估算长尾气泡与 Partial Rollout 收益] 在一次同步在线 \(\RLVR\) 采样批次中，假设集群需要完成 \(B = 512\) 条轨迹，其中 500 条轨迹长度均值为 \(2{,}500\) tokens，但有 12 条高难轨迹一路跑到了 \(32{,}000\) tokens。(1) 在传统同步等待模式下，为什么即使开启了 Continuous Batching，集群利用率依然灾难性偏低？(2) Kimi k1.5 在 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a> 的 <code>Partial Rollout</code> 如何借助 <code>Replay Buffer</code> 与三种终止标记（<code>●</code> / <code>◇</code> / <code>×</code>）把这条长尾“削平”？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>同步长尾气泡的根源</strong>：前 500 条轨迹在约 2,500 步内全部释放了槽位，剩下的将近 29,500 个自回归解码步里，整座集群只剩下区区 12 条活跃序列在跑。自回归解码本就是显存带宽受限（Memory-bandwidth bound），批量从 512 暴跌至 12 时，算术强度崩塌、GPU Tensor Core 利用率逼近个位数，同时训练端必须干等全部 12 条跑完才能进入反向传播，导致绝大多数墙钟时间白白浪费。</li>
+        <li><strong>Partial Rollout 的三态削峰机制</strong>：设定单轮迭代展开长度硬上限 \(L_{\text{cap}}\)（例如 8K）。在 <code>Iteration N</code> 内：（a）正常完成的短轨迹标记 <code>● normal stop</code> 立刻进入评判与训练；（b）陷入复读机的坏轨迹被实时监测触发 <code>× repeat, early stop</code> 当场掐断止损；（c）触及 \(L_{\text{cap}}\) 仍未结束的 12 条长轨迹标记 <code>◇ cut by length</code>，将已生成前缀存入 <code>Replay Buffer</code>，不阻塞本轮训练；到第 \(N+1\) 轮再把它们作为 <code>partial rollout</code> 前缀接力续跑，从而让每轮迭代时间被严格封顶在 \(L_{\text{cap}}\) 之内。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [架构深潜 · 逐环节拆解 Kimi 混合部署框架] 对照 <a class="chip" href="../../lecture_16.pdf#page=46">PDF p.46</a> 的 Figure 4，解释以下四个核心设计各自解决了什么工程难题：(1) <code>Megatron Sidecar</code> 与 <code>vLLM Sidecar</code> 分容器同 Pod 混部；(2) vLLM 的 <code>Dummy Start</code>；(3) <code>etcd</code> + <code>Shared Memory</code> + <code>Mooncake RDMA</code>；(4) 采样结束后为什么执行 <code>Terminate vLLM</code> 而非保留进程休眠？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>双 Sidecar 同 Pod 混部</strong>：既彻底隔离了 Megatron（3D 并行训练栈）与 vLLM（推理栈）截然不同的 Python/CUDA 依赖环境，又允许二者按时间片共享 100% 同一批 GPU 集群，避免分离部署（Disaggregated）在轨迹长度剧变时产生的训练/推理卡配比失衡。</li>
+        <li><strong><code>Dummy Start</code>（空权重秒启）</strong>：绕过从持久化磁盘或对象存储加载数百 GB 权重的巨大 I/O 瓶颈，让 vLLM 先用轻量级空占位张量极速初始化推理引擎、建立通信组与 KV Cache 显存池，随时准备热接收最新权重。</li>
+        <li><strong><code>etcd</code> + <code>Shared Memory</code> + <code>Mooncake RDMA</code></strong>：Megatron 将最新参数 <code>Convert HF</code> 并向 <code>etcd</code> 注册分片位置后，同节点内经 <code>Shared Memory</code> 零拷贝共享、跨节点经 <code>Mooncake</code> 高速 RDMA 网络直接把最新权重覆写进 vLLM 的 GPU 显存，把权重同步从分钟级压缩至秒级。</li>
+        <li><strong><code>Terminate vLLM</code> 彻底清零显存</strong>：vLLM 的 PagedAttention 显存池、CUDA Graph 与 NCCL 缓冲区极易残留隐性显存碎片；直接杀掉全部 vLLM 进程可由操作系统与驱动保证 100% 释放 HBM，确保 Megatron 执行 <code>Onload</code> 搬回巨型优化器状态时绝不发生 OOM。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [曲线法医学 · 读懂纯数学小模型的三大缩放信号] 观察 <a class="chip" href="../../lecture_16.pdf#page=47">PDF p.47</a> 的 8 张曲线图，回答：(1) 仅用数学题训出来的模型，为什么能在完全属于物理/化学/生物博士级问答的 <code>GPQA</code> 上从 ~0.11 暴涨到 ~0.50？(2) 对比 <code>GAOKAO</code> / <code>MATH500</code> 与 <code>AIME2024</code> / <code>OMNI-MATH500</code> 的橙色长度曲线，说明模型涌现出了什么能力？(3) 图中那片覆盖 1.5K–30K 的浅橙色阴影带，与 <a class="chip" href="../../lecture_16.pdf#page=45">PDF p.45</a> 的系统设计有何直接因果联系？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>跨领域元推理迁移</strong>：纯数学 \(\RLVR\) 并非让模型死记数学题库，而是通过长程奖励反馈系统性强化了通用的元认知推理模式——拆解复杂条件、建立中间变量、自我反思回溯与排除错误假设；这些高层推理策略无缝迁移到了需要严密多步推导的博士级科学问题 <code>GPQA</code> 上（伴随其 GPQA 响应长度从 1K 自发涨到 11K）。</li>
+        <li><strong>按难度自适应分配算力</strong>：模型并未对所有题“一刀切”地灌水拉长，而是自发学会了在 <code>MATH500</code> / <code>GAOKAO</code> 等相对常规题上平均花费 7K–7.5K token，而在 <code>AIME2024</code> / <code>OMNI-MATH500</code> 等奥赛硬骨头上主动投入 15K–20K 平均 token（长尾达 30K）。</li>
+        <li><strong>阴影带直接印证 Partial Rollout 的刚需</strong>：浅橙色阴影带展示了同一迭代批次内轨迹长度的极端方差（短的仅 1K–2K，长的飙至 22K–32K）。如果没有 Partial Rollout，每一轮迭代都必须被阴影带最顶端的极少数长尾样本拖垮，根本无法高效跑满 150+ 轮缩放曲线。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [数学辨析 · 为何 ReST / 专家迭代在 AIME2024 上被在线 RL 甩开 23 个百分点？] 结合 <a class="chip" href="../../lecture_16.pdf#page=48">PDF p.48</a> 的 12 项消融曲线与策略梯度公式，从<strong>(a) 错误直觉修剪</strong>、<strong>(b) Softmax 概率守恒与探索</strong>、<strong>(c) 共有前缀的反事实抵消</strong>三个数学维度，解释为什么“只学正样本的专家迭代（ReST）”在高难推理上必然撞墙，而带负梯度的在线 \(\RL\) 却能持续突破？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>修剪错误直觉</strong>：ReST 直接丢弃所有 \(r_i = 0\) 的错误轨迹，从未对导致失败的高置信度错误分支施加抑制，模型会反复掉进相同的思维陷阱；而在线 \(\RL\) 对负优势轨迹施加负梯度，直接压低错误推理步骤的生成概率。</li>
+        <li><strong>Softmax 概率守恒驱动探索</strong>：词表概率之和恒为 1。负梯度压低已知错误动作的 logit 时，必然把概率质量挤压分配给尚未尝试的备选推导路径，持续维持探索多样性；ReST 则不断自我强化已会走的少数正路径，迅速陷入熵坍塌，因此在需要跳出固有思路的 <code>AIME2024</code> 上卡死在 ~17%，而 <code>Ours</code> 一路飙升至 ~40%。</li>
+        <li><strong>反事实信用分配</strong>：同一道题的正负轨迹往往共享大量前缀。带组内基线 \(\bar{r}\) 的在线 \(\RL\) 会让正负样本在共有前缀上的梯度近似抵消，从而把净梯度精准聚焦到“决定成败的分岔 token”；而 ReST 缺乏负样本抵消，大量梯度被摊薄在无关紧要的共有模板前缀上。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [架构师综合实战 · 设计一套 256×H800 的长思维链 RLVR 系统方案] 你的团队手握 256 张 H800（32 节点×8 卡，配高速 IB RDMA 网络），准备在 32B 模型上开展 32K 上下文长度的数学+代码 \(\RLVR\) 训练。工程同学提出两个备选方案：<strong>方案甲</strong>——把 256 卡拆成 192 卡常驻 vLLM + 64 卡常驻 Megatron，每轮同步跑满 32K 再更新，为了稳妥干脆用纯正样本 ReST 替代在线 RL；<strong>方案乙</strong>——采用 Kimi 混合同卡部署（Megatron + vLLM Sidecar + <code>Dummy Start</code> + RDMA 权重同步）配合 8K 预算的 <code>Partial Rollout</code>、独立 CPU 代码沙盒池，以及带 \(\KL\) 正则的双向在线 RL（GRPO / Kimi 镜像下降）。请从<strong>算力利用率、显存安全、扩展上限与运维稳定性</strong>四个维度逐项评审并给出最终裁决。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>算力利用率（方案乙完胜）</strong>：方案甲存在双重严重浪费——（1）训练初期输出仅 2K token 时 192 张推理卡闲置，后期飙至 20K 时 64 张训练卡干等，静态配比永远失衡；（2）同步等待 32K 拖尾会导致严重长尾气泡。方案乙通过全集群时分复用（100% 卡训 + 100% 卡采）+ 8K <code>Partial Rollout</code> 跨轮接力，彻底削平长尾气泡与配比失衡，整体有效吞吐预计高出 <strong>3×–5×</strong>。</li>
+        <li><strong>显存安全与权重同步（方案乙更优）</strong>：方案乙用 <code>Offload</code> + <code>Terminate vLLM</code> 保证训练与推理各自独占完整 HBM 且零碎片残留，配合 <code>Dummy Start</code> + IB RDMA 内存直传，单轮切换仅耗时数秒，彻底规避磁盘 checkpoint 瓶颈与双引擎争抢显存 OOM。</li>
+        <li><strong>能力扩展上限（方案乙决定性胜出）</strong>：方案甲采用纯正样本 ReST 虽看似“稳妥”，但如 <a class="chip" href="../../lecture_16.pdf#page=48">PDF p.48</a> 铁证所示，缺乏负梯度会在高难数学/代码竞赛上迅速熵坍塌撞墙（AIME 差距可达 20+ 分）；方案乙使用带 \(\KL\) 锚点与裁剪的在线 \(\RL\)，既保留负梯度的探索红利，又守住语言质量防崩溃。</li>
+        <li><strong>异构验证与运维稳定性</strong>：方案乙将代码沙盒独立部署在低成本 CPU 容器池并通过异步 Master 调度，彻底杜绝了 Python 单元测试超时阻塞昂贵 H800 GPU 的事故。<strong>最终裁决：坚决采纳方案乙！</strong></li>
+      </ul>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_04.html"><span class="dir">← 上一模块</span>4 · Kimi k1.5 算法解密：镜像下降 RL、长度惩罚与课程采样</a>
+  <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>6 · Qwen 3 推理后训练全景：思考模式融合与测试时扩展</a>
+</div>
+
+</div></main>
+</body>
+</html>

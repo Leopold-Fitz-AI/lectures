@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · Qwen 3 推理后训练全景：思考模式融合与测试时扩展 · CS336 Lecture 16</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L16</a><span>后训练 2：可验证奖励强化学习（RLVR）深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 核心算法深剖：PPO 实战代码、GRPO 与 Dr. GRPO</div>
+    <a href="module_01.html">1 · 从 GPT-3.5 到 o1/R1：RLVR 动机与 PPO 真实代码剖析</a>
+    <a href="module_02.html">2 · GRPO 原理与 Dr. GRPO 数学修正：去 Critic、基线与长度偏置</a>
+    <div class="nav-group">第二部分 · 标杆推理模型案例：DeepSeek-R1 与 Kimi k1.5</div>
+    <a href="module_03.html">3 · DeepSeek-R1-Zero 与 R1 全流程解密：Aha Moment、蒸馏与失败复盘</a>
+    <a href="module_04.html">4 · Kimi k1.5 算法解密：镜像下降 RL、长度惩罚与课程采样</a>
+    <a href="module_05.html">5 · 大规模 RL 系统架构、扩展曲线与负梯度消融（Kimi Infra）</a>
+    <div class="nav-group">第三部分 · Qwen 3 混合思考、智能体 RL 与全讲总复盘</div>
+    <a href="module_06.html" class="active">6 · Qwen 3 推理后训练全景：思考模式融合与测试时扩展</a>
+    <a href="module_07.html">7 · 前沿跃迁：Qwen 3 Coder Next 与大规模 Agentic RL 工程</a>
+    <a href="module_08.html">8 · RLVR 全局纵览：算法与模型总对照、核心定律与全讲复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 16 (Tatsu Hashimoto)<br><a href="../../lecture_16.pdf">原始 PDF · 61 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a> · <a href="../site_l15/index.html">L15</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 16 · 模块 6（PDF p.49–54）</div>
+<h1>Qwen 3 推理后训练全景：思考模式融合与测试时扩展</h1>
+<p class="lede">在 DeepSeek-R1 与 Kimi k1.5 于 2025 年初引爆开源 \(\RLVR\) 革命后，工程界很快面临一个极现实的产品痛点：<strong>用户根本不想维护两套割裂的模型！</strong>当你问模型“帮我把这句话翻译成法语”或“3+5 等于几”时，纯推理模型（如 R1）动辄先在 <code>&lt;think&gt;</code> 里纠结两千字，延迟慢、成本爆表；而换成普通聊天模型（如 V3），一碰到奥赛数学或复杂架构设计又力不从心。<strong>Qwen 3</strong>（Qwen Team, 2025）作为本讲第三个压轴标杆案例，给出了开源界迄今最具产品工程美感的系统答案：<strong>（1）仅用 3,995 道极致精选的难题跑 \(\GRPO\)，便以 22B 激活参数（Qwen3-235B-A22B）与 32B 稠密模型全面超越 OpenAI-o1 与 671B 的 DeepSeek-R1；（2）首创“思考模式融合（Thinking Mode Fusion）”，把深度思考（<code>/think</code>）与极速直答（<code>/no_think</code>）无损合体进同一个权重，并涌现出“按需截断思考预算”的平滑测试时扩展（Test-Time Scaling）能力；（3）用“强到弱蒸馏（Strong-to-Weak Distillation）”将旗舰能力以约 1/10 算力批量复制到 0.6B–30B 全家族；（4）毫无保留地公开了阶段叠加消融表，直白揭示了通用 \(\RLHF\) 与硬核数学/STEM 之间的“专家 vs 通才对齐税（Alignment Tax）”！</strong>本模块逐页精解 <a class="chip" href="../../lecture_16.pdf#page=49">PDF p.49–54</a>。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-overview">Qwen 3 战绩基准、四阶段后训练与强到弱蒸馏全景（PDF p.49–50）</a></li>
+    <li><a href="#sec-3995">极简高纯度定律：Best-of-N 难度过滤、人工排假与仅 3,995 题的 GRPO（PDF p.51）</a></li>
+    <li><a href="#sec-fusion">Qwen 3 标志性创新：思考模式融合（Thinking Mode Fusion）与预算早停控制（PDF p.52）</a></li>
+    <li><a href="#sec-tts">单模型测试时扩展曲线：从非思考到 32K 思考预算的平滑跃迁（PDF p.53）</a></li>
+    <li><a href="#sec-tradeoff">阶段叠加法医学：通用 RLHF 为何会轻微拉低 Math/STEM？（PDF p.54）</a></li>
+    <li><a href="#sec-quiz">本模块分级自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-overview">1 · Qwen 3 战绩基准、四阶段后训练与强到弱蒸馏全景</h2>
+
+<p>翻开 <a class="chip" href="../../lecture_16.pdf#page=49">PDF p.49</a>（<em>Final case study – Qwen 3</em>），Tatsu Hashimoto 客观地写下一句评价：<em>“Better than o1 and R1 (though comes later) .. But interesting scaling and data results”</em>（发布时间晚于 o1 和 R1，性能确实超越了二者，但更值得我们深挖的是它极其精妙的数据筛选、混合思考与缩放结果！）。先来完整核对 <a class="chip" href="../../lecture_16.pdf#page=49">PDF p.49</a> 展示的 <strong>9 项前沿基准 × 7 个顶级模型</strong> 完整对战表：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>评测基准（PDF p.49 原表）</th>
+      <th><strong>Qwen3-235B-A22B</strong><br><small>MoE（仅 22B 激活）</small></th>
+      <th><strong>Qwen3-32B</strong><br><small>Dense（32B 稠密）</small></th>
+      <th>OpenAI-o1<br><small>2024-12-17</small></th>
+      <th>DeepSeek-R1<br><small>671B MoE（37B 激活）</small></th>
+      <th>Grok 3 Beta<br><small>Think</small></th>
+      <th>Gemini 2.5 Pro</th>
+      <th>OpenAI-o3-mini<br><small>Medium</small></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>ArenaHard</strong>（通用对话偏好）</td>
+      <td><strong>95.6</strong></td>
+      <td>93.8</td>
+      <td>92.1</td>
+      <td>93.2</td>
+      <td>-</td>
+      <td>96.4</td>
+      <td>89.0</td>
+    </tr>
+    <tr>
+      <td><strong>AIME'24</strong>（美国数学邀请赛 24）</td>
+      <td><strong>85.7</strong></td>
+      <td>81.4</td>
+      <td>74.3</td>
+      <td>79.8</td>
+      <td>83.9</td>
+      <td>92.0</td>
+      <td>79.6</td>
+    </tr>
+    <tr>
+      <td><strong>AIME'25</strong>（防污染最新奥赛 25）</td>
+      <td><strong>81.5</strong></td>
+      <td>72.9</td>
+      <td>79.2</td>
+      <td>70.0</td>
+      <td>77.3</td>
+      <td>86.7</td>
+      <td>74.8</td>
+    </tr>
+    <tr>
+      <td><strong>LiveCodeBench</strong> <small>(v5, 24.10–25.02)</small></td>
+      <td><strong>70.7</strong></td>
+      <td>65.7</td>
+      <td>63.9</td>
+      <td>64.3</td>
+      <td>70.6</td>
+      <td>70.4</td>
+      <td>66.3</td>
+    </tr>
+    <tr>
+      <td><strong>CodeForces</strong>（Elo 竞赛评分）</td>
+      <td><strong>2056</strong></td>
+      <td>1977</td>
+      <td>1891</td>
+      <td>2029</td>
+      <td>-</td>
+      <td>2001</td>
+      <td>2036</td>
+    </tr>
+    <tr>
+      <td><strong>Aider</strong>（Pass@2 代码编辑）</td>
+      <td><strong>61.8</strong></td>
+      <td>50.2</td>
+      <td>61.7</td>
+      <td>56.9</td>
+      <td>53.3</td>
+      <td>72.9</td>
+      <td>53.8</td>
+    </tr>
+    <tr>
+      <td><strong>LiveBench</strong> <small>(2024-11-25)</small></td>
+      <td><strong>77.1</strong></td>
+      <td>74.9</td>
+      <td>75.7</td>
+      <td>71.6</td>
+      <td>-</td>
+      <td>82.4</td>
+      <td>70.0</td>
+    </tr>
+    <tr>
+      <td><strong>BFCL v3</strong>（函数/工具调用）</td>
+      <td><strong>70.8</strong></td>
+      <td>70.3</td>
+      <td>67.8</td>
+      <td>56.9</td>
+      <td>-</td>
+      <td>62.9</td>
+      <td>64.6</td>
+    </tr>
+    <tr>
+      <td><strong>MultiIF</strong>（8 语种指令遵循）</td>
+      <td><strong>71.9</strong></td>
+      <td><strong>73.0</strong></td>
+      <td>48.8</td>
+      <td>67.7</td>
+      <td>-</td>
+      <td>77.8</td>
+      <td>48.4</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>把目光扫过这份榜单，两个令人惊叹的工程事实立刻跳出纸面：第一，<strong><code>Qwen3-235B-A22B</code> 每次推理仅激活 22B 参数</strong>（不到 DeepSeek-R1 37B 激活参数的 60%），却在全部 9 项基准上<strong>全线超越 OpenAI-o1 与 DeepSeek-R1</strong>，尤其在工具调用 <code>BFCL v3</code>（70.8 vs R1 的 56.9）与代码竞赛 <code>CodeForces</code>（2056 Elo，甚至力压 Gemini 2.5 Pro 的 2001 与 o3-mini 的 2036！）上优势巨大；第二，仅有 <strong>32B 稠密参数的 <code>Qwen3-32B</code></strong> 居然在 9 项基准中的 <strong>7 项</strong> 上击败了总参 671B 的 <code>DeepSeek-R1</code>（包括 <code>AIME'24</code> 81.4 vs 79.8、<code>AIME'25</code> 72.9 vs 70.0、<code>LiveCodeBench</code> 65.7 vs 64.3、<code>BFCL v3</code> 70.3 vs 56.9、<code>MultiIF</code> 73.0 vs 67.7）！</p>
+
+<div class="paper-card">
+  <h3>Qwen3 Technical Report（后训练四阶段 + 强到弱蒸馏架构剖析）</h3>
+  <div class="paper-meta">
+    <strong>Qwen Team (Alibaba Cloud)</strong> · <span class="org">arXiv:2505.09388 (May 2025)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_16.pdf#page=49">PDF p.49</a> · <a class="chip" href="../../lecture_16.pdf#page=50">PDF p.50</a>
+  </div>
+  <div class="tldr">核心架构哲学：采用<strong>“旗舰先登顶、全家族强到弱蒸馏”</strong>的两级火箭策略！先用四阶段全套后训练（<strong>长 \(\CoT\) 冷启动 → 推理 \(\RL\) → 思考模式融合 → 通用 \(\RL\)</strong>）集中算力锻造两款旗舰教师（<code>Qwen3-235B-A22B</code> 与 <code>Qwen3-32B</code>），再通过<strong>离线 + 在线强到弱蒸馏（Strong-to-Weak Distillation）</strong>一次性生成 <code>Qwen3-30B-A3B</code> 及 <code>14B / 8B / 4B / 1.7B / 0.6B</code> 全系列轻量级模型，以不到 <strong>1/10 的 GPU 小时成本</strong>跑出显著超越小模型从头做 \(\RL\) 的全栈实力！</div>
+
+  <h4>严格对照 PDF p.50 Figure 1 的双轨五步流水线</h4>
+  <ol>
+    <li><strong>旗舰轨道 · Stage 1：Long-CoT Cold Start（长思维链冷启动 \(\SFT\)）</strong>：在预训练基座（<code>Base Models</code>）上，用高度净化的多领域长 \(\CoT\) 数据（数学、代码、逻辑、STEM）做轻量冷启动微调，赋予模型规范的 <code>&lt;think&gt;...&lt;/think&gt;</code> 推理模板，但刻意控制数据量与步数——<em>避免过拟合导致策略熵过早坍塌，保留后续 \(\RL\) 探索弹性！</em></li>
+    <li><strong>旗舰轨道 · Stage 2：Reasoning RL（大规模可验证推理强化学习）</strong>：使用大批量同策略 <strong>\(\GRPO\)</strong>，在精筛的 <strong>3,995 道</strong>高难可验证查询-验证器对上释放长思维链探索潜能，把推理天花板推向巅峰（例如 Qwen3-32B 在此阶段 <code>AIME'24</code> 即冲上惊人的 <strong>83.8</strong>！）。</li>
+    <li><strong>旗舰轨道 · Stage 3：Thinking Mode Fusion（思考模式融合）</strong>：在刚登顶推理巅峰的 Stage 2 检查点上，继续微调混合了<strong>“带 <code>/think</code> 标签的推理轨迹（直接由 Stage 2 自身生成，保持同源分布！）”</strong>与<strong>“带 <code>/no_think</code> 标签的通用非思考数据”</strong>的融合数据集，把快/慢双系统无缝熔铸进单一权重！</li>
+    <li><strong>旗舰轨道 · Stage 4：General RL（通用强化学习 / 多维度 \(\RLHF\)）</strong>：在融合模型上开展覆盖 20+ 通用任务（指令遵循、格式遵守、多语言一致性、角色扮演、工具调用、安全对齐与模式切换遵从 <code>ThinkFollow</code>）的通用强化学习，最终交付两大旗舰 <strong><code>Qwen3-235B-A22B</code></strong> 与 <strong><code>Qwen3-32B</code></strong>！注意 Tatsu 在 <a class="chip" href="../../lecture_16.pdf#page=50">PDF p.50</a> 底部的金句：<strong>“RLHF comes <em>after</em> reasoning RL (like r1), distillation after that.”</strong>（通用 \(\RLHF\) 一定排在推理 \(\RL\) 之后，正如 DeepSeek-R1 一样；而蒸馏排在最末！）</li>
+    <li><strong>轻量级轨道 · Strong-to-Weak Distillation（强到弱蒸馏）</strong>：拿最终完全体的两大旗舰模型作为教师，对轻量级 <code>Base Models</code>（<code>Qwen3-30B-A3B</code> 及 <code>14B / 8B / 4B / 1.7B / 0.6B</code>）执行<strong>两阶段强到弱蒸馏</strong>：
+      <ul>
+        <li><em>第一阶段 · 离线蒸馏（Off-policy Distillation）</em>：将教师模型在 <code>/think</code> 与 <code>/no_think</code> 两种模式下生成的优质回答直接做监督微调，让小模型快速学会双模式切换与基础推理；</li>
+        <li><em>第二阶段 · 在线 Logit 蒸馏（On-policy Distillation）</em>：让<strong>学生模型自己在线生成 rollout 轨迹</strong>（覆盖思考与非思考两种模式），然后在学生自己走出来的轨迹上最小化学生与旗舰教师逐 token 概率分布的 \(\KL\) 散度（\(\DKL(\pi_{\text{student}} \| \pi_{\text{teacher}})\)）！</li>
+      </ul>
+      Qwen 3 技术报告实证指出：相比把每个小模型单独跑一遍四阶段 \(\RL\)，<strong>强到弱蒸馏不仅效果更强（尤其在小尺寸模型上显著领先），而且总计算开销骤降约 10 倍！</strong>
+    </li>
+  </ol>
+</div>
+
+<!-- 原创高清 SVG 6-1：Qwen 3 四阶段旗舰后训练 + 强到弱蒸馏架构图（PDF p.50 Figure 1 还原） -->
+<div class="diagram-box">
+  <svg viewBox="0 0 840 395" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Qwen 3 后训练全景架构图：上半部为旗舰模型四阶段流水线（Long-CoT 冷启动、Reasoning RL、Thinking Mode Fusion、General RL），下半部为轻量级模型强到弱蒸馏流程">
+    <defs>
+      <marker id="arr61-k" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#4c4636"/>
+      </marker>
+      <marker id="arr61-r" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#a1522c"/>
+      </marker>
+      <marker id="arr61-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#2b6cb0"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="840" height="395" rx="10" fill="#faf8f3"/>
+    <text x="420" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">Qwen 3 后训练双轨全景：旗舰四阶段流水线 + 轻量级模型强到弱蒸馏</text>
+    <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">严格对照 PDF p.50 Figure 1：推理 RL 先于通用 RLHF，完全体旗舰最后执行离线 + 在线强到弱蒸馏（算力省约 10×）</text>
+
+    <!-- 上半区：Flagship Models -->
+    <rect x="24" y="56" width="792" height="178" rx="10" fill="#fdf6ee" stroke="#e3ccb0" stroke-width="1.3"/>
+    <text x="40" y="220" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#8a4b21">Flagship Models（旗舰轨道：全套四阶段后训练）</text>
+
+    <!-- Base Models (top) -->
+    <rect x="44" y="76" width="116" height="48" rx="7" fill="#e9ecef" stroke="#4c4636" stroke-width="1.4"/>
+    <text x="102" y="97" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">Base Models</text>
+    <text x="102" y="113" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#6b6557">235B-A22B / 32B</text>
+
+    <!-- Stage 1 -->
+    <rect x="200" y="72" width="174" height="56" rx="7" fill="#fff7ec" stroke="#9c7a2a" stroke-width="1.5"/>
+    <text x="287" y="92" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#5c4d22">Stage 1 · Long-CoT Cold Start</text>
+    <text x="287" y="108" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">轻量长思维链冷启动 SFT</text>
+    <text x="287" y="121" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#9c7a2a">保熵防过拟合 · 人工剔除“猜对”</text>
+
+    <!-- Stage 2 -->
+    <rect x="416" y="72" width="184" height="56" rx="7" fill="#fff0e3" stroke="#a1522c" stroke-width="1.6"/>
+    <text x="508" y="92" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">Stage 2 · Reasoning RL</text>
+    <text x="508" y="108" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#7c3d1e">大批量 GRPO · 仅 3,995 道精选题</text>
+    <text x="508" y="121" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#a1522c">32B AIME'24 冲顶 83.8!</text>
+
+    <!-- Stage 3 -->
+    <rect x="200" y="152" width="174" height="56" rx="7" fill="#edf7f2" stroke="#1f5a4c" stroke-width="1.6"/>
+    <text x="287" y="172" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">Stage 3 · Thinking Mode Fusion</text>
+    <text x="287" y="188" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#2c6b5a">融合 /think 与 /no_think 双模式</text>
+    <text x="287" y="201" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#1f5a4c">自然涌现“预算截断早停”</text>
+
+    <!-- Stage 4 -->
+    <rect x="416" y="152" width="184" height="56" rx="7" fill="#eef5fc" stroke="#2b6cb0" stroke-width="1.6"/>
+    <text x="508" y="172" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1e4e8c">Stage 4 · General RL (RLHF)</text>
+    <text x="508" y="188" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#3b5e85">20+ 通用任务：格式/工具/安全</text>
+    <text x="508" y="201" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#a1522c">ThinkFollow→98.9 · STEM 微降</text>
+
+    <!-- 旗舰产出红框 -->
+    <rect x="636" y="148" width="164" height="64" rx="8" fill="#ffffff" stroke="#d93829" stroke-width="2.2"/>
+    <text x="718" y="172" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="800" fill="#a82014">Qwen3-235B-A22B</text>
+    <text x="718" y="190" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="800" fill="#a82014">Qwen3-32B</text>
+    <text x="718" y="204" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#78705d">旗舰教师完全体</text>
+
+    <!-- 上半区连接箭头 -->
+    <line x1="160" y1="100" x2="197" y2="100" stroke="#4c4636" stroke-width="1.7" marker-end="url(#arr61-k)"/>
+    <line x1="374" y1="100" x2="413" y2="100" stroke="#4c4636" stroke-width="1.7" marker-end="url(#arr61-k)"/>
+    <path d="M 508 128 L 508 140 L 287 140 L 287 149" fill="none" stroke="#4c4636" stroke-width="1.7" marker-end="url(#arr61-k)"/>
+    <line x1="374" y1="180" x2="413" y2="180" stroke="#4c4636" stroke-width="1.7" marker-end="url(#arr61-k)"/>
+    <line x1="600" y1="180" x2="633" y2="180" stroke="#a1522c" stroke-width="1.9" marker-end="url(#arr61-r)"/>
+
+    <!-- 分割虚线 -->
+    <line x1="24" y1="242" x2="816" y2="242" stroke="#8e9aa8" stroke-width="1.5" stroke-dasharray="6,4"/>
+
+    <!-- 下半区：Lightweight Models -->
+    <rect x="24" y="250" width="792" height="106" rx="10" fill="#f1f5fb" stroke="#b9cbe2" stroke-width="1.3"/>
+    <text x="40" y="268" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#1e4e8c">Lightweight Models（轻量级轨道：直接强到弱蒸馏）</text>
+
+    <!-- Base Models (bottom) -->
+    <rect x="44" y="284" width="136" height="54" rx="7" fill="#e9ecef" stroke="#4c4636" stroke-width="1.4"/>
+    <text x="112" y="307" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">Base Models</text>
+    <text x="112" y="324" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#6b6557">0.6B ~ 30B-A3B 基座</text>
+
+    <!-- Strong-to-Weak Distillation -->
+    <rect x="236" y="280" width="330" height="62" rx="7" fill="#dce8f8" stroke="#2b6cb0" stroke-width="1.7"/>
+    <text x="401" y="301" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#1e4e8c">Strong-to-Weak Distillation（强到弱蒸馏）</text>
+    <text x="401" y="317" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#2b4d75">Phase 1: 离线双模式 SFT 蒸馏 → Phase 2: 在线学生采样 + 教师 Logit KL 蒸馏</text>
+    <text x="401" y="332" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" font-weight="700" fill="#1f5a4c">算力仅需小模型独立跑 RL 的 ~1/10，效果反超独立 RL！</text>
+
+    <!-- 轻量级产出红框 -->
+    <rect x="618" y="280" width="182" height="62" rx="8" fill="#ffffff" stroke="#d93829" stroke-width="2.2"/>
+    <text x="709" y="303" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="800" fill="#a82014">Qwen3-30B-A3B</text>
+    <text x="709" y="321" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#a82014">14B / 8B / 4B / 1.7B / 0.6B</text>
+    <text x="709" y="335" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#78705d">全家族原生支持思考/非思考双模</text>
+
+    <!-- 跨轨道蒸馏箭头 -->
+    <path d="M 718 212 L 718 260 L 456 260 L 456 277" fill="none" stroke="#2b6cb0" stroke-width="2" marker-end="url(#arr61-b)"/>
+    <rect x="512" y="251" width="160" height="17" rx="4" fill="#ffffff" stroke="#2b6cb0" stroke-width="0.9"/>
+    <text x="592" y="263" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" font-weight="700" fill="#1e4e8c">旗舰教师提供双模数据与 Logits</text>
+
+    <line x1="180" y1="311" x2="233" y2="311" stroke="#4c4636" stroke-width="1.7" marker-end="url(#arr61-k)"/>
+    <line x1="566" y1="311" x2="615" y2="311" stroke="#a1522c" stroke-width="1.9" marker-end="url(#arr61-r)"/>
+
+    <text x="420" y="378" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#5c4d22">架构黄金法则：把最昂贵的四阶段探索算力集中砸在 1–2 个旗舰教师上，再用强到弱在线蒸馏工业化复制全尺寸产品线！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 6-1</strong> · 严格复刻 <a class="chip" href="../../lecture_16.pdf#page=50">PDF p.50</a> Figure 1 的 Qwen 3 双轨后训练架构。上半部旗舰轨道严格遵循“先推理 \(\RL\)、后思考模式融合、再通用 \(\RLHF\)”的次序；下半部轻量级轨道利用完全体旗舰执行两阶段强到弱蒸馏，以极低算力批量孵化全系列双模式模型。</div>
+</div>
+
+<h3>1.1 为什么“强到弱在线 Logit 蒸馏（On-policy Distillation）”比“离线纯文本蒸馏”更强？</h3>
+<p>还记得模块 3 的 DeepSeek-R1 吗？DeepSeek-R1 把 80 万条纯文本轨迹直接做 \(\SFT\) 蒸馏给了 Qwen 2.5 与 Llama，就已经惊艳全场；而 Qwen 3 在强到弱蒸馏中又往前迈了一大步——在离线 \(\SFT\) 之后增加了<strong>在线 Logit 蒸馏（On-policy Logit Distillation）</strong>：</p>
+<div class="formula">
+  \[
+  \mathcal{L}_{\text{on-policy distill}}(\theta)
+  \;=\; \E_{x \sim \mathcal{D},\; y \sim \pi_{\theta}^{\text{student}}(\cdot \mid x)} \left[
+    \sum_{t=1}^{|y|} \DKL\Big(
+      \pi_{\theta}^{\text{student}}(\cdot \mid x, y_{&lt;t}) \;\big\|\; \pi_{\text{teacher}}(\cdot \mid x, y_{&lt;t})
+    \Big)
+  \right]
+  \]
+  <small>离线 \(\SFT\) 蒸馏只给学生看教师的“唯一标准答案（one-hot 硬标签）”，学生一旦在测试时走偏一步就会遭遇暴露偏差（Exposure Bias）；而在<strong>在线 Logit 蒸馏</strong>中，学生自己先采样轨迹 \(y \sim \pi_\theta^{\text{student}}\)，再由旗舰教师在学生自己踩过的每一个 token 位置上给出<strong>完整的词表概率软分布（Soft Logits）</strong>！每一个 token 都自带高密度纠错信号，既有在线 \(\RL\) 的抗分布偏移特性，又有监督学习的低方差稳定性，还免去了昂贵的奖励模型与稀疏 0/1 试错！</small>
+</div>
+
+<div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=49">PDF p.49</a> · <a class="chip" href="../../lecture_16.pdf#page=50">PDF p.50</a></div>
+
+<h2 id="sec-3995">2 · 极简高纯度定律：Best-of-N 难度过滤、人工排假与仅 3,995 题的 GRPO</h2>
+
+<p>翻到 <a class="chip" href="../../lecture_16.pdf#page=51">PDF p.51</a>（<em>SFT + Reasoning RL</em>），你会看到全讲最颠覆直觉、最值得写进实验室墙上的一个数字！Tatsu Hashimoto 先笑着说：<em>“We know the playbook by now, and Qwen uses a lot of this..”</em>（到了这里我们已经摸透这套 \(\RLVR\) 打法了，Qwen 也复用了大量共通秘诀），紧接着列出四条干货，最后一行用醒目粗体砸出重磅炸弹：</p>
+
+<div class="insight">
+  <span class="tag">PDF p.51 核心震撼数字 · RL with GRPO on ONLY 3,995 examples!</span>
+  <p>你没有看错——把 235B 旗舰与 32B 稠密模型在 <code>AIME'24</code> 上一路推到 <strong>83.8–85.7 分</strong>的 Stage 2 Reasoning RL，整个 \(\GRPO\) 训练集居然<strong>只有区区 3,995 道精选查询-验证器对（Query-Verifier Pairs）</strong>！请逐条核对 Qwen 3 把百万原始题库“提纯”到 3,995 道的四道铁血漏斗：</p>
+  <ol>
+    <li><strong>漏斗一 · Best-of-\(N\) 难度筛选（与 Kimi k1.5 p.41 英雄所见略同）</strong>：用强参考模型（如 Qwen2.5-72B-Instruct 或早期检查点）对候选题目做 Best-of-\(N\) 采样，精准锁定“不是完全做不出来，但也不能随手秒杀”的黄金难度区间（Sweet-Spot Difficulty）——既避免全对（优势全 0、白烧算力），也避免全错（零正向探索信号）。</li>
+    <li><strong>漏斗二 · 彻底剔除“无需 \(\CoT\) 就能答对”的简单题（Remove things the model gets right w/o CoT）</strong>：如果一道题模型直接心算就能答对，放在长思维链 \(\RL\) 里不仅学不到深度推理，反而会诱发模型在简单题上强行编造冗余废话（Overthinking）！</li>
+    <li><strong>漏斗三 · 严苛去污染（Remove things too similar to validation data）</strong>：通过语义/字符相似度过滤所有与验证集和公开基准（AIME、LiveCodeBench、MATH 等）高度相似的题目，确保 \(\RL\) 学到的是真实泛化推理而非背题作弊。</li>
+    <li><strong>漏斗四 · 人工精审 \(\CoT\) 质量，猎杀“蒙对答案（Guessing vs Getting It Right）”</strong>：这是极易被自动化管线漏掉的致命隐患！在冷启动 \(\SFT\) 数据构建中，许多轨迹虽然最终 <code>\boxed{答案}</code> 与标准答案一致，但中间推理步骤胡说八道、跳步凑数甚至靠猜撞大运。Qwen 3 团队投入人工标注员对长思维链做质量复核，<strong>专门剔除“过程错但结果蒙对”的伪 \(\CoT\) 样本</strong>（以及中英混杂、重复啰嗦、缺乏反思结构的劣质轨迹）！</li>
+  </ol>
+</div>
+
+<h3>2.1 为什么“3,995 道高纯度难题 × 大批量在线 GRPO”能完胜“50 万道脏题”？</h3>
+<p>把模块 3（DeepSeek-R1 仅需几千条冷启动长 \(\CoT\)、s1 仅凭 <strong>1,000 条</strong>精筛样本就唤醒 Gemini/Qwen 强推理）与本页的 Qwen 3（<strong>3,995 道</strong>题目跑完整个 Stage 2 \(\GRPO\)）放在一起看，一条贯穿整个 \(\RLVR\) 时代的黄金定律呼之欲出：</p>
+<ul>
+  <li><strong>预训练靠的是“海量知识吞吐（36T tokens）”</strong>：Qwen 3 在预训练阶段已经吃进了 <strong>36 万亿（36T）tokens</strong>（比 Qwen 2.5 翻了一倍！），全部数学定理、编程语法、算法范式和科学事实早已沉睡在基座权重之中！</li>
+  <li><strong>\(\RLVR\) 不是在教模型“背新题”，而是在重塑“推理搜索策略”</strong>：在 \(\GRPO\) 中，每一道极难且无假阳性的好题都会被重复探索数十上百个回合、采样成百上千条多样化的推理路径（大批量 + 高组大小 \(G\)）。只要 3,995 道题覆盖了足够多样且高梯度的数学、代码与逻辑难点，每一轮迭代模型都在用全新的策略分布从这 3,995 道题里“榨出”源源不断的新失败与新顿悟！</li>
+  <li><strong>反面教训：脏题的毒害远大于缺题</strong>：哪怕混入 5% 答案标错、可靠蒙猜或验证器误判（False Positive）的脏题，在线 \(\RL\) 就会把全部梯度能量倾斜去钻这些验证漏洞（Reward Hacking），迅速毒化整个策略的推理习惯！因此，<strong>宁可只有 3,995 道 100% 干净、难到恰到好处的题，也绝不要 50 万道鱼龙混杂的题库！</strong></li>
+</ul>
+
+<div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=51">PDF p.51</a></div>
+
+<h2 id="sec-fusion">3 · Qwen 3 标志性创新：思考模式融合（Thinking Mode Fusion）与预算早停控制</h2>
+
+<p>经过 Stage 1 与 Stage 2 后，Qwen 3 已经是一台顶级的长思维链解题怪兽，但它此刻还像 DeepSeek-R1 一样是一个“停不下来的思考狂”——无论问题多简单都要长篇大论。如何让<strong>同一个模型</strong>既能在面对奥赛题时开启 32K 深度思考，又能在闲聊、翻译或低延迟 API 场景下“秒答不思考”，还能由用户在任意 token 预算处随时叫停思考？</p>
+
+<p>翻开 <a class="chip" href="../../lecture_16.pdf#page=52">PDF p.52</a>（<em>Qwen 3 specific new stuff</em>），Tatsu Hashimoto 精准提炼了 Qwen 3 极具巧思的双联设计——<strong>思考模式融合（Thinking Mode Fusion – controlling the length of the CoT）</strong>。</p>
+
+<h3>3.1 机制一：统一模板 + 显式模式标签（<code>/think</code> vs <code>/no_think</code>）</h3>
+<p>严格对照 <a class="chip" href="../../lecture_16.pdf#page=52">PDF p.52</a> 中间的双栏对话模板表，注意其中每一个极其讲究的特殊字符与空行细节：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th style="width:50%">Thinking Mode（深度思考模式）</th>
+      <th style="width:50%">Non-Thinking Mode（极速非思考模式）</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><pre class="code-block"><code>&lt;|im_start|&gt;user
+{query} /think&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+&lt;think&gt;
+{thinking_content}
+&lt;/think&gt;
+
+{response}&lt;|im_end|&gt;</code></pre></td>
+      <td><pre class="code-block"><code>&lt;|im_start|&gt;user
+{query} /no_think&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+&lt;think&gt;
+
+&lt;/think&gt;
+
+{response}&lt;|im_end|&gt;</code></pre></td>
+    </tr>
+    <tr>
+      <td>用户输入末尾（或系统指令中）附带 <code>/think</code> 开关（在多轮对话中亦可作为默认思考模式），助手在 <code>&lt;think&gt;...&lt;/think&gt;</code> 内展开完整长思维链推理，随后输出最终 <code>{response}</code>。</td>
+      <td>用户输入末尾附带 <code>/no_think</code> 开关，助手<strong>依然输出一对空的 <code>&lt;think&gt;\n\n&lt;/think&gt;</code> 占位块</strong>，然后紧接着直接生成简洁流畅的最终 <code>{response}</code>！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="warn">
+  <span class="tag">架构师眼力考验 · 为什么非思考模式偏偏要保留一对空的 <code>&lt;think&gt;\n\n&lt;/think&gt;</code>？</span>
+  <p>初学者看到右边模板往往会觉得多此一举：“既然不思考，直接吐 <code>{response}</code> 不行吗？干嘛还多输出 4 个无意义的 token？”实际上，这个看似微小的空思考块设计堪称<strong>神来之笔</strong>，一箭三雕：</p>
+  <ol>
+    <li><strong>下游解析器与多轮历史 100% 统一</strong>：无论用户在第 1 轮开 <code>/think</code>、第 2 轮切 <code>/no_think</code>、第 3 轮又切回 <code>/think</code>，所有助手回复都严格服从相同的语法骨架 <code>&lt;think&gt;...&lt;/think&gt;\n\n{response}</code>，完全消除了双模板切换时的格式错乱！</li>
+    <li><strong>极简的策略条件化</strong>：模型只需要在 <code>&lt;think&gt;\n</code> 之后的第一个 token 位置做一个清晰的二元决策——看到 <code>/no_think</code> 就直接吐出 <code>\n&lt;/think&gt;</code> 关闭思考块；看到 <code>/think</code> 就展开深推演！</li>
+    <li><strong>催生了下一节最惊人的“零样本预算早停”涌现能力！</strong>因为模型在大量训练样本中反复见过“紧跟在 <code>&lt;/think&gt;\n\n</code> 后面就必须立刻总结出干净完整的最终答复”，所以哪怕你从外部强行提前塞进一个 <code>&lt;/think&gt;</code>，模型也能毫不慌乱地顺着已有的半截思路把答案优雅收尾！</li>
+  </ol>
+</div>
+
+<h3>3.2 机制二：特殊终止字符串实现的“任意预算硬早停（Budget Control）”</h3>
+<p>如果用户既不想只花 0 token（非思考），也不想放任模型烧掉 32K token，而是希望<strong>精确限制在 4,096 tokens 以内给出当前最佳答案</strong>呢？请逐字品读 <a class="chip" href="../../lecture_16.pdf#page=52">PDF p.52</a> 下半部分直接摘录自 Qwen 3 技术报告的原文：</p>
+
+<div class="formula formula-quote">
+  “Specifically, when the length of the model's thinking reaches a user-defined threshold, we manually halt the thinking process and insert the stop-thinking instruction:<br>
+  <strong><code>Considering the limited time by the user, I have to give the solution based on the thinking directly now.\n&lt;/think&gt;.\n\n</code></strong><br>
+  After this instruction is inserted, the model proceeds to generate a final response based on its accumulated reasoning up to that point. <strong>It is worth noting that this ability is not explicitly trained but emerges naturally as a result of applying Thinking Mode Fusion.</strong>”
+  <small>—— Qwen3 Technical Report（<a class="chip" href="../../lecture_16.pdf#page=52">PDF p.52</a> 底部逐字引用）。请务必牢记最后一句话：<strong>这项按预算优雅收尾的能力并未经过任何显式的预算截断微调，而是应用“思考模式融合”后自然涌现的副产品！</strong></small>
+</div>
+
+<p>在推理引擎（如 vLLM / SGLang）侧实现 Qwen 3 的思考预算控制（Thinking Budget Control）只需要极其优雅的十余行流式拦截逻辑：</p>
+
+<pre class="code-block"><code># Qwen 3 Thinking Budget Control 推理端流式控制逻辑（对应 PDF p.52）
+STOP_THINKING_CUE = (
+    "\nConsidering the limited time by the user, I have to give the "
+    "solution based on the thinking directly now.\n&lt;/think&gt;.\n\n"
+)
+
+def generate_with_thinking_budget(llm, query, budget_tokens):
+    # 情况 A: 预算为 0 → 直接走 /no_think 极速非思考模式
+    if budget_tokens == 0:
+        prompt = f"&lt;|im_start|&gt;user\n{query} /no_think&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\n&lt;think&gt;\n\n&lt;/think&gt;\n\n"
+        return llm.generate(prompt, stop=["&lt;|im_end|&gt;"])
+
+    # 情况 B: 预算 &gt; 0 → 先在 &lt;think&gt; 内流式生成，最多允许 budget_tokens 个思考 token
+    prompt = f"&lt;|im_start|&gt;user\n{query} /think&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\n&lt;think&gt;\n"
+    think_out = llm.generate(prompt, max_tokens=budget_tokens, stop=["&lt;/think&gt;", "&lt;|im_end|&gt;"])
+
+    # 若模型自己在预算内提前吐出了 &lt;/think&gt;，直接自然衔接生成最终回答
+    if think_out.stopped_by == "&lt;/think&gt;":
+        continuation_prompt = prompt + think_out.text + "&lt;/think&gt;\n\n"
+    else:
+        # 触及用户预算阈值！强行暂停思考并注入早停过渡句 + &lt;/think&gt;
+        continuation_prompt = prompt + think_out.text + STOP_THINKING_CUE
+
+    # 复用已有前缀的 KV Cache（Prefix Caching），零重算开销地续写最终回答！
+    final_answer = llm.generate(continuation_prompt, stop=["&lt;|im_end|&gt;"])
+    return think_out.text, final_answer.text</code></pre>
+
+<div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=52">PDF p.52</a></div>
+
+<h2 id="sec-tts">4 · 单模型测试时扩展曲线：从非思考到 32K 思考预算的平滑跃迁</h2>
+
+<p>这套“无需显式训练、纯靠注入过渡句早停”的思考预算控制器，真的靠谱吗？会不会把模型半截打断后，模型彻底懵掉、胡乱交卷？翻开 <a class="chip" href="../../lecture_16.pdf#page=53">PDF p.53</a>（<em>Test time scaling</em>），原图 <strong>Figure 2: Performance of Qwen3-235B-A22B with respect to the thinking budget</strong> 给出了惊艳全场的定量验证！</p>
+
+<p>在横轴为对数刻度思考预算（<code>Thinking Budget: 1K → 2K → 4K → 8K → 16K → 32K tokens</code>）、纵轴为 <code>Pass@1</code> 准确率的 4 张子图中，<strong>同一个 <code>Qwen3-235B-A22B</code> 检查点无需任何重新训练</strong>，仅靠调节预算旋钮，就画出了四条近乎教科书般平滑单调上升的测试时扩展曲线：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>评测基准（PDF p.53 Figure 2）</th>
+      <th>Non-Thinking<br><small>（0 思考预算，红虚线）</small></th>
+      <th>1K 预算</th>
+      <th>2K 预算</th>
+      <th>4K 预算</th>
+      <th>8K 预算</th>
+      <th>16K 预算</th>
+      <th>32K 预算</th>
+      <th>纯测试时算力净增益<br><small>（Non-think → 32K）</small></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong><code>AIME'24</code></strong>（奥赛数学）</td>
+      <td>~40.0%</td>
+      <td>~42.0%</td>
+      <td>~42.8%</td>
+      <td>~56.2%</td>
+      <td>~72.6%</td>
+      <td>~84.0%</td>
+      <td><strong>~86.7%</strong></td>
+      <td><strong>+46.7 pt（翻倍不止！）</strong></td>
+    </tr>
+    <tr>
+      <td><strong><code>AIME'25</code></strong>（最新奥赛数学）</td>
+      <td>~25.0%</td>
+      <td>~30.8%</td>
+      <td>~36.0%</td>
+      <td>~43.0%</td>
+      <td>~59.6%</td>
+      <td>~76.8%</td>
+      <td><strong>~81.5%</strong></td>
+      <td><strong>+56.5 pt（飙升 3.2×！）</strong></td>
+    </tr>
+    <tr>
+      <td><strong><code>LiveCodeBench (v5)</code></strong>（竞赛编程）</td>
+      <td>~35.5%</td>
+      <td>~45.2%</td>
+      <td>~48.0%</td>
+      <td>~52.1%</td>
+      <td>~59.1%</td>
+      <td>~65.5%</td>
+      <td><strong>~68.0%</strong></td>
+      <td><strong>+32.5 pt（近乎翻倍！）</strong></td>
+    </tr>
+    <tr>
+      <td><strong><code>GPQA Diamond</code></strong>（博士科学问答）</td>
+      <td>~63.0%</td>
+      <td>~64.2%</td>
+      <td>~64.3%</td>
+      <td>~68.1%</td>
+      <td>~70.3%</td>
+      <td>~70.6%</td>
+      <td><strong>~72.0%</strong></td>
+      <td><strong>+9.0 pt（知识受限但仍单调升）</strong></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<!-- 原创高清 SVG 6-2：Thinking Mode Fusion 预算控制流 + 四基准测试时扩展曲线 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 840 425" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Qwen 3 思考模式融合预算控制机制与四项基准测试时扩展曲线对照图">
+    <defs>
+      <marker id="arr62-k" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#4c4636"/>
+      </marker>
+      <marker id="arr62-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#1f5a4c"/>
+      </marker>
+      <marker id="arr62-r" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#a1522c"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="840" height="425" rx="10" fill="#faf8f3"/>
+    <text x="420" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14" font-weight="700" fill="#2a251d">Qwen 3 思考模式融合（p.52）与单模型测试时扩展曲线（p.53）</text>
+    <text x="420" y="42" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#78705d">左：单权重动态切换 /no_think、/think 与任意预算截断早停；右：Qwen3-235B-A22B 在 1K–32K 对数思考预算下的 Pass@1 实测跃迁</text>
+
+    <!-- 左侧面板：Thinking Mode Fusion & Budget Control Pipeline -->
+    <rect x="18" y="54" width="356" height="328" rx="9" fill="#ffffff" stroke="#d9d1bf" stroke-width="1.3"/>
+    <text x="196" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">左 · 单模型三档思考预算调度流程（p.52）</text>
+
+    <!-- 用户输入框 -->
+    <rect x="108" y="86" width="176" height="34" rx="6" fill="#2b6cb0"/>
+    <text x="196" y="102" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#ffffff">用户请求 {query} + 预算 B</text>
+    <text x="196" y="114" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#dbeafe">同一 Qwen 3 模型权重</text>
+
+    <!-- 左分支：B = 0 (/no_think) -->
+    <path d="M 146 120 L 146 136 L 96 136 L 96 152" fill="none" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#arr62-g)"/>
+    <rect x="30" y="154" width="132" height="66" rx="7" fill="#edf7f2" stroke="#1f5a4c" stroke-width="1.4"/>
+    <text x="96" y="170" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">B = 0（/no_think）</text>
+    <text x="96" y="185" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#2c6b5a">输出空思考块：</text>
+    <text x="96" y="198" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.2" font-weight="700" fill="#1f5a4c">&lt;think&gt;\n\n&lt;/think&gt;</text>
+    <text x="96" y="212" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#78705d">极速低延迟直出答案</text>
+
+    <!-- 右分支：B > 0 (/think) -->
+    <path d="M 246 120 L 246 136 L 274 136 L 274 152" fill="none" stroke="#a1522c" stroke-width="1.6" marker-end="url(#arr62-r)"/>
+    <rect x="184" y="154" width="176" height="66" rx="7" fill="#fdf5ee" stroke="#a1522c" stroke-width="1.4"/>
+    <text x="272" y="170" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">B &gt; 0（/think 深度思考）</text>
+    <text x="272" y="185" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#7c3d1e">在 &lt;think&gt; 内流式推演</text>
+    <text x="272" y="198" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#7c3d1e">实时计数 t = 生成思考 token 数</text>
+    <text x="272" y="212" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#a1522c">判断：是否先于 B 吐出 &lt;/think&gt;？</text>
+
+    <!-- 两种思考退出路径 -->
+    <path d="M 224 220 L 224 244 L 144 244 L 144 256" fill="none" stroke="#1f5a4c" stroke-width="1.4" marker-end="url(#arr62-g)"/>
+    <rect x="34" y="258" width="150" height="44" rx="6" fill="#f7f4eb" stroke="#9c7a2a" stroke-width="1.2"/>
+    <text x="109" y="275" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#5c4d22">自然完成（t &lt; B）</text>
+    <text x="109" y="290" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#78705d">自发闭合 &lt;/think&gt; → 回答</text>
+
+    <path d="M 316 220 L 316 244 L 278 244 L 278 256" fill="none" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr62-r)"/>
+    <rect x="196" y="258" width="164" height="58" rx="6" fill="#fdece5" stroke="#a1522c" stroke-width="1.4"/>
+    <text x="278" y="273" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#a1522c">触顶早停（t = B 强制截断）</text>
+    <text x="278" y="286" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.7" fill="#7c3d1e">注入过渡句：“Considering the</text>
+    <text x="278" y="297" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.7" fill="#7c3d1e">limited time..., directly now.”</text>
+    <text x="278" y="309" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="7.8" font-weight="700" fill="#a1522c">+ \n&lt;/think&gt;.\n\n</text>
+
+    <!-- 汇聚最终输出 -->
+    <path d="M 96 220 L 96 238 L 46 238 L 46 346 L 96 346" fill="none" stroke="#1f5a4c" stroke-width="1.3" marker-end="url(#arr62-g)"/>
+    <path d="M 109 302 L 109 326 L 160 326 L 160 330" fill="none" stroke="#4c4636" stroke-width="1.3" marker-end="url(#arr62-k)"/>
+    <path d="M 278 316 L 278 326 L 236 326 L 236 330" fill="none" stroke="#a1522c" stroke-width="1.4" marker-end="url(#arr62-r)"/>
+
+    <rect x="98" y="332" width="198" height="36" rx="7" fill="#1f5a4c"/>
+    <text x="197" y="348" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.6" font-weight="700" fill="#ffffff">复用 KV Cache → 汇总最终 {response}</text>
+    <text x="197" y="361" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" fill="#d9efe8">无需专门截断训练，融合后自然涌现！</text>
+
+    <!-- 右侧面板：Test-Time Scaling 4 曲线汇总（对数 X 轴：1, 2, 4, 8, 16, 32K） -->
+    <rect x="386" y="54" width="436" height="328" rx="9" fill="#ffffff" stroke="#d9d1bf" stroke-width="1.3"/>
+    <text x="604" y="74" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#2a251d">右 · Qwen3-235B-A22B 测试时扩展曲线（p.53 Figure 2）</text>
+
+    <!-- 坐标系：x in [436, 796] (6 log ticks: 1K=436, 2K=508, 4K=580, 8K=652, 16K=724, 32K=796), y in [104, 324] (20% -> 92%) -->
+    <!-- 高杠杆黄金区间底纹 (4K -> 16K) -->
+    <rect x="580" y="104" width="144" height="220" fill="#faf4e1" fill-opacity="0.65"/>
+    <text x="634" y="117" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#8c6d1f">4K–16K 黄金跃升带</text>
+
+    <line x1="436" y1="324" x2="796" y2="324" stroke="#4c4636" stroke-width="1.2"/>
+    <line x1="436" y1="104" x2="436" y2="324" stroke="#4c4636" stroke-width="1.2"/>
+
+    <!-- 水平网格线 (30%, 45%, 60%, 75%, 90%) -->
+    <line x1="436" y1="293" x2="796" y2="293" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="436" y1="248" x2="796" y2="248" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="436" y1="202" x2="796" y2="202" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="436" y1="156" x2="796" y2="156" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+    <line x1="436" y1="110" x2="796" y2="110" stroke="#ece6d8" stroke-width="0.9" stroke-dasharray="3,3"/>
+
+    <!-- Y 轴刻度 -->
+    <text x="430" y="327" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">20%</text>
+    <text x="430" y="296" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">30%</text>
+    <text x="430" y="251" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">45%</text>
+    <text x="430" y="205" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">60%</text>
+    <text x="430" y="159" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">75%</text>
+    <text x="430" y="113" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">90%</text>
+    <text x="401" y="214" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#4c4636" transform="rotate(-90 401 214)">Pass@1 准确率</text>
+
+    <!-- X 轴刻度 (对数刻度) -->
+    <text x="436" y="339" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="600" fill="#4c4636">1K</text>
+    <text x="508" y="339" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="600" fill="#4c4636">2K</text>
+    <text x="580" y="339" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="600" fill="#4c4636">4K</text>
+    <text x="652" y="339" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="600" fill="#4c4636">8K</text>
+    <text x="724" y="339" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="600" fill="#4c4636">16K</text>
+    <text x="796" y="339" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="600" fill="#4c4636">32K</text>
+    <text x="616" y="355" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="600" fill="#4c4636">思考预算 Thinking Budget（对数刻度，K tokens）</text>
+
+    <!-- 折线坐标换算: y = 324 - (pct - 20) * (220 / 72) ≈ 324 - (pct - 20) * 3.055 -->
+    <!-- AIME'24 (深蓝): 1K=42(257), 2K=42.8(254), 4K=56.2(213), 8K=72.6(163), 16K=84(128), 32K=86.7(120) ; Non-think=40(263) -->
+    <line x1="436" y1="263" x2="796" y2="263" stroke="#2b6cb0" stroke-width="1" stroke-dasharray="4,3" stroke-opacity="0.5"/>
+    <polyline points="436,257 508,254 580,213 652,163 724,128 796,120" fill="none" stroke="#2b6cb0" stroke-width="2.5"/>
+    <circle cx="436" cy="257" r="3.2" fill="#2b6cb0"/><circle cx="508" cy="254" r="3.2" fill="#2b6cb0"/><circle cx="580" cy="213" r="3.2" fill="#2b6cb0"/><circle cx="652" cy="163" r="3.2" fill="#2b6cb0"/><circle cx="724" cy="128" r="3.2" fill="#2b6cb0"/><circle cx="796" cy="120" r="3.2" fill="#2b6cb0"/>
+
+    <!-- AIME'25 (赤陶红): 1K=30.8(291), 2K=36(275), 4K=43(254), 8K=59.6(203), 16K=76.8(150), 32K=81.5(136) ; Non-think=25(309) -->
+    <line x1="436" y1="309" x2="796" y2="309" stroke="#a1522c" stroke-width="1" stroke-dasharray="4,3" stroke-opacity="0.55"/>
+    <polyline points="436,291 508,275 580,254 652,203 724,150 796,136" fill="none" stroke="#a1522c" stroke-width="2.5"/>
+    <circle cx="436" cy="291" r="3.2" fill="#a1522c"/><circle cx="508" cy="275" r="3.2" fill="#a1522c"/><circle cx="580" cy="254" r="3.2" fill="#a1522c"/><circle cx="652" cy="203" r="3.2" fill="#a1522c"/><circle cx="724" cy="150" r="3.2" fill="#a1522c"/><circle cx="796" cy="136" r="3.2" fill="#a1522c"/>
+
+    <!-- LiveCodeBench v5 (墨绿): 1K=45.2(247), 2K=48(238), 4K=52.1(226), 8K=59.1(204), 16K=65.5(185), 32K=68(177) ; Non-think=35.5(277) -->
+    <line x1="436" y1="277" x2="796" y2="277" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="4,3" stroke-opacity="0.5"/>
+    <polyline points="436,247 508,238 580,226 652,204 724,185 796,177" fill="none" stroke="#1f5a4c" stroke-width="2.3"/>
+    <circle cx="436" cy="247" r="3" fill="#1f5a4c"/><circle cx="508" cy="238" r="3" fill="#1f5a4c"/><circle cx="580" cy="226" r="3" fill="#1f5a4c"/><circle cx="652" cy="204" r="3" fill="#1f5a4c"/><circle cx="724" cy="185" r="3" fill="#1f5a4c"/><circle cx="796" cy="177" r="3" fill="#1f5a4c"/>
+
+    <!-- GPQA Diamond (紫): 1K=64.2(189), 2K=64.3(189), 4K=68.1(177), 8K=70.3(170), 16K=70.6(169), 32K=72(165) ; Non-think=63(193) -->
+    <polyline points="436,189 508,189 580,177 652,170 724,169 796,165" fill="none" stroke="#605690" stroke-width="2.2"/>
+    <circle cx="436" cy="189" r="3" fill="#605690"/><circle cx="508" cy="189" r="3" fill="#605690"/><circle cx="580" cy="177" r="3" fill="#605690"/><circle cx="652" cy="170" r="3" fill="#605690"/><circle cx="724" cy="169" r="3" fill="#605690"/><circle cx="796" cy="165" r="3" fill="#605690"/>
+
+    <!-- 顶部无重叠图例条 -->
+    <rect x="444" y="83" width="360" height="18" rx="4" fill="#faf8f3" stroke="#e5dfd0" stroke-width="0.9"/>
+    <line x1="452" y1="92" x2="468" y2="92" stroke="#2b6cb0" stroke-width="2.4"/>
+    <text x="472" y="95" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#2b6cb0">AIME'24</text>
+    <line x1="518" y1="92" x2="534" y2="92" stroke="#a1522c" stroke-width="2.4"/>
+    <text x="538" y="95" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#a1522c">AIME'25</text>
+    <line x1="584" y1="92" x2="600" y2="92" stroke="#1f5a4c" stroke-width="2.4"/>
+    <text x="604" y="95" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#1f5a4c">LiveCodeBench</text>
+    <line x1="680" y1="92" x2="696" y2="92" stroke="#605690" stroke-width="2.4"/>
+    <text x="700" y="95" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" font-weight="700" fill="#605690">GPQA</text>
+    <text x="735" y="95" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.6" fill="#78705d">(虚线=非思考)</text>
+
+    <!-- 右侧干净药丸端点标注 -->
+    <rect x="702" y="105" width="110" height="15" rx="3" fill="#ffffff" fill-opacity="0.94" stroke="#2b6cb0" stroke-width="0.8"/>
+    <text x="757" y="115" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" font-weight="700" fill="#2b6cb0">AIME'24: 40→86.7%</text>
+
+    <rect x="702" y="138" width="108" height="15" rx="3" fill="#ffffff" fill-opacity="0.94" stroke="#a1522c" stroke-width="0.8"/>
+    <text x="756" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" font-weight="700" fill="#a1522c">AIME'25: 25→81.5%</text>
+
+    <rect x="444" y="164" width="118" height="15" rx="3" fill="#ffffff" fill-opacity="0.94" stroke="#605690" stroke-width="0.8"/>
+    <text x="503" y="174" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" font-weight="700" fill="#605690">GPQA: 63→72.0%</text>
+
+    <rect x="698" y="186" width="112" height="15" rx="3" fill="#ffffff" fill-opacity="0.94" stroke="#1f5a4c" stroke-width="0.8"/>
+    <text x="754" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" font-weight="700" fill="#1f5a4c">LCB v5: 35.5→68.0%</text>
+
+    <rect x="628" y="294" width="176" height="17" rx="4" fill="#fdf5ee" stroke="#e3ccb0" stroke-width="0.9"/>
+    <text x="716" y="306" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" font-weight="700" fill="#a1522c">AIME'25 非思考仅 25%，32K 翻 3.2 倍!</text>
+
+    <!-- 底部核心洞见 -->
+    <text x="420" y="405" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">测试时扩展经济学：1K–2K 预算尚未展开关键推理；4K–16K 边际收益最陡峭；16K→32K 逼近高精度长尾收割！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 6-2</strong> · 左侧拆解 <a class="chip" href="../../lecture_16.pdf#page=52">PDF p.52</a> 的思考模式融合与预算早停推理引擎流程；右侧严格对照 <a class="chip" href="../../lecture_16.pdf#page=53">PDF p.53</a> Figure 2 绘制 <code>Qwen3-235B-A22B</code> 在 4 项硬核基准上的对数预算测试时扩展曲线。同一个模型仅凭调节预算上限即可连续跨越 30–56 个百分点的准确率鸿沟。</div>
+</div>
+
+<h3>4.1 精读测试时扩展曲线的三条工程经济学法则</h3>
+<ol>
+  <li><strong>“启动门槛效应（Threshold Effect）”在 1K–2K 处显形</strong>：观察 <code>AIME'24</code>（非思考 40% → 1K 42% → 2K 42.8%）与 <code>GPQA Diamond</code>（63% → 64.2% → 64.3%）就能发现：如果给一道奥林匹克难题的思考预算太抠门（只给 1K–2K token），模型刚刚读完题、列完方程还没来得及验算就被强行叫停，此时收益微乎其微！</li>
+  <li><strong><code>4K → 16K</code> 是性价比最炸裂的“对数线性黄金陡坡”</strong>：一旦预算越过 4K 门槛，每把思考预算翻一倍（4K → 8K → 16K），<code>AIME'24</code> 每次猛涨 <strong>+11 到 +16 个百分点</strong>（56.2% → 72.6% → 84.0%），<code>AIME'25</code> 更是连续暴涨 <strong>+16.6 与 +17.2 个百分点</strong>（43.0% → 59.6% → 76.8%）！生产部署中，若按题型路由把难题预算设在 8K–16K，即可吃下超过 <strong>85%–90%</strong> 的深度思考红利，同时省下后半程的高延迟成本！</li>
+  <li><strong>推理型任务 vs 知识型任务的算力弹性差异</strong>：算法搜索空间巨大且答案可自洽验算的任务（<code>AIME'25</code> +56.5 pt、<code>AIME'24</code> +46.7 pt、<code>LiveCodeBench</code> +32.5 pt）对测试时思考算力具有极高的弹性；而高度依赖领域专业记忆与冷门事实的 <code>GPQA Diamond</code>（+9.0 pt）则受制于参数内部知识边界，但依然保持着清晰的单调正收益。</li>
+</ol>
+
+<div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=53">PDF p.53</a></div>
+
+<h2 id="sec-tradeoff">5 · 阶段叠加法医学：通用 RLHF 为何会轻微拉低 Math/STEM？</h2>
+
+<p>如果说前面四页展示的都是 Qwen 3 高歌猛进的“光鲜一面”，那么 <a class="chip" href="../../lecture_16.pdf#page=54">PDF p.54</a>（<em>Composition of the different stages</em>）则是整份报告里<strong>最具学术诚实度、对一线算法工程师警示意义最大</strong>的一张消融表！</p>
+
+<p>请先做一次导师级的法医交叉验证：对比 <a class="chip" href="../../lecture_16.pdf#page=54">PDF p.54</a> 倒数第二列（<code>Stage 4 General RL · Thinking</code>）的成绩——<code>Arena-Hard = 93.8</code>、<code>LiveBench = 74.9</code>、<code>Multi-IF = 73.0</code>、<code>BFCL v3 = 70.3</code>、<code>AIME'24 = 81.4</code>、<code>LiveCodeBench v5 = 65.7</code>——<strong>与 <a class="chip" href="../../lecture_16.pdf#page=49">PDF p.49</a> 榜单中的 <code>Qwen3-32B</code> 逐位精确吻合！</strong>这说明 p.54 的完整三阶段演进表记录的正是 <strong><code>Qwen3-32B</code></strong> 从 Stage 2 → Stage 3 → Stage 4 的全量体检报告！让我们逐行完整转录并深度解剖每一处红绿涨跌：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>能力大类</th>
+      <th>评测基准（Qwen3-32B · PDF p.54 原表）</th>
+      <th>Stage 2<br>Reasoning RL<br><small>（Thinking）</small></th>
+      <th>Stage 3<br>Mode Fusion<br><small>（Thinking · Δ vs S2）</small></th>
+      <th>Stage 3<br>Mode Fusion<br><small>（Non-Thinking）</small></th>
+      <th>Stage 4<br>General RL<br><small>（Thinking · Δ vs S3）</small></th>
+      <th>Stage 4<br>General RL<br><small>（Non-Thinking · Δ vs S3）</small></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="3"><strong>General Tasks</strong><br><small>通用对话与抗幻觉</small></td>
+      <td><code>LiveBench 2024-11-25</code></td>
+      <td>68.6</td>
+      <td>70.9 <strong>（+2.3）</strong></td>
+      <td>57.1</td>
+      <td><strong>74.9（+4.0）</strong></td>
+      <td>59.8（+2.8）*</td>
+    </tr>
+    <tr>
+      <td><code>Arena-Hard</code></td>
+      <td>86.8</td>
+      <td>89.4 <strong>（+2.6）</strong></td>
+      <td>88.5</td>
+      <td><strong>93.8（+4.4）</strong></td>
+      <td>92.8（+4.3）</td>
+    </tr>
+    <tr>
+      <td><code>CounterFactQA*</code></td>
+      <td>50.4</td>
+      <td>61.3 <strong>（+10.9）</strong></td>
+      <td>64.3</td>
+      <td><strong>68.1（+6.8）</strong></td>
+      <td>66.4（+2.1）</td>
+    </tr>
+    <tr>
+      <td rowspan="4"><strong>Instruction &amp; Format</strong><br><small>指令与格式遵循</small></td>
+      <td><code>IFEval strict prompt</code></td>
+      <td>73.0</td>
+      <td>78.4 <strong>（+5.4）</strong></td>
+      <td>78.4</td>
+      <td><strong>85.0（+6.6）</strong></td>
+      <td>83.2（+4.8）</td>
+    </tr>
+    <tr>
+      <td><code>Multi-IF</code></td>
+      <td>61.4</td>
+      <td>64.6 <strong>（+3.2）</strong></td>
+      <td>65.2</td>
+      <td><strong>73.0（+8.4）</strong></td>
+      <td>70.7（+5.5）</td>
+    </tr>
+    <tr>
+      <td><code>LengthCtrl*</code></td>
+      <td>62.6</td>
+      <td>70.6 <strong>（+8.0）</strong></td>
+      <td>84.9</td>
+      <td><strong>73.5（+2.9）</strong></td>
+      <td>87.3（+2.4）</td>
+    </tr>
+    <tr>
+      <td><code>ThinkFollow*</code>（双模遵从率）</td>
+      <td>-</td>
+      <td colspan="2" style="text-align:center"><strong>88.7</strong>（跨双模式统一评测）</td>
+      <td colspan="2" style="text-align:center"><strong>98.9（+10.2！）</strong></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><strong>Agent</strong><br><small>智能体工具调用</small></td>
+      <td><code>BFCL v3</code></td>
+      <td>69.0</td>
+      <td>68.4（-0.6）</td>
+      <td>61.5</td>
+      <td><strong>70.3（+1.9）</strong></td>
+      <td>63.0（+1.5）</td>
+    </tr>
+    <tr>
+      <td><code>ToolUse*</code></td>
+      <td>63.3</td>
+      <td>70.4 <strong>（+7.1）</strong></td>
+      <td>73.2</td>
+      <td><strong>85.5（+15.1！）</strong></td>
+      <td>86.5（+13.3！）</td>
+    </tr>
+    <tr>
+      <td rowspan="2"><strong>Knowledge &amp; STEM</strong><br><small>通识与博士科学</small></td>
+      <td><code>MMLU-Redux</code></td>
+      <td><strong>91.4</strong></td>
+      <td>91.0（<strong>-0.4</strong>）</td>
+      <td>86.7</td>
+      <td>90.9（<strong>-0.1</strong>）</td>
+      <td>85.7（<strong>-1.0</strong>）</td>
+    </tr>
+    <tr>
+      <td><code>GPQA-Diamond</code></td>
+      <td>68.8</td>
+      <td><strong>69.0</strong>（+0.2）</td>
+      <td>50.4</td>
+      <td>68.4（<strong>-0.6</strong>）</td>
+      <td>54.6（+4.3）</td>
+    </tr>
+    <tr>
+      <td rowspan="2"><strong>Math &amp; Coding</strong><br><small>硬核数学与编程</small></td>
+      <td><code>AIME'24</code></td>
+      <td><strong>83.8</strong></td>
+      <td>81.9（<strong>-1.9</strong>）</td>
+      <td>28.5</td>
+      <td>81.4（<strong>-0.5</strong>）</td>
+      <td>31.0（+2.5）</td>
+    </tr>
+    <tr>
+      <td><code>LiveCodeBench v5</code></td>
+      <td><strong>68.4</strong></td>
+      <td>67.2（<strong>-1.2</strong>）</td>
+      <td>31.1</td>
+      <td>65.7（<strong>-1.5</strong>）</td>
+      <td>31.3（+0.2）</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p><small>*注：原表 <code>LiveBench</code> Non-Thinking 由 57.1 升至 59.8 标为 <code>+2.8</code>，系保留一位小数前的二位小数舍入差；带 <code>*</code> 号的 <code>CounterFactQA*</code>、<code>LengthCtrl*</code>、<code>ThinkFollow*</code>、<code>ToolUse*</code> 为 Qwen 内部构建的专项评测基准。</small></p>
+
+<h3>5.1 深度剖析：经典的“专家 vs 通才对齐权衡（Specialist-vs-Generalist Alignment Tax）”</h3>
+<p>紧盯表格最下面四行醒目的红色负号，这正是 Tatsu Hashimoto 在 <a class="chip" href="../../lecture_16.pdf#page=54">PDF p.54</a> 底部专门圈出的核心结论：<strong>“Note that math/stem abilities go down (a bit) with general purpose RLHF”</strong>（请注意：通用目的 \(\RLHF\) 会让数学/STEM 专项推理能力出现轻微下滑！）。让我们用外科手术式的视角，同时看懂这张表里<strong>两面镜像真相</strong>：</p>
+
+<ul>
+  <li><strong>第一面 · 为何 Stage 3 与 Stage 4 绝对不可或缺？（通才与产品可用性暴涨！）</strong>
+    <ul>
+      <li>如果停在 Stage 2（纯推理 \(\RL\)），虽然 <code>AIME'24</code> 高达 83.8、<code>LiveCodeBench</code> 高达 68.4，但这个模型是个“严重偏科的竞赛怪胎”：<code>CounterFactQA</code> 只有 50.4，<code>IFEval</code> 只有 73.0，<code>ToolUse</code> 只有 63.3，更无法听懂 <code>/no_think</code> 指令！</li>
+      <li>加入 Stage 3（融合）与 Stage 4（通用 \(\RL\)）后，产品级通用能力迎来全面爆发：<code>Arena-Hard</code> 暴涨 <strong>+7.0</strong>（86.8 → 93.8），<code>CounterFactQA</code> 暴涨 <strong>+17.7</strong>（50.4 → 68.1），<code>IFEval</code> 暴涨 <strong>+12.0</strong>（73.0 → 85.0），<code>ToolUse*</code> 更是狂飙 <strong>+22.2</strong>（63.3 → 85.5）！尤其值得注意的是 <code>ThinkFollow*</code>（用户让你思考就思考、让你不思考就闭嘴的遵从率），仅靠 Stage 3 监督融合只有 <strong>88.7%</strong>，而经过 Stage 4 通用 \(\RL\) 的格式遵从奖励打磨后，直接跃升至 <strong>98.9%（+10.2！）</strong>——这证明没有 Stage 4 的通用 \(\RL\)，双模式切换在真实生产环境中根本不够可靠！</li>
+    </ul>
+  </li>
+  <li><strong>第二面 · 为何 Thinking 模式的 Math/STEM 出现了累计 -2.4 ~ -2.7 分的“对齐税”？</strong>
+    <ul>
+      <li><strong>优化目标的内在张力</strong>：Stage 2 推理 \(\RL\) 把全部参数容量都雕刻成了“为了答对奥赛难题不惜一切代价展开 20K 自由探索”的极客专家；而 Stage 3 的双模式混训摊薄了思考模式的表示带宽（<code>AIME'24</code> 83.8 → 81.9，-1.9；<code>LiveCodeBench</code> 68.4 → 67.2，-1.2），紧接着 Stage 4 的 20+ 通用 \(\RLHF\) 奖励（偏爱简洁礼貌、严格字数控制 <code>LengthCtrl</code>、防幻觉保守拒答、多轮格式规整）又轻微压抑了长思维链中那些“天马行空、耗时极长”的边缘试探分支，于是 <code>AIME'24</code> 再降 0.5（至 81.4）、<code>LiveCodeBench</code> 再降 1.5（至 65.7）、<code>GPQA-Diamond</code> 降 0.6（至 68.4）！</li>
+      <li><strong>一个极其精妙的反差细节（常被走马观花者漏掉！）</strong>：请看最右侧的 <strong>Stage 4 Non-Thinking 列</strong>！在非思考模式下，Stage 4 通用 \(\RL\) 反而让 <code>GPQA-Diamond</code> <strong>大涨 +4.3</strong>（50.4 → 54.6）、<code>AIME'24</code> <strong>涨 +2.5</strong>（28.5 → 31.0）、<code>LiveCodeBench</code> <strong>微涨 +0.2</strong>（31.1 → 31.3）！为什么？因为非思考模式原本在 STEM 上还远未触及极限，通用 \(\RL\) 带来的格式规范与指令理解提升了它的直接作答质量；<strong>只有站在绝对能力悬崖边缘的 Thinking 模式顶尖推理分布，才会对通用 \(\RLHF\) 的任何微小扰动产生可测量的回落！</strong></li>
+    </ul>
+  </li>
+  <li><strong>第三面 · 工业界如何将这笔“对齐税”压到最低？</strong>
+    <ol>
+      <li><strong>严格的阶段顺序（先推理 \(\RL\)、后通用 \(\RLHF\)，绝不可倒置！）</strong>：正如 <a class="chip" href="../../lecture_16.pdf#page=50">PDF p.50</a> 强调的（也是 DeepSeek-R1 与 Qwen 3 的共识），如果先跑通用 \(\RLHF\) 把策略熵磨平、风格固化，再跑推理 \(\RL\) 就很难激发出长程搜索；反过来，先用 Stage 2 把推理上限推到最高（83.8），再用温和、强 \(\KL\) 约束的 Stage 4 通用 \(\RL\) 换取全能体验，最终付出的仅仅是 0.5–1.5 分的极小可接受代价！</li>
+      <li><strong>在 Stage 4 混合保留验证型推理奖励</strong>：在通用 \(\RL\) 的奖励池里按一定比例混入数学/代码可验证规则奖励（Replay Reasoning Tasks），死死拉住推理能力不滑坡。</li>
+      <li><strong>权重插值 / 模型融合（Model Merging / Souping）</strong>：生产实践中还常对 Stage 2 推理尖峰检查点与 Stage 4 通用检查点做线性或 SLERP 权重插值，在帕累托前沿上按产品定位精细调节“极客推理”与“全能助手”的平衡点！</li>
+    </ol>
+  </li>
+</ul>
+
+<div class="steps-line">原始幻灯片定位：<a class="chip" href="../../lecture_16.pdf#page=54">PDF p.54</a></div>
+
+<h2 id="sec-quiz">6 · 本模块分级自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [架构策略 · 强到弱蒸馏为何比小模型独立跑四阶段 RL 更划算？] 对照 <a class="chip" href="../../lecture_16.pdf#page=50">PDF p.50</a> 的 Qwen 3 双轨架构图：(1) 为什么 Qwen 团队没有对 <code>0.6B / 1.7B / 4B / 8B / 14B / 30B-A3B</code> 逐一运行完整的四阶段后训练，而是集中算力先训出 <code>Qwen3-235B-A22B</code> 与 <code>Qwen3-32B</code> 再执行 <strong>Strong-to-Weak Distillation</strong>？(2) 在线 Logit 蒸馏（On-policy Distillation）相比 DeepSeek-R1 的纯文本离线 \(\SFT\) 蒸馏，在数学机制上有何本质升级？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>算力经济学与小模型探索天花板</strong>：一方面，对 6 个不同尺寸的轻量级模型逐一跑长上下文 \(\GRPO\) 与通用 \(\RL\) 消耗的 GPU 小时是巨大的；另一方面，小尺寸基座模型自身探索能力弱，在难题上通过率极低（\(\PassAtK\) 稀疏），很难靠自身试错独立发现复杂的奥赛级反思策略。利用已经登顶的旗舰完全体执行强到弱蒸馏，不仅总计算开销骤降约 <strong>10 倍</strong>，而且小模型直接继承了旗舰的双模式推理策略，最终表现显著超越从头独立跑 \(\RL\)。</li>
+        <li><strong>在线 Logit 蒸馏的机制升级</strong>：纯文本离线 \(\SFT\) 蒸馏只用教师生成的硬标签（one-hot）训练，学生一旦在推理时偏离教师轨迹就会产生暴露偏差（Exposure Bias）；而在线 Logit 蒸馏让学生先用当前策略自己在线采样出轨迹，再在学生亲身走过的每个状态 \(y_{&lt;t}\) 上最小化 \(\DKL(\pi_{\text{student}} \| \pi_{\text{teacher}})\)，借助教师全词表软概率分布提供稠密的逐 token 纠错信号，兼具在线抗偏移与低方差高效率。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [数据工程 · 解析 3,995 道题的极致提纯漏斗] 面对 <a class="chip" href="../../lecture_16.pdf#page=51">PDF p.51</a> 令人震惊的事实——<em>“RL with GRPO on only 3995 examples”</em>，如果你的实习生提议：“老板，我们把网上爬来的 20 万道中小学数学题全塞进 GRPO，不用人工检查 CoT，数据多 50 倍效果肯定吊打 Qwen 3！”请严格依据 p.51 的四道筛选原则指出这个提议潜藏的<strong>三大致命漏洞</strong>。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>简单题泛滥稀释有效梯度与诱发过度思考</strong>：20 万道中小学题绝大多数无需 \(\CoT\) 就能答对（通过率 100%）。在 \(\GRPO\) 中，组内全对样本的优势 \(\Ahat_i = 0\)，直接浪费大量 Rollout 算力；同时强迫模型在简单题上写长 \(\CoT\) 会诱发严重的啰嗦与过度思考。Qwen 3 明确用 Best-of-\(N\) 难度筛选并剔除了所有不靠 \(\CoT\) 即答对的题目。</li>
+        <li><strong>验证集污染（Contamination）制造虚假繁荣</strong>：不去除与验证集高度相似的题目，会导致评测分数虚高，掩盖模型真实泛化能力的缺失。</li>
+        <li><strong>“蒙对但推理错误（Guessing vs Getting It Right）”的伪 \(\CoT\) 毒化策略</strong>：如果不通过人工/严苛质检过滤掉过程胡诌、靠猜撞对答案的样本，冷启动 \(\SFT\) 与后续 \(\RL\) 会把“跳步乱猜”当作高奖励模式反复强化，最终摧毁模型在高难开放题上的严密逻辑链条。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [推理机制 · 剖析 Thinking Mode Fusion 的空思考块与涌现早停] 观察 <a class="chip" href="../../lecture_16.pdf#page=52">PDF p.52</a> 的双栏模板与早停说明：(1) 为什么 Qwen 3 在 <code>Non-Thinking Mode</code>（<code>/no_think</code>）下仍然坚持让助手生成一对空的 <code>&lt;think&gt;\n\n&lt;/think&gt;</code> 标签，而不是彻底省略标签？(2) 当思考长度撞上用户预算阈值时，Qwen 3 采取什么机制让模型收尾？这项能力是靠专门构造截断数据微调出来的吗？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>保留空思考块的三大价值</strong>：（a）统一多轮对话中思考与非思考模式的结构语法骨架，下游解析器与对话历史无缝兼容；（b）把模式切换简化为 <code>&lt;think&gt;\n</code> 后首 token 的清晰条件分支（遇 <code>/no_think</code> 立刻闭合 <code>&lt;/think&gt;</code>）；（c）强化模型“一旦看到 <code>&lt;/think&gt;\n\n</code> 就立即输出完整清晰答复”的条件反射。</li>
+        <li><strong>预算早停机制及其涌现本质</strong>：当思考 token 数触及用户设定的阈值时，推理系统手动暂停思考，并在已生成的思维链末尾强行注入特殊过渡提示串 <code>“Considering the limited time by the user, I have to give the solution based on the thinking directly now.\n&lt;/think&gt;.\n\n”</code>，随后模型即可基于已累积的推理直接续写最终解答。尤为关键的是，正如 Qwen 3 报告原文强调，<strong>这项能力并未经过显式截断训练，而是应用 Thinking Mode Fusion 后自然涌现的！</strong></li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [测试时算力经济学 · 路由与预算配置计算] 依据 <a class="chip" href="../../lecture_16.pdf#page=53">PDF p.53</a> Figure 2 中 <code>Qwen3-235B-A22B</code> 在 <code>AIME'25</code> 上的实测数据（Non-thinking ≈ 25%，1K ≈ 31%，2K ≈ 36%，4K ≈ 43%，8K ≈ 60%，16K ≈ 77%，32K ≈ 81.5%）：(1) 分别计算从 <strong>4K → 8K</strong>、<strong>8K → 16K</strong> 与 <strong>16K → 32K</strong> 这三个倍增区间内，<strong>每多花 1,000 个思考 token 换来的平均准确率边际收益（pt / 1K tokens）</strong>；(2) 基于你的计算结果，为一家既要严控 API 成本与延迟、又要保证高难数学题准确率的在线教育产品设计三档智能思考预算路由策略。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>分区间边际收益精确计算</strong>：
+          <ul>
+            <li><strong>4K → 8K（增量 4K tokens）</strong>：准确率 \(43\% \to 60\%\)（+17 pt），边际收益 \(= \frac{17}{4} = \mathbf{4.25\text{ pt / 1K tokens}}\)（最高性价比区间！）；</li>
+            <li><strong>8K → 16K（增量 8K tokens）</strong>：准确率 \(60\% \to 77\%\)（+17 pt），边际收益 \(= \frac{17}{8} = \mathbf{2.13\text{ pt / 1K tokens}}\)（依然极高！）；</li>
+            <li><strong>16K → 32K（增量 16K tokens）</strong>：准确率 \(77\% \to 81.5\%\)（+4.5 pt），边际收益 \(= \frac{4.5}{16} = \mathbf{0.28\text{ pt / 1K tokens}}\)（算力成本翻倍，边际收益骤降至 4K→8K 区间的 1/15！）。</li>
+          </ul>
+        </li>
+        <li><strong>三档智能预算路由方案</strong>：借助 Qwen 3 单权重优势（无需部署多个模型！），前置一个轻量意图/难度分类器：（a）<strong>日常问答/翻译/基础知识点</strong> → 路由至 <code>/no_think</code>（0 思考预算，毫秒响应）；（b）<strong>常规初高中数学与代码调试</strong> → 路由至 <code>/think</code> + <strong>8K 预算上限</strong>（吃满最陡峭的 4.25 pt/1K 收益带）；（c）<strong>竞赛压轴题与 VIP 深度解析</strong> → 路由至 <code>/think</code> + <strong>16K 预算</strong>（以 32K 一半的延迟和成本拿到 77%/81.5% ≈ 94.5% 的顶尖性能），仅对付费“终极深度模式”放开 32K 预算！</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [阶段消融法医学 · 深度解读 Stage 2 → Stage 3 → Stage 4 的双面分化] 审视 <a class="chip" href="../../lecture_16.pdf#page=54">PDF p.54</a> 的全量阶段消融表（<code>Qwen3-32B</code>）：(1) 为什么同样是 Stage 4 General RL，却同时出现了 <code>ThinkFollow*</code> 暴涨 +10.2（88.7 → 98.9）、<code>ToolUse*</code> 暴涨 +15.1（70.4 → 85.5），而 <strong>Thinking 模式的 <code>AIME'24</code>（81.9 → 81.4）与 <code>LiveCodeBench v5</code>（67.2 → 65.7）反而小幅下滑</strong>？(2) 为什么在同一个 Stage 4 阶段，<strong>Non-Thinking 模式的 <code>GPQA-Diamond</code>（+4.3）和 <code>AIME'24</code>（+2.5）不但没跌反而涨了</strong>？(3) 如果把流水线顺序颠倒（先跑 General RLHF，再跑 Reasoning RL），会出现什么后果？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>专家 vs 通才对齐税的机理</strong>：Stage 4 General RL 覆盖了 20+ 种通用场景奖励（格式遵从、模式切换遵从、工具调用、简洁礼貌、安全对齐），因此精准拉爆了 <code>ThinkFollow*</code>（+10.2）与 <code>ToolUse*</code>（+15.1）；但这些强调简洁、规整与保守的通用偏好梯度，与 Stage 2 为冲刺奥赛极限而雕琢出的“极度发散、超长试错”推理分布存在轻微张力，导致 Thinking 模式下的硬核数学与编程基准付出 0.5–1.5 分的可接受回落。</li>
+        <li><strong>Non-Thinking 模式逆势上涨的原因</strong>：Non-Thinking 模式在 Stage 3 刚完成双模冷融合，在科学/数学直接作答上还远未逼近能力悬崖（例如 GPQA 仅 50.4、AIME 仅 28.5）；Stage 4 带来的更强指令理解、事实校准与清晰作答结构直接改善了它的直答准确率，抵消并超过了风格扰动。</li>
+        <li><strong>颠倒顺序（先通用 RLHF 再推理 RL）的灾难后果</strong>：第一，通用 \(\RLHF\) 会大幅压缩策略熵（模式坍塌，见 Lecture 15 模块 8），导致后续推理 \(\RL\) 丧失探索多样性、难以冲出高上限；第二，如果推理 \(\RL\) 放在最后一步，纯数学/代码规则奖励又会把前面辛辛苦苦训好的对话礼貌、<code>/no_think</code> 模式切换遵从（<code>ThinkFollow</code>）、工具调用格式与安全拒答能力彻底冲毁！因此 <strong>“先推理 \(\RL\) 登顶 → 再融合与温和通用 \(\RLHF\) 收口”</strong> 是 DeepSeek-R1 与 Qwen 3 共同验证的黄金顺序。</li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a class="prev" href="module_05.html"><span class="dir">← 上一模块</span>5 · 大规模 RL 系统架构、扩展曲线与负梯度消融（Kimi Infra）</a>
+  <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · 前沿跃迁：Qwen 3 Coder Next 与大规模 Agentic RL 工程</a>
+</div>
+
+</div></main>
+</body>
+</html>

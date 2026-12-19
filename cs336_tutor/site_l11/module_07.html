@@ -1,0 +1,887 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 7 · 最大更新参数化（μP）数学第一性原理推导 · CS336 Lecture 11 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L11</a><span>缩放实战与细节深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 开源大模型缩放配方深解</div>
+    <a href="module_01.html">1 · 从理论到实战：MiniCPM 与 μP 超参稳定化</a>
+    <a href="module_02.html">2 · WSD 学习率调度与 MiniCPM 的高配比发现</a>
+    <a href="module_03.html">3 · DeepSeek 缩放配方：无 μP 实证拟合与精准预测</a>
+    <a href="module_04.html">4 · 2024–2025 前沿大模型缩放配方全景对比</a>
+    <div class="nav-group">第二部分 · 优化器缩放科学、StepFun 与 Muon</div>
+    <a href="module_05.html">5 · StepFun 实证研究与优化器缩放三大陷阱</a>
+    <a href="module_06.html">6 · Muon 优化器深度剖析：矩阵正交化与万亿级缩放</a>
+    <div class="nav-group">第三部分 · 最大更新参数化（μP）推导与工程总复盘</div>
+    <a href="module_07.html" class="active">7 · 最大更新参数化（μP）数学第一性原理推导</a>
+    <a href="module_08.html">8 · μP 现代鲁棒性边界与工业缩放总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 11 (Tatsu Hashimoto)<br><a href="../../lecture_11.pdf">原始 PDF · 58 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 11 · 模块 7（PDF p.44–51）</div>
+<h1>最大更新参数化（μP）数学第一性原理推导</h1>
+<p class="lede">在前面六个模块里，“\(\muP\)”就像一位屡建奇功却始终蒙着面纱的神秘盟友：模块 1 里 MiniCPM 靠它把 40M 小模型上调出的 <code>lr=0.01</code> 原封不动迁移到 2.4B 大模型；模块 6 里我们看到 Muon 借光谱范数几何让训练提速 2 倍。可每当你真正想在自己的代码库里打开 \(\muP\) 时，一堆令人抓狂的疑问立刻扑面而来：<strong>为什么标准参数化（SP）在模型加宽时最优学习率会一路左移甚至炸毁？为什么 \(\muP\) 偏偏要求输出层初始化方差缩成 \(1/M^2\)（而非 \(1/M\)）、隐藏层 AdamW 学习率缩成 \(1/M\)、连注意力缩放因子都要从经典的 \(1/\sqrt{d_{\text{head}}}\) 改成 \(1/d_{\text{head}}\)？</strong>本模块彻底揭开这层面纱！我们跟随 Tatsu Hashimoto 在 PDF p.44–51 的节奏，先看 <strong>CerebrasGPT（0.1B–13B）</strong> 的工业级稳定性实证，再借助 Yang、Simon 与 Bernstein 的“婴儿版 \(\muP\)（\(\muP\) for babies）”光谱范数框架，从零手推出深度线性网络中 <strong>A1（初始化激活守恒）</strong>与 <strong>A2（一步更新激活守恒）</strong>的全部定理，最后逐层映射到现代 Transformer 的每一块权重矩阵与 PyTorch 实现代码，让你真正做到“知其然，更知其所以然”。</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-motivation">动机再审视与 CerebrasGPT 稳定性铁证（PDF p.44–45）</a></li>
+    <li><a href="#sec-assertions">μP 究竟是什么？两大核心公理 A1 与 A2（PDF p.46）</a></li>
+    <li><a href="#sec-cond-a1">第一性原理推导（一）：条件 A1 与初始化方差的谱范数证明（PDF p.47）</a></li>
+    <li><a href="#sec-cond-a2">第一性原理推导（二）：条件 A2、秩一相干性与 SGD / Adam 学习率法则（PDF p.48–49）</a></li>
+    <li><a href="#sec-recap-transformer">Baby μP 总结与完整 Transformer 逐层缩放速查表（PDF p.50–51）</a></li>
+    <li><a href="#sec-code-pitfalls">从公式到 PyTorch 代码落地与高频认知误区</a></li>
+    <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-motivation">1 · 动机再审视与 CerebrasGPT 稳定性铁证</h2>
+
+<p>翻开幻灯片 p.44（<em>Maximum update parametrization – in depth</em>），Tatsu Hashimoto 重新摆出了整个 \(\muP\) 理论最动人的“视觉广告牌”——源自 <strong>Yang et al. (2022)</strong>（<em>Tensor Programs V: Tuning Large Neural Networks via Zero-Shot Hyperparameter Transfer</em>）的经典对比图与缩放规则表。</p>
+
+<p>请仔细对比 p.44 左半幅的两张损失曲线图（横轴均为 \(\log_2(\text{LearningRate})\)，范围 \(-20\) 到 \(-10\)；纵轴为训练损失 \(3.5\text{–}7.0\)；7 条由浅到深的曲线分别对应模型宽度 \(128, 256, 512, 1024, 2048, 4096, 8192\)）：</p>
+<ul>
+  <li><strong>标准实践（Standard Practice，\(\SP\)，左图）</strong>：这是 PyTorch 默认的 <code>nn.Linear</code> 初始化加全局统一学习率。随着宽度从 \(128\) 翻倍一路扩到 \(8192\)，损失谷底对应的最优学习率像脱缰野马一样不断<strong>向左漂移</strong>（从约 \(2^{-11}\) 一路滑落到 \(2^{-16}\)）！更要命的是，在 128 宽小模型上表现完美的学习率（例如 \(2^{-12}\)），一旦直接套用到 4096 或 8192 宽的大模型上，损失曲线瞬间剧烈震荡甚至发散爆炸。你在小模型上花大价钱搜出的超参数，到了大模型上几乎全部作废。</li>
+  <li><strong>最大更新参数化（\(\muP\) / Our Work，中图）</strong>：所有 7 个宽度的损失曲线以近乎完美的嵌套形态逐层下沉——不仅<strong>最优学习率纹丝不动地锁死在 \(\log_2(\text{LR}) \approx -10\) 附近</strong>（零样本超参迁移，Zero-Shot Transfer），而且横向虚线清晰显示：同宽度下的 \(\muP\) 最低训练损失显著低于 \(\SP\)（从约 \(4.05\) 下探至约 \(3.65\)），越宽的模型永远严格越好，完全没有右侧崩塌！</li>
+</ul>
+
+<p>幻灯片 p.44 右侧同步摘录了 Yang et al. (2022) 的 <strong>Table 2</strong>，给出了一张浓缩的“宽度放大 \(r\) 倍（从基础模型 \(M\) 到目标模型 \(M' \sim r\)）”操作口诀表。先把这张表记在脑海里，后面三节我们会用纯线性代数把里面的每一个 \(1/r\) 全部推出来：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>超参数类别（PDF p.44 右表 · 模型宽度放大 \(r\) 倍）</th>
+      <th>基础模型 \(M\)</th>
+      <th>目标模型 \(M' \sim r\)</th>
+      <th>张量分类界定</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>\(\AdamW\) 学习率（matrix-like）</strong></td>
+      <td>\(l\)</td>
+      <td><strong>\(l / r\)</strong></td>
+      <td>有两个维度随宽度趋于 \(\infty\)（如隐藏层线性矩阵 \(W^Q, W^K, W^V, W^O, W^{\text{MLP}}\)）</td>
+    </tr>
+    <tr>
+      <td><strong>\(\AdamW\) 学习率（others）</strong></td>
+      <td>\(l\)</td>
+      <td>\(l\)</td>
+      <td>仅有 0 或 1 个维度随宽度趋于 \(\infty\)（如 Embedding 查表、Bias、Norm 参数）</td>
+    </tr>
+    <tr>
+      <td><strong>初始化方差（matrix-like）</strong></td>
+      <td>\(\sigma\)</td>
+      <td><strong>\(\sigma / r\)</strong></td>
+      <td>注：原表用 \(\sigma\) 记作<strong>方差</strong>（variance），即标准差缩为 \(1/\sqrt{r}\)</td>
+    </tr>
+    <tr>
+      <td><strong>初始化方差（others）</strong></td>
+      <td>\(\sigma\)</td>
+      <td>\(\sigma\)</td>
+      <td>嵌入层等不随宽度缩放初始化方差</td>
+    </tr>
+    <tr>
+      <td><strong>输出乘子 Multiplier（output）</strong></td>
+      <td>\(\tau\)</td>
+      <td><strong>\(\tau / r\)</strong></td>
+      <td>从无限宽维映射到有限词表维的解码头（<code>lm_head</code>），效果类似调节 softmax 温度</td>
+    </tr>
+    <tr>
+      <td><strong>乘子 Multiplier（others）</strong></td>
+      <td>\(\tau\)</td>
+      <td>\(\tau\)</td>
+      <td>其余层的输出乘子保持不变</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>理论图表漂亮归漂亮，真实工业界用几百上千张芯片从 0.1B 训到 13B 时，\(\muP\) 真的管用吗？幻灯片 p.45 立刻亮出了早期开源界最硬核的实证案例——<strong>Cerebras-GPT（Dey et al., 2023）</strong>。</p>
+
+<div class="paper-card">
+  <h3>Cerebras-GPT: Open Compute-Optimal Language Models Trained on the Cerebras Wafer-Scale Cluster</h3>
+  <div class="paper-meta">
+    Nolan Dey, Gurpreet Gosal, Zhiming Chen, Hemant Khachane, William Marshall, Ribhu Pathria, Marvin Tom, Joel Hestness · <span class="org">Cerebras Systems (2023)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_11.pdf#page=45">PDF p.45</a>
+  </div>
+  <div class="tldr">核心发现：按照 Chinchilla 等比例配方（20 tokens/param）训练从 111M 到 13B 的全套模型家族。标准参数化（SP）虽然整体沿幂律下降，但各规模点的实际损失围绕缩放律直线剧烈上下抖动（偏差高达 \(-0.9\%\) 到 \(+1.0\%\)）；而改用 \(\muP\) 后——<strong>仅在一个 40M 参数的小代理模型上调一次超参，零样本直接迁移到 2.7B</strong>——整条缩放曲线不仅变得极其平滑稳定，而且在全算力区间上系统性<strong>优于</strong> SP 缩放律基准约 \(0.24\%\text{–}0.53\%\)！</div>
+
+  <h4>逐图精读 PDF p.45 两张核心实验图</h4>
+  <ul>
+    <li><strong>左图（Pile test loss vs Training FLOPs，\(10^{18}\text{–}10^{23}\)）</strong>：
+      <ul>
+        <li>蓝色散点与虚线（<strong>Cerebras-GPT SP</strong>：<code>111M, 256M, 590M, 1.3B, 2.7B, 6.7B, 13B</code>）与橙色散点（<strong>Cerebras-GPT \(\muP\)</strong>：<code>111M, 256M, 590M, 1.3B, 2.7B</code>）紧贴 Chinchilla 计算最优前沿，大幅碾压固定喂 300B tokens 导致小模型过训而浪费算力的绿色 <strong>Pythia</strong> 曲线（<code>70M–12B</code>），并与 <code>GPT-J 6B</code>、<code>GPT-NeoX 20B</code> 衔接。</li>
+      </ul>
+    </li>
+    <li><strong>右图（Figure 5：相对 Cerebras-GPT SP 缩放律的损失百分比偏差 <code>% from Cerebras-GPT scaling law</code>）</strong>：
+      <div class="table-scroll">
+      <table class="kv">
+        <thead>
+          <tr><th>模型规模</th><th>SP 基线相对缩放律偏差（蓝线）</th><th>\(\muP\) 相对 SP 缩放律偏差（橙线）</th><th>工程稳定性解读</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>111M</strong></td><td>\(+0.31\%\)</td><td><strong>\(-0.45\%\)</strong></td><td>\(\muP\) 明显更低</td></tr>
+          <tr><td><strong>256M</strong></td><td>\(-0.92\%\)</td><td><strong>\(-0.47\%\)</strong></td><td>SP 剧烈下摆</td></tr>
+          <tr><td><strong>590M</strong></td><td>\(+0.65\%\)</td><td><strong>\(-0.53\%\)</strong></td><td>SP 反弹暴涨 1.57 个百分点！</td></tr>
+          <tr><td><strong>1.3B</strong></td><td>\(+0.34\%\)</td><td><strong>\(-0.30\%\)</strong></td><td>\(\muP\) 始终稳居负值优势区</td></tr>
+          <tr><td><strong>2.7B</strong></td><td>\(-0.87\%\)</td><td><strong>\(-0.24\%\)</strong></td><td>SP 再次剧烈下摆，\(\muP\) 仅由 40M 零样本迁移即稳赢</td></tr>
+          <tr><td><strong>6.7B / 13B</strong></td><td>\(+0.98\%\) / \(-0.51\%\)</td><td>（该实验组迁移至 2.7B）</td><td>SP 锯齿波动幅度逼近 2%，严重干扰缩放律外推精度</td></tr>
+        </tbody>
+      </table>
+      </div>
+    </li>
+  </ul>
+  <p><strong>导师洞察</strong>：右图那条剧烈锯齿状的蓝线揭示了一个容易被忽视的真相——在 SP 下，由于不同规模模型的手动学习率启发式调参参差不齐，有的点碰巧调得极好（256M、2.7B），有的点则偏离最优（590M、6.7B），这种“超参噪声”会直接污染 IsoFLOPs / Method 1 的幂律斜率拟合！而 \(\muP\) 的核心工程红利之一，就是把各尺度的超参波动压成一条紧贴下界、近乎水平的橙色直线（约 \(-0.4\%\) 投影趋势），让缩放实验的信噪比成倍提升。</p>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=44">PDF p.44</a> <a class="chip" href="../../lecture_11.pdf#page=45">PDF p.45</a></div>
+
+<h2 id="sec-assertions">2 · μP 究竟是什么？两大核心公理 A1 与 A2</h2>
+
+<p>过去，很多工程师一听 \(\muP\) 就望而却步，是因为 Greg Yang 最初的 <em>Tensor Programs</em> 系列论文动辄七八十页、充斥着自由概率论（Free Probability）和算子代数。直到 2023 年底，Greg Yang 联手 James B. Simon 与 Jeremy Bernstein 写了一篇极其清澈的短文——Tatsu 在幻灯片 p.46 亲切地称之为 <strong>“a very accessible ‘muP for babies’ paper”</strong>，用区区几行矩阵范数不等式就直击 \(\muP\) 的全部物理灵魂！</p>
+
+<div class="paper-card">
+  <h3>A Spectral Condition for Feature Learning</h3>
+  <div class="paper-meta">
+    <strong>Greg Yang</strong> (<span class="org">xAI</span>) · <strong>James B. Simon</strong> (<span class="org">UC Berkeley &amp; Imbue</span>) · <strong>Jeremy Bernstein</strong> (<span class="org">MIT</span>) · arXiv:2310.17813 (2023) · 幻灯片锚点：<a class="chip" href="../../lecture_11.pdf#page=46">PDF p.46</a>
+  </div>
+  <div class="tldr">核心洞见：忘记复杂的 Tensor Programs 渐近极限！想让任意宽度的神经网络在加宽到 \(n_l \to \infty\) 时既不梯度爆炸、也不退化成不学特征的“懒惰核机器（NTK）”，你只需要用<strong>谱范数（Spectral Norm / 最大奇异值）</strong>同时盯住两件事——<strong>初始化时的激活量级（A1）</strong>与<strong>一步梯度更新后的激活变化量级（A2）</strong>！</div>
+</div>
+
+<p>把幻灯片 p.46 蓝色方框里的两大核心公理刻进肌肉记忆。设第 \(l\) 层的宽度（神经元数或隐藏维）为 \(n_l\)，该层激活向量为 \(h_l \in \mathbb{R}^{n_l}\)。作为宽度 \(n_l\) 的函数，\(\muP\) 要求：</p>
+
+<div class="formula">\[
+  \begin{aligned}
+    \textbf{A1（初始化稳态公理）：} &\quad \text{初始化时，每个激活分量 } (h_l)_i = \Theta(1) \;\Longleftrightarrow\; \|h_l\|_2 = \Theta\!\left(\sqrt{n_l}\right) \\
+    \textbf{A2（特征学习公理）：} &\quad \text{经过一步梯度更新后，每个激活变化量 } (\Delta h_l)_i = \Theta(1) \;\Longleftrightarrow\; \|\Delta h_l\|_2 = \Theta\!\left(\sqrt{n_l}\right)
+  \end{aligned}
+\]<small>欧氏范数换算说明（PDF p.46 底部注记）：如果一个 \(n_l\) 维向量 \(v \in \mathbb{R}^{n_l}\) 的每个坐标分量都是常数阶 \(|v_i| = \Theta(1)\)，那么其 \(\ell_2\) 范数满足 \(\|v\|_2 = \sqrt{\sum_{i=1}^{n_l} v_i^2} = \sqrt{\Theta(n_l)} = \Theta(\sqrt{n_l})\)。等价地说，向量的均方根幅值 \(\operatorname{RMS}(v) = \frac{1}{\sqrt{n_l}}\|v\|_2 = \Theta(1)\) 保持尺度不变！</small></div>
+
+<p>为什么 <strong>A2</strong> 叫做“<strong>最大更新（Maximal Update）</strong>”？让我们把激活变化量级 \((\Delta h_l)_i\) 随宽度 \(n_l \to \infty\) 的三种命运摆在一起，你瞬间就懂了 \(\muP\) 的名字由来：</p>
+<ul>
+  <li><strong>爆炸区（Exploding Regime，\((\Delta h_l)_i = \omega(1)\)，例如 \(\Theta(\sqrt{n_l})\)）</strong>：一步梯度下去，激活值直接冲向无穷大，Softmax 饱和、Loss 飙升为 <code>NaN</code>——这正是<strong>标准参数化（SP）在固定学习率下把模型加宽时的死法</strong>！</li>
+  <li><strong>懒惰 / 核区（Lazy / NTK Regime，\((\Delta h_l)_i = o(1)\)，例如 \(\Theta(1/\sqrt{n_l})\)）</strong>：为了防止 SP 爆炸，人们把学习率拼命调小，结果虽然不炸了，但宽度越大，隐藏层特征移动得越慢——到无限宽极限时，隐藏特征彻底冻死在随机初始化原地（\(\Delta h_l \to 0\)），网络退化成一个固定核函数的线性回归（Neural Tangent Kernel），丧失深度学习最核心的<strong>特征学习（Feature Learning）</strong>能力！</li>
+  <li><strong>最大更新临界刃（\(\muP\) Regime，\((\Delta h_l)_i = \Theta(1)\)）</strong>：恰好站在“不爆炸”与“不冻死”之间的唯一刀锋上——在保证任意宽度都不发散的前提下，给予每一层特征<strong>尽可能大（Maximal）的 \(\Theta(1)\) 阶有效更新</strong>！因为无论宽度 \(n_l\) 是 128 还是 8192，激活值和它的每步演化速度都严格处于同一常数阶 \(\Theta(1)\)，所以整个优化动力学对宽度近似不变，同一个基础学习率就能实现跨宽度零样本迁移！</li>
+</ul>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=46">PDF p.46</a></div>
+
+<h2 id="sec-cond-a1">3 · 第一性原理推导（一）：条件 A1 与初始化方差的谱范数证明</h2>
+
+<p>现在，让我们逐行推导幻灯片 p.47（<em>Deriving muP (condition A1)</em>）。考虑一个不带偏置的深度线性网络（把激活函数暂时拿掉不影响阶数分析，因为 ReLU / GELU 保持 \(\Theta(1)\) 分量阶数）：</p>
+
+<div class="formula">\[
+  h_l = W_l h_{l-1}, \qquad W_l \in \mathbb{R}^{n_l \times n_{l-1}}, \qquad h_{l-1} \in \mathbb{R}^{n_{l-1}},\quad h_l \in \mathbb{R}^{n_l}
+\]<small>记号警示（极易混淆！）：在 Yang–Simon–Bernstein (2023) 以及 Tatsu 的幻灯片 p.47–49 中，符号 <strong>\(\|W_l\|_*\)</strong> 专门表示矩阵的<strong>谱范数（Spectral Norm / 算子范数 \(\opnorm{W_l} = \sigma_{\max}(W_l) = \sup_{\|x\|_2=1}\|W_l x\|_2\)）</strong>，而非凸优化教材中常见的核范数（Nuclear Norm，奇异值之和）！为了与 PDF p.47–49 原文严格对齐，本节沿用 \(\|W_l\|_*\) 记谱范数，并在必要时注记 \(\opnorm{W_l}\)。</small></div>
+
+<h3>3.1 高斯随机矩阵的谱范数集中定理与最坏情况上界</h3>
+
+<p>假设我们在初始化时，从均值为 0、标准差为 \(\sigma\)（方差 \(\sigma^2\)）的独立同分布高斯分布中采样权重矩阵的每一个元素：\(W_{l,ij} \stackrel{\text{i.i.d.}}{\sim} \mathcal{N}(0, \sigma^2)\)（幻灯片简写为 \(W_l \sim \mathcal{N}(0, \sigma^2 I_{n_l \times n_{l-1}})\)）。</p>
+
+<p>根据高维随机矩阵理论的经典结论（<strong>Marchenko–Pastur 定律 / Gordon 定理</strong>），当矩阵行列维趋于大尺度时，高斯随机矩阵的最大奇异值（即谱范数）几乎必然地高度集中在两维平方根之和上：</p>
+
+<div class="formula">\[
+  \|W_l\|_* \;\longrightarrow\; \sigma \bigl(\sqrt{n_{l-1}} + \sqrt{n_l}\bigr)
+\]<small>直觉验算：当矩阵是方阵 \(n_l = n_{l-1} = n\) 时，\(\|W_l\|_* \approx 2\sigma\sqrt{n}\)（Marchenko–Pastur 半圆/四分之一圆分布右边界 \(2\sqrt{n}\)）；当矩阵极扁或极瘦（例如 \(n_l = 1, n_{l-1} = n\) 的行向量）时，谱范数退化为该行向量的 \(\ell_2\) 范数 \(\sigma\sqrt{n} = \sigma(\sqrt{n} + \sqrt{1}) + O(\sigma)\)——这个公式对任意高宽比都精准统一！</small></div>
+
+<p>接下来，由算子范数（谱范数）的基本定义，对于任意输入向量 \(h_{l-1}\)，前向传播后的输出范数满足最坏情况上界：</p>
+
+<div class="formula">\[
+  \|h_l\|_2 = \|W_l h_{l-1}\|_2 \;\le\; \|W_l\|_* \|h_{l-1}\|_2
+\]<small>幻灯片 p.47 底部括注提醒得很诚实：<code>[Comments – this is a kind of ‘worst case’ derivation – the ≈ is an upper bound]</code>。为什么这里用上界 \(\|W_l\|_* \|h_{l-1}\|_2\) 而不是只算随机独立时的期望值？稍后在比较输出层时你会惊呼这一步的远见卓识！</small></div>
+
+<h3>3.2 数学归纳法解出“带 \(\min\) 的神秘初始化公式”</h3>
+
+<p>我们要用数学归纳法保证每一层都满足 <strong>条件 A1</strong>（\(\|h_l\|_2 = \Theta(\sqrt{n_l})\)）：</p>
+<ol>
+  <li><strong>归纳假设</strong>：上一层激活已满足 \(\|h_{l-1}\|_2 = \Theta(\sqrt{n_{l-1}})\)（对于第 0 层输入向量 \(h_0 = x \in \mathbb{R}^{n_0}\)，经过标准化或词嵌入查表后天然满足 \(\|h_0\|_2 = \Theta(\sqrt{n_0})\)）。</li>
+  <li><strong>目标谱范数</strong>：为了使 \(\|W_l\|_* \|h_{l-1}\|_2 = \Theta(\sqrt{n_l})\)，我们直接令权重矩阵的谱范数精准卡在“输出/输入根号宽度比”上：
+    <div class="formula">\[
+      \|W_l\|_* \;=\; \Theta\!\left(\frac{\sqrt{n_l}}{\sqrt{n_{l-1}}}\right)
+    \]<small>这就是 Yang–Simon–Bernstein (2023) 的<strong>第一光谱条件（Spectral Condition for Initialization）</strong>！</small></div>
+  </li>
+  <li><strong>反解初始化标准差 \(\sigma_l\)</strong>：将 \(\|W_l\|_* \to \sigma_l (\sqrt{n_{l-1}} + \sqrt{n_l})\) 代入目标等式，立刻解出幻灯片 p.47 中央那条看似奇特、实则惊艳无比的通用初始化公式：
+    <div class="formula">\[
+      \sigma_l
+      = \frac{\sqrt{n_l}}{\sqrt{n_{l-1}}} \bigl(\sqrt{n_l} + \sqrt{n_{l-1}}\bigr)^{-1}
+      = \frac{1}{\sqrt{n_{l-1}}} \cdot \frac{\sqrt{n_l}}{\sqrt{n_l} + \sqrt{n_{l-1}}}
+      = \Theta\!\left(\frac{1}{\sqrt{n_{l-1}}} \min\!\left(1,\, \sqrt{\frac{n_l}{n_{l-1}}}\right)\right)
+    \]<small>代数等价检验（为什么 \(\frac{a}{a+b} = \Theta(\min(1, a/b))\)？）：对任意正数 \(a = \sqrt{n_l},\, b = \sqrt{n_{l-1}}\)，若 \(a \ge b\)，则 \(\frac{1}{2} \le \frac{a}{a+b} &lt; 1\)，阶数为 \(\Theta(1)\)；若 \(a &lt; b\)，则 \(\frac{1}{2}\frac{a}{b} &lt; \frac{a}{a+b} &lt; \frac{a}{b}\)，阶数为 \(\Theta(a/b)\)。两者合一恰好是 \(\Theta(\min(1, a/b))\)，常数因子永远夹在 \([\frac{1}{2}, 1]\) 之间！</small></div>
+  </li>
+</ol>
+
+<h3>3.3 震撼验算：为什么只有“读出层（Output Layer）”和标准初始化不同？</h3>
+
+<p>把这条 \(\min\) 公式分别代入神经网络的三种典型层（设隐藏宽度 \(n \to \infty\)，输入维度 \(d_{\text{in}} = \Theta(1)\)，输出维度/词表大小 \(d_{\text{out}} = \Theta(1)\)），奇迹瞬间发生：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>层类型</th>
+      <th>扇入 \(n_{l-1}\) / 扇出 \(n_l\)</th>
+      <th>\(\min\!\left(1, \sqrt{n_l/n_{l-1}}\right)\)</th>
+      <th>\(\muP\) 初始化标准差 \(\sigma_l\)（方差 \(\sigma_l^2\)）</th>
+      <th>\(\SP\)（He/LeCun）标准差</th>
+      <th>两者是否相同？</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>输入层 / Embedding</strong></td>
+      <td>\(n_{l-1} = d_{\text{in}} = \Theta(1)\)<br>\(n_l = n \to \infty\)</td>
+      <td>\(\min(1, \sqrt{n}) = 1\)</td>
+      <td><strong>\(\Theta(1)\)</strong>（方差 \(\Theta(1)\)）</td>
+      <td>\(\Theta(1)\)</td>
+      <td>相同</td>
+    </tr>
+    <tr>
+      <td><strong>隐藏层（Hidden）</strong></td>
+      <td>\(n_{l-1} = n,\; n_l = n\)</td>
+      <td>\(\min(1, 1) = 1\)</td>
+      <td><strong>\(\Theta(1/\sqrt{n})\)</strong>（方差 \(\Theta(1/n)\)）</td>
+      <td>\(\Theta(1/\sqrt{n})\)</td>
+      <td>相同（经典的扇入缩放！）</td>
+    </tr>
+    <tr>
+      <td><strong>输出层 / <code>lm_head</code></strong></td>
+      <td>\(n_{l-1} = n \to \infty\)<br>\(n_l = d_{\text{out}} = \Theta(1)\)</td>
+      <td>\(\min(1, 1/\sqrt{n}) = \mathbf{1/\sqrt{n}}\)</td>
+      <td><strong>\(\Theta(1/n)\)</strong>（方差 <strong>\(\Theta(1/n^2)\)</strong>）</td>
+      <td>\(\Theta(1/\sqrt{n})\)（方差 \(\Theta(1/n)\)）</td>
+      <td><strong>关键分歧！\(\muP\) 标准差小了 \(\sqrt{n}\) 倍！</strong></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="insight">
+  <span class="tag">双重视角打通：CLT（独立求和）vs 谱范数（最坏对齐）为何在输出层分道扬镳？</span>
+  很多读者学到这里会提出一个绝妙的质疑：“老师不对呀！在初始化第 0 步，输出权重 \(W_{\text{out}} \in \mathbb{R}^{V \times n}\) 和隐藏激活 \(h_L \in \mathbb{R}^n\) 是统计独立的！如果按中心极限定理（CLT）算，\((W_{\text{out}} h_L)_i = \sum_{j=1}^n W_{ij} h_j\) 的方差是 \(n \cdot \sigma^2 \cdot \Theta(1)\)，明明只要 \(\sigma = 1/\sqrt{n}\) 就能让第 0 步的 Logits 保持 \(\Theta(1)\) 呀，为什么要苛刻地压到 \(\sigma = 1/n\)（甚至在零初始化时直接设成 0）？”<br><br>
+  <strong>答案直指 \(\muP\) 最深层的秘密——第 1 步之后它们就不再独立了！</strong>
+  <ol>
+    <li>如果在初始化时用了 SP 的 \(\sigma = 1/\sqrt{n}\)，那么对于输出层（\(n_l = 1, n_{l-1} = n\)），它的每一行权重向量 \(\ell_2\) 范数是 \(\|w_{\text{out}}\|_2 = \sqrt{n} \cdot \frac{1}{\sqrt{n}} = \Theta(1)\)（谱范数也是 \(\Theta(1)\)，而非 \(\muP\) 要求的 \(1/\sqrt{n}\)）。</li>
+    <li>在第 0 步时，由于随机正负抵消，\(w_{\text{out}}^\top h_L = \Theta(1)\)，看起来风平浪静。</li>
+    <li>但只要经过<strong>一步梯度更新</strong>，隐藏特征变化量 \(\Delta h_L\) 是通过反向传播乘以 \(W_{\text{out}}^\top\) 算出来的——它<strong>天然与 \(W_{\text{out}}\) 的行向量高度正相关对齐</strong>！此时 \(W_{\text{out}} \Delta h_L\) 从 CLT（\(\sqrt{n}\) 抵消）瞬间切换为大数定律 LLN（\(n\) 项同号累加）：
+      \[
+        W_{\text{out}} \Delta h_L \sim n \cdot \underbrace{\Theta(1/\sqrt{n})}_{W_{\text{out}}} \cdot \underbrace{\Theta(1)}_{\Delta h_L} = \Theta\!\left(\sqrt{n}\right) \longrightarrow \infty!
+      \]
+      <strong>要么输出 Logits 立刻爆炸到 \(\Theta(\sqrt{n})\)，要么你被迫把隐藏层更新压小到 \(\Delta h_L = \Theta(1/\sqrt{n})\) 从而跌入不学特征的 NTK 死水！</strong></li>
+    <li>而只要按谱范数条件把输出层初始化压到 \(\sigma_{\text{out}} = \Theta(1/n)\)（或者用乘子 \(1/n\)，甚至干脆将 <code>lm_head</code> 零初始化！），虽然第 0 步 Logits 只是略小的 \(O(1/\sqrt{n})\)（对交叉熵来说恰好对应均匀分布、无害），但第 1 步之后 \(W_{\text{out}} \Delta h_L = n \cdot \Theta(1/n) \cdot \Theta(1) = \Theta(1)\) 完美守恒——既不爆炸，又允许隐藏层尽情进行 \(\Theta(1)\) 的最大特征学习！这就是为什么 p.47 用谱范数最坏情况上界推出来的 \(\min(1, \sqrt{n_l/n_{l-1}})\) 如此神准！</li>
+  </ol>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=47">PDF p.47</a></div>
+
+<h2 id="sec-cond-a2">4 · 第一性原理推导（二）：条件 A2、秩一相干性与 SGD / Adam 学习率法则</h2>
+
+<p>稳住了初始化（条件 A1），真正的重头戏来了——<strong>经过一步梯度更新 \(W_l \leftarrow W_l + \Delta W_l\) 之后，激活向量 \(h_l\) 会发生多大的变化？</strong> 让我们紧跟幻灯片 p.48 和 p.49，一步不落地推导 SGD 与 Adam 的学习率缩放律。</p>
+
+<h3>4.1 为什么初始化服从 CLT（\(\sqrt{n}\)），而权重更新服从 LLN（\(n\)）？（PDF p.48）</h3>
+
+<p>在标准 SGD（以单样本为例；小批量是对有限 \(B\) 个样本求平均，秩为 \(\le B = O(1)\)，缩放阶数完全相同）下，线性层 \(h_l = W_l h_{l-1}\) 的损失梯度与权重更新具有极其特殊的代数结构——一个<strong>秩一（rank-one）外积矩阵</strong>：</p>
+
+<div class="formula">\[
+  \nabla_{W_l}\ell = \nabla_{h_l}\ell \, h_{l-1}^\top
+  \;\Longrightarrow\;
+  \Delta W_l = -\eta_l \nabla_{W_l}\ell = -\eta_l \, \nabla_{h_l}\ell \, h_{l-1}^\top
+\]<small>请停下来凝视右端乘积里的 <strong>\(h_{l-1}^\top\)</strong>！当更新后的权重增量 \(\Delta W_l\) 再次作用到输入激活 \(h_{l-1}\) 上时，发生了一场决定深度学习成败的几何共振：</small></div>
+
+<div class="formula">\[
+  \Delta W_l h_{l-1}
+  = -\eta_l \, \nabla_{h_l}\ell \, \bigl(h_{l-1}^\top h_{l-1}\bigr)
+  = -\eta_l \, \|h_{l-1}\|_2^2 \, \nabla_{h_l}\ell
+\]<small>对其两边取 \(\ell_2\) 范数，同时注意到秩一外积 \(u v^\top\) 的谱范数精确等于 \(\|u v^\top\|_* = \|u\|_2 \|v\|_2\)，因此：
+  \[
+    \|\Delta W_l h_{l-1}\|_2
+    = \eta_l \|\nabla_{h_l}\ell\|_2 \|h_{l-1}\|_2^2
+    = \bigl(\eta_l \|\nabla_{h_l}\ell\|_2 \|h_{l-1}\|_2\bigr) \cdot \|h_{l-1}\|_2
+    = \mathbf{\|\Delta W_l\|_* \, \|h_{l-1}\|_2}
+  \]
+  <strong>上界不等式瞬间坍缩为精确等式！</strong></small></div>
+
+<p>这就是全模块最值得你反复回味的几何奇观：初始化矩阵 \(W_l\) 是随机漫步的，它的行向量与输入 \(h_{l-1}\) 几乎正交，点积时正负相消，幅值仅增长 \(\sqrt{n_{l-1}}\)（中心极限定理 CLT）；而梯度更新矩阵 \(\Delta W_l\) 的右奇异向量就是 \(h_{l-1}\) 本身，与输入 <strong>100% 相干对齐</strong>，点积时 \(n_{l-1}\) 个平方项同号累加（大数定律 LLN），幅值直奔 \(n_{l-1}\)！</p>
+
+<!-- 原创高清 SVG 7-1：CLT (√n) at Init vs LLN (n) at Update 几何直观对比图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="初始化独立随机投影（CLT 根号 n 抵消）与梯度更新秩一相干对齐（LLN 线性 n 累加）的几何对比">
+    <rect x="0" y="0" width="820" height="355" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">μP 核心几何分野：初始化随机正交（CLT · √n）vs 梯度更新相干对齐（LLN · n）</text>
+    <text x="410" y="43" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.3" fill="#78705d">为什么同一个矩阵乘法，初始化时允许元素为 1/√n，而更新量 ΔW 却必须压缩到 1/n？</text>
+
+    <!-- 左面板：初始化 W_l h_{l-1} (CLT) -->
+    <rect x="20" y="58" width="382" height="278" rx="8" fill="#ffffff" stroke="#d5cebd" stroke-width="1.2"/>
+    <rect x="20" y="58" width="382" height="34" rx="8" fill="#eaf2f8"/>
+    <text x="211" y="79" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1d4e89">阶段一：随机初始化 W_l · h_(l-1)（独立 → CLT）</text>
+
+    <!-- 向量正交随机漫步示意 -->
+    <circle cx="122" cy="175" r="54" fill="#f7fafc" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="3,2"/>
+    <!-- h_{l-1} 基准方向 -->
+    <line x1="122" y1="175" x2="174" y2="175" stroke="#1f5a4c" stroke-width="2.5"/>
+    <polygon points="172,171 180,175 172,179" fill="#1f5a4c"/>
+    <text x="155" y="167" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">h_(l-1)</text>
+    <!-- 随机行向量 w_i（几乎正交，夹角 ~90° ± O(1/√n)） -->
+    <line x1="122" y1="175" x2="115" y2="124" stroke="#2b6cb0" stroke-width="2.2"/>
+    <polygon points="111,126 114,118 119,125" fill="#2b6cb0"/>
+    <text x="108" y="114" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#2b6cb0">随机行 w_i</text>
+    <!-- 直角标记 -->
+    <path d="M 122 165 L 132 165 L 132 175" fill="none" stroke="#78705d" stroke-width="1.1"/>
+    <text x="122" y="244" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">高维独立随机向量几乎正交</text>
+    <text x="122" y="257" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#2b6cb0">cos θ ≈ O(1/√n)</text>
+
+    <!-- 右侧分项求和条形示意（正负抵消） -->
+    <text x="295" y="114" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#2a251d">单分量求和 Σ_j W_ij h_j</text>
+    <line x1="214" y1="158" x2="378" y2="158" stroke="#94a3b8" stroke-width="1"/>
+    <!-- 交替正负随机小项 -->
+    <rect x="224" y="136" width="12" height="22" rx="2" fill="#2b6cb0"/>
+    <rect x="242" y="158" width="12" height="25" rx="2" fill="#a1522c"/>
+    <rect x="260" y="140" width="12" height="18" rx="2" fill="#2b6cb0"/>
+    <rect x="278" y="158" width="12" height="20" rx="2" fill="#a1522c"/>
+    <rect x="296" y="132" width="12" height="26" rx="2" fill="#2b6cb0"/>
+    <rect x="314" y="158" width="12" height="23" rx="2" fill="#a1522c"/>
+    <rect x="332" y="142" width="12" height="16" rx="2" fill="#2b6cb0"/>
+    <rect x="350" y="158" width="12" height="18" rx="2" fill="#a1522c"/>
+    <text x="296" y="200" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" fill="#4c4636">正负项剧烈相消（随机漫步）</text>
+    <text x="296" y="216" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#1d4e89">总和 ~ √n · |W_ij| · |h_j|</text>
+
+    <!-- 底部结论框 -->
+    <rect x="34" y="274" width="354" height="48" rx="6" fill="#eaf2f8" stroke="#2b6cb0" stroke-opacity="0.4"/>
+    <text x="211" y="294" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1d4e89">隐藏层欲使 (W_l h)_i = Θ(1)：</text>
+    <text x="211" y="311" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" fill="#2a251d">只需 |W_ij| = Θ(1/√n)  （方差 1/n）</text>
+
+    <!-- 右面板：梯度更新 ΔW_l h_{l-1} (LLN) -->
+    <rect x="418" y="58" width="382" height="278" rx="8" fill="#ffffff" stroke="#d5cebd" stroke-width="1.2"/>
+    <rect x="418" y="58" width="382" height="34" rx="8" fill="#fbf0e5"/>
+    <text x="609" y="79" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">阶段二：梯度更新 ΔW_l · h_(l-1)（相干 → LLN）</text>
+
+    <!-- 向量完全同向对齐示意 -->
+    <circle cx="520" cy="175" r="54" fill="#fffaf5" stroke="#e5c8b0" stroke-width="1.2" stroke-dasharray="3,2"/>
+    <!-- h_{l-1} -->
+    <line x1="520" y1="175" x2="572" y2="175" stroke="#1f5a4c" stroke-width="2.6"/>
+    <polygon points="570,171 578,175 570,179" fill="#1f5a4c"/>
+    <text x="556" y="191" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">h_(l-1)</text>
+    <!-- ΔW 行向量平行对齐！ -->
+    <line x1="520" y1="168" x2="570" y2="168" stroke="#a1522c" stroke-width="2.6"/>
+    <polygon points="568,164 576,168 568,172" fill="#a1522c"/>
+    <text x="550" y="158" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" font-weight="700" fill="#a1522c">ΔW_l 行 ∝ h_(l-1)⊤</text>
+    <text x="520" y="244" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">秩一外积右奇异向量 100% 对齐</text>
+    <text x="520" y="257" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" font-weight="700" fill="#a1522c">cos θ = 1  (‖ΔW h‖₂ = ‖ΔW‖* ‖h‖₂)</text>
+
+    <!-- 右侧分项求和条形示意（全同号累加！） -->
+    <text x="694" y="114" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#2a251d">单分量求和 Σ_j ΔW_ij h_j</text>
+    <line x1="612" y1="174" x2="776" y2="174" stroke="#94a3b8" stroke-width="1"/>
+    <!-- 全部朝上同号累加 -->
+    <rect x="622" y="136" width="12" height="38" rx="2" fill="#a1522c"/>
+    <rect x="640" y="140" width="12" height="34" rx="2" fill="#a1522c"/>
+    <rect x="658" y="132" width="12" height="42" rx="2" fill="#a1522c"/>
+    <rect x="676" y="138" width="12" height="36" rx="2" fill="#a1522c"/>
+    <rect x="694" y="130" width="12" height="44" rx="2" fill="#a1522c"/>
+    <rect x="712" y="135" width="12" height="39" rx="2" fill="#a1522c"/>
+    <rect x="730" y="141" width="12" height="33" rx="2" fill="#a1522c"/>
+    <rect x="748" y="134" width="12" height="40" rx="2" fill="#a1522c"/>
+    <text x="694" y="200" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.3" font-weight="700" fill="#a1522c">n 项全部同号共振累加！</text>
+    <text x="694" y="216" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#a1522c">总和 ~ n · |ΔW_ij| · |h_j|</text>
+
+    <!-- 底部结论框 -->
+    <rect x="432" y="274" width="354" height="48" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-opacity="0.45"/>
+    <text x="609" y="294" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#a1522c">隐藏层欲使 (ΔW_l h)_i = Θ(1)：</text>
+    <text x="609" y="311" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" fill="#2a251d">必须 |ΔW_ij| = Θ(1/n) ⇒ Adam η_l = Θ(1/n)!</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 7-1</strong> · 初始化（CLT，左）与梯度更新（LLN，右）的几何本质对比。这个 \(\sqrt{n}\) 与 \(n\) 之间相差的整整一个 \(\sqrt{n}\) 因子，正是标准参数化（SP）下宽网络必然爆炸、而 \(\muP\) 下隐藏层 Adam 学习率必须按 \(1/n\) 缩小的根本物理根源！</div>
+</div>
+
+<h3>4.2 展开激活增量三项式，导出更新谱范数条件（PDF p.48）</h3>
+
+<p>经过一步更新，第 \(l\) 层的权重变为 \(W_l + \Delta W_l\)，上一层激活变为 \(h_{l-1} + \Delta h_{l-1}\)。将新一轮前向传播的激活减去旧激活，得到精确的三项展开式：</p>
+
+<div class="formula">\[
+  \Delta h_l
+  = (W_l + \Delta W_l)(h_{l-1} + \Delta h_{l-1}) - W_l h_{l-1}
+  = \underbrace{W_l \Delta h_{l-1}}_{\text{项 (1)：下层变化穿透}}
+  + \underbrace{\Delta W_l h_{l-1}}_{\text{项 (2)：本层权重直接驱动}}
+  + \underbrace{\Delta W_l \Delta h_{l-1}}_{\text{项 (3)：二阶交叉项}}
+\]<small>假设三项的主阶项不会巧合地完全抵消，按数学归纳法（假设 \(\|\Delta h_{l-1}\|_2 = \Theta(\sqrt{n_{l-1}})\)）逐项核查量级：</small></div>
+
+<ol>
+  <li><strong>项 (1) \(W_l \Delta h_{l-1}\)</strong>：由归纳假设 \(\|\Delta h_{l-1}\|_2 = \Theta(\sqrt{n_{l-1}})\) 与条件 A1 已锁定的 \(\|W_l\|_* = \Theta(\sqrt{n_l / n_{l-1}})\)，立刻得到 \(\|W_l \Delta h_{l-1}\|_2 \le \|W_l\|_* \|\Delta h_{l-1}\|_2 = \Theta(\sqrt{n_l})\)——自动达标！</li>
+  <li><strong>项 (2) \(\Delta W_l h_{l-1}\)</strong>：由 §4.1 刚证明的秩一精确等式，\(\|\Delta W_l h_{l-1}\|_2 = \|\Delta W_l\|_* \|h_{l-1}\|_2 = \|\Delta W_l\|_* \Theta(\sqrt{n_{l-1}})\)。为了让本层权重更新也能做出与下层同等重要的 \(\Theta(\sqrt{n_l})\) 阶最大贡献（既不抢戏爆炸，也不隐身躺平），<strong>必须满足更新谱范数条件（第二光谱条件）</strong>：
+    <div class="formula">\[
+      \|\Delta W_l\|_* \;=\; \Theta\!\left(\frac{\sqrt{n_l}}{\sqrt{n_{l-1}}}\right)
+    \]<small>多么惊人的对称美！<strong>条件 A1 要求初始化矩阵的谱范数是 \(\Theta(\sqrt{n_l / n_{l-1}})\)，条件 A2 要求每一步权重更新矩阵的谱范数同样是 \(\Theta(\sqrt{n_l / n_{l-1}})\)！</strong></small></div>
+  </li>
+  <li><strong>项 (3) \(\Delta W_l \Delta h_{l-1}\)</strong>：只要项 (2) 满足 \(\|\Delta W_l\|_* = \Theta(\sqrt{n_l / n_{l-1}})\)，则 \(\|\Delta W_l \Delta h_{l-1}\|_2 \le \|\Delta W_l\|_* \|\Delta h_{l-1}\|_2 = O(\sqrt{n_l})\)，自然不会越界爆炸！</li>
+</ol>
+
+<h3>4.3 从 \(\Delta \ell = \Theta(1)\) 一步解出 SGD 与 Adam 的精确学习率（PDF p.49）</h3>
+
+<p>现在，我们手里已经握住了目标 \(\|\Delta W_l\|_* = \Theta(\sqrt{n_l / n_{l-1}})\)，剩下最后临门一脚：<strong>该把学习率 \(\eta_l\) 设成多少，才能让优化器刚好迈出这么大的谱范数步长？</strong></p>
+
+<h4>路径 A：标准 SGD 的严格推导（PDF p.49 主体）</h4>
+<p>引入第三条自然约束：<strong>经过一步梯度更新后，标量损失函数本身的变化量 \(\Delta \ell\) 也应当保持在常数阶 \(\Theta(1)\)</strong>（幻灯片写为 \(O(1)\) / \(\Theta(1)\)——既不因为变化太小而原地踏步，也不因为变化太大而越过谷底发散）。由一阶泰勒展开：</p>
+
+<div class="formula">\[
+  \Delta \ell
+  \approx \Theta\!\left(\bigl|\langle \Delta W_l,\, \nabla_{W_l}\ell \rangle\bigr|\right)
+  \;\stackrel{\text{SGD: }\Delta W_l = -\eta_l \nabla_{W_l}\ell}{=}\;
+  \Theta\!\left(\|\Delta W_l\|_F \, \|\nabla_{W_l}\ell\|_F\right)
+  \;\stackrel{\text{秩一矩阵: }\|\cdot\|_F = \|\cdot\|_*}{=}\;
+  \Theta\!\left(\|\Delta W_l\|_* \, \|\nabla_{W_l}\ell\|_*\right)
+\]<small>为什么这里能把 Frobenius 范数无缝换成谱范数？因为对单样本（或常数小批量）线性层而言，\(\nabla_{W_l}\ell = \nabla_{h_l}\ell \, h_{l-1}^\top\) 是<strong>秩一矩阵</strong>，它有且仅有一个非零奇异值 \(\sigma_1\)，所以 \(\|M\|_F = \sqrt{\sigma_1^2} = \sigma_1 = \|M\|_*\)！同时因为 \(\Delta W_l\) 与 \(\nabla_{W_l}\ell\) 共线反向，柯西-施瓦茨不等式取等号！</small></div>
+
+<p>将 \(\Delta \ell = \Theta(1)\) 与条件 A2 的 \(\|\Delta W_l\|_* = \Theta(\sqrt{n_l / n_{l-1}})\) 代入上式，立即可反推出原始梯度的谱范数大小：</p>
+
+<div class="formula">\[
+  \|\nabla_{W_l}\ell\|_*
+  = \Theta\!\left(\frac{\Delta \ell}{\|\Delta W_l\|_*}\right)
+  = \Theta\!\left(\frac{\sqrt{n_{l-1}}}{\sqrt{n_l}}\right)
+\]<small>最后，因为 SGD 的步长关系就是 \(\|\Delta W_l\|_* = \eta_l \|\nabla_{W_l}\ell\|_*\), 两式一除，<strong>SGD 的 \(\muP\) 黄金学习率公式</strong>跃然纸上：</small></div>
+
+<div class="formula">\[
+  \eta_l^{\SGD}
+  = \frac{\|\Delta W_l\|_*}{\|\nabla_{W_l}\ell\|_*}
+  = \Theta\!\left(\frac{\sqrt{n_l / n_{l-1}}}{\sqrt{n_{l-1} / n_l}}\right)
+  = \mathbf{\Theta\!\left(\frac{n_l}{n_{l-1}}\right)}
+\]<small>代入三类层检验 SGD 学习率：<strong>输入层</strong> \(n_{l-1}=O(1), n_l=n \implies \eta_{\text{in}} = \Theta(n)\)（放大！）；<strong>隐藏层</strong> \(n_{l-1}=n_l=n \implies \eta_{\text{hid}} = \Theta(1)\)（不变！）；<strong>输出层</strong> \(n_{l-1}=n, n_l=O(1) \implies \eta_{\text{out}} = \Theta(1/n)\)（缩小！）。</small></div>
+
+<h4>路径 B：Adam / AdamW 的严格推导（并勘误 PDF p.49 右下角脚注！）</h4>
+
+<p>为什么切换到 \(\Adam\) / \(\AdamW\) 后，学习率公式突然从 \(n_l / n_{l-1}\) 变成了所有隐藏层和输出层统一的 \(1/n_{l-1}\)？<strong>因为 \(\Adam\) 做的是逐元素归一化，彻底抹平了梯度原始幅值的维度差异！</strong></p>
+
+<p>在 \(\Adam\)（忽略极小平滑项 \(\epsilon\)）的第一步（以及稳态训练期间），权重矩阵的每一个元素更新量近似等于带符号的步长 \(\Delta W_{l,ij} \approx -\eta_l \operatorname{sign}\!\left((\nabla_{W_l}\ell)_{ij}\right)\)，即每个矩阵元都具有常数阶幅值 \(|\Delta W_{l,ij}| = \Theta(\eta_l)\)。更关键的是，由于 \(\nabla_{W_l}\ell = \nabla_{h_l}\ell \, h_{l-1}^\top\) 是秩一外积，逐元素取符号满足可分离恒等式：</p>
+
+<div class="formula">\[
+  \Delta W_l^{\Adam}
+  \;\approx\; -\eta_l \operatorname{sign}\!\bigl(\nabla_{h_l}\ell \, h_{l-1}^\top\bigr)
+  = -\eta_l \, \underbrace{\operatorname{sign}(\nabla_{h_l}\ell)}_{\in \{\pm 1\}^{n_l},\;\|\cdot\|_2 = \sqrt{n_l}} \, \underbrace{\operatorname{sign}(h_{l-1})^\top}_{\in \{\pm 1\}^{n_{l-1}},\;\|\cdot\|_2 = \sqrt{n_{l-1}}}
+\]<small>由此直接算出 \(\Adam\) 更新矩阵的精确谱范数，以及它作用在 \(h_{l-1}\) 上的激活变化范数（因为 \(\operatorname{sign}(h_{l-1})^\top h_{l-1} = \|h_{l-1}\|_1 = \Theta(n_{l-1})\) 同样 100% 同号相干累加！）：</small></div>
+
+<div class="formula">\[
+  \|\Delta W_l^{\Adam}\|_* = \Theta\!\left(\eta_l \sqrt{n_l n_{l-1}}\right)
+  \;\Longrightarrow\;
+  \|\Delta W_l^{\Adam} h_{l-1}\|_2
+  = \Theta\!\left(\|\Delta W_l^{\Adam}\|_* \sqrt{n_{l-1}}\right)
+  = \Theta\!\left(\eta_l \, n_{l-1} \sqrt{n_l}\right)
+\]<small>令其等于条件 A2 要求的 \(\Theta(\sqrt{n_l})\)，两边的 \(\sqrt{n_l}\) 干脆利落地约掉，瞬间得出 <strong>\(\Adam\) 的 \(\muP\) 黄金学习率法则</strong>：</small></div>
+
+<div class="formula">\[
+  \eta_l \, n_{l-1} \sqrt{n_l} = \Theta\!\left(\sqrt{n_l}\right)
+  \;\Longrightarrow\;
+  \eta_l^{\Adam} = \mathbf{\Theta\!\left(\frac{1}{n_{l-1}}\right)}
+\]<small>代入三类层检验 \(\Adam\) 学习率：<strong>输入层/Embedding</strong> \(n_{l-1}=O(1) \implies \eta_{\text{in}} = \Theta(1)\)；<strong>隐藏层</strong> \(n_{l-1}=n \implies \eta_{\text{hid}} = \Theta(1/n)\)；<strong>输出层 <code>lm_head</code></strong> \(n_{l-1}=n \implies \eta_{\text{out}} = \Theta(1/n)\)！这与 p.44 右表及 p.51 完整 Transformer 表格丝毫不差！</small></div>
+
+<div class="note">
+  <span class="tag">原始幻灯片细微勘误（PDF p.49 右下角脚注）</span>
+  细读 <a class="chip" href="../../lecture_11.pdf#page=49">PDF p.49</a> 右下角的灰色括注，原幻灯片打印的是 <code>[with Adam, ||ΔW_l||_* √(n_{l-1}) = Θ(√η_l)]</code>——这是一处小小的笔误（把线性依赖于 \(\eta_l\) 且含维度因子写成了 \(\sqrt{\eta_l}\)）。如上方严格推导所示，在 \(\Adam\) 下每个元素更新幅值正比于 \(\eta_l\)（而非 \(\sqrt{\eta_l}\)），因此正确的量纲关系是 \(\|\Delta W_l\|_* = \Theta(\eta_l \sqrt{n_l n_{l-1}})\)，从而 \(\|\Delta W_l\|_* \sqrt{n_{l-1}} = \Theta(\eta_l n_{l-1} \sqrt{n_l})\)，令其等于 \(\Theta(\sqrt{n_l})\) 才恰好得到下一页 <a class="chip" href="../../lecture_11.pdf#page=50">PDF p.50</a> 中完全正确的结论 <code>(for Adam 1/n_{l-1})</code>！
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=48">PDF p.48</a> <a class="chip" href="../../lecture_11.pdf#page=49">PDF p.49</a></div>
+
+<h2 id="sec-recap-transformer">5 · Baby μP 总结与完整 Transformer 逐层缩放速查表</h2>
+
+<p>走到幻灯片 p.50（<em>muP mini recap..</em>），我们已经把整个“婴儿版 \(\muP\)（Baby \(\muP\)）”的底座全部打通。把 \(\muP\) 和标准参数化（\(\SP\)）放在同一张对照表里，你会惊讶地发现两者其实只有<strong>两处本质差异</strong>：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>参数化体系（PDF p.50 总结）</th>
+      <th>初始化标准差 \(\sigma_l\)</th>
+      <th>\(\SGD\) 学习率 \(\eta_l\)</th>
+      <th>\(\Adam\) / \(\AdamW\) 学习率 \(\eta_l\)</th>
+      <th>核心行为特征</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>标准参数化（\(\SP\)）</strong></td>
+      <td>\(\Theta\!\left(\dfrac{1}{\sqrt{n_{l-1}}}\right)\)</td>
+      <td>\(\Theta(1)\)</td>
+      <td>\(\Theta(1)\)</td>
+      <td>加宽后隐藏层 \(\Adam\) 更新按 \(\Theta(n)\) 爆炸，最优 LR 持续左移并频繁发散</td>
+    </tr>
+    <tr>
+      <td><strong>最大更新参数化（\(\muP\)）</strong></td>
+      <td>\(\Theta\!\left(\dfrac{1}{\sqrt{n_{l-1}}}\min\!\left(1, \sqrt{\dfrac{n_l}{n_{l-1}}}\right)\right)\)</td>
+      <td>\(\Theta\!\left(\dfrac{n_l}{n_{l-1}}\right)\)</td>
+      <td>\(\Theta\!\left(\dfrac{1}{n_{l-1}}\right)\)</td>
+      <td>任意宽度下 \(h_l, \Delta h_l = \Theta(1)\) 恒定，支持零样本超参迁移</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>正如 p.50 底行一针见血的总结（<em>Differences – LR changes for Adam, also init diffs when fanout \(n_l &lt; \text{fanin}\)</em>）：相比现代 PyTorch 默认的 \(\AdamW\) + LeCun/Kaiming 初始化，落实 \(\muP\) 只需记住两条铁律——<strong>① 只要矩阵的扇入 \(n_{l-1}\) 随宽度增长，\(\Adam\) 学习率就要除以 \(n_{l-1}\)；② 只要扇出小于扇入（\(n_l &lt; n_{l-1}\)，即输出解码头 <code>lm_head</code>），初始化标准差就要从 \(1/\sqrt{n_{l-1}}\) 进一步压到 \(1/n_{l-1}\)（方差压到 \(1/n_{l-1}^2\)）！</strong></p>
+
+<h3>5.1 完整 Transformer 的 \(\muP\) 逐层缩放表（PDF p.51 · Lingle 2024）</h3>
+
+<p>把线性网络推广到真实的现代解码器 Transformer，还需要把 Embedding、多头自注意力（\(W^{AQ}, W^{AK}, W^{AV}, W^{AO}\)）、前馈网络（\(W^{FI}, W^{FO}\)）、Softmax 解码头（\(W^U\)）以及<strong>注意力点积缩放因子 \(\tau^{-1}\)</strong> 逐一查验。幻灯片 p.51 引入了本讲下半场最重要的一篇实证论文——<strong>Lucas Dax Lingle (2024)</strong> 的 <em>A Large-Scale Exploration of \(\mu\)-Transfer</em>（模块 8 全部鲁棒性实验也来自此文！），并原样展示了其 <strong>Table 2</strong>：</p>
+
+<p>符号约定：设目标模型隐藏宽度为 \(M = d_{\text{model}}\)，小代理基础模型的宽度为 \(P\)（于是宽度放大倍率 \(r = M / P\)），在代理模型上调出的最优基础学习率为 \(\alpha\)；注意力头数为 \(H\)、单头维度为 \(D = d_{\text{head}}\)（满足 \(H D = M\)）；MLP 中间层宽度为 \(F = 4M\)（标准 4× 扩展，若是 SwiGLU 常用 \(\frac{8}{3}M\)，对应精确方差系数按 \(1/F\) 调整）。</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>Transformer 权重模块</th>
+      <th>参数矩阵</th>
+      <th>矩阵形状（出 \(\times\) 入）</th>
+      <th>Init 方差（\(\Theta\) 阶）</th>
+      <th>\(\Adam\) LR（\(\Theta\) 阶）</th>
+      <th>Init 方差（精确实现）</th>
+      <th>\(\Adam\) LR（精确实现）</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>词嵌入（Embedding）</strong></td>
+      <td>\(W^E\)</td>
+      <td>\(M \times V\)（查表输入维 \(1\)）</td>
+      <td>\(1\)</td>
+      <td>\(1\)</td>
+      <td>\(1\)</td>
+      <td>\(\alpha\)</td>
+    </tr>
+    <tr>
+      <td rowspan="4"><strong>自注意力（Attention）</strong></td>
+      <td>\(W^{AQ}\)</td>
+      <td>\((HD) \times M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(\alpha P / M\)</td>
+    </tr>
+    <tr>
+      <td>\(W^{AK}\)</td>
+      <td>\((HD) \times M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(\alpha P / M\)</td>
+    </tr>
+    <tr>
+      <td>\(W^{AV}\)</td>
+      <td>\((HD) \times M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(\alpha P / M\)</td>
+    </tr>
+    <tr>
+      <td>\(W^{AO}\)</td>
+      <td>\(M \times (HD)\)</td>
+      <td>\(1/(HD)\)</td>
+      <td>\(1/(HD)\)</td>
+      <td>\(1/M\)</td>
+      <td>\(\alpha P / M\)</td>
+    </tr>
+    <tr>
+      <td rowspan="2"><strong>前馈网络（MLP）</strong></td>
+      <td>\(W^{FI}\)</td>
+      <td>\(F \times M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(1/M\)</td>
+      <td>\(\alpha P / M\)</td>
+    </tr>
+    <tr>
+      <td>\(W^{FO}\)</td>
+      <td>\(M \times F\)</td>
+      <td>\(1/F\)</td>
+      <td>\(1/F\)</td>
+      <td>\(0.25 / M\)</td>
+      <td>\(\alpha P / M\)</td>
+    </tr>
+    <tr>
+      <td><strong>输出解码头（Softmax Linear）</strong></td>
+      <td>\(W^U\)</td>
+      <td>\(V \times M\)</td>
+      <td><strong>\(1/M^2\)</strong></td>
+      <td><strong>\(1/M\)</strong></td>
+      <td><strong>\(1/M^2\)</strong></td>
+      <td>\(\alpha P / M\)</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>5.2 为什么注意力缩放因子也要从 \(1/\sqrt{d_{\text{head}}}\) 改成 \(1/d_{\text{head}}\)？（PDF p.51 底部框）</h3>
+
+<p>请特别留意幻灯片 p.51 底部方框里的“点睛一笔”：<strong>\(\muP\) 要求把标准 Transformer 的注意力缩放因子 \(\tau^{-1} = 1/\sqrt{D}\) 改为 \(\tau^{-1} = \Theta(1/D)\)（Lingle 直接采用 \(\tau^{-1} = 1/D\)，即 \(\Attention(Q,K,V) = \softmax\!\left(\frac{Q K^\top}{d_{\text{head}}}\right) V\)）！</strong></p>
+
+<p>这背后的原因和我们刚刚在 §4.1 揭示的“CLT vs LLN”如出一辙，简直是同一套物理法则在注意力里的二次显灵：</p>
+<ul>
+  <li><strong>初始化第 0 步（独立 → CLT）</strong>：查询向量 \(q = W^{AQ} h \in \mathbb{R}^D\) 与键向量 \(k = W^{AK} h' \in \mathbb{R}^D\) 各自每个分量都是 \(\Theta(1)\)，且因为 \(W^{AQ}\) 和 \(W^{AK}\) 相互独立，点积 \(q^\top k = \sum_{r=1}^D q_r k_r\) 的标准差是 \(\Theta(\sqrt{D})\)。因此经典 Transformer（Vaswani et al., 2017）除以 \(\sqrt{D}\)，确保初始化时注意力 Logits 为 \(\Theta(1)\)。</li>
+  <li><strong>训练第 1 步之后（相干 → LLN！）</strong>：经过反向传播更新后，\(q\) 和 \(k\) 都为了把注意力聚焦到相关词元而演化出共同的语义方向——它们在 \(D\) 个维度上<strong>不再独立，而是高度正相关</strong>！此时点积 \(q^\top k = \sum_{r=1}^D q_r k_r\) 从 \(\Theta(\sqrt{D})\) 暴涨到 <strong>\(\Theta(D)\)</strong>！如果只除以 \(\sqrt{D}\)，注意力 Logits 就会按 \(\Theta(\sqrt{D})\) 爆炸，Softmax 瞬间坍缩成极端的 one-hot 脉冲导致梯度消失！只有除以 <strong>\(D\)（即 \(d_{\text{head}}\)）</strong>，才能让训练全过程中的注意力 Logits 始终安稳停留在 \(\Theta(1)\)！</li>
+  <li><strong>工程细微处（PDF p.51 框内最后一句）</strong>：如果我们在放大模型宽度 \(M = H D\) 时<strong>保持单头维度 \(D\) 固定</strong>（例如永远 \(D = 64\) 或 \(128\)，只增加头数 \(H\)），那么从纯渐近数学上讲任何常数 \(\tau^{-1} \neq 0\) 都算符合 \(\muP\)（Yang et al., 2021）。但 Lingle (2024) 明确提醒：<strong>在真实有限宽度实验中，采用 \(\tau^{-1} = 1/D\) 依然对最终性能和超参迁移稳定性产生重大正面影响！</strong>（顺带一提，当 \(W^{AQ}\) 或 \(W^{AK}\) 采用零初始化、或使用 \(1/D\) 缩放时，第 0 步注意力天然接近均匀分布，有效抑制早期注意力熵坍缩。）</li>
+</ul>
+
+<!-- 原创高清 SVG 7-2：完整 Transformer 逐层 μP 缩放地图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 400" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="完整 Transformer 架构的逐层 μP 缩放地图：标注 Embedding、QKV/O 注意力、1/D 缩放、MLP 与 Unembedding 的 Init 方差与 AdamW 学习率">
+    <rect x="0" y="0" width="820" height="400" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">完整 Transformer 逐层 μP 缩放地图（宽度 M，基础宽度 P，基础 LR α · PDF p.51）</text>
+    <text x="410" y="43" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">蓝框 = 输入/查表层（不随 M 缩放） · 绿框 = 隐藏矩阵层（Var ∝ 1/M, LR ∝ P/M） · 红框 = 输出层与 1/D 注意力（μP 核心改动点！）</text>
+
+    <!-- 从左到右 4 个架构阶段卡片 + 箭头 -->
+    <!-- 1. Embedding -->
+    <rect x="20" y="64" width="166" height="252" rx="8" fill="#ffffff" stroke="#2b6cb0" stroke-width="1.6"/>
+    <rect x="20" y="64" width="166" height="32" rx="8" fill="#2b6cb0"/>
+    <text x="103" y="84" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">1. 词嵌入 W^E</text>
+    <text x="103" y="114" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10" fill="#4c4636">形状: V → M</text>
+    <text x="103" y="130" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">扇入 = 1 (one-hot)</text>
+    <text x="103" y="144" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">扇出 = M → ∞</text>
+    <line x1="34" y1="158" x2="172" y2="158" stroke="#e5dfd0" stroke-width="1"/>
+    <text x="103" y="178" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#2b6cb0">Init 方差</text>
+    <text x="103" y="196" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#2a251d">Θ(1)  [精确: 1]</text>
+    <text x="103" y="222" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#2b6cb0">AdamW 学习率</text>
+    <text x="103" y="240" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#2a251d">Θ(1)  [精确: α]</text>
+    <rect x="30" y="258" width="146" height="46" rx="5" fill="#eaf2f8"/>
+    <text x="103" y="276" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#1d4e89">SGD 学习率：Θ(M)</text>
+    <text x="103" y="293" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">激活查表天然 Θ(1)</text>
+
+    <!-- 箭头 1 -> 2 -->
+    <line x1="186" y1="190" x2="206" y2="190" stroke="#4c4636" stroke-width="1.8"/>
+    <polygon points="204,185 212,190 204,195" fill="#4c4636"/>
+
+    <!-- 2. Multi-Head Attention -->
+    <rect x="214" y="64" width="202" height="252" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+    <rect x="214" y="64" width="202" height="32" rx="8" fill="#1f5a4c"/>
+    <text x="315" y="84" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">2. 自注意力 W^AQ,K,V,O</text>
+    <text x="315" y="114" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#4c4636">形状: M → HD → M (HD=M)</text>
+    <text x="315" y="130" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">双维均随宽度 M → ∞</text>
+    <line x1="228" y1="142" x2="402" y2="142" stroke="#e5dfd0" stroke-width="1"/>
+    <text x="315" y="160" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">Init 方差（全部 4 矩阵）</text>
+    <text x="315" y="178" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11.8" font-weight="700" fill="#2a251d">1/M  （标准差 1/√M）</text>
+    <text x="315" y="202" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">AdamW 学习率</text>
+    <text x="315" y="220" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#2a251d">α · (P / M)</text>
+    <!-- 红高亮：1/D 缩放 -->
+    <rect x="224" y="236" width="182" height="68" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.3"/>
+    <text x="315" y="254" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">★ μP 注意力缩放改写！</text>
+    <text x="315" y="272" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700" fill="#a1522c">softmax(Q K⊤ / D) V</text>
+    <text x="315" y="291" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">用 1/d_head 替代 1/√d_head（防 LLN 爆炸）</text>
+
+    <!-- 箭头 2 -> 3 -->
+    <line x1="416" y1="190" x2="436" y2="190" stroke="#4c4636" stroke-width="1.8"/>
+    <polygon points="434,185 442,190 434,195" fill="#4c4636"/>
+
+    <!-- 3. MLP -->
+    <rect x="444" y="64" width="166" height="252" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+    <rect x="444" y="64" width="166" height="32" rx="8" fill="#1f5a4c"/>
+    <text x="527" y="84" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">3. MLP W^FI, W^FO</text>
+    <text x="527" y="114" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#4c4636">M → F (=4M) → M</text>
+    <text x="527" y="130" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">双维均随宽度 M → ∞</text>
+    <line x1="458" y1="142" x2="596" y2="142" stroke="#e5dfd0" stroke-width="1"/>
+    <text x="527" y="160" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">Init 方差</text>
+    <text x="527" y="177" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#2a251d">W^FI: 1/M</text>
+    <text x="527" y="194" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="10.2" font-weight="700" fill="#2a251d">W^FO: 1/F = 0.25/M</text>
+    <text x="527" y="218" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">AdamW 学习率</text>
+    <text x="527" y="236" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#2a251d">α · (P / M)</text>
+    <rect x="454" y="256" width="146" height="48" rx="5" fill="#edf6f3"/>
+    <text x="527" y="275" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">SGD 学习率：Θ(1)</text>
+    <text x="527" y="292" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">SwiGLU / SqReLU 均兼容</text>
+
+    <!-- 箭头 3 -> 4 -->
+    <line x1="610" y1="190" x2="630" y2="190" stroke="#4c4636" stroke-width="1.8"/>
+    <polygon points="628,185 636,190 628,195" fill="#4c4636"/>
+
+    <!-- 4. Unembedding / Softmax Linear -->
+    <rect x="638" y="64" width="164" height="252" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.8"/>
+    <rect x="638" y="64" width="164" height="32" rx="8" fill="#a1522c"/>
+    <text x="720" y="84" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.2" font-weight="700" fill="#ffffff">4. 解码头 W^U</text>
+    <text x="720" y="114" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.8" fill="#4c4636">形状: M → V (有限)</text>
+    <text x="720" y="130" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">扇出 V &lt;&lt; 扇入 M！</text>
+    <line x1="652" y1="142" x2="788" y2="142" stroke="#e5dfd0" stroke-width="1"/>
+    <text x="720" y="160" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">★ Init 方差（核心差异）</text>
+    <text x="720" y="179" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12.2" font-weight="700" fill="#a1522c">1/M²  (σ = 1/M)</text>
+    <text x="720" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">或零初始化 / 加 1/M 乘子</text>
+    <text x="720" y="218" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">AdamW 学习率</text>
+    <text x="720" y="236" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="12" font-weight="700" fill="#2a251d">α · (P / M)</text>
+    <rect x="648" y="256" width="144" height="48" rx="5" fill="#fbf0e5"/>
+    <text x="720" y="275" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">等价实现（绑权重时）</text>
+    <text x="720" y="292" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">logits = (h · W^E⊤) × (P/M)</text>
+
+    <!-- 底部残差 / 深度缩放提示带 -->
+    <rect x="20" y="330" width="782" height="54" rx="8" fill="#faf4e1" stroke="#9c7a2a" stroke-opacity="0.5"/>
+    <text x="410" y="351" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#5c4d22">架构衔接：如何与模块 1 的 MiniCPM 参数（scale_emb=12, scale_depth=1.4）对齐？</text>
+    <text x="410" y="370" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#4c4636">基础 μP 负责宽度 M 缩放；若同时加深层数 L，按 1/√L（如 MiniCPM 的 scale_depth/√L）缩放残差分支，即可同时保持宽度与深度双向激活 Θ(1)！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 7-2</strong> · 根据 PDF p.51（Lingle, 2024 Table 2）绘制的完整 Transformer 逐层 \(\muP\) 缩放地图。记住三句极简口诀：<strong>嵌入不变（\(1, \alpha\)）、隐藏全缩（\(1/M, \alpha P/M\)）、解码头多缩一次标准差（\(1/M^2, \alpha P/M\)）外加注意力改除以 \(D\)</strong>！</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=50">PDF p.50</a> <a class="chip" href="../../lecture_11.pdf#page=51">PDF p.51</a></div>
+
+<h2 id="sec-code-pitfalls">6 · 从公式到 PyTorch 代码落地与高频认知误区</h2>
+
+<p>推导完所有数学后，你会发现 \(\muP\) 在 PyTorch 里的最小可用实现只需要不到 40 行清晰代码——<strong>根本不需要引入臃肿的黑箱第三方库！</strong>下面这份教学级代码严格对齐 PDF p.51（Lingle 2024）的精确规则，并展示了绑权重（tied embeddings）与不绑权重两种常见工程写法：</p>
+
+<pre class="code-block"><code>import math
+import torch
+import torch.nn as nn
+
+def apply_mup_init_and_param_groups(
+    model: nn.Module,
+    width_M: int,           # 目标模型宽度 d_model (例如 2048 或 8192)
+    base_width_P: int,      # 小代理模型宽度 (例如 128 或 256)
+    base_lr: float,         # 在代理模型上搜出的最优基础学习率 alpha (例如 2**-6)
+    base_std: float = 0.02, # 代理模型基础标准差（或按 1/sqrt(P) 对齐）
+    tie_word_embeddings: bool = False,
+):
+    """严格对应 PDF p.51 (Lingle 2024 Table 2) 的最小 μP 初始化与 AdamW 分组实现"""
+    width_mult = width_M / base_width_P  # r = M / P
+
+    # 1) 逐层执行 μP 初始化（对应方差：Embed=1, Hidden=1/M, W_FO=1/F, Unembed=1/M^2）
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Embedding):
+            # W^E: 方差 Θ(1)，不随宽度 M 缩放
+            nn.init.normal_(module.weight, mean=0.0, std=1.0)
+        elif isinstance(module, nn.Linear):
+            fan_in = module.weight.shape[1]
+            if name.endswith("lm_head"):
+                if not tie_word_embeddings:
+                    # W^U: 方差 1/M^2 -> 标准差 1/M（也可直接零初始化 zeros_）
+                    nn.init.normal_(module.weight, mean=0.0, std=1.0 / width_M)
+            else:
+                # W^AQ, W^AK, W^AV, W^AO, W^FI, W^FO: 方差 1/fan_in -> 标准差 1/sqrt(fan_in)
+                # (W^FO 的 fan_in = F = 4M，自动给出方差 0.25/M！)
+                nn.init.normal_(module.weight, mean=0.0, std=1.0 / math.sqrt(fan_in))
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+
+    # 2) 按张量维度构造 AdamW 参数组（vector-like 用 base_lr；matrix-like & lm_head 用 base_lr * P / M）
+    base_lr_params, scaled_lr_params = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if "embed" in name or param.ndim &lt; 2:
+            # 词嵌入 W^E 与 1D 偏置/向量参数：LR = alpha
+            base_lr_params.append(param)
+        else:
+            # 所有 2D 隐藏矩阵 (Q,K,V,O,MLP) 与非绑定解码头 lm_head：LR = alpha * (P / M)
+            scaled_lr_params.append(param)
+
+    # 3) 前向传播别忘了两件事：
+    #    (a) 注意力打分改为: attn_logits = (q @ k.transpose(-2, -1)) / head_dim   # 1/D 而非 1/sqrt(D)!
+    #    (b) 若 tie_word_embeddings=True，则 logits = (h @ emb.weight.T) / width_mult  # 等价于 Multiplier τ/r!
+    return [
+        {"params": base_lr_params,   "lr": base_lr},
+        {"params": scaled_lr_params, "lr": base_lr / width_mult},
+    ]</code></pre>
+
+<div class="warn">
+  <span class="tag">学习 μP 推导时最容易踩中的 4 个经典误区</span>
+  <ul>
+    <li><strong>误区一：“\(\muP\) 只改了隐藏层的学习率，初始化和标准 Kaiming/LeCun 一模一样。”</strong><br>
+      <em>纠偏</em>：隐藏层初始化确实同为 \(\sigma = \Theta(1/\sqrt{n})\)，但<strong>输出解码头 <code>lm_head</code>（\(n_{\text{out}} \ll n_{\text{in}}\)）的初始化完全不同</strong>！\(\SP\) 用方差 \(1/M\)，\(\muP\) 必须把方差压到 \(1/M^2\)（或给输出乘上 \(1/r\) 乘子，或将 <code>lm_head</code> 零初始化）。漏掉输出层初始化缩放，第一步反向传播的梯度和前向 Logits 就会错位 \(\sqrt{M}\) 倍，迁移立刻失效！</li>
+    <li><strong>误区二：“绑定词表权重（Tied Embeddings，\(W^U = (W^E)^\top\)）就不能用 \(\muP\) 了？”</strong><br>
+      <em>纠偏</em>：完全可以用！既然 \(W^E\) 作为输入层需要方差 \(\Theta(1)\)、\(\Adam\) 学习率 \(\alpha\)，那在输出端使用它时，只要在计算 Logits 时显式乘以一个<strong>输出缩放乘子 \(P/M\)（即 \(1/r\)，回看 p.44 右表 Multiplier output \(\tau/r\)！）</strong>：\(\text{logits} = \frac{P}{M} h_L (W^E)^\top\)。乘子既把前向初始化标准差有效缩了 \(1/r\)，又把反向回传的等效更新缩放精准对齐了 \(\muP\)！</li>
+    <li><strong>误区三：“既然 \(\muP\) 下宽度 \(M\) 放大 \(r\) 倍时 \(\AdamW\) 学习率缩小为 \(\alpha / r\)，那大模型岂不是学得更慢？”</strong><br>
+      <em>纠偏</em>：恰恰相反！\(\eta_l \propto 1/M\) 只是<strong>单个权重元素</strong>的步长缩小了 \(M\) 倍；由于权重更新与输入激活 100% 相干对齐（LLN），求和时有 \(M\) 个同号项叠加，最终每个神经元的<strong>激活变化量 \((\Delta h_l)_i = M \cdot \Theta(1/M) = \Theta(1)\) 丝毫没有变慢</strong>！变快的是每个 token 里包含的并发特征通道数，而不是让单个神经元失控暴走。</li>
+    <li><strong>误区四：“只要写对了表里的 \(\muP\) 公式，加上 PyTorch 默认的 <code>AdamW(weight_decay=0.1)</code> 和可学习 RMSNorm Gain 就能高枕无忧了。”</strong><br>
+      <em>纠偏</em>：大错特错！这正是<strong>下一模块（Module 8）</strong>即将揭晓的现代实战大坑——标准解耦权重衰减 <code>0.1</code>、可学习 RMSNorm Gain 以及 Lion 符号优化器，恰恰是打破 \(\muP\) 零样本迁移的三大真实元凶！</li>
+  </ul>
+</div>
+
+<h2 id="sec-quiz">7 · 分层自测题（5 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [直觉与概念 · 区分三大动力学区域] 在无限宽极限 \(n_l \to \infty\) 下，神经网络第一步梯度更新后的单神经元激活变化量级 \((\Delta h_l)_i\) 可能落入三种截然不同的动力学区域：\(\omega(1)\)、\(\Theta(1)\) 与 \(o(1)\)。请分别命名这三个区域，说明标准参数化（SP）在固定学习率与极小学习率下分别落入哪一区，并解释为什么 \(\muP\) 被称为“最大更新（Maximal Update）”参数化。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>爆炸区（Exploding Regime，\((\Delta h_l)_i = \omega(1)\)）</strong>：SP 保持固定学习率 \(\eta = \Theta(1)\) 并放大宽度时，隐藏层 \(\Adam\) 更新造成 \((\Delta h_l)_i = \Theta(n_l) \to \infty\)，训练迅速发散崩溃。</li>
+        <li><strong>懒惰 / 核区（Lazy / NTK Regime，\((\Delta h_l)_i = o(1)\)）</strong>：为了防止爆炸，把学习率压得过小（或采用 NTK 参数化），导致宽度越大隐藏特征越静止，\(n_l \to \infty\) 时退化为固定随机特征上的核回归，失去深度学习的特征学习（Feature Learning）能力。</li>
+        <li><strong>最大更新区（\(\muP\) Regime，\((\Delta h_l)_i = \Theta(1)\)，等价于 \(\|\Delta h_l\|_2 = \Theta(\sqrt{n_l})\)）</strong>：这是保证任意宽度下不发散的前提下，所能允许的<strong>最大（Maximal）阶数</strong>特征演化——每一层隐藏表征都在 \(\Theta(1)\) 常数阶上充分学习，同时保持跨宽度的优化动力学不变性，从而支撑零样本超参迁移。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [谱范数推导 · 检验 \(\min\) 公式的三个极限] 给定 PDF p.47 导出的通用 \(\muP\) 初始化标准差公式 \(\sigma_l = \Theta\!\left(\frac{1}{\sqrt{n_{l-1}}} \min\!\left(1, \sqrt{\frac{n_l}{n_{l-1}}}\right)\right)\)。设隐藏宽度为 \(n\)，输入维 \(d_{\text{in}} = 64\)（常数），词表大小 \(V = 50{,}000\)（不随 \(n\) 变化）。请分别写出：(1) 输入层（\(d_{\text{in}} \to n\)）、隐藏层（\(n \to n\)）与输出解码头（\(n \to V\)）各自的 \(\sigma_l\) 阶数；(2) 用“第 0 步随机正交 vs 第 1 步相干对齐”解释为什么输出解码头不能沿用 \(\SP\) 的 \(\sigma = 1/\sqrt{n}\)。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>三类层的初始化标准差阶数</strong>：
+          <ul>
+            <li><strong>输入层</strong>（\(n_{l-1} = d_{\text{in}} = \Theta(1),\, n_l = n \to \infty\)）：\(\min(1, \sqrt{n/d_{\text{in}}}) = 1 \implies \sigma_{\text{in}} = \Theta(1)\)；</li>
+            <li><strong>隐藏层</strong>（\(n_{l-1} = n,\, n_l = n\)）：\(\min(1, 1) = 1 \implies \sigma_{\text{hid}} = \Theta(1/\sqrt{n})\)；</li>
+            <li><strong>输出解码头</strong>（\(n_{l-1} = n \to \infty,\, n_l = V = \Theta(1)\)）：\(\min(1, \sqrt{V/n}) = \Theta(1/\sqrt{n}) \implies \sigma_{\text{out}} = \Theta(1/\sqrt{n} \cdot 1/\sqrt{n}) = \mathbf{\Theta(1/n)}\)（方差 \(\Theta(1/n^2)\)）。</li>
+          </ul>
+        </li>
+        <li><strong>为何输出层不能用 \(\sigma = 1/\sqrt{n}\)？</strong>
+          虽然在第 0 步初始化时 \(W_{\text{out}}\) 与 \(h_L\) 相互独立，按 CLT 求和 \(\sigma = 1/\sqrt{n}\) 确实能给出 \(\Theta(1)\) 的初始 Logits；但此时 \(W_{\text{out}}\) 的谱范数为 \(\Theta(1)\)。经过第一步反向传播后，隐藏层更新量 \(\Delta h_L\) 包含沿 \(W_{\text{out}}^\top\) 方向的分量，因此与 \(W_{\text{out}}\) 的行向量<strong>高度正相关对齐</strong>！如果 \(\Delta h_L = \Theta(1)\)（满足特征学习公理 A2），那么前向输出增量 \(W_{\text{out}} \Delta h_L\) 按 LLN 同号累加，幅值将暴涨到 \(n \cdot \Theta(1/\sqrt{n}) \cdot \Theta(1) = \Theta(\sqrt{n}) \to \infty\)！把 \(\sigma_{\text{out}}\) 压到 \(\Theta(1/n)\)（使其谱范数满足 \(\Theta(1/\sqrt{n})\)），才能在 \(\Delta h_L = \Theta(1)\) 时保证 \(W_{\text{out}}\Delta h_L = \Theta(1)\) 不爆炸。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [优化器对比推导 · SGD vs Adam 为什么公式迥异？] 请分别推导在条件 A2（\(\|\Delta W_l\|_* = \Theta(\sqrt{n_l / n_{l-1}})\)）与 \(\Delta \ell = \Theta(1)\) 约束下，为什么 <strong>SGD</strong> 得出 \(\eta_l = \Theta(n_l / n_{l-1})\)，而 <strong>Adam</strong> 却得出 \(\eta_l = \Theta(1 / n_{l-1})\)？特别地，当输入层从宽度 \(n = 256\) 放大到 \(n = 2048\)（放大 8 倍）时，SGD 与 Adam 的输入层学习率分别该如何变化？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ul>
+        <li><strong>SGD 推导</strong>：因为 \(\Delta W_l = -\eta_l \nabla_{W_l}\ell\) 是秩一矩阵，\(\Delta \ell = \Theta(\|\Delta W_l\|_* \|\nabla_{W_l}\ell\|_*) = \Theta(1)\)。代入 \(\|\Delta W_l\|_* = \Theta(\sqrt{n_l/n_{l-1}})\) 得 \(\|\nabla_{W_l}\ell\|_* = \Theta(\sqrt{n_{l-1}/n_l})\)，故
+          \[\eta_l^{\SGD} = \frac{\|\Delta W_l\|_*}{\|\nabla_{W_l}\ell\|_*} = \Theta\!\left(\frac{n_l}{n_{l-1}}\right)\]
+        </li>
+        <li><strong>Adam 推导</strong>：Adam 对梯度做逐元素归一化，使更新矩阵变为 \(\Delta W_l \approx -\eta_l \operatorname{sign}(\nabla_{h_l}\ell)\operatorname{sign}(h_{l-1})^\top\)，每个元素幅值均为 \(\Theta(\eta_l)\)，其谱范数为 \(\|\Delta W_l\|_* = \Theta(\eta_l \sqrt{n_l} \sqrt{n_{l-1}})\)。令其等于目标谱范数 \(\Theta(\sqrt{n_l / n_{l-1}})\)，两边消去 \(\sqrt{n_l}\) 得：
+          \[\eta_l^{\Adam} \sqrt{n_{l-1}} = \Theta\!\left(\frac{1}{\sqrt{n_{l-1}}}\right) \;\Longrightarrow\; \eta_l^{\Adam} = \Theta\!\left(\frac{1}{n_{l-1}}\right)\]
+        </li>
+        <li><strong>宽度放大 8 倍（256 → 2048）时的输入层对比</strong>：输入层扇入 \(n_{l-1} = d_{\text{in}}\) 为常数，扇出 \(n_l = n\) 放大 8 倍。因此：
+          <ul>
+            <li><strong>SGD 输入层学习率必须放大 8 倍</strong>（\(\eta_{\text{in}} \propto n\)），以补偿反向传播回传的梯度幅值被缩小的效应；</li>
+            <li><strong>Adam 输入层学习率保持不变（1×）</strong>（\(\eta_{\text{in}} \propto 1/d_{\text{in}} = \Theta(1)\)），因为 Adam 的逐元素除二阶矩已经自动抵消了反向梯度幅值的变化！</li>
+          </ul>
+        </li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [数值实操 · 为 4096 宽大模型计算全套 μP 超参] 假设你按照 PDF p.51（Lingle 2024 Table 2）搭建了一个 4× MLP 扩展的 Decoder-Only Transformer。在基础代理模型 \(P = 256\)（\(H = 4, D = 64, F = 1024\)）上，你通过网格搜索找到了最优基础学习率 \(\alpha = 2^{-6} = 0.015625\)。现在要把模型加宽 16 倍至目标模型 \(M = 4096\)（保持 \(D = 64\) 不变，\(H = 64, F = 16384\)）。请精确算出目标模型中：(1) 词嵌入 \(W^E\)、注意力 \(W^{AQ}, W^{AO}\)、MLP \(W^{FI}, W^{FO}\) 和解码头 \(W^U\) 各自的<strong>初始化标准差</strong>与 <strong>AdamW 学习率</strong>；(2) 注意力打分应除以多少？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>首先计算宽度放大倍率 \(r = M / P = 4096 / 256 = \mathbf{16}\)，因此缩放后的矩阵学习率为 \(\alpha P / M = 2^{-6} / 16 = 2^{-10} \approx \mathbf{9.766 \times 10^{-4}}\)。</p>
+      <ol>
+        <li><strong>各矩阵精确初始化标准差（\(\sqrt{\text{Var}}\)）与 AdamW 学习率</strong>：
+          <ul>
+            <li><strong>\(W^E\)（Embedding）</strong>：Init 方差 \(= 1 \implies \sigma = \mathbf{1.0}\)；LR \(= \alpha = 2^{-6} = \mathbf{0.015625}\)；</li>
+            <li><strong>\(W^{AQ}, W^{AK}, W^{AV}, W^{AO}\)（Attention）</strong>：Init 方差 \(= 1/M = 1/4096 \implies \sigma = 1/64 = \mathbf{0.015625}\)；LR \(= 2^{-10} \approx \mathbf{9.77 \times 10^{-4}}\)；</li>
+            <li><strong>\(W^{FI}\)（MLP 上投影）</strong>：Init 方差 \(= 1/M = 1/4096 \implies \sigma = \mathbf{0.015625}\)；LR \(= 2^{-10} \approx \mathbf{9.77 \times 10^{-4}}\)；</li>
+            <li><strong>\(W^{FO}\)（MLP 下投影）</strong>：Init 方差 \(= 1/F = 0.25/M = 1/16384 \implies \sigma = 1/128 = \mathbf{0.0078125}\)；LR \(= 2^{-10} \approx \mathbf{9.77 \times 10^{-4}}\)（注：若按 \(1/F\) 列取 \(\Theta\) 阶相对代理 \(F_0=1024\)，缩放倍同为 \(F/F_0 = 16\)，与 Lingle Table 2 Exact 列完全一致）；</li>
+            <li><strong>\(W^U\)（Softmax 解码头，非绑定）</strong>：Init 方差 \(= 1/M^2 = 1/4096^2 \implies \sigma = 1/4096 \approx \mathbf{2.44 \times 10^{-4}}\)；LR \(= 2^{-10} \approx \mathbf{9.77 \times 10^{-4}}\)。</li>
+          </ul>
+        </li>
+        <li><strong>注意力打分缩放因子</strong>：按 \(\muP\) 规范，除以单头维度 \(D = \mathbf{64}\)（即乘以 \(\tau^{-1} = 1/64\)），而非经典 Transformer 的 \(\sqrt{64} = 8\)！</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [深度辨析 · CerebrasGPT 的工程启示与隐藏的深度维度] 回顾 PDF p.45 的 CerebrasGPT Figure 5：在 111M 到 2.7B 区间内，\(\muP\) 模型的损失偏差线不仅更平滑，还整体低于 SP 缩放律基线约 0.3%–0.5%。请思考两个进阶问题：(1) 为什么在真实项目中，哪怕你最终并不完全信任零样本迁移、还是会在目标规模附近微调学习率，使用 \(\muP\) 参数化依然可能让 Chinchilla 缩放律实验更准确？(2) 本模块推导的“标准 \(\muP\)”严格保证的是沿<strong>宽度 \(M\)</strong> 的缩放不变性；如果同时把层数 \(L\) 从 12 层加深到 80 层，残差流 \(h_{l} = h_{l-1} + f_l(h_{l-1})\) 会出现什么新问题？应如何修正？（回扣模块 1 MiniCPM！）</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>\(\muP\) 对缩放律拟合精度的隐藏红利</strong>：SP 下不同规模的启发式超参质量参差不齐，会在缩放曲线上制造高达 \(\pm 1\%\) 的锯齿状系统噪声（如 CerebrasGPT 590M 偏高 \(+0.65\%\)、2.7B 偏低 \(-0.87\%\)），严重扭曲幂律指数的外推斜率；而 \(\muP\) 将所有规模同步锁定在同一套近似最优动力学上，把曲线噪声压低一个量级，让你花极少算力在 40M 代理模型上定好超参，就能得到干净、低方差、可信度更高的 IsoFLOPs / Method 1 缩放包络！</li>
+        <li><strong>同时加深层数 \(L\) 时的残差爆炸与修正</strong>：
+          在 Pre-Norm 残差网络 \(h_L = h_0 + \sum_{l=1}^L f_l(h_{l-1})\) 中，若每层残差分支输出 \(f_l(h_{l-1}) = \Theta(1)\) 且经过训练后各层残差变化量逐渐相干，累加 \(L\) 层后激活幅值会随深度增长（独立时 \(\Theta(\sqrt{L})\)，相干时甚至 \(\Theta(L)\)）！<br>
+          <strong>修正方案</strong>（CompleteP / Depth-\(\muP\)，Yang et al. 2023 Tensor Programs VI，以及模块 1 的 MiniCPM）：在每个残差分支汇入主干前乘以深度缩放因子 \(\frac{c}{\sqrt{L}}\)（例如 MiniCPM 的 <code>scale_depth / sqrt(L)</code>，其中 <code>scale_depth = 1.4</code>），并在残差内部结合适当的深度感知学习率缩放，从而实现“宽度 \(M\) + 深度 \(L\)”二维同步的 \(\Theta(1)\) 特征演化！</li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_06.html"><span class="dir">← 上一模块</span>模块 6 · Muon 优化器深度剖析：矩阵正交化与万亿级缩放</a>
+  <a class="next" href="module_08.html"><span class="dir">下一模块 →</span>模块 8 · μP 现代鲁棒性边界与工业缩放总复盘</a>
+</div>
+
+</div></main>
+</body>
+</html>

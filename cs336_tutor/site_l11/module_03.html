@@ -1,0 +1,841 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 3 · DeepSeek 缩放配方：无 μP 实证拟合与精准预测 · CS336 Lecture 11 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L11</a><span>缩放实战与细节深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 开源大模型缩放配方深解</div>
+    <a href="module_01.html">1 · 从理论到实战：MiniCPM 与 μP 超参稳定化</a>
+    <a href="module_02.html">2 · WSD 学习率调度与 MiniCPM 的高配比发现</a>
+    <a href="module_03.html" class="active">3 · DeepSeek 缩放配方：无 μP 实证拟合与精准预测</a>
+    <a href="module_04.html">4 · 2024–2025 前沿大模型缩放配方全景对比</a>
+    <div class="nav-group">第二部分 · 优化器缩放科学、StepFun 与 Muon</div>
+    <a href="module_05.html">5 · StepFun 实证研究与优化器缩放三大陷阱</a>
+    <a href="module_06.html">6 · Muon 优化器深度剖析：矩阵正交化与万亿级缩放</a>
+    <div class="nav-group">第三部分 · 最大更新参数化（μP）推导与工程总复盘</div>
+    <a href="module_07.html">7 · 最大更新参数化（μP）数学第一性原理推导</a>
+    <a href="module_08.html">8 · μP 现代鲁棒性边界与工业缩放总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 11 (Tatsu Hashimoto)<br><a href="../../lecture_11.pdf">原始 PDF · 58 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">CS336 · Lecture 11 · 模块 3（PDF p.19–24）</div>
+  <h1>DeepSeek 缩放配方：无 μP 实证拟合与精准预测</h1>
+  <p class="lede">在模块 1 和模块 2 中，我们见证了清华团队 <strong>MiniCPM</strong> 的精致学院派路线：借助最大更新参数化（\(\muP\)）从数学上锁死学习率跨尺度不变性，再配合 \(\WSD\) 调度完成 Chinchilla Method 3 联合拟合。但如果你走进另一家顶尖实验室——<strong>DeepSeek-AI</strong>，你会发现他们走了一条截然相反、却同样震撼业界的<strong>“无 \(\muP\) 纯实证工程路线”</strong>：完全不改造初始化参数化，默认大部分 Transformer 架构超参尺度不变，而是直接把<strong>最优 Batch Size \(\Bopt(C)\)</strong> 与<strong>最优学习率 \(\lropt(C)\)</strong> 本身当作算力 \(C\) 的幂律去拟合！本模块逐页解剖 <strong>DeepSeek LLM（7B &amp; 67B, 2024）</strong>的完整缩放流水线：从 \(10^{17}\) 与 \(10^{20}\,\FLOPs\) 二维热力图里的“平坦盆地”与 <strong>\(0.25\%\) 近最优带方法论</strong>，到 Tatsu 犀利吐槽“学习率拟合看着有点悬”背后的统计真相；从 <strong>80% + 10% + 10% 两段等比多步衰减（31.6% → 10%）</strong>如何等价复刻 \(\WSD\) 省算力神技，到用<strong>非嵌入单 token 算力 \(M\)</strong> 与 <strong>Bits-per-Byte（BPB）</strong>重构 Chinchilla Method 2（IsoFLOPs），直至跨越 3,000 倍算力精准命中 7B 与 67B 最终验证损失的惊艳闭环。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页目录</div>
+    <ol>
+      <li><a href="#sec-deepseek-overview">DeepSeek LLM（2024）全景：截然不同的“无 μP 实证主义”路线（PDF p.19–20）</a></li>
+      <li><a href="#sec-lr-batch-fit">0.25% 近最优带与 \(\Bopt(C), \lropt(C)\) 幂律拟合的深层辩证（PDF p.21）</a></li>
+      <li><a href="#sec-multistep-lr">多步阶梯学习率调度（80% + 10% + 10%）：省算力且匹敌余弦退火（PDF p.22）</a></li>
+      <li><a href="#sec-isoflops-m">以非嵌入算力 \(M\) 重构 Chinchilla Method 2 与数据质量偏移（PDF p.23）</a></li>
+      <li><a href="#sec-loss-prediction">跨越三千倍算力的终极外推大考：7B 与 67B 损失精准命中（PDF p.24）</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-deepseek-overview">1 · DeepSeek LLM（2024）全景：截然不同的“无 μP 实证主义”路线（PDF p.19–20）</h2>
+
+  <p>在 DeepSeek-V2/V3/R1 席卷全球之前，DeepSeek-AI 真正奠定其工程声誉的开山长文，正是 2024 年 1 月发布的 <strong>DeepSeek LLM（7B &amp; 67B）</strong>技术报告（<a class="chip" href="../../lecture_11.pdf#page=19">PDF p.19</a>）。论文副标题 <em>“Scaling Open-Source Language Models with Longtermism（以长期主义缩放开源语言模型）”</em> 绝非口号——在绝大多数开源团队只顾着照抄 Llama 2 超参、盲目拼凑数据跑一轮的 2023 年底，DeepSeek 团队沉下心来把 <strong>Batch Size、学习率、学习率调度器、模型-数据算力配比与数据质量影响</strong> 全部重新做了一遍端到端缩放定律实证，并把每一张原始拟合图毫无保留地公之于众。</p>
+
+  <div class="paper-card" id="card-deepseek-2024">
+    <h3>DeepSeek LLM: Scaling Open-Source Language Models with Longtermism</h3>
+    <div class="paper-meta"><span class="org">DeepSeek-AI</span> · Xiao Bi, Deli Chen, Guanting Chen, Shanhuang Chen, Damai Dai, Chengqi Deng, Honghui Ding, Kai Dong, Qiushi Du, Zhe Fu, Huazuo Gao, Kaige Gao, Wenjun Gao, Ruiqi Ge, Kang Guan, Daya Guo, Jianzhong Guo, Guangbo Hao, Zhewen Hao, Ying He, Wenjie Hu, Panpan Huang, Erhang Li, Guowei Li, Jiashi Li, Yao Li, Y.K. Li, Wenfeng Liang 等 · arXiv Jan 2024 · <a href="https://arxiv.org/abs/2401.02954">arXiv:2401.02954</a></div>
+    <div class="tldr">一句话定位：与 MiniCPM（\(\muP\) + Method 3）形成教科书级镜像对照的工业缩放圣经——完全不使用 \(\muP\)，直接在小尺度网格搜索中提取“距最小验证损失 \(0.25\%\) 以内”的超参样本拟合 \(\Bopt(C)\) 与 \(\lropt(C)\)，搭配 80%+10%+10% 多步学习率调度与基于非嵌入单 token 算力 \(M\) 的 Chinchilla Method 2（IsoFLOPs），最终在 2T tokens 上成功训出极具竞争力的 DeepSeek LLM 7B（MHA）与 67B（GQA），且小尺度缩放曲线跨三个数量级精准预言了 7B 与 67B 的最终验证集 Bits-per-Byte。</div>
+
+    <h4>与 MiniCPM 路线的核心哲学分岔（对比模块 1–2）</h4>
+    <p>把 <a class="chip" href="../../lecture_11.pdf#page=8">PDF p.8</a>（MiniCPM）与 <a class="chip" href="../../lecture_11.pdf#page=20">PDF p.20</a>（DeepSeek）并排摆放，你会立刻感受到两种截然不同的工程世界观：</p>
+    <ul>
+      <li><strong>MiniCPM（理论约束派）</strong>：既然标准参数化（\(\SP\)）下最优学习率会随模型宽度漂移，那我就引入 \(\muP\) 改造初始化与缩放系数（<code>scale_emb=12, scale_depth=1.4, init_std=0.1</code>），从数学上<strong>强行消除学习率的尺度依赖</strong>，把它锁死在常数 \(\text{lr}=0.01\)，从而把待拟合的维度砍掉一维。</li>
+      <li><strong>DeepSeek（纯粹实证派）</strong>：<em>“Scaling strategy: don't use any muP, directly estimate optimal batch / LR.”</em>（<a class="chip" href="../../lecture_11.pdf#page=20">PDF p.20</a>）。不改写任何标准 Transformer 参数化代码（零架构侵入、零 \(\muP\) 鲁棒性雷区风险——如模块 8 将看到的强 Weight Decay 与 \(\RMSNorm\) 增益冲突！），而是<strong>直面学习率与 Batch Size 随算力变化的事实</strong>：先假定大部分架构超参（如初始化策略、\(\AdamW\) 的 \(\beta_1, \beta_2\)、权重衰减等）尺度不变，再把 \(\Bopt\) 和 \(\lropt\) 当作算力预算 \(C\) 的显式经验幂律直接拟合外推！</li>
+    </ul>
+  </div>
+
+  <h3>1.1 法医级拆解 PDF p.20 两张二维超参热力图：平坦盆地与“大 Batch 撞墙”</h3>
+  <p>在真正拟合幂律之前，DeepSeek 团队做了一件极其扎实的基础探测（<a class="chip" href="../../lecture_11.pdf#page=20">PDF p.20</a> 原文摘录与 Figure 2）：他们先在固定算力预算下，对 <strong>Batch Size（纵轴，以 token 计）</strong>与 <strong>Learning Rate（横轴）</strong>做全网格扫描，绘制出两张信息量爆棚的二维泛化误差热力图：</p>
+
+  <ul>
+    <li><strong>左图 Figure 2(a)：\(C = 10^{17}\,\FLOPs\)（模型尺度 \(M = 177\text{M FLOPs/token}\)，约对应 ~30M 参数模型）</strong>
+      <ul>
+        <li><strong>扫描网格</strong>：Batch Size 从 \(2^{15}\)（32K tokens）扫到 \(2^{20}\)（1M tokens），共 10 档；Learning Rate 从 \(2^{-10.5}\)（约 \(6.9\times 10^{-4}\)）扫到 \(2^{-7.75}\)（约 \(4.6\times 10^{-3}\)），以 \(2^{0.25}\) 为步长共 12 档。</li>
+        <li><strong>惊人的平坦谷底</strong>：全局最低验证损失在 <strong>\(3.685\)</strong>（位于 \(B=2^{17},\ \eta=2^{-8}\)）以及 <strong>\(3.690\)</strong>（\(B=2^{17},\ \eta=2^{-8.5}\)）、<strong>\(3.691\)</strong>（\(B=2^{18},\ \eta=2^{-8.75}\)）、<strong>\(3.693\)</strong>（\(B=2^{16.5},\ \eta=2^{-8}\)）附近。放眼望去，整个中上部从 \(B \in [2^{16.5}, 2^{18}]\)（跨度 <strong>\(2.8\times\)</strong>）到 \(\eta \in [2^{-9.5}, 2^{-7.75}]\)（跨度 <strong>\(3.4\times\)</strong>），全是一大片明亮的浅黄绿色——损失全部挤在 \(3.685\sim 3.74\) 之间！</li>
+        <li><strong>底部深蓝色悬崖（Oversized Batch Wall）</strong>：当你继续把 Batch Size 放大到 \(2^{19.5}\) 乃至 \(2^{20}\) 时，损失瞬间从 \(3.7\) 崩盘暴涨到 <strong>\(4.6\sim 5.15\)</strong>！原因直白而深刻：在<strong>固定算力 \(C = M \cdot D\)（也即固定总训练 token 数 \(D = C/M\)）</strong>的约束下，每把 Batch Size 翻倍，总优化器更新步数 \(S = D / B\) 就拦腰砍半！当 \(B\) 远超临界批量 \(\Bcrit\) 时，大批量虽然压低了梯度方差，但步数锐减导致参数根本来不及走到谷底（回忆 Lecture 9 模块 5 的 \(\Bcrit\) 物理图像）！</li>
+      </ul>
+    </li>
+    <li><strong>右图 Figure 2(b)：\(C = 10^{20}\,\FLOPs\)（放大 1,000 倍！模型尺度 \(M = 2.94\text{B FLOPs/token}\)，约对应 ~500M 参数模型）</strong>
+      <ul>
+        <li><strong>网格整体漂移</strong>：随着算力放大 \(10^3\) 倍，整个最优盆地同时发生<strong>两个方向的系统性漂移</strong>——纵轴 Batch Size 向下移至 \(2^{19}\sim 2^{23.5}\)（谷底移到 \(B = 2^{20}\sim 2^{20.5}\)，即 1M–1.4M tokens），横轴 Learning Rate 向左移至 \(2^{-11.25}\sim 2^{-8.5}\)（谷底移到 \(\eta = 2^{-10}\sim 2^{-9.5}\)，即 \(9.8\times 10^{-4}\sim 1.4\times 10^{-3}\)）！</li>
+        <li><strong>实测验证红星</strong>：全局最低点在 <strong>\(2.474\)</strong>（\(B=2^{20.5},\ \eta=2^{-9.75}\)），周围一大片格子的损失都在 \(2.475\sim 2.482\) 之间。注意图中央那颗醒目的红星——标注 <strong><code>Optimal Hyperparameters Fitted</code></strong>，正好落在 \((B \approx 2^{20},\ \eta \approx 2^{-10})\)（该格实测损失 <strong>\(2.476\sim 2.484\)</strong>，几乎与全局真最优 \(2.474\) 无法分辨！）。</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">导师深度洞察 · 为什么“平坦盆地”是 DeepSeek 敢弃用 μP 的全部底气？</span>
+    仔细品味 p.20 原文里的这句话：<em>“The results demonstrate that the generalization error remains stable across a wide range of choices of batch sizes and learning rates. This indicates that near-optimal performance can be achieved within a relatively wide parameter space.”</em><br>
+    如果最优超参是一个针尖般狭窄的深坑（偏离 5% 损失就暴涨），那不用 \(\muP\)、纯靠小模型外推三四个数量级去猜 67B 的学习率几乎等于自杀。恰恰因为 <strong>\((\log B, \log \eta)\) 平面上的泛化误差谷底是一个宽达 2–3 倍的平底锅</strong>，工程目标就从“必须把 67B 的学习率猜到小数点后三位”大幅降维成<strong>“只要拟合直线能把预测值稳稳送进那个平底锅内即可”</strong>！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=19">PDF p.19</a> <a class="chip" href="../../lecture_11.pdf#page=20">PDF p.20</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-lr-batch-fit">2 · 0.25% 近最优带与 \(\Bopt(C), \lropt(C)\) 幂律拟合的深层辩证（PDF p.21）</h2>
+
+  <p>看到二维热力图的“平底锅”结构后，DeepSeek 提出了一套极其务实的样本收集方法（<a class="chip" href="../../lecture_11.pdf#page=21">PDF p.21</a>）：在 \(C \in [10^{17}, 10^{20}]\,\FLOPs\) 的一系列小尺度扫描实验中，<strong>不单单只取每个网格里唯一的最小值点（因为平底锅底部的随机种子噪声会让单一 argmin 来回乱跳），而是把所有“验证损失落在全局最小值 \(0.25\%\) 以内”的超参组合全部收集为“近最优样本（near-optimal models）”</strong>，再对这些灰点做对数线性回归！</p>
+
+  <h3>2.1 DeepSeek 精确拟合公式（Equation 1）与 7B / 67B 代入验算</h3>
+  <p>幻灯片 <a class="chip" href="../../lecture_11.pdf#page=21">PDF p.21</a> 顶部给出了 DeepSeek LLM 论文原汁原味的 Equation (1)（其中 \(C\) 为 <strong>Non-Embedding Training FLOPs</strong>，\(B\) 的单位为 tokens）：</p>
+
+  <div class="formula">\[
+    \begin{aligned}
+      \lropt(C) &= 0.3118 \cdot C^{-0.1250} \\[6pt]
+      \Bopt(C) &= 0.2920 \cdot C^{0.3271}
+    \end{aligned}
+  \]<small><strong>物理趋势一目了然</strong>：随着总训练算力 \(C\) 增大，最优学习率按 <strong>\(C^{-1/8}\)</strong> 缓慢下降（算力每扩大 \(10{,}000\) 倍，学习率缩水至约 \(10^{-0.5} \approx 0.316\) 倍），而最优 Batch Size 按接近 <strong>\(C^{1/3}\)</strong> 稳步扩张（算力每扩大 \(1{,}000\) 倍，Batch Size 约扩大 \(10^{0.9813} \approx 9.58\) 倍）。顺带留意：在 Chinchilla 等比缩放 \(N \propto C^{0.5}, D \propto C^{0.5}\) 下，\(\Bopt \propto C^{0.3271}\) 意味着总训练步数 \(S = D / \Bopt \propto C^{0.5 - 0.3271} = C^{0.1729}\) 仍在缓慢增长——你不能把新增算力全部吃成 Batch Size，步数也必须同步增加！</small></div>
+
+  <p>让我们亲手把 <strong>DeepSeek 7B（MHA, 2T tokens）</strong> 与 <strong>DeepSeek 67B（GQA, 2T tokens）</strong> 的非嵌入算力代进 Equation (1)，和幻灯片 p.21 图 (a)(b) 上那两颗蓝色五角星逐位核对！</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>生产旗舰模型</th>
+        <th>非嵌入总算力 \(C = M \cdot D\)</th>
+        <th>图 (a) 蓝星 \(\Bopt\)（Eq. 1 验算）</th>
+        <th>图 (b) 蓝星 \(\lropt\)（Eq. 1 验算）</th>
+        <th>外推跨度（距最大拟合点）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>DeepSeek LLM 7B</strong><br>（MHA · 2T tokens）</td>
+        <td>约 \(8.6 \times 10^{22}\,\FLOPs\)<br>（注：\(6 \times 6.9\text{B} \times 2\text{T} \approx 8.3\times 10^{22}\)）</td>
+        <td>图中标注 <strong>9.2M tokens</strong><br>（Eq. 1 代入：\(0.292 \times (8.6\times 10^{22})^{0.3271} \approx 9.3\text{M}\)）</td>
+        <td>图中标注 <strong>\(4.2\times 10^{-4}\)</strong><br>（Eq. 1 代入：\(0.3118 \times (8.6\times 10^{22})^{-0.125} \approx 4.2\times 10^{-4}\)）</td>
+        <td>Batch 拟合点至 \(10^{20}\) → 外推 ~860×；<br>LR 拟合点至 \(2\times 10^{19}\) → 外推 ~4,300×</td>
+      </tr>
+      <tr>
+        <td><strong>DeepSeek LLM 67B</strong><br>（GQA · 2T tokens）</td>
+        <td>约 \(8.6 \times 10^{23}\,\FLOPs\)<br>（注：p.23 给出 \(M = 4.3\times 10^{11}\)，乘 \(2\text{T} = 8.6\times 10^{23}\)）</td>
+        <td>图中标注 <strong>19.7M tokens</strong><br>（Eq. 1 代入：\(0.292 \times (8.6\times 10^{23})^{0.3271} \approx 19.7\text{M}\)）</td>
+        <td>图中标注 <strong>\(3.2\times 10^{-4}\)</strong><br>（Eq. 1 代入：\(0.3118 \times (8.6\times 10^{23})^{-0.125} \approx 3.16\times 10^{-4}\)）</td>
+        <td>Batch 外推 <strong>~8,600×</strong>；<br>LR 外推高达 <strong>~43,000×</strong>！</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>2.2 为什么 Tatsu 在 p.21 底部忍不住吐槽：“Learning rate fit looks a bit questionable..”？</h3>
+  <p>请放大检视 <a class="chip" href="../../lecture_11.pdf#page=21">PDF p.21</a> 中间的左右两张子图——Tatsu 作为经验老到的统计学者，一眼就看穿了左右两图截然不同的统计成色：</p>
+  <ol>
+    <li><strong>左图 (a) Batch size scaling curve（相当扎实）</strong>：从 \(10^{17}\) 到 \(10^{20}\,\FLOPs\)（整整 3 个数量级），灰色散点沿着斜率 \(+0.3271\) 的虚线稳步爬升，纵轴跨度从 \(2^{17}\) 一路升至 \(2^{21}\)（16 倍动态范围），信噪比极高；且阴影容忍带（\(0.25\%\) 损失带）收束紧凑，外推到 7B（<code>9.2M</code>）和 67B（<code>19.7M</code>）令人信服。</li>
+    <li><strong>右图 (b) Learning rate scaling curve（统计上非常脆弱！）</strong>：仔细盯住右图里的灰色圆点！
+      <ul>
+        <li><strong>算力跨度更短</strong>：散点只覆盖了 \(10^{17}\) 到约 \(2\times 10^{19}\,\FLOPs\)（仅约 2.3 个数量级，连 \(10^{20}\) 都没铺满）；</li>
+        <li><strong>严重的网格离散化与垂直弥散</strong>：由于网格搜索只试了离散档位（<code>1e-3</code>, <code>1.4e-3</code>, <code>2e-3</code>, <code>3e-3</code>），灰点排成四条水平横线！在 \(C = 10^{18}\) 处，从 <code>1e-3</code> 到 <code>3e-3</code>（相差 <strong>3 倍</strong>！）全部都在 \(0.25\%\) 近最优带内；到了 \(C = 10^{19}\)，几乎还是同样的几条横线（仅最高档 <code>3e-3</code> 消失了）。</li>
+        <li><strong>外推杠杆风险（Leverage Risk）</strong>：用一团水平跨度仅 2 个数量级、垂直散度却高达 3 倍的横排点去拟合斜率 \(-0.1250\)，再一口气往右盲推 <strong>4.5 个数量级</strong>到 \(10^{24}\,\FLOPs\)——统计学上斜率的 95% 置信区间宽得吓人，斜率只要漂移 \(\pm 0.04\)，在 \(10^{24}\) 处预测出的学习率就会上下浮沉 \(2\sim 3\) 倍！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">硬核辩证 · 既然 LR 拟合如此“悬”，为什么 DeepSeek 67B 依然成功了？但隐患藏在哪？</span>
+    <strong>为什么这次赢了？</strong>正如我们在 p.20 热力图里看到的，灰色阴影带代表“距最优损失 \(0.25\%\) 以内的安全区”，在图 (b) 右侧 \(10^{24}\,\FLOPs\) 处，这个安全带从约 \(1.6\times 10^{-4}\) 一直宽到 \(6\times 10^{-4}\)（宽度近 <strong>4 倍</strong>！）。因此，即便 \(-0.1250\) 的斜率估计偏了 20%–30%，外推点 \(3.2\times 10^{-4}\) 依然稳稳落在宽阔的安全谷底正中央。<br>
+    <strong>那隐患在哪？</strong>第一，这种“单变量 \(C\) 的幂律”把<strong>模型大小 \(N\)</strong> 与<strong>数据量 \(D\)</strong> 混为一谈了——如果某次训练不是 Chinchilla 算力最优配比（例如超训 10 倍的 7B 模型），\(\lropt\) 究竟主要随 \(N\) 下降还是随 \(D\) 变化？（这正是模块 5 的 <strong>StepFun 研究</strong>要正面轰炸的核心问题！）第二，向右上方偏高学习率方向并不是对称平坦的——一旦斜率低估导致预测 LR 冲过<strong>发散悬崖（Divergence Cliff）</strong>，千卡训练会在中途直接 loss spike 炸毁（模块 5 的 William Held 惨案）！
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DeepSeek 0.25%近最优平底锅与Batch和LR双幂律拟合对比示意图">
+      <rect x="0" y="0" width="840" height="340" rx="8" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">图 3-1：DeepSeek 无 μP 实证拟合双机制——平坦盆地（p.20）与 Batch vs. LR 外推信噪比反差（p.21）</text>
+
+      <!-- Left Panel: 2D Heatmap Basin (p.20b 1e20 FLOPs schematic) -->
+      <rect x="18" y="42" width="256" height="260" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="146" y="61" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">1e20 FLOPs 损失盆地（Fig 2b）</text>
+
+      <!-- Heatmap grid background: 6 cols x 6 rows inside x=[60,248], y=[74,236] -->
+      <rect x="60" y="74" width="188" height="162" fill="#edf4d3" stroke="#e5dfd0"/>
+      <!-- Row 0 (2^19): slightly warm yellow -->
+      <rect x="60" y="74" width="188" height="27" fill="#eef4c8"/>
+      <!-- Row 1-2 (2^20 - 2^20.5): bright pale yellow optimal valley -->
+      <rect x="60" y="101" width="188" height="54" fill="#fbf9d2"/>
+      <!-- Wide 0.25% flat basin ellipse -->
+      <ellipse cx="154" cy="126" rx="66" ry="26" fill="#fffce0" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="4 3"/>
+      <!-- Row 3 (2^21.5): light green -->
+      <rect x="60" y="155" width="188" height="27" fill="#cce5b8"/>
+      <!-- Row 4 (2^22.5): teal -->
+      <rect x="60" y="182" width="188" height="27" fill="#6ab5b8"/>
+      <!-- Row 5 (2^23.5): dark blue oversized batch cliff -->
+      <rect x="60" y="209" width="188" height="27" fill="#264778"/>
+
+      <!-- Fitted star inside flat basin -->
+      <polygon points="154,114 157,122 165,122 159,127 161,135 154,130 147,135 149,127 143,122 151,122" fill="#c94a38" stroke="#ffffff" stroke-width="0.9"/>
+      <text x="154" y="109" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#1f5a4c">0.25% 近最优平底锅 (2.474–2.480)</text>
+      <text x="154" y="147" text-anchor="middle" font-family="sans-serif" font-size="8.4" font-weight="700" fill="#c94a38">★ 拟合预测落入谷底中心</text>
+
+      <!-- Wall annotation -->
+      <text x="154" y="226" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#ffffff">大 Batch 撞墙：固定 C 下步数骤减 (2.67+)</text>
+
+      <!-- Left panel axes -->
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="end">
+        <text x="55" y="90">2¹⁹</text>
+        <text x="55" y="128">2²⁰·⁵</text>
+        <text x="55" y="170">2²¹·⁵</text>
+        <text x="55" y="226">2²³·⁵</text>
+      </g>
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="middle">
+        <text x="75" y="249">2⁻¹¹</text>
+        <text x="154" y="249">2⁻¹⁰</text>
+        <text x="232" y="249">2⁻⁸·⁵</text>
+      </g>
+      <text x="154" y="266" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">Learning Rate (η)</text>
+      <text x="31" y="155" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736" transform="rotate(-90 31 155)">Batch Size (Tokens)</text>
+      <text x="146" y="290" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#78705d">宽度 ~3× 容错区吸收小尺度外推误差</text>
+
+      <!-- Middle Panel: Batch size scaling curve (p.21a - clean!) -->
+      <rect x="288" y="42" width="262" height="260" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="419" y="61" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">图 (a) Batch 拟合：高信噪比</text>
+      <text x="419" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#2a251d">B_opt = 0.2920 · C^0.3271</text>
+
+      <rect x="330" y="84" width="206" height="152" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#e5dfd0" stroke-width="0.7">
+        <line x1="376" y1="84" x2="376" y2="236"/>
+        <line x1="422" y1="84" x2="422" y2="236"/>
+        <line x1="468" y1="84" x2="468" y2="236"/>
+        <line x1="514" y1="84" x2="514" y2="236"/>
+        <line x1="330" y1="114" x2="536" y2="114"/>
+        <line x1="330" y1="145" x2="536" y2="145"/>
+        <line x1="330" y1="176" x2="536" y2="176"/>
+        <line x1="330" y1="207" x2="536" y2="207"/>
+      </g>
+      <!-- Confidence band polygon -->
+      <polygon points="330,226 536,105 536,85 330,206" fill="#1f5a4c" opacity="0.14"/>
+      <!-- Fitted dashed line -->
+      <line x1="330" y1="216" x2="536" y2="95" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="4 3"/>
+      <!-- Small-scale grey circles tightly following slope (1e17 to 1e20 -> x=353..422) -->
+      <g fill="#78705d" stroke="#2a251d" stroke-width="0.6">
+        <circle cx="353" cy="203" r="2.6"/><circle cx="362" cy="197" r="2.6"/><circle cx="369" cy="197" r="2.6"/>
+        <circle cx="376" cy="189" r="2.6"/><circle cx="384" cy="184" r="2.6"/><circle cx="390" cy="184" r="2.6"/>
+        <circle cx="398" cy="176" r="2.6"/><circle cx="406" cy="171" r="2.6"/><circle cx="412" cy="166" r="2.6"/>
+        <circle cx="418" cy="162" r="2.6"/><circle cx="422" cy="156" r="2.6"/><circle cx="425" cy="152" r="2.6"/>
+      </g>
+      <!-- Extrapolated 7B & 67B blue stars -->
+      <polygon points="489,117 491.5,123 498,123 493,127 495,133 489,129 483,133 485,127 480,123 486.5,123" fill="#2c5f8a"/>
+      <text x="484" y="142" text-anchor="middle" font-family="monospace" font-size="8.2" font-weight="700" fill="#2c5f8a">7B: 9.2M</text>
+      <polygon points="512,102 514.5,108 521,108 516,112 518,118 512,114 506,118 508,112 503,108 509.5,108" fill="#1d3f66"/>
+      <text x="502" y="96" text-anchor="middle" font-family="monospace" font-size="8.2" font-weight="700" fill="#1d3f66">67B: 19.7M</text>
+
+      <!-- Middle axes -->
+      <g font-family="monospace" font-size="7.8" fill="#78705d" text-anchor="middle">
+        <text x="330" y="249">10¹⁶</text><text x="376" y="249">10¹⁸</text><text x="422" y="249">10²⁰</text><text x="468" y="249">10²²</text><text x="514" y="249">10²⁴</text>
+      </g>
+      <g font-family="monospace" font-size="7.8" fill="#78705d" text-anchor="end">
+        <text x="325" y="117">2²⁴</text><text x="325" y="148">2²²</text><text x="325" y="179">2²⁰</text><text x="325" y="210">2¹⁸</text>
+      </g>
+      <text x="433" y="266" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">Non-Embedding FLOPs (C)</text>
+      <text x="419" y="290" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#1f5a4c">跨越 3 个数量级 · 斜率清晰稳健</text>
+
+      <!-- Right Panel: LR scaling curve (p.21b - noisy/questionable!) -->
+      <rect x="564" y="42" width="258" height="260" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="693" y="61" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">图 (b) LR 拟合：“看着有点悬”</text>
+      <text x="693" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" font-weight="700" fill="#2a251d">η_opt = 0.3118 · C^(-0.1250)</text>
+
+      <rect x="606" y="84" width="204" height="152" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#e5dfd0" stroke-width="0.7">
+        <line x1="651" y1="84" x2="651" y2="236"/>
+        <line x1="696" y1="84" x2="696" y2="236"/>
+        <line x1="741" y1="84" x2="741" y2="236"/>
+        <line x1="786" y1="84" x2="786" y2="236"/>
+        <line x1="606" y1="112" x2="810" y2="112"/>
+        <line x1="606" y1="142" x2="810" y2="142"/>
+        <line x1="606" y1="172" x2="810" y2="172"/>
+        <line x1="606" y1="202" x2="810" y2="202"/>
+      </g>
+      <!-- Wide shaded 0.25% tolerance band -->
+      <polygon points="606,134 810,234 810,188 606,88" fill="#a1522c" opacity="0.14"/>
+      <!-- Fitted dashed line -->
+      <line x1="606" y1="111" x2="810" y2="211" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="4 3"/>
+      <!-- Discrete horizontal rows of grey dots (only 1e17..2e19, wide vertical spread 1e-3 to 3e-3!) -->
+      <g fill="#78705d" stroke="#2a251d" stroke-width="0.6">
+        <!-- 3e-3 row -->
+        <circle cx="634" cy="117" r="2.5"/><circle cx="642" cy="117" r="2.5"/><circle cx="648" cy="117" r="2.5"/><circle cx="655" cy="117" r="2.5"/><circle cx="662" cy="117" r="2.5"/>
+        <!-- 2e-3 row -->
+        <circle cx="628" cy="129" r="2.5"/><circle cx="638" cy="129" r="2.5"/><circle cx="648" cy="129" r="2.5"/><circle cx="658" cy="129" r="2.5"/><circle cx="668" cy="129" r="2.5"/><circle cx="678" cy="129" r="2.5"/>
+        <!-- 1.4e-3 row -->
+        <circle cx="646" cy="141" r="2.5"/><circle cx="656" cy="141" r="2.5"/><circle cx="666" cy="141" r="2.5"/><circle cx="676" cy="141" r="2.5"/>
+        <!-- 1e-3 row -->
+        <circle cx="650" cy="153" r="2.5"/><circle cx="664" cy="153" r="2.5"/><circle cx="676" cy="153" r="2.5"/>
+      </g>
+      <!-- Callout box pointing to horizontal noise -->
+      <rect x="688" y="92" width="114" height="32" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+      <text x="745" y="105" text-anchor="middle" font-family="sans-serif" font-size="8.2" font-weight="700" fill="#a1522c">横向仅 ~2 数量级</text>
+      <text x="745" y="118" text-anchor="middle" font-family="sans-serif" font-size="8.0" fill="#4d4736">纵向离散弥散达 3×</text>
+
+      <!-- Extrapolated 7B & 67B blue stars -->
+      <polygon points="763,182 765.5,188 772,188 767,192 769,198 763,194 757,198 759,192 754,188 760.5,188" fill="#2c5f8a"/>
+      <text x="752" y="177" text-anchor="middle" font-family="monospace" font-size="8.1" font-weight="700" fill="#2c5f8a">7B: 4.2e-4</text>
+      <polygon points="786,193 788.5,199 795,199 790,203 792,209 786,205 780,209 782,203 777,199 783.5,199" fill="#1d3f66"/>
+      <text x="774" y="224" text-anchor="middle" font-family="monospace" font-size="8.1" font-weight="700" fill="#1d3f66">67B: 3.2e-4</text>
+
+      <!-- Right axes -->
+      <g font-family="monospace" font-size="7.8" fill="#78705d" text-anchor="middle">
+        <text x="606" y="249">10¹⁶</text><text x="651" y="249">10¹⁸</text><text x="696" y="249">10²⁰</text><text x="741" y="249">10²²</text><text x="786" y="249">10²⁴</text>
+      </g>
+      <g font-family="monospace" font-size="7.6" fill="#78705d" text-anchor="end">
+        <text x="602" y="115">4e-3</text><text x="602" y="145">1.4e-3</text><text x="602" y="175">5e-4</text><text x="602" y="205">2.5e-4</text>
+      </g>
+      <text x="708" y="266" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">Non-Embedding FLOPs (C)</text>
+      <text x="693" y="290" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#a1522c">靠宽容忍带托底 · 但外推有发散风险</text>
+
+      <text x="420" y="325" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#4d4736">核心结论：无 μP 拟合把“数学不变性”换成“0.25% 宽谷容错 + 实证外推”，Batch 拟合极稳而 LR 拟合需严防失稳边界</text>
+    </svg>
+    <div class="diagram-cap">图 3-1：左图复现 <a class="chip" href="../../lecture_11.pdf#page=20">PDF p.20</a> Figure 2(b) 在 \(10^{20}\,\FLOPs\) 下的二维损失盆地，展现宽达 ~3× 的 \(0.25\%\) 平坦最优区与底部大 Batch 撞墙区；中图与右图复现 <a class="chip" href="../../lecture_11.pdf#page=21">PDF p.21</a> 的 \(\Bopt(C)\) 与 \(\lropt(C)\) 双拟合图——对比可见 Batch 曲线紧致平滑，而 LR 散点水平跨度窄、纵向离散弥散，这正是 Tatsu 提示“Learning rate fit looks a bit questionable”的直接统计依据。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=21">PDF p.21</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-multistep-lr">3 · 多步阶梯学习率调度（80% + 10% + 10%）：省算力且匹敌余弦退火（PDF p.22）</h2>
+
+  <p>确定了超参缩放律之后，DeepSeek 面临与 MiniCPM 完全相同的第二个拦路虎（回顾模块 2 的 \(O(n^2)\) 魔咒）：<strong>如果要用传统 Cosine 学习率调度做 Chinchilla 缩放扫描，每测一个不同的训练数据量 \(D_k\)，都必须从零重头跑一遍完整退火！</strong>并且哪怕在正式预训练 67B 时，Cosine 调度一旦把总 token 数写死为 2T，训练结束时学习率已经跌到谷底——如果之后又攒到了新的 2T 高质量数据想继续预训练（Continual Pre-training），重启 Cosine 会引发惨烈的损失震荡。</p>
+
+  <p>DeepSeek 在 <a class="chip" href="../../lecture_11.pdf#page=22">PDF p.22</a> 给出的解法，是与 MiniCPM 的 \(\WSD\)（Warmup–Stable–Decay）异曲同工的 <strong>Multi-Step Learning Rate Scheduler（多步阶梯学习率调度）</strong>！请逐字核对幻灯片 p.22 论文摘录中的精确参数：</p>
+
+  <div class="formula">\[
+    \eta(t) =
+    \begin{cases}
+      \eta_{\max} \cdot \dfrac{t}{2000}, & t \le 2000\;\text{steps（线性快速 Warmup）} \\[8pt]
+      \eta_{\max}, & 2000\;\text{steps} < t \le 0.80\,T\;\text{（前 }80\%\text{ tokens 恒定峰值）} \\[8pt]
+      0.316\,\eta_{\max} \;\approx\; 10^{-0.5}\,\eta_{\max}, & 0.80\,T < t \le 0.90\,T\;\text{（第 }80\%\text{–}90\%\text{ tokens 一阶衰减）} \\[8pt]
+      0.10\,\eta_{\max} \;=\; 10^{-1.0}\,\eta_{\max}, & 0.90\,T < t \le T\;\text{（最后 }10\%\text{ tokens 二阶衰减）}
+    \end{cases}
+  \]<small><strong>细节强迫症彩蛋</strong>：① 为什么第一段跌到诡异的 <strong>\(31.6\%\)</strong> 而不是 30% 或 50%？因为 <strong>\(\sqrt{0.10} = 10^{-0.5} \approx 0.3162\)</strong>！从 \(100\% \to 31.6\% \to 10\%\) 恰好是两级<strong>严格等比（每步缩小 \(\sqrt{10}\) 倍）</strong>的衰减阶梯！② 同时全程配套梯度裁剪 <strong><code>gradient clipping = 1.0</code></strong>。③ <strong>辨析幻灯片原文表述</strong>：<a class="chip" href="../../lecture_11.pdf#page=22">PDF p.22</a> 顶部文字写着 <em>“Deepseek uses WSD-style learning rate – fast warmup + two decay steps of 10% each”</em>（这里 “Deepseek” 为小写笔误，官方拼写为 <strong>DeepSeek</strong>；另外 “two decay steps of 10% each” 指的是<strong>两段各占总 token 数 10% 的衰减阶段</strong>，即 \(80\% + 10\% + 10\%\)，而非把学习率各降 10%！）。</small></div>
+
+  <h3>3.1 两大实证发现：完全追平 Cosine，且对阶段比例高度鲁棒（PDF p.22 两图细读）</h3>
+  <p>幻灯片 <a class="chip" href="../../lecture_11.pdf#page=22">PDF p.22</a> 下方并列展示了两张 100B tokens 尺度的硬核消融曲线（纵轴 Training Loss \(2.2\sim 3.0\)，横轴 Processed Tokens \(0\sim 100\text{B}\)）：</p>
+  <ul>
+    <li><strong>左图 (a) Multi-step v.s. cosine learning rate decay</strong>：
+      <ul>
+        <li>在前 20B tokens，蓝线（Multi-step <code>80% + 10% + 10%</code>）与橙线（Cosine）几乎重合；</li>
+        <li>在 20B–80B tokens 区间，橙色 Cosine 学习率持续下滑、损失一路顺滑走低，而蓝色 Multi-step 因为学习率硬扛在 100% 峰值，损失被压在橙线<strong>上方约 \(0.05\sim 0.08\)</strong>（与模块 2 MiniCPM 的 \(\WSD\) 稳定期一模一样！）；</li>
+        <li><strong>80B 与 90B 的两级“跳水瀑布”</strong>：刚跨过 80B tokens（学习率骤降至 \(31.6\%\)），蓝线瞬间垂直暴跌、几乎一口气抹平全部差距；跨过 90B tokens（再降至 \(10\%\)）后二次沉降，最终在 100B tokens 处与橙色 Cosine <strong>严丝合缝地收敛到完全相同的最终损失（~2.32）</strong>！</li>
+      </ul>
+    </li>
+    <li><strong>右图 (b) Different proportions of multi-step stages</strong>：
+      <ul>
+        <li>横向对比三种阶段配比：蓝线 <strong><code>80% + 10% + 10%</code></strong>、橙线 <strong><code>70% + 15% + 15%</code></strong>、绿线 <strong><code>60% + 20% + 20%</code></strong>；</li>
+        <li>尽管三者的跳水起点分别在 60B、70B、80B tokens，但到了 100B 终点，三条曲线的最终损失<strong>完全重叠在同一点（~2.32）</strong>！</li>
+      </ul>
+    </li>
+  </ul>
+
+  <h3>3.2 为什么它能把 Chinchilla 缩放与续训成本砍掉大半？</h3>
+  <p>这一发现的工程价值堪称无价之宝：既然前 80% 阶段学习率恒定不变，且从稳定段任意断点分叉出去跑 20% 两级退火都能拿回 100% 等效 Cosine 的终极性能，那么：</p>
+  <ol>
+    <li><strong>低成本 Chinchilla 缩放扫描</strong>：对于同一个模型尺寸 \(M\)，你只需跑<strong>一条</strong>恒定峰值的长主干轨迹并定期保存 Checkpoint；想要评测数据量 \(D_1, D_2, \dots, D_K\) 的完全退火损失时，只需分别从 \(0.8 D_k\) 处的存档分叉，补跑短短 \(0.2 D_k\) 的两步衰减尾巴即可！假设测 5 个等比增长的数据量 \(D, 2D, 4D, 8D, 16D\)，传统 Cosine 需从零重跑总计 \((1+2+4+8+16)D = 31D\)，而 Multi-Step 分叉复用主干只需 \(0.8\times 16D + 0.2\times 31D = \mathbf{19.0D}\)（如果数据点更密、如等差取 \(n\) 个点，更能像模块 2 推导的那样从 \(O(n^2)\) 压缩至接近 \(O(n)\)！）。</li>
+    <li><strong>面向“长期主义”的无缝续训（Continual Pre-training）</strong>：如果在主干 80% 处保存了恒定学习率 Checkpoint，半年后团队新清洗出 1T 高质量代码与数学语料，你根本不必从衰减完的 10% 学习率强行重启——直接回到 80% 主干存档，以 100% 峰值学习率继续喂新数据，最后再做一次 10%+10% 收尾退火即可！（这也完美解释了论文副标题里的 <em>Longtermism</em>！）</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 326" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DeepSeek多步阶梯学习率调度与余弦退火对比及主干分叉省算力示意图">
+      <rect x="0" y="0" width="840" height="326" rx="8" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">图 3-2：DeepSeek 多步学习率调度（80% + 10% + 10%）的两级瀑布掉损与主干分叉复用机制（PDF p.22）</text>
+
+      <!-- Left Panel: LR Schedule + Training Loss cliff -->
+      <rect x="20" y="42" width="404" height="248" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="222" y="61" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">左：Multi-Step（100% → 31.6% → 10%）完美追平 Cosine</text>
+
+      <!-- Top mini chart: LR curve (y in 70..124, x in 68..400) -->
+      <rect x="68" y="70" width="332" height="54" fill="#faf8f3" stroke="#e5dfd0"/>
+      <!-- 80% and 90% vertical guides spanning both subcharts -->
+      <line x1="333.6" y1="70" x2="333.6" y2="246" stroke="#a1522c" stroke-width="1" stroke-dasharray="3 3"/>
+      <line x1="366.8" y1="70" x2="366.8" y2="246" stroke="#a1522c" stroke-width="1" stroke-dasharray="3 3"/>
+      <!-- Cosine LR (orange) -->
+      <path d="M 68 122 L 76 78 C 160 78 270 116 400 118" fill="none" stroke="#d97a2b" stroke-width="2" stroke-dasharray="4 2"/>
+      <!-- Multi-step LR (blue): warmup -> flat 100% to 80% (333.6) -> 31.6% (y=108) to 90% (366.8) -> 10% (y=118) -->
+      <polyline points="68,122 76,78 333.6,78 333.6,108 366.8,108 366.8,118 400,118" fill="none" stroke="#2c5f8a" stroke-width="2.4"/>
+      <text x="195" y="90" text-anchor="middle" font-family="monospace" font-size="8.2" font-weight="700" fill="#2c5f8a">100% η_max（前 80% tokens）</text>
+      <text x="350" y="103" text-anchor="middle" font-family="monospace" font-size="7.8" font-weight="700" fill="#2c5f8a">31.6%</text>
+      <text x="384" y="114" text-anchor="middle" font-family="monospace" font-size="7.8" font-weight="700" fill="#2c5f8a">10%</text>
+      <text x="63" y="82" text-anchor="end" font-family="monospace" font-size="7.8" fill="#78705d">1.0</text>
+      <text x="63" y="120" text-anchor="end" font-family="monospace" font-size="7.8" fill="#78705d">0.1</text>
+      <text x="36" y="98" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#4d4736" transform="rotate(-90 36 98)">LR</text>
+
+      <!-- Bottom subchart: Training Loss (y in 134..246, x in 68..400) -->
+      <rect x="68" y="134" width="332" height="112" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#e5dfd0" stroke-width="0.7">
+        <line x1="68" y1="162" x2="400" y2="162"/>
+        <line x1="68" y1="190" x2="400" y2="190"/>
+        <line x1="68" y1="218" x2="400" y2="218"/>
+      </g>
+      <!-- Cosine loss (orange): smooth drop from 3.0 (y=138) to 2.32 (y=232) -->
+      <path d="M 76 138 Q 108 188 180 206 Q 275 222 400 232" fill="none" stroke="#d97a2b" stroke-width="2.2"/>
+      <!-- Multi-step loss (blue): stays higher during 20-80B, sharp drop at 80B (333.6), second drop at 90B (366.8), matches at 100B! -->
+      <path d="M 76 138 Q 108 186 180 198 Q 260 206 333.6 208 L 337 224 Q 350 227 366.8 227 L 370 232 L 400 232" fill="none" stroke="#2c5f8a" stroke-width="2.4"/>
+
+      <!-- Legend -->
+      <rect x="192" y="140" width="200" height="34" rx="4" fill="#ffffff" stroke="#e5dfd0"/>
+      <line x1="200" y1="151" x2="218" y2="151" stroke="#2c5f8a" stroke-width="2.4"/><text x="224" y="154" font-family="sans-serif" font-size="8.3" fill="#2a251d">Multi-Step (80%+10%+10%)</text>
+      <line x1="200" y1="165" x2="218" y2="165" stroke="#d97a2b" stroke-width="2.2"/><text x="224" y="168" font-family="sans-serif" font-size="8.3" fill="#2a251d">Cosine 退火（终点完全重合 ~2.32）</text>
+
+      <!-- Waterfall callout -->
+      <circle cx="335" cy="216" r="4" fill="#a1522c"/>
+      <circle cx="368" cy="230" r="4" fill="#1f5a4c"/>
+      <text x="268" y="238" text-anchor="middle" font-family="sans-serif" font-size="8.2" font-weight="700" fill="#a1522c">80% 与 90% 两级掉损瀑布 →</text>
+
+      <!-- Axis labels -->
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="middle">
+        <text x="68" y="259">0</text><text x="134" y="259">20B</text><text x="201" y="259">40B</text><text x="267" y="259">60B</text><text x="334" y="259">80B</text><text x="400" y="259">100B</text>
+      </g>
+      <g font-family="monospace" font-size="7.8" fill="#78705d" text-anchor="end">
+        <text x="63" y="141">3.0</text><text x="63" y="165">2.8</text><text x="63" y="193">2.6</text><text x="63" y="221">2.4</text><text x="63" y="246">2.2</text>
+      </g>
+      <text x="234" y="277" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">Processed Tokens (Billions)</text>
+      <text x="36" y="190" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#4d4736" transform="rotate(-90 36 190)">Train Loss</text>
+
+      <!-- Right Panel: Trunk + Branching Compute Reuse -->
+      <rect x="440" y="42" width="380" height="248" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="630" y="61" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">右：一根恒定 LR 主干 → 廉价分叉出多档缩放点</text>
+
+      <!-- Trunk line (constant peak LR) -->
+      <line x1="464" y1="114" x2="788" y2="114" stroke="#2c5f8a" stroke-width="4"/>
+      <rect x="464" y="80" width="218" height="24" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="573" y="95" text-anchor="middle" font-family="sans-serif" font-size="8.8" font-weight="700" fill="#1f5a4c">唯一共享主干：恒定峰值 LR（100% η_max）</text>
+
+      <!-- Branch 1 at D1 -->
+      <circle cx="534" cy="114" r="5" fill="#1f5a4c"/>
+      <polyline points="534,114 552,158 574,178" fill="none" stroke="#9c7a2a" stroke-width="2.4"/>
+      <circle cx="574" cy="178" r="4.5" fill="#9c7a2a"/>
+      <text x="546" y="194" text-anchor="middle" font-family="sans-serif" font-size="8.4" font-weight="700" fill="#9c7a2a">分叉 1 (D₁)</text>
+      <text x="546" y="206" text-anchor="middle" font-family="monospace" font-size="7.6" fill="#78705d">仅补跑 20% 尾巴</text>
+
+      <!-- Branch 2 at D2 -->
+      <circle cx="624" cy="114" r="5" fill="#1f5a4c"/>
+      <polyline points="624,114 646,158 674,178" fill="none" stroke="#a1522c" stroke-width="2.4"/>
+      <circle cx="674" cy="178" r="4.5" fill="#a1522c"/>
+      <text x="652" y="194" text-anchor="middle" font-family="sans-serif" font-size="8.4" font-weight="700" fill="#a1522c">分叉 2 (D₂)</text>
+      <text x="652" y="206" text-anchor="middle" font-family="monospace" font-size="7.6" fill="#78705d">31.6% → 10%</text>
+
+      <!-- Branch 3 at D3 -->
+      <circle cx="724" cy="114" r="5" fill="#1f5a4c"/>
+      <polyline points="724,114 750,158 784,178" fill="none" stroke="#605690" stroke-width="2.4"/>
+      <circle cx="784" cy="178" r="4.5" fill="#605690"/>
+      <text x="760" y="194" text-anchor="middle" font-family="sans-serif" font-size="8.4" font-weight="700" fill="#605690">分叉 3 (D₃ / 续训)</text>
+      <text x="760" y="206" text-anchor="middle" font-family="monospace" font-size="7.6" fill="#78705d">随时续训新数据</text>
+
+      <!-- Comparison summary box inside right panel -->
+      <rect x="462" y="220" width="336" height="58" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+      <text x="630" y="237" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#5c4d22">对比 MiniCPM WSD 与传统 Cosine</text>
+      <text x="630" y="253" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">• 共同点：与 MiniCPM WSD 同属“稳定期+短退火”，打破 Cosine O(n²) 魔咒</text>
+      <text x="630" y="268" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#4d4736">• 差异：DeepSeek 用离散两级阶梯 (31.6%→10%)，MiniCPM 用连续 ~10% 衰减</text>
+
+      <text x="420" y="311" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">实证结论：60/20/20、70/15/15、80/10/10 三种比例终点无差异，80%+10%+10% 在保留最长共享主干的同时完全追平 Cosine</text>
+    </svg>
+    <div class="diagram-cap">图 3-2：左图复现 <a class="chip" href="../../lecture_11.pdf#page=22">PDF p.22</a> Figure (a)，展示 Multi-Step（80% 恒定 + 10% 降至 31.6% + 10% 降至 10%）在 80B 与 90B tokens 处触发两级瀑布式掉损并最终追平 Cosine；右图揭示其为何成为缩放实验与长期续训的工程利器——只需维护一条恒定学习率主干，按需分叉补跑 20% 尾巴即可。</div>
+  </div>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>调度器类型</th>
+        <th>代表模型</th>
+        <th>衰减形态</th>
+        <th>Chinchilla 缩放扫描成本</th>
+        <th>中途新增数据续训友好度</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Cosine Decay</strong></td>
+        <td>Chinchilla / Llama 2</td>
+        <td>全程连续余弦衰减至 \(10\%\)</td>
+        <td>高——每个 \(D_k\) 须从零独立重跑（\(O(n^2)\)）</td>
+        <td>差——终点 LR 已归底，重启震荡明显</td>
+      </tr>
+      <tr>
+        <td><strong>MiniCPM \(\WSD\)</strong></td>
+        <td>MiniCPM (2024)</td>
+        <td>恒定峰值 + 末尾 ~10% 连续快速衰减</td>
+        <td>极低——稳定期 Checkpoint 直接分叉短尾巴</td>
+        <td>极佳——直接从稳定期断点接续训练</td>
+      </tr>
+      <tr>
+        <td><strong>DeepSeek Multi-Step</strong></td>
+        <td>DeepSeek LLM (2024)</td>
+        <td>2000 步 Warmup + 80% 恒定 + 10% (\(31.6\%\)) + 10% (\(10\%\))</td>
+        <td>极低——80% 主干共享，仅补跑 20% 两级尾巴</td>
+        <td>极佳——天然契合 <em>Longtermism</em> 续训需求</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=22">PDF p.22</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-isoflops-m">4 · 以非嵌入算力 \(M\) 重构 Chinchilla Method 2 与数据质量偏移（PDF p.23）</h2>
+
+  <p>拿齐了超参预测公式（Eq. 1）和省算力的多步调度器，DeepSeek 紧接着进入了决定 67B 命运的核心一步：<strong>数据-模型算力配比权衡（Data-Size Tradeoff）</strong>。不同于 MiniCPM 选用 Chinchilla Method 1 与 Method 3，DeepSeek 毫不犹豫地选择了工业界公认最干净、最稳健的 <strong>Chinchilla Method 2（IsoFLOPs Profiles，等算力抛物线法）</strong>（<a class="chip" href="../../lecture_11.pdf#page=23">PDF p.23</a>）——而且做了两项极具教科书示范价值的<strong>度量升级</strong>！</p>
+
+  <h3>4.1 两项让实验精度飙升的度量升级：用 \(M\) 替代 \(6N\)，用 BPB 替代 Token Loss</h3>
+  <ol>
+    <li><strong>度量升级一：用非嵌入单 Token 算力 \(M\) 替代传统参数量 \(N\)</strong><br>
+      回忆 Lecture 9 模块 7 中 Kaplan vs. Chinchilla 悬案的核心病根之一：当模型很小时（几十 M 参数），大词表 Embedding 矩阵占了绝大部分参数却几乎不耗算力；而当上下文长度较长时，Attention 矩阵乘法 \(12 n_{\text{layer}} d_{\text{model}} l_{\text{seq}}\) 带来的算力又被粗暴的 \(C \approx 6N D\) 忽略了！DeepSeek 干脆彻底抛弃模糊的 \(6N\) 近似，直接用每个 token 消耗的<strong>精确非嵌入前反向总 FLOPs \(M\)</strong> 来度量模型规模：
+      <div class="formula">\[
+        M = 72\, n_{\text{layer}}\, d_{\text{model}}^2 + 12\, n_{\text{layer}}\, d_{\text{model}}\, l_{\text{seq}}
+        \qquad \Longrightarrow \qquad
+        C = M \cdot D\;\text{（精确无近似！）}
+      \]<small>这里 \(72 n_{\text{layer}} d_{\text{model}}^2\) 对应标准 Transformer 每层非嵌入矩阵乘法的 \(6 N_{\text{layer}}\) 算力（含 Attention 投影与 SwiGLU FFN 的近似等价表达），而第二项 \(12 n_{\text{layer}} d_{\text{model}} l_{\text{seq}}\) 精确计入了序列长度为 \(l_{\text{seq}}\) 时的注意力 \(QK^\top\) 与 \(\Attn\cdot V\) 计算量！如此一来，横纵坐标的乘积 \(M \cdot D\) 严格等于真实算力预算 \(C\)，彻底消除了小模型尺度下的词表与注意力偏差！</small></div>
+    </li>
+    <li><strong>度量升级二：用验证集 Bits-per-Byte（BPB）替代每 Token 交叉熵损失</strong><br>
+      看 <a class="chip" href="../../lecture_11.pdf#page=23">PDF p.23</a> 图 (a) 的纵轴标题：<strong><code>Bits-per-Byte on Validation Set</code></strong>。为什么不用普通的 per-token cross-entropy？因为每 token 损失高度依赖分词器（Tokenizer）词表大小——词表越大，单 token 承载字节越多、交叉熵越高，跨数据版本或跨分词器根本无法横向比较；而 \(\text{BPB} = \frac{\text{Total NLL (nats)}}{\ln 2 \cdot \text{Total Bytes}}\) 将信息量归一化到原始 UTF-8 字节上，实现了严格的<strong>分词器无关（Tokenizer-Invariant）</strong>公平度量！</li>
+  </ol>
+
+  <h3>4.2 法医级精读 PDF p.23 三联图：从 8 条抛物线外推至 DeepSeek 67B</h3>
+  <p>仔细核对 <a class="chip" href="../../lecture_11.pdf#page=23">PDF p.23</a> 的三张原图，每一个坐标数字都精确清晰：</p>
+  <ul>
+    <li><strong>图 (a) IsoFLOP curve（8 档等算力剖面）</strong>：图例列出 8 档递增算力预算——<code>1e17</code>（蓝）、<code>3e17</code>（橙）、<code>1e18</code>（绿）、<code>3e18</code>（红）、<code>1e19</code>（紫）、<code>3e19</code>（棕）、<code>1e20</code>（粉）、<code>3e20</code>（灰）。每一档预算下扫描一组不同大小的模型 \(M \in [10^8, 3\times 10^{10}]\,\FLOPs/\text{token}\)，均呈现出教科书般完美的二次 U 型抛物线，谷底验证集 BPB 从 \(10^{17}\) 处的 <strong>~1.38</strong> 平滑一路下探至 \(3\times 10^{20}\) 处的 <strong>~0.88</strong>！</li>
+    <li><strong>图 (b) Optimal model scaling（最优模型规模外推）</strong>：将 8 条抛物线各自的谷底 \(M_{\text{opt}}(C)\) 绘在双对数图上，8 个灰点连成一根几乎零残差的直线！图中蓝色十字外推线精确标出了 <strong>DeepSeek LLM 67B</strong> 在算力预算 <strong>\(C = 4.5 \times 10^{23}\,\FLOPs\)</strong> 下的预测结果：
+      \[M_{\text{opt}}(4.5\times 10^{23}) = \mathbf{4.3 \times 10^{11}\;\FLOPs/\text{token}}\]</li>
+    <li><strong>图 (c) Optimal data scaling（最优数据量外推）</strong>：同期对应的蓝色十字线给出该预算下的最优训练数据量：
+      \[D_{\text{opt}}(4.5\times 10^{23}) = \mathbf{1.04 \times 10^{12}\;\text{tokens}\;(1.04\text{T})}\]
+      <strong>立刻验算守恒律</strong>：\(M_{\text{opt}} \times D_{\text{opt}} = (4.3\times 10^{11}) \times (1.04\times 10^{12}) = 4.472 \times 10^{23} \approx 4.5 \times 10^{23}\,\FLOPs\)，严丝合缝！而换算成“每参数 token 数”，\(1.04\text{T} / 67\text{B} \approx \mathbf{15.5\text{ tokens/param}}\)——比 Chinchilla 的 20:1 略微偏向大模型！顺带注意：实际正式发布时，DeepSeek 67B 在 <strong>2T tokens</strong> 上训练（约 \(8.6\times 10^{23}\,\FLOPs\)，即约 <strong>30 tokens/param</strong>），为了推理性价比适度超训了约 1.9 倍！</li>
+  </ul>
+
+  <h3>4.3 论文深度延展（背景补充）：数据质量如何把缩放指数推向“更大模型”？</h3>
+  <p>为什么 DeepSeek 在自己数据集上测出 67B 的算力最优配比是 15.5 tokens/param（略偏重模型规模），而上一模块 MiniCPM 在 Ultratext 上却测出高达 95.6:1？在 DeepSeek LLM 论文原文的 IsoFLOPs 章节中（以下数据为结合原论文对 <a class="chip" href="../../lecture_11.pdf#page=23">PDF p.23</a> 的深度背景补充），团队做了一组震撼学界的对照实验——在<strong>完全相同的代码与 IsoFLOPs 流程</strong>下，只替换三份不同质量的预训练语料，测得 \(M_{\text{opt}} \propto C^a,\; D_{\text{opt}} \propto C^b\) 的指数竟然发生了系统性漂移：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>预训练数据集（由低质量 → 高质量）</th>
+        <th>模型缩放指数 \(a\)（\(M_{\text{opt}} \propto C^a\)）</th>
+        <th>数据缩放指数 \(b\)（\(D_{\text{opt}} \propto C^b\)）</th>
+        <th>工程含义</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Early Internal Data（早期低质清洗语料）</strong></td>
+        <td>0.450</td>
+        <td>0.550</td>
+        <td>噪声大、信噪比低 → 需要喂更多 token 摊薄噪声（偏向数据）</td>
+      </tr>
+      <tr>
+        <td><strong>Current Internal Data（升级版精洗语料）</strong></td>
+        <td><strong>0.524</strong></td>
+        <td><strong>0.476</strong></td>
+        <td>质量显著提升 → 算力最优天平开始偏向更大模型（\(a > 0.5\)）</td>
+      </tr>
+      <tr>
+        <td><strong>OpenWebText2（高度筛选的高质英文语料）</strong></td>
+        <td><strong>0.578</strong></td>
+        <td><strong>0.422</strong></td>
+        <td>单 token 信息密度极高 → 应把更多算力砸向更大模型容量！</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">用 Lecture 9 公式秒懂“数据质量漂移”</span>
+    还记得 Lecture 9 模块 6 推导的闭式解 \(a = \dfrac{\beta}{\alpha + \beta},\; b = \dfrac{\alpha}{\alpha + \beta}\) 吗？当数据集质量极高、重复噪声极少时，有限样本误差随数据量衰减得<strong>更快</strong>（即数据缩放指数 \(\beta\) 变大！）；一旦 \(\beta\) 增大，分子为 \(\beta\) 的模型算力分配指数 \(a = \frac{\beta}{\alpha+\beta}\) 就会水涨船高！换句话说，<strong>高质量数据让每一个 token 都“顶好几个低质 token”，从而更快饱和小模型容量，迫使算力最优前沿向更大的模型 \(M\) 倾斜！</strong>这也一针见血地解释了为什么不同实验室在同一套 Chinchilla 方法下会测出迥异的 \(a, b\) 指数——缩放定律从来不是独立于数据分布的普适常数！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=23">PDF p.23</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-loss-prediction">5 · 跨越三千倍算力的终极外推大考：7B 与 67B 损失精准命中（PDF p.24）</h2>
+
+  <p>前面四步（超参盆地探测 → \(\Bopt, \lropt\) 经验幂律 → 80/10/10 多步调度 → 非嵌入 \(M\) IsoFLOPs）全都是在小模型上做文章，算力上限最高只用到 <strong>\(3 \times 10^{20}\,\FLOPs\)</strong>。现在，最激动人心的时刻到了：<strong>当 DeepSeek 真的烧掉近 \(10^{24}\,\FLOPs\) 训完 7B 和 67B 旗舰模型后，小尺度拟合的损失预测曲线到底准不准？</strong></p>
+
+  <p>请直接翻看 <a class="chip" href="../../lecture_11.pdf#page=24">PDF p.24</a> 的 Figure 5（<em>Performance scaling curve</em>）：</p>
+  <ul>
+    <li><strong>拟合输入（8 个灰色小圆点）</strong>：横跨 \(10^{17}\) 到 \(3 \times 10^{20}\,\FLOPs\)，它们正是上一页 p.23 那 8 条 IsoFLOPs 抛物线各自的<strong>最优谷底验证集 BPB</strong>（从 \(10^{17}\) 处的 ~1.38 一路优雅下降至 \(3\times 10^{20}\) 处的 ~0.88）。</li>
+    <li><strong>跨越 3,000 倍算力的纯盲测外推（虚线）</strong>：团队仅用这 8 个小灰点拟合一条幂律曲线 \(L_{\text{opt}}(C) = E + K C^{-\gamma}\)，然后把它向右延伸整整 <strong>3.5 个数量级</strong>（从 \(3\times 10^{20}\) 一直拉到 \(10^{25}\,\FLOPs\)）！</li>
+    <li><strong>两颗蓝色五角星的终极验收</strong>：
+      <ul>
+        <li><strong>DeepSeek LLM 67B（GQA, 2T tokens，\(C \approx 8.6\times 10^{23}\,\FLOPs\)）</strong>：蓝色大五角星实测验证集 BPB 约 <strong>0.63</strong>——<strong>几乎一像素不差地钉死在虚线预测曲线上！</strong>从 \(3\times 10^{20}\) 放大 <strong>~2,900 倍</strong>算力，预测误差小到肉眼难以分辨！</li>
+        <li><strong>DeepSeek LLM 7B（MHA, 2T tokens，\(C \approx 8.6\times 10^{22}\,\FLOPs\)）</strong>：蓝色小五角星实测验证集 BPB 约 <strong>0.71</strong>——<strong>极其贴近虚线，且耐人寻味地略微偏高了约 0.02 BPB！</strong></li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">法医级细节洞察 · 为什么 67B 严丝合缝钉在曲线上，而 7B 却略微高出一丝？</span>
+    这绝不是预测失准，而是<strong>缩放物理规律的极致诚实</strong>！<br>
+    那条虚线代表的是 <strong>Compute-Optimal（算力最优谷底）</strong> 下的最低可能 BPB。对比两个生产模型偏离算力最优点的程度：<br>
+    • <strong>67B @ 2T tokens</strong>：算力最优点约为 1.04T tokens，实际训了 2T tokens（仅超训 <strong>~1.9×</strong>）。在二次抛物线谷底附近，偏离 1.9 倍所付出的二次项损失惩罚极微小（几乎为零！），因此 67B 蓝星完美落在算力最优虚线上。<br>
+    • <strong>7B @ 2T tokens</strong>：按同算力 \(C \approx 8.6\times 10^{22}\,\FLOPs\) 反推，算力最优模型大小应在 <strong>~25B–30B</strong> 参数左右，而 7B 强行吃了 2T tokens（高达 <strong>~286 tokens/param</strong>，为了端侧/推理廉价而<strong>重度超训了十余倍</strong>！）。在固定算力 \(C\) 的 IsoFLOPs 抛物线上，7B 站在远离谷底的左侧陡坡上，必然比同算力的最优 ~28B 模型付出约 0.02 BPB 的“推理友好超训税”——所以它的蓝星理所当然地落在虚线上方一丝！
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 336" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DeepSeek IsoFLOPs 8条抛物线与跨三千倍算力7B和67B损失外推命中图">
+      <rect x="0" y="0" width="840" height="336" rx="8" fill="#faf8f3"/>
+      <text x="420" y="24" text-anchor="middle" font-family="sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">图 3-3：DeepSeek Method 2（非嵌入算力 M IsoFLOPs，p.23）与跨 3,000× 算力损失精准命中（p.24）</text>
+
+      <!-- Left Panel: IsoFLOPs curves (p.23a) -->
+      <rect x="20" y="42" width="386" height="252" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="213" y="61" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">左：8 档 IsoFLOPs（BPB vs. 非嵌入 FLOPs/Token M）</text>
+
+      <rect x="64" y="74" width="322" height="174" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#e5dfd0" stroke-width="0.7">
+        <line x1="128" y1="74" x2="128" y2="248"/>
+        <line x1="214" y1="74" x2="214" y2="248"/>
+        <line x1="300" y1="74" x2="300" y2="248"/>
+        <line x1="64" y1="109" x2="386" y2="109"/>
+        <line x1="64" y1="144" x2="386" y2="144"/>
+        <line x1="64" y1="179" x2="386" y2="179"/>
+        <line x1="64" y1="214" x2="386" y2="214"/>
+      </g>
+
+      <!-- 8 parabolas from 1e17 (top-left, BPB ~1.38) down to 3e20 (bottom-right, BPB ~0.88) -->
+      <!-- 1e17 (blue) -->
+      <path d="M 86 122 Q 112 162 152 104" fill="none" stroke="#2c5f8a" stroke-width="1.8" stroke-dasharray="3 2"/>
+      <circle cx="114" cy="144" r="3.2" fill="#2c5f8a"/>
+      <!-- 3e17 (orange) -->
+      <path d="M 102 142 Q 138 176 184 120" fill="none" stroke="#d97a2b" stroke-width="1.8" stroke-dasharray="3 2"/>
+      <circle cx="140" cy="159" r="3.2" fill="#d97a2b"/>
+      <!-- 1e18 (green) -->
+      <path d="M 122 156 Q 164 190 214 142" fill="none" stroke="#2e8b57" stroke-width="1.8" stroke-dasharray="3 2"/>
+      <circle cx="166" cy="173" r="3.2" fill="#2e8b57"/>
+      <!-- 3e18 (red) -->
+      <path d="M 144 172 Q 190 202 244 162" fill="none" stroke="#c94a38" stroke-width="1.8" stroke-dasharray="3 2"/>
+      <circle cx="192" cy="186" r="3.2" fill="#c94a38"/>
+      <!-- 1e19 (purple) -->
+      <path d="M 168 184 Q 218 214 274 178" fill="none" stroke="#605690" stroke-width="1.8" stroke-dasharray="3 2"/>
+      <circle cx="220" cy="198" r="3.2" fill="#605690"/>
+      <!-- 3e19 (brown) -->
+      <path d="M 192 196 Q 246 224 304 194" fill="none" stroke="#8b5a2b" stroke-width="1.8" stroke-dasharray="3 2"/>
+      <circle cx="248" cy="209" r="3.2" fill="#8b5a2b"/>
+      <!-- 1e20 (pink) -->
+      <path d="M 218 208 Q 274 234 334 208" fill="none" stroke="#c76899" stroke-width="1.9" stroke-dasharray="3 2"/>
+      <circle cx="276" cy="220" r="3.3" fill="#c76899"/>
+      <!-- 3e20 (dark grey) -->
+      <path d="M 248 219 Q 306 244 366 222" fill="none" stroke="#4d4736" stroke-width="2.1"/>
+      <circle cx="306" cy="231" r="3.6" fill="#4d4736"/>
+
+      <!-- Optimal valley ridge -->
+      <line x1="106" y1="138" x2="318" y2="237" stroke="#a1522c" stroke-width="1.8" stroke-dasharray="5 3"/>
+
+      <!-- Legend box -->
+      <rect x="292" y="80" width="86" height="84" rx="4" fill="#ffffff" fill-opacity="0.94" stroke="#e5dfd0"/>
+      <text x="335" y="93" text-anchor="middle" font-family="sans-serif" font-size="8.2" font-weight="700" fill="#2a251d">预算 C = MD</text>
+      <circle cx="304" cy="105" r="2.8" fill="#2c5f8a"/><text x="313" y="108" font-family="monospace" font-size="7.8" fill="#4d4736">1e17 (顶)</text>
+      <circle cx="304" cy="118" r="2.8" fill="#2e8b57"/><text x="313" y="121" font-family="monospace" font-size="7.8" fill="#4d4736">1e18</text>
+      <circle cx="304" cy="131" r="2.8" fill="#605690"/><text x="313" y="134" font-family="monospace" font-size="7.8" fill="#4d4736">1e19</text>
+      <circle cx="304" cy="144" r="2.8" fill="#c76899"/><text x="313" y="147" font-family="monospace" font-size="7.8" fill="#4d4736">1e20</text>
+      <circle cx="304" cy="157" r="2.8" fill="#4d4736"/><text x="313" y="160" font-family="monospace" font-size="7.8" font-weight="700" fill="#2a251d">3e20 (底)</text>
+
+      <!-- Callout 67B optimal -->
+      <rect x="70" y="206" width="136" height="34" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="0.9"/>
+      <text x="138" y="219" text-anchor="middle" font-family="sans-serif" font-size="8.2" font-weight="700" fill="#1f5a4c">外推至 4.5e23 FLOPs：</text>
+      <text x="138" y="233" text-anchor="middle" font-family="monospace" font-size="7.9" fill="#2a251d">M=4.3e11 · D=1.04T</text>
+
+      <!-- Left axes -->
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="middle">
+        <text x="128" y="261">10⁸</text><text x="214" y="261">10⁹</text><text x="300" y="261">10¹⁰</text>
+      </g>
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="end">
+        <text x="59" y="78">1.8</text><text x="59" y="112">1.6</text><text x="59" y="147">1.4</text><text x="59" y="182">1.2</text><text x="59" y="217">1.0</text><text x="59" y="248">0.8</text>
+      </g>
+      <text x="225" y="280" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">Non-Embedding FLOPs/Token (M)</text>
+      <text x="34" y="161" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#4d4736" transform="rotate(-90 34 161)">Validation BPB</text>
+
+      <!-- Right Panel: Performance scaling curve (p.24 Fig 5) -->
+      <rect x="422" y="42" width="398" height="252" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="621" y="61" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">右：小尺度拟合 → 跨越 3,000× 精准命中 7B 与 67B</text>
+
+      <rect x="468" y="74" width="334" height="174" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#e5dfd0" stroke-width="0.7">
+        <line x1="542" y1="74" x2="542" y2="248"/>
+        <line x1="616" y1="74" x2="616" y2="248"/>
+        <line x1="690" y1="74" x2="690" y2="248"/>
+        <line x1="764" y1="74" x2="764" y2="248"/>
+        <line x1="468" y1="99" x2="802" y2="99"/>
+        <line x1="468" y1="124" x2="802" y2="124"/>
+        <line x1="468" y1="149" x2="802" y2="149"/>
+        <line x1="468" y1="174" x2="802" y2="174"/>
+        <line x1="468" y1="199" x2="802" y2="199"/>
+        <line x1="468" y1="224" x2="802" y2="224"/>
+      </g>
+
+      <!-- Shaded extrapolation zone from 3e20 (x=635) to 1e25 (x=802) -->
+      <rect x="635" y="74" width="167" height="174" fill="#e9f2ee" opacity="0.5"/>
+      <line x1="635" y1="74" x2="635" y2="248" stroke="#1f5a4c" stroke-width="1" stroke-dasharray="3 3"/>
+      <text x="718" y="90" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#1f5a4c">纯盲测外推区（~3,000× 算力跨越）</text>
+
+      <!-- Power-law fitted dotted curve: (10^16, 1.60 -> x=468,y=99) through (10^20, 0.93 -> x=616,y=182) to (10^25, 0.60 -> x=802,y=223) -->
+      <path d="M 468 99 Q 542 152 616 182 Q 700 211 802 223" fill="none" stroke="#4d4736" stroke-width="2" stroke-dasharray="4 3"/>
+
+      <!-- 8 grey small-scale circles (1e17 to 3e20) -->
+      <g fill="#78705d" stroke="#2a251d" stroke-width="0.8">
+        <circle cx="505" cy="126" r="3.2"/>
+        <circle cx="523" cy="137" r="3.2"/>
+        <circle cx="542" cy="148" r="3.2"/>
+        <circle cx="560" cy="158" r="3.2"/>
+        <circle cx="579" cy="167" r="3.2"/>
+        <circle cx="597" cy="175" r="3.2"/>
+        <circle cx="616" cy="182" r="3.2"/>
+        <circle cx="634" cy="189" r="3.2"/>
+      </g>
+
+      <!-- 7B MHA 2T star (~8.6e22 -> x=724, BPB ~0.71 -> y=207, slightly above curve y=211) -->
+      <polygon points="724,200 726.5,205 732,205 727.5,208.5 729,214 724,210.5 719,214 720.5,208.5 716,205 721.5,205" fill="#2c5f8a" stroke="#ffffff" stroke-width="0.7"/>
+      <text x="712" y="193" text-anchor="middle" font-family="sans-serif" font-size="8.4" font-weight="700" fill="#2c5f8a">7B MHA 2T (~0.71)</text>
+      <text x="710" y="182" text-anchor="middle" font-family="sans-serif" font-size="7.6" fill="#78705d">超训 ~14× 略高一丝</text>
+
+      <!-- 67B GQA 2T star (~8.6e23 -> x=761, BPB ~0.63 -> y=219, dead on curve!) -->
+      <polygon points="761,212 764,218 770.5,218 765.5,222 767.5,228 761,224 754.5,228 756.5,222 751.5,218 758,218" fill="#1d3f66" stroke="#ffffff" stroke-width="0.8"/>
+      <text x="748" y="241" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#1d3f66">67B GQA 2T (~0.63 精准命中!)</text>
+
+      <!-- Right axes -->
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="middle">
+        <text x="468" y="261">10¹⁶</text><text x="542" y="261">10¹⁸</text><text x="616" y="261">10²⁰</text><text x="690" y="261">10²²</text><text x="764" y="261">10²⁴</text>
+      </g>
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="end">
+        <text x="463" y="78">1.8</text><text x="463" y="102">1.6</text><text x="463" y="127">1.4</text><text x="463" y="152">1.2</text><text x="463" y="177">1.0</text><text x="463" y="202">0.8</text><text x="463" y="227">0.6</text><text x="463" y="249">0.4</text>
+      </g>
+      <text x="635" y="280" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#4d4736">Training FLOPs (C = MD)</text>
+      <text x="438" y="161" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#4d4736" transform="rotate(-90 438 161)">Validation BPB</text>
+
+      <text x="420" y="320" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">全链条验证闭环：仅靠 3e20 以下小实验，DeepSeek 不仅精确规划了超参和配比，还在开训前就准确预见了 67B 的最终验证集 BPB</text>
+    </svg>
+    <div class="diagram-cap">图 3-3：左图复现 <a class="chip" href="../../lecture_11.pdf#page=23">PDF p.23</a> Figure (a) 的 8 档 IsoFLOPs 抛物线与 \(4.5\times 10^{23}\,\FLOPs\) 外推结果；右图复现 <a class="chip" href="../../lecture_11.pdf#page=24">PDF p.24</a> Figure 5，8 个小尺度灰点拟合的幂律虚线跨近 3,000 倍算力精准命中 67B GQA 2T 蓝星（~0.63 BPB），而重度超训的 7B MHA 2T 蓝星（~0.71 BPB）因偏离算力最优谷底而合理地略高于最优前沿曲线。</div>
+  </div>
+
+  <h3>5.1 DeepSeek 缩放配方端到端工程清单</h3>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>流水线阶段</th>
+        <th>DeepSeek 的具体工程做法</th>
+        <th>核心优势</th>
+        <th>潜在边界与风险</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. 参数化假设</strong></td>
+        <td><strong>不使用 \(\muP\)</strong>；假定多数架构/优化器超参尺度不变</td>
+        <td>零代码侵入、规避 \(\muP\) 现代组件兼容性坑</td>
+        <td>学习率不再自动不变，必须依赖额外实证外推</td>
+      </tr>
+      <tr>
+        <td><strong>2. 超参缩放拟合</strong></td>
+        <td>收集 \(0.25\%\) 近最优样本，拟合 \(\lropt(C), \Bopt(C)\)（Eq. 1）</td>
+        <td>\(\Bopt(C)\) 极其稳健；宽盆地提供 2–3× 容错空间</td>
+        <td>\(\lropt(C)\) 散点噪且混杂 \(N, D\)，外推过高会炸训</td>
+      </tr>
+      <tr>
+        <td><strong>3. 调度器省算力</strong></td>
+        <td>2000 步 Warmup + <strong>80% 恒定 + 10% (31.6%) + 10% (10%)</strong></td>
+        <td>终点追平 Cosine；支持分叉扫缩放与长期续训</td>
+        <td>80% 稳定期损失略高于 Cosine，不能直接比中途值</td>
+      </tr>
+      <tr>
+        <td><strong>4. 规模配比决策</strong></td>
+        <td>非嵌入 \(M\) + <strong>BPB</strong> 做 Chinchilla Method 2（8 档 IsoFLOPs）</td>
+        <td>消除 Embedding 与分词器偏差；抛物线极干净</td>
+        <td>数据质量变动会显著移动指数 \((a, b)\)，换数据须重测</td>
+      </tr>
+      <tr>
+        <td><strong>5. 最终损失验真</strong></td>
+        <td>用 8 个谷底灰点拟合 \(L_{\text{opt}}(C)\) 跨 3,000× 外推验真</td>
+        <td>开训千卡前即锁定预期 BPB，早发现工程 Bug</td>
+        <td>上游 BPB 准确，尚未直接映射到下游基准准确率</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>看到表格最后一行了吗？DeepSeek 已经把“小尺度 → 大尺度上游损失”跑通到了极致，但 2024–2025 年全球其他顶级实验室（Qwen 2.5/3、Kimi K2、Hunyuan-Large、Llama 3、MiniMax-01）又在这个基础上各自推进了哪些全新疆域——比如 <strong>MoE 稀疏度缩放定律</strong>、<strong>96:1 激活参数比</strong>、<strong>两阶段直达下游 Benchmark 准确率预测</strong>以及<strong>线性/混合注意力架构选型缩放</strong>？带着这些问题，让我们立刻进入模块 4！</p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=24">PDF p.24</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-quiz">6 · 分层自测题</h2>
+  <p>独立完成分析与定量核算后再展开参考解答。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [概念辨析] 观察 <a class="chip" href="../../lecture_11.pdf#page=20">PDF p.20</a> 的 Figure 2(a)（\(10^{17}\,\FLOPs\)）与 Figure 2(b)（\(10^{20}\,\FLOPs\)）热力图：为什么在两张图的<strong>底部（超大 Batch Size 区域）</strong>验证损失都会断崖式恶化，而中部却存在一片宽阔的浅黄色“平底锅”？DeepSeek 又是如何利用这片平底锅来提出“\(0.25\%\) 近最优样本”收集法的？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(1) 底部“大 Batch 撞墙”的物理成因</strong>：两张热力图均是在<strong>固定总算力 \(C\) 与固定模型尺度 \(M\)</strong>下绘制的，因此总训练 token 数 \(D = C / M\) 是锁死的常数。总梯度更新步数 \(S = D / B\) 与 Batch Size 成反比。当 \(B\) 远超过临界批量 \(\Bcrit\) 时，继续增大 \(B\) 几乎不再降低梯度噪声，反而把优化器更新步数砍到寥寥无几，导致模型严重欠收敛、损失飙升（如 p.20 左图 \(B=2^{20}\) 时损失暴涨至 5.15）。<br><br>
+        <strong>(2) “\(0.25\%\) 近最优样本”的统计学动机</strong>：由于平底锅区域内数十个格子的损失相差仅千分之几，随机初始化或数据打乱噪声就会让“唯一最小值 argmin”在锅底内大幅随机跳动。DeepSeek 放弃只取单点 argmin，转而纳入所有“损失在全局最小值 \(0.25\%\) 以内”的点，既大幅降低了拟合方差，又顺带刻画出了那条宽阔的灰色安全容错带。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [定量核算] 利用 <a class="chip" href="../../lecture_11.pdf#page=21">PDF p.21</a> 的 DeepSeek Equation (1)：\(\lropt = 0.3118 \cdot C^{-0.1250}\) 与 \(\Bopt = 0.2920 \cdot C^{0.3271}\)。假设你计划用非嵌入训练算力 \(C = 1.0 \times 10^{24}\,\FLOPs\) 训练一个旗舰模型：(a) 计算公式预测的最优 Batch Size \(\Bopt\)（单位：M tokens）与最优峰值学习率 \(\lropt\)；(b) 若实际由于学习率斜率估计偏浅（实际应为 \(-0.1250\)，但误拟合成了 \(-0.0850\)，且锚定在 \(C_0 = 10^{18}\) 处给出相同值），在 \(C = 10^{24}\) 处外推出的学习率会被高估多少倍？为什么 Tatsu 特别警惕这一风险？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 直接代入 \(C = 10^{24}\)</strong>：<br>
+        • \(\lropt(10^{24}) = 0.3118 \times (10^{24})^{-0.1250} = 0.3118 \times 10^{-3} = \mathbf{3.118 \times 10^{-4}}\)（与 p.21 67B 的 \(3.2\times 10^{-4}\) 高度一致！）；<br>
+        • \(\Bopt(10^{24}) = 0.2920 \times (10^{24})^{0.3271} = 0.2920 \times 10^{7.8504} = 0.2920 \times 7.086 \times 10^7 \approx \mathbf{20.69\text{M tokens}}\)（与 67B 在 \(8.6\times 10^{23}\) 处的 19.7M 高度一致！）。<br><br>
+        <strong>(b) 斜率偏差 \(0.04\) 经过 6 个数量级外推后的放大倍数</strong>：<br>
+        从锚点 \(10^{18}\) 外推至 \(10^{24}\) 跨越了 \(10^6\) 倍算力，斜率偏差 \(\Delta s = +0.04\) 造成的学习率倍率偏差为：
+        \[\frac{\hat{\eta}_{\text{wrong}}}{\lropt} = \left(\frac{10^{24}}{10^{18}}\right)^{0.04} = (10^6)^{0.04} = 10^{0.24} \approx \mathbf{1.74\text{ 倍}}\]
+        如果斜率再多偏 0.03（达到 0.07），外推倍率就会飙到 \(10^{0.42} \approx \mathbf{2.63\text{ 倍}}\)！虽然损失盆地向左（偏低 LR）非常平缓，但向右（偏高 LR）存在剧烈的梯度爆炸/Loss Spike 悬崖——这就是为什么 Tatsu 在 p.21 提醒 LR 拟合“looks a bit questionable”，绝不能盲目相信长跨度高估的学习率。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [机制与算力账本] 针对 <a class="chip" href="../../lecture_11.pdf#page=22">PDF p.22</a> 的 DeepSeek Multi-Step 调度器（2000 步 warmup，80% 处降至 31.6%，90% 处降至 10%）：(a) 为什么第一档衰减比例精确选在 31.6%？(b) 假设你要为同一个模型做 Chinchilla 扫描，需获取 \(D \in \{10\text{B}, 20\text{B}, 30\text{B}, 40\text{B}, 50\text{B}\}\) 五个数据量下彻底退火的验证损失。对比“传统 Cosine 从零重跑 5 次”与“DeepSeek Multi-Step 单主干分叉”各自需要处理的总 token 数，算出节省比例！</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 31.6% 的数学由来</strong>：因为总衰减目标是峰值学习率的 \(10\% = 10^{-1}\)，拆成两步等比衰减时，每一步的衰减因子恰为 \(\sqrt{0.10} = 10^{-0.5} \approx 0.316228 \approx \mathbf{31.6\%}\)，再乘一次 \(0.316228\) 正好落到 \(10\%\)。<br><br>
+        <strong>(b) 5 个等差数据点的总 token 算力账本</strong>：<br>
+        • <strong>传统 Cosine（每次从零跑）</strong>：总 token 数 \(= 10 + 20 + 30 + 40 + 50 = \mathbf{150\text{B tokens}}\)；<br>
+        • <strong>DeepSeek Multi-Step 主干分叉</strong>：只需跑 1 条长达 \(0.8 \times 50\text{B} = 40\text{B}\) 的恒定峰值主干（顺路在 8B、16B、24B、32B、40B 存档），再分别从 5 个存档补跑各自 \(20\%\) 的两步衰减尾巴：\((2 + 4 + 6 + 8 + 10)\text{B} = 30\text{B}\)。总计仅需 \(40\text{B} + 30\text{B} = \mathbf{70\text{B tokens}}\)！<br>
+        • <strong>直接省下算力</strong>：\((150 - 70) / 150 = \mathbf{53.3\%}\)！而且若扫描点数 \(n\) 继续增多（例如 20 个点），节省比例会逼近 80%！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [度量与数据质量] 在 <a class="chip" href="../../lecture_11.pdf#page=23">PDF p.23</a> 的 Chinchilla Method 2 实验中，(a) DeepSeek 为什么弃用传统的 \(N\) 与每 token Cross-Entropy，改用非嵌入单 token 算力 \(M\) 与 Bits-per-Byte（BPB）？(b) 当团队把预训练语料从早期低质清洗数据升级为高质量精洗数据甚至 OpenWebText2 时，最优模型规模指数 \(a\)（\(M_{\text{opt}} \propto C^a\)）为什么会从 \(0.450\) 一路上升到 \(0.524\) 乃至 \(0.578\)？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 两项度量的工程消除作用</strong>：<br>
+        • 用 \(M = 72 n_{\text{layer}} d_{\text{model}}^2 + 12 n_{\text{layer}} d_{\text{model}} l_{\text{seq}}\) 替代 \(6N\)，既排除了词表 Embedding 参数（在小模型里占比高、却几乎不耗计算，正是 Kaplan vs. Chinchilla 偏差的元凶之一），又精确计入了序列长度 \(l_{\text{seq}}\) 带来的注意力计算量，使 \(C = M \cdot D\) 严格成立；<br>
+        • 用 Bits-per-Byte（BPB）替代 per-token loss，消除了词表大小与分词压缩率对交叉熵标度的影响，确保不同语料、不同分词器下的损失可直接横向比较。<br><br>
+        <strong>(b) 数据质量推高指数 \(a\) 的机制</strong>：由联合缩放最优闭式解 \(a = \frac{\beta}{\alpha + \beta}\) 可知，高质量、低噪声、高信息密度的语料使模型从单位 token 中提取有效信息的速率加快（数据误差衰减指数 \(\beta\) 增大），小模型容量更快被喂饱；因此随着算力预算增长，边际收益更高的策略是把更大比例的新增算力投向<strong>扩容模型 \(M\)</strong>（推高 \(a\)），而不是继续堆叠更多 token。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [图像法医诊断] 仔细观察 <a class="chip" href="../../lecture_11.pdf#page=24">PDF p.24</a> 的 Figure 5（验证集 BPB 随总算力 \(C=MD\) 的缩放外推图）：你会发现 <strong>DeepSeek 67B GQA 2T</strong> 的蓝星几乎完美压在虚线上，而 <strong>DeepSeek 7B MHA 2T</strong> 的蓝星却比虚线略高了约 0.02 BPB。某同事据此断言：“DeepSeek 7B 训坏了，或者小模型外推失效了！”请用 IsoFLOPs 几何原理解释为何同事的判断是错的，并说明这 0.02 BPB 恰恰证明了缩放曲线的精确性。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        同事忽略了一个核心前提：Figure 5 中的虚线拟合的是 p.23 那 8 条 IsoFLOPs 抛物线的<strong>谷底包络（即算力最优前沿 \(L_{\text{opt}}(C)\)）</strong>，只有处在 \((M_{\text{opt}}(C), D_{\text{opt}}(C))\) 附近的模型才能紧贴虚线。<br><br>
+        • 对于 <strong>67B @ 2T tokens</strong>，其数据/参数比约为 30 tokens/param，距 p.23 算力最优点（1.04T tokens，约 15.5 tokens/param）仅偏离不到 2 倍；在平滑的二次 U 型抛物线谷底附近，2 倍偏离带来的二次项损失增量极微小，因此蓝星严丝合缝落在最优虚线上。<br>
+        • 对于 <strong>7B @ 2T tokens</strong>，其总算力约 \(8.6\times 10^{22}\,\FLOPs\)，在该算力下真正算力最优的模型大小应当是 ~25B–30B 参数；但为了降低最终用户部署 7B 模型时的推理成本，DeepSeek 故意用 7B 吃了 2T tokens（高达 286 tokens/param，重度超训十余倍！）。这使 7B 在固定算力 \(C\) 的 IsoFLOPs 曲线上远离谷底、爬上了左侧斜坡，必然比同算力最优的 ~28B 模型略高约 0.02 BPB——这恰恰是教科书级的“推理最优超训税”，反而印证了预测曲线极其精准！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_02.html"><span class="dir">← 上一模块</span>2 · WSD 学习率调度与 MiniCPM 的高配比发现</a>
+    <a class="next" href="module_04.html"><span class="dir">下一模块 →</span>4 · 2024–2025 前沿大模型缩放配方全景对比</a>
+  </div>
+
+</div></main>
+</body>
+</html>

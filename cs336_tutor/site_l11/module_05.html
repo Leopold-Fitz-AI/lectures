@@ -1,0 +1,811 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · StepFun 实证研究与优化器缩放三大陷阱 · CS336 Lecture 11 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L11</a><span>缩放实战与细节深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 开源大模型缩放配方深解</div>
+    <a href="module_01.html">1 · 从理论到实战：MiniCPM 与 μP 超参稳定化</a>
+    <a href="module_02.html">2 · WSD 学习率调度与 MiniCPM 的高配比发现</a>
+    <a href="module_03.html">3 · DeepSeek 缩放配方：无 μP 实证拟合与精准预测</a>
+    <a href="module_04.html">4 · 2024–2025 前沿大模型缩放配方全景对比</a>
+    <div class="nav-group">第二部分 · 优化器缩放科学、StepFun 与 Muon</div>
+    <a href="module_05.html" class="active">5 · StepFun 实证研究与优化器缩放三大陷阱</a>
+    <a href="module_06.html">6 · Muon 优化器深度剖析：矩阵正交化与万亿级缩放</a>
+    <div class="nav-group">第三部分 · 最大更新参数化（μP）推导与工程总复盘</div>
+    <a href="module_07.html">7 · 最大更新参数化（μP）数学第一性原理推导</a>
+    <a href="module_08.html">8 · μP 现代鲁棒性边界与工业缩放总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 11 (Tatsu Hashimoto)<br><a href="../../lecture_11.pdf">原始 PDF · 58 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">CS336 · Lecture 11 · 模块 5（PDF p.31–41）</div>
+  <h1>StepFun 实证研究与优化器缩放三大陷阱</h1>
+  <p class="lede">在前四个模块中，我们拆解了 MiniCPM、DeepSeek、Qwen、Kimi K2、Hunyuan 与 LLaMA 3 等前沿模型的端到端缩放配方。你很快会发现：几乎所有团队最头疼、分歧最大、也最容易“一着不慎满盘皆输”的环节，全部集中在<strong>优化器与优化超参数（学习率 \(\eta\)、批量大小 \(B\)、权重衰减 \(\lambda\)）的跨尺度迁移</strong>上。本模块正式进入第二部分——<strong>优化器缩放科学</strong>：前半段我们逐页精读阶跃星辰 <strong>StepFun（2025）Step Law</strong> 超大规模实证研究，彻底厘清决定 \(\lropt\) 与 \(\Bopt\) 的真正自变量究竟是损失 \(L\)、总算力 \(C\)，还是解耦的 \((N, D)\)；后半段我们通过 Stanford <strong>Wen et al. (2025)</strong> 与 <strong>William Held（Delphi）</strong> 的震撼复盘，拆穿优化器评测中最致命的<strong>三大陷阱（调参偏差、尺度衰减与外推爆炸）</strong>，为你锻造一双能看穿一切“论文 2× 加速幻觉”的火眼金睛。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页目录</div>
+    <ol>
+      <li><a href="#sec-opt-scale-intro">为何优化器与超参选型高度尺度敏感？（PDF p.31）</a></li>
+      <li><a href="#sec-stepfun-question">StepFun（Step Law）核心追问：七大超参缩放律正面交锋（PDF p.32–33）</a></li>
+      <li><a href="#sec-stepfun-obs">纯实证网格搜索与三大发现：凸碗、解耦趋势与泛化边界（PDF p.34–37）</a></li>
+      <li><a href="#sec-opt-pitfalls">优化器缩放研究的三大致命陷阱（PDF p.38–41）</a></li>
+      <li><a href="#sec-practitioner-checklist">优化器评测与超参缩放的“反欺骗”审稿清单</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-opt-scale-intro">1 · 为何优化器与超参选型高度尺度敏感？（PDF p.31）</h2>
+
+  <p>在 Lecture 9 中，我们曾经看到一个看似令人安心的经验图景：架构微调与经典优化器对比（如 Adam 对比 SGD）在预训练损失上往往表现为平行偏移，似乎只要在小模型上挑出优胜者就能高枕无忧。但在 2024–2026 年的真实千亿级预训练战场上，Tatsu 在幻灯片 p.31 开宗明义地提醒我们：<strong>“Optimizers choices / tuning can be tricky and scale sensitive（优化器的选择与调优既棘手又高度依赖尺度）。”</strong></p>
+
+  <p>幻灯片 p.31 上下两组对比图精准勾勒出了优化器缩放的<strong>两重核心挑战</strong>：</p>
+  <ol>
+    <li><strong>同一优化器内部的超参缩放（p.31 上图，源自 StepFun 2025）</strong>：即便锁定最经典的 \(\AdamW\)，当模型参数量 \(N\) 从 \(59\text{M}\) 放大到 \(1\text{B}\)、数据量 \(D\) 从 \(2\text{B}\) 扩展到 \(100\text{B}\) tokens 时，最优学习率 \(\lropt\) 会随 \(N\) 剧烈下移、又随 \(D\) 发生漂移；最优批量大小 \(\Bopt\) 则随数据量 \(D\) 跨数量级攀升。你绝不可能在 \(100\text{M}\) 上搜出一组固定超参直接硬塞给 \(70\text{B}\) 模型。</li>
+    <li><strong>不同优化器之间的跨尺度选型（p.31 下图，源自 Wen et al. 2025）</strong>：学术界每隔几周就会诞生一个号称“比 \(\AdamW\) 快 \(2\times\)”的新优化器（<code>NAdamW</code>、<code>Mars</code>、<code>Lion</code>、<code>SOAP</code>、<code>Kron</code>、<code>Muon</code>）。然而，请仔细观察 p.31 下方三幅在 C4/EN 数据集上的实测对比图：
+      <ul>
+        <li><strong>左下（1.2B 模型，横轴 Chinchilla Ratio = 1, 2, 4, 8）</strong>：在 \(1.2\text{B}\) 规模下，\(\AdamW\)、<code>NAdamW</code>、\(\Muon\)、<code>SOAP</code> 四条曲线的验证损失从 \(\approx 2.90\) 一路下降至 \(\approx 2.75\)，肉眼看几乎紧贴成一束细线；</li>
+        <li><strong>中下（1.2B 模型的等价算力加速比 \(D_{\AdamW}\) vs \(D_{\text{Optimizer}}\)）</strong>：把微小的纵向损失差换算成横向的“\(\AdamW\) 追平该损失所需的 Chinchilla Token 倍数”后，图中的加速带清晰标出：在 \(1.2\text{B}\) 规模、\(8\times\) Chinchilla 过训区，\(\Muon\) 与 <code>NAdamW</code> 落在 <code>1.0–1.2×</code> 加速区间（约 \(8.8 / 8 \approx 1.1\times\)），而 <code>SOAP</code> 在 \(4\times\) Chinchilla 附近位于 <code>1.2–1.3×</code> 区间；</li>
+        <li><strong>右下（300M 模型，横轴 Chinchilla Ratio = 1 到 16）</strong>：在小 4 倍的 \(300\text{M}\) 模型上，矩阵类优化器（\(\Muon\)、<code>SOAP</code>）相对 \(\AdamW\) 的损失差距反而肉眼可见地比 \(1.2\text{B}\) 上更宽！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="note">
+    <span class="tag">导师视角 · 为什么必须先吃透 StepFun，再评价新优化器？</span>
+    如果你连基线优化器 \(\AdamW\) 在不同 \((N, D)\) 下的<strong>真正最优学习率与批大小</strong>都摸不准，那么你在小模型上测出来的一切“新优化器加速比”，极可能只是“精调的新优化器吊打没调好的 \(\AdamW\)”所制造的假象！因此，本模块先通过 <strong>StepFun（Step Law）</strong> 彻底建立 \(\AdamW\) 的精确超参缩放基准，再系统解剖优化器横评的三大陷阱。
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=31">PDF p.31</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-stepfun-question">2 · StepFun（Step Law）核心追问：七大超参缩放律正面交锋（PDF p.32–33）</h2>
+
+  <p>回顾模块 1–3，工业界处理超参缩放分成了两大流派：以 <strong>MiniCPM</strong> 为代表的<strong>参数化稳定派（\(\muP\)）</strong>试图通过理论重参数化让最优学习率在不同宽度间保持常数；而以 <strong>DeepSeek / Qwen</strong> 为代表的<strong>直接实证拟合派</strong>则保持标准参数化（\(\SP\)）不变，通过大量小规模实验直接拟合最优学习率 \(\lropt\) 与最优批大小 \(\Bopt\) 的经验公式。</p>
+
+  <p>但直接拟合派一直存在一个悬而未决的根本分歧（PDF p.33）：<strong>最优学习率和最优批大小，到底应该写成谁的函数？</strong>是用目标损失 \(L\)（OpenAI 临界批量派），用总算力 \(C = 6ND\)（DeepSeek 算力幂律派），还是应该把模型规模 \(N\) 与训练数据量 \(D\) 彻底解耦？阶跃星辰（StepFun）联合复旦大学、西安交通大学与旷视研究院，在 2025 年发表了一项迄今为止最为系统的超参数缩放实证研究——<strong>Step Law</strong>。</p>
+
+  <div class="paper-card" id="card-stepfun-2025">
+    <h3>Predictable Scale: Part I, Step Law — Optimal Hyperparameter Scaling Law in Large Language Model Pre-training</h3>
+    <div class="paper-meta"><span class="org">StepFun · Fudan University · Xi’an Jiaotong University · Megvii Technology</span> · Houyi Li*, Wenzhen Zheng*, Qiufeng Wang, Hanshan Zhang, Zili Wang, Shijie Xuyang, YuanTao Fan, Zhenyu Ding, Haoying Wang, Ning Ding, Shuigeng Zhou, Xiangyu Zhang, Daxin Jiang · arXiv 2025 · <a href="https://arxiv.org/abs/2503.04715">arXiv:2503.04715</a></div>
+    <div class="tldr">一句话定位：在覆盖数千次预训练实验的大规模网格搜索上，系统对比了此前 6 种主流超参缩放律，证实“以总算力 \(C\) 或损失 \(L\) 为唯一自变量”在偏离 Chinchilla 配比时会产生近 1% 的损失误差；提出彻底解耦 \((N, D)\) 的 <strong>Step Law</strong>（\(\lropt = 1.79 N^{-0.713} D^{0.307}\)，\(\Bopt = 0.58 D^{0.571}\)），将相对损失误差一口气压缩至 <strong>0.94‰</strong>（近 10 倍精度跃升），并在 MoE 稀疏架构与多语料配比上验证了泛化能力。</div>
+
+    <h4>七大超参数缩放律全景对照表（精确复现 PDF p.33）</h4>
+    <p>幻灯片 p.33 给出了 StepFun 论文的核心汇总表，将 2020–2025 年间学术界与工业界最具代表性的 7 套超参缩放公式放在同一套大尺度基准上正面比武（注意表中 <code>Relative Error</code> 的单位为<strong>千分号 ‰</strong>，即相对于网格搜索真实全局最低验证损失的相对超额损失）：</p>
+
+    <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>缩放律名称</th>
+          <th>验证数据配比泛化</th>
+          <th>验证模型稀疏度（MoE）</th>
+          <th>最优学习率公式 \(\lropt\)</th>
+          <th>最优批量公式 \(\Bopt\)（tokens）</th>
+          <th>相对损失误差</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>OpenAI Law</strong>（Kaplan+ 2020）</td>
+          <td>✗</td>
+          <td>✗</td>
+          <td>\(3.239 \times 10^{-3} - 1.395 \times 10^{-4} \log(N)\)</td>
+          <td>\(2 \times 10^{18}\, \mathcal{L}^{-4.76190}\)</td>
+          <td>\(9.51\)‰</td>
+        </tr>
+        <tr>
+          <td><strong>Microsoft Law</strong>（Bjorck+ 2024）</td>
+          <td>✗</td>
+          <td>✗</td>
+          <td>\(1.3192 \times 10^{-5}\, N^{-0.23} D^{-0.32}\)</td>
+          <td>—</td>
+          <td>\(9.25\)‰</td>
+        </tr>
+        <tr>
+          <td><strong>DeepSeek Law</strong>（Bi+ 2024）</td>
+          <td>✗</td>
+          <td>✗</td>
+          <td>\(0.3188\, C^{-0.1250}\)</td>
+          <td>\(0.2920\, C^{0.3271}\)</td>
+          <td>\(9.26\)‰</td>
+        </tr>
+        <tr>
+          <td><strong>Porian Law</strong>（Porian+ 2024）</td>
+          <td>✗</td>
+          <td>✗</td>
+          <td>\(3.7\, N^{-0.36}\)</td>
+          <td>\(0.7576\, N^{0.703}\)</td>
+          <td>\(3.71\)‰</td>
+        </tr>
+        <tr>
+          <td><strong>MiniCPM Law</strong>（Hu+ 2024）</td>
+          <td>✗</td>
+          <td>✗</td>
+          <td>—（采用 \(\muP\) 固定 LR）</td>
+          <td>\(2 \times 10^{18}\, /\, L^{6.24}\)</td>
+          <td>—</td>
+        </tr>
+        <tr>
+          <td><strong>MeiTuan Law</strong></td>
+          <td>✗</td>
+          <td>✓</td>
+          <td>\(\lambda\, \mathcal{L}^{-\alpha}\)</td>
+          <td>\(\lambda_B\, \mathcal{L}^{-\alpha_B^{-1}}\)</td>
+          <td>—</td>
+        </tr>
+        <tr>
+          <td><strong>Ours（Step Law, 2025）</strong></td>
+          <td><strong>✓</strong></td>
+          <td><strong>✓</strong></td>
+          <td><strong>\(1.79\, N^{-0.713}\, D^{0.307}\)</strong></td>
+          <td><strong>\(0.58\, D^{0.571}\)</strong></td>
+          <td><strong>\(0.94\)‰</strong></td>
+        </tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+
+  <h3>2.1 三大理论流派的深度解剖：为什么“算力 \(C\) 一锅炖”会在过训时代失效？</h3>
+  <p>仔细审视上表中的公式结构，你会一眼看穿三大流派背后的物理假设冲突：</p>
+  <ul>
+    <li><strong>流派一 · 临界批量损失派（OpenAI / MiniCPM / MeiTuan）</strong>：认为 \(\Bopt\) 是目标损失 \(\mathcal{L}\) 的单调幂函数（如 \(\mathcal{L}^{-4.76}\) 或 \(\mathcal{L}^{-6.24}\)）。其致命操作痛点在于<strong>“鸡生蛋循环”</strong>——在正式开训前，你并不知道最终验证损失 \(\mathcal{L}\) 精确是多少；更麻烦的是，换一个词表（Tokenizer）或换一份语料，交叉熵损失的绝对标度会整体平移，导致 \(2\times 10^{18}\mathcal{L}^{-4.76}\) 瞬间错位几个数量级！</li>
+    <li><strong>流派二 · 算力幂律派（DeepSeek）</strong>：直接把 \(\lropt\) 与 \(\Bopt\) 写成总训练算力 \(C = 6ND\) 的单变量幂律（\(\lropt = 0.3188 C^{-0.1250}\)，\(\Bopt = 0.2920 C^{0.3271}\)）。这条规律在严格沿着 <strong>Chinchilla 对角线（\(D/N = 20\)，从而 \(N \propto C^{0.5}, D \propto C^{0.5}\)）</strong> 推进时相当好用；但一旦进入 2024–2026 年的<strong>重度推理最优过训时代</strong>（例如用 \(7\text{B}\) 模型吃 \(1.4\text{T}\) tokens，\(D/N = 200\)；与 \(70\text{B}\) 模型吃 \(140\text{B}\) tokens，\(D/N = 2\)），两者的总算力 \(C = 6ND\) 完全相同，DeepSeek 公式会给它们开出<strong>一模一样的学习率与批大小</strong>！这显然违背优化动力学——宽模型（\(70\text{B}\)）要求比窄模型（\(7\text{B}\)）小得多的学习率以防特征更新爆炸，而吃 \(10\times\) 更多 token 的长程训练需要大得多的批大小来压缩步数并匹配更低的后期损失！</li>
+    <li><strong>流派三 · 独立 \((N, D)\) 解耦派（StepFun Step Law）</strong>：直接把 \(N\) 和 \(D\) 作为两个独立自变量分离出来：</li>
+  </ul>
+
+  <div class="formula">\[
+    \lropt(N, D) \;=\; 1.79\, N^{-0.713}\, D^{0.307},
+    \qquad
+    \Bopt(N, D) \;=\; 0.58\, D^{0.571}
+  \]<small><strong>惊人的对角线一致性检验</strong>：如果你把 Step Law 限制回 Chinchilla 联合缩放对角线（\(N \propto C^{0.5}\)，\(D \propto C^{0.5}\)），立刻推导出 \(\Bopt \propto (C^{0.5})^{0.571} = C^{\mathbf{0.2855}}\)（与 DeepSeek 的 \(C^{0.3271}\) 高度吻合！）以及 \(\lropt \propto C^{(-0.713 + 0.307)/2} = C^{\mathbf{-0.203}}\)！也就是说，DeepSeek 的算力幂律其实是 Step Law 在 Chinchilla 1D 切片上的投影近似；而一旦离开 Chinchilla 对角线，Step Law 的解耦结构立刻将相对损失误差从 \(9.26\)‰ 锐降至 <strong>\(0.94\)‰</strong>！</small></div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=32">PDF p.32</a> <a class="chip" href="../../lecture_11.pdf#page=33">PDF p.33</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-stepfun-obs">3 · 纯实证网格搜索与三大发现：凸碗、解耦趋势与泛化边界（PDF p.34–37）</h2>
+
+  <p>StepFun 没有在纸面上空谈理论假设，而是采取了与 DeepSeek 一脉相承、但网格密度与参数覆盖度高出一个量级的<strong>纯实证暴力测绘法（Purely Empirical Grid Search）</strong>（PDF p.34）：在覆盖 \(N \in [59\text{M}, 1.07\text{B}]\)、\(D \in [2\text{B}, 100\text{B}]\) tokens 的数十组 \((N, D)\) 配置上（p.34 右侧 Table 5 列出了 18 组核心稠密模型，如 Model 1 为 \(2.15\times 10^8\) 参数配 \(1.14\times 10^{10}\) tokens，Model 18 为 \(1.07\times 10^9\) 参数配 \(1.00\times 10^{11}\) tokens，覆盖 \(d_{\text{model}} \in \{960, 1024, 1280, 2048\}\)、\(N_{\text{layer}} \in \{7, 8, 10, 13, 16\}\)），对每一组 \((N, D)\) 都在二维对数平面 \((\log B, \log \eta)\) 上密集铺开实验点，绘出完整的预训练验证损失等高线地形图。</p>
+
+  <p>仔细端详幻灯片 p.34 左侧那张标志性的二维等高线图，你可以像读气象云图一样精准判读各路缩放律的真实落点：</p>
+  <ul>
+    <li>图中从内到外嵌套着 5 圈平滑闭合的相对超额损失等高线：<code>+0.125%</code>、<code>+0.250%</code>、<code>+0.500%</code>、<code>+1.000%</code>、<code>+2.000%</code>（颜色条对应验证损失 \(2.08 \to 2.18\)）；</li>
+    <li>中心红色 <strong><code>×</code></strong>（真实网格全局最小值）位于 \(\eta \approx 1.3\times 10^{-3}\)、\(B \approx 1.05\times 10^6\) tokens 处；</li>
+    <li><strong>Step Law（黄色五角星 ★）</strong>几乎与红色 <code>×</code> 贴身重合，稳稳落在最内圈 <strong><code>+0.125%</code></strong> 盆底之中；</li>
+    <li><strong>Porian Law（紫色方块 ■）</strong>落在右上方（\(\eta \approx 1.9\times 10^{-3}, B \approx 1.8\times 10^6\)），处于 <code>+0.500%</code> 等高线附近；</li>
+    <li><strong>DeepSeek Law（青色三角 ▲）</strong>落在左上方（\(\eta \approx 7.8\times 10^{-4}, B \approx 1.85\times 10^6\)），已经漂出 <code>+0.500%</code> 圈外、逼近 <code>+1.000%</code> 线；</li>
+    <li><strong>OpenAI Law 与 Microsoft Law（两条橙/红垂直虚线）</strong>预测的学习率偏小至 \(\eta \approx 3.8\times 10^{-4}\)，被甩到最左侧的 <code>+1.000%</code> 至 <code>+2.000%</code> 陡坡区——白白浪费了大量算力！</li>
+  </ul>
+
+  <h3>3.1 发现 1（PDF p.35）：对数超参空间 \((\log B, \log \eta)\) 上的损失曲面是干净的凸碗</h3>
+  <p>幻灯片 p.35 揭示了整个超参缩放律能够成立的<strong>几何基石</strong>（注：原幻灯片标题有一处英文单复数口语简写 <em>“loss over batch/LR are convex”</em>，指损失关于批量与学习率对数坐标均呈凸性）：</p>
+  <ul>
+    <li><strong>4 个固定学习率切片（LR-axis slices，p.35 上排）</strong>：分别锁定学习率为 \(3.450\times 10^{-4}\)、\(4.880\times 10^{-4}\)、\(6.910\times 10^{-4}\)、\(9.770\times 10^{-4}\)，横向扫描批量大小 \(\log_{10} B\)，每一条一维验证损失曲线都呈现极其光滑、严格单谷的<strong>U 形凸抛物线</strong>；</li>
+    <li><strong>4 个固定批量切片（BS-axis slices，p.35 下排）</strong>：分别锁定批量大小为 \(262{,}144\)（\(2^{18}\)）、\(524{,}288\)（\(2^{19}\)）、\(786{,}432\)（\(3\times 2^{18}\)）、\(1{,}048{,}576\)（\(2^{20}\)）tokens，横向扫描学习率 \(\log_{10} \eta\)，每一条切片同样是干净利落的<strong>严格凸 U 形谷</strong>！</li>
+    <li><strong>核心推论</strong>：在预训练交叉熵损失上，\(L(\log B, \log \eta)\) 不存在千奇百怪的局部极小值陷阱，而是一个<strong>单峰/单谷的光滑凸碗（Convex Bowl）</strong>！这意味着我们不仅能无歧义地锁定唯一的全局最优对 \((\Bopt, \lropt)\)，还能通过少量采样点做二次曲面拟合（Quadratic Interpolation）精确反推谷底，不必盲目穷举几百个网格点；同时，最内圈 <code>+0.125%</code> 到 <code>+0.250%</code> 的盆底有一定宽度（大约容许 \(\pm 20\%\text{--}30\%\) 的超参偏差），为工程外推提供了宝贵的安全缓冲垫。</li>
+  </ul>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="StepFun 对数超参凸碗等高线图与一维凸切片示意图">
+      <rect x="0" y="0" width="840" height="340" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 5-1：StepFun 发现 1 —— (log η, log B) 凸碗等高线全景与一维 U 形切片（复现 PDF p.34–35）</text>
+
+      <!-- Left Panel: 2D Contour Bowl -->
+      <rect x="24" y="44" width="442" height="252" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="245" y="64" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">二维超参空间验证损失等高线（复现 p.34）</text>
+
+      <!-- Plot area: x in [78, 444], y in [78, 256] -->
+      <rect x="78" y="78" width="366" height="178" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1"/>
+      <g stroke="#ece6d8" stroke-width="0.8">
+        <line x1="150" y1="78" x2="150" y2="256"/>
+        <line x1="230" y1="78" x2="230" y2="256"/>
+        <line x1="310" y1="78" x2="310" y2="256"/>
+        <line x1="390" y1="78" x2="390" y2="256"/>
+        <line x1="78" y1="122" x2="444" y2="122"/>
+        <line x1="78" y1="167" x2="444" y2="167"/>
+        <line x1="78" y1="212" x2="444" y2="212"/>
+      </g>
+
+      <!-- Nested tilted convex contours around center (266, 174) -->
+      <ellipse cx="266" cy="174" rx="148" ry="86" transform="rotate(-18 266 174)" fill="none" stroke="#e09f3e" stroke-width="1.6"/>
+      <ellipse cx="266" cy="174" rx="112" ry="66" transform="rotate(-18 266 174)" fill="none" stroke="#b55d7a" stroke-width="1.6"/>
+      <ellipse cx="266" cy="174" rx="78" ry="46" transform="rotate(-18 266 174)" fill="none" stroke="#605690" stroke-width="1.7"/>
+      <ellipse cx="266" cy="174" rx="50" ry="30" transform="rotate(-18 266 174)" fill="#e9f2ee" fill-opacity="0.55" stroke="#2c6e5f" stroke-width="1.7"/>
+      <ellipse cx="266" cy="174" rx="28" ry="17" transform="rotate(-18 266 174)" fill="#e9f2ee" fill-opacity="0.9" stroke="#1f5a4c" stroke-width="1.9"/>
+
+      <!-- Contour labels -->
+      <text x="272" y="196" font-family="monospace" font-size="8.2" font-weight="700" fill="#1f5a4c">+0.125%</text>
+      <text x="216" y="156" font-family="monospace" font-size="8.2" fill="#2c6e5f">+0.250%</text>
+      <text x="318" y="206" font-family="monospace" font-size="8.2" fill="#605690">+0.500%</text>
+      <text x="328" y="232" font-family="monospace" font-size="8.2" fill="#b55d7a">+1.000%</text>
+      <text x="114" y="150" font-family="monospace" font-size="8.2" fill="#c97a16">+2.000%</text>
+
+      <!-- OpenAI / Microsoft Law vertical dashed lines -->
+      <line x1="142" y1="78" x2="142" y2="256" stroke="#e09f3e" stroke-width="1.5" stroke-dasharray="5 3"/>
+      <line x1="148" y1="78" x2="148" y2="256" stroke="#d9534f" stroke-width="1.5" stroke-dasharray="3 2"/>
+      <text x="112" y="96" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#a1522c">OpenAI /</text>
+      <text x="112" y="108" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#a1522c">Microsoft</text>
+
+      <!-- DeepSeek Law (Cyan Triangle) -->
+      <polygon points="216,120 210,131 222,131" fill="#17a2b8" stroke="#ffffff" stroke-width="1"/>
+      <text x="208" y="114" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#127a8a">DeepSeek ▲</text>
+
+      <!-- Porian Law (Purple Square) -->
+      <rect x="292" y="121" width="9" height="9" fill="#7e3af2" stroke="#ffffff" stroke-width="1"/>
+      <text x="310" y="115" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#605690">Porian ■</text>
+
+      <!-- Global Minimum (Red X) -->
+      <g stroke="#d62828" stroke-width="2.4" stroke-linecap="round">
+        <line x1="256" y1="169" x2="264" y2="177"/>
+        <line x1="264" y1="169" x2="256" y2="177"/>
+      </g>
+      <!-- Step Law (Gold Star) -->
+      <polygon points="272,163 274,169 280,169 275,173 277,179 272,175 267,179 269,173 264,169 270,169" fill="#e6a817" stroke="#7c5400" stroke-width="0.9"/>
+
+      <!-- Legend inside left panel -->
+      <rect x="330" y="83" width="108" height="46" rx="4" fill="#ffffff" fill-opacity="0.92" stroke="#e5dfd0"/>
+      <text x="342" y="98" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#d62828">× 真实全局最优</text>
+      <text x="342" y="112" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#9c7a2a">★ Step Law（&lt;0.125%）</text>
+      <text x="342" y="124" font-family="sans-serif" font-size="8" fill="#78705d">椭圆主轴：LR 与 B 正相关</text>
+
+      <!-- Axes ticks -->
+      <g font-family="monospace" font-size="8.8" fill="#78705d" text-anchor="middle">
+        <text x="150" y="268">5×10⁻⁴</text>
+        <text x="230" y="268">10⁻³</text>
+        <text x="310" y="268">2×10⁻³</text>
+        <text x="390" y="268">5×10⁻³</text>
+      </g>
+      <g font-family="monospace" font-size="8.8" fill="#78705d" text-anchor="end">
+        <text x="73" y="95">5×10⁶</text>
+        <text x="73" y="170">10⁶</text>
+        <text x="73" y="236">5×10⁵</text>
+      </g>
+      <text x="261" y="286" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736">Learning Rate η（对数坐标）</text>
+      <text x="41" y="167" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#4d4736" transform="rotate(-90 41 167)">Batch Size B（对数）</text>
+
+      <!-- Right Panel: Two 1D Convex Slices (LR-slice and BS-slice) -->
+      <rect x="480" y="44" width="336" height="252" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="648" y="64" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">一维正交切片皆呈严格凸 U 形（复现 p.35）</text>
+
+      <!-- Top sub-plot: Fixed LR, sweep Batch Size -->
+      <rect x="524" y="76" width="276" height="86" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="662" y="90" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#2c5282">固定 LR（如 6.91×10⁻⁴），扫描 log(Batch Size)</text>
+      <path d="M 548 110 Q 628 168 708 134 Q 748 118 776 96" fill="none" stroke="#2b6cb0" stroke-width="2.1" stroke-dasharray="4 2"/>
+      <g fill="#2b6cb0">
+        <circle cx="548" cy="110" r="3"/><circle cx="578" cy="136" r="3"/><circle cx="608" cy="147" r="3.2"/>
+        <circle cx="638" cy="148" r="3.6" fill="#d62828"/><circle cx="668" cy="144" r="3"/><circle cx="708" cy="134" r="3"/>
+        <circle cx="744" cy="116" r="3"/><circle cx="776" cy="96" r="3"/>
+      </g>
+      <text x="638" y="140" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#d62828">唯一谷底 B_opt</text>
+      <text x="518" y="122" text-anchor="end" font-family="sans-serif" font-size="8.5" fill="#78705d">Loss</text>
+
+      <!-- Bottom sub-plot: Fixed BS, sweep Learning Rate -->
+      <rect x="524" y="176" width="276" height="86" rx="4" fill="#faf8f3" stroke="#e5dfd0"/>
+      <text x="662" y="190" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">固定 Batch（如 524,288），扫描 log(LR)</text>
+      <path d="M 548 198 Q 656 278 776 206" fill="none" stroke="#a1522c" stroke-width="2.1" stroke-dasharray="4 2"/>
+      <g fill="#a1522c">
+        <circle cx="548" cy="198" r="3"/><circle cx="582" cy="222" r="3"/><circle cx="618" cy="238" r="3"/>
+        <circle cx="658" cy="245" r="3.6" fill="#1f5a4c"/><circle cx="698" cy="241" r="3"/><circle cx="738" cy="228" r="3"/>
+        <circle cx="776" cy="206" r="3"/>
+      </g>
+      <text x="658" y="236" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#1f5a4c">唯一谷底 η_opt</text>
+      <text x="518" y="222" text-anchor="end" font-family="sans-serif" font-size="8.5" fill="#78705d">Loss</text>
+
+      <text x="662" y="284" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#4d4736">光滑单谷凸性 ⇒ 少量网格点 + 二次插值即可精确锁定全局最优！</text>
+
+      <!-- Bottom takeaway -->
+      <text x="420" y="322" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">核心几何规律：预训练损失在对数 (LR, BS) 平面呈倾斜凸碗，Step Law 精准命中 +0.125% 核心谷底</text>
+    </svg>
+    <div class="diagram-cap">图 5-1：左图复现幻灯片 p.34 的二维等高线测绘图，倾斜椭圆反映出批量 \(B\) 增大时最优学习率 \(\eta\) 同步上移的耦合关系，Step Law（★）紧贴真实全局最优（×）且落在 <code>+0.125%</code> 圈内，显著优于 DeepSeek（▲）、Porian（■）与 OpenAI/Microsoft 虚线；右图复现幻灯片 p.35 的固定 LR 切片与固定 BS 切片，证实两轴均呈严格单谷凸性。</div>
+  </div>
+
+  <h3>3.2 发现 2（PDF p.36）：批大小几乎只由数据量 \(D\) 决定，但学习率的 \(D^{+0.307}\) 趋势暗藏调度脆弱性！</h3>
+  <p>提取出覆盖 \(N \in \{59\text{M}, 119\text{M}, 214\text{M}, 268\text{M}, 429\text{M}, 536\text{M}, 1\text{B}\}\) 七个参数量级、数十个数据量 \(D\) 的全部凸碗谷底后，幻灯片 p.36 左右两张双对数散点图给出了 StepFun 最具冲击力的实证结论：</p>
+  <ol>
+    <li><strong>最优批大小 \(\Bopt\) 的惊人坍缩（p.36 右图）</strong>：把从 \(59\text{M}\) 到 \(1\text{B}\)（相差近 <strong>17 倍参数量</strong>！）的 7 组模型数据点全部画在 \((\log D, \log B)\) 平面上，它们竟然<strong>严丝合缝地坍缩到了同一条窄带直线上</strong>——\(\Bopt(D) = 0.58\, D^{0.571}\)！无论模型是 \(59\text{M}\) 还是 \(1\text{B}\)，只要训练 Token 总量 \(D\) 相同，最优批大小就几乎完全一致！</li>
+    <li><strong>最优学习率 \(\lropt\) 的双向分解（p.36 左图）</strong>：在 \((\log D, \log \eta)\) 平面上，7 个不同参数量 \(N\) 的模型分化成 <strong>7 条互相平行的上升带</strong>：
+      <ul>
+        <li><strong>固定 \(D\)、增大模型 \(N\)</strong>：色带整体显著<strong>向下平移</strong>（\(N^{-0.713}\)）——这是标准参数化（\(\SP\)）下宽度增大迫使学习率急剧缩小的直接体现（参见模块 7 的 \(\muP\) 推导）；</li>
+        <li><strong>固定 \(N\)、增大数据量 \(D\)</strong>：每一条色带都出人意料地<strong>向右上方倾斜</strong>（\(D^{+0.307}\)）！也就是说，在 StepFun 的实验设定里，给同一个模型喂更多 Token，反而应当调高初始峰值学习率！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="warn">
+    <span class="tag">导师高度警惕 · 为什么 Tatsu 在 p.36 专门点名 InternLM（Zhou+ 2026）警告这个 \(D^{+0.307}\)？</span>
+    请务必反复品读幻灯片 p.36 底部那句含金量极高的注释：<br>
+    <em>“They also find higher optimal LR with D (for fixed M), but this is likely more fragile if swapping to WSD – see e.g. InternLM scaling law paper (Zhou+ 2026).”</em><br><br>
+    <strong>背后的优化动力学机制是什么？</strong><br>
+    • <strong>StepFun 用的是余弦退火调度（Cosine LR Schedule）+ 固定优化步数变化</strong>：在余弦调度下，由于 \(\Bopt \propto D^{0.571}\) 随 \(D\) 同步增长，总优化步数 \(S = D / \Bopt \propto D^{0.429}\) 增长较缓；为了在更大批量（更高信噪比梯度）下充分利用更大步长并把余弦中后段的衰减势能走满，峰值学习率会随之上升（近似服从 \(\eta \propto \sqrt{B} \propto D^{0.286}\)，恰好极其接近实测的 \(D^{0.307}\)！）。<br>
+    • <strong>但一旦切换成 \(\WSD\)（Warmup–Stable–Decay）调度</strong>（如 InternLM 缩放律研究 Zhou et al. 2026 所揭示）：在漫长的恒定高学习率 <code>Stable</code> 平台期，学习率不会像余弦那样早早开始衰减。如果在超长数据量 \(D\) 下照搬 \(D^{+0.307}\) 把平台期学习率拉得过高，模型在 <code>Stable</code> 阶段后期极易出现梯度范数振荡甚至损失发散！因此，<strong>在 \(\WSD\) 下固定模型尺寸增大 \(D\) 时，最优学习率往往持平甚至略微下降，绝不能把 Cosine 下拟合的 \(D^{+0.307}\) 正指数盲目照搬到 \(\WSD\) 配方中！</strong>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 318" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="StepFun 发现 2：学习率平行斜带与批大小全局坍缩对比图">
+      <rect x="0" y="0" width="840" height="318" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 5-2：StepFun 发现 2 —— 最优 LR 按 N 分层且随 D 上扬，最优 Batch Size 跨 17× 参数量完美坍缩（复现 PDF p.36）</text>
+
+      <!-- Left Panel: LR vs D -->
+      <rect x="24" y="44" width="388" height="232" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="218" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">η_opt = 1.79 · N⁻⁰·⁷¹³ · D⁺⁰·³⁰⁷（7 条平行上升带）</text>
+
+      <rect x="76" y="76" width="316" height="162" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#ece6d8" stroke-width="0.8">
+        <line x1="155" y1="76" x2="155" y2="238"/>
+        <line x1="234" y1="76" x2="234" y2="238"/>
+        <line x1="313" y1="76" x2="313" y2="238"/>
+        <line x1="76" y1="116" x2="392" y2="116"/>
+        <line x1="76" y1="157" x2="392" y2="157"/>
+        <line x1="76" y1="198" x2="392" y2="198"/>
+      </g>
+
+      <!-- Parallel upward bands for N = 59M (top) down to 1B (bottom) -->
+      <!-- N=59M (blue) -->
+      <polygon points="88,118 195,96 195,84 88,106" fill="#3182ce" opacity="0.18"/>
+      <line x1="88" y1="112" x2="195" y2="90" stroke="#3182ce" stroke-width="1.8" stroke-dasharray="4 2"/>
+      <circle cx="94" cy="113" r="3" fill="#3182ce"/><circle cx="145" cy="100" r="3" fill="#3182ce"/><circle cx="192" cy="92" r="3" fill="#3182ce"/>
+
+      <!-- N=119M (orange) -->
+      <polygon points="88,140 195,118 195,106 88,128" fill="#dd6b20" opacity="0.18"/>
+      <line x1="88" y1="134" x2="195" y2="112" stroke="#dd6b20" stroke-width="1.8" stroke-dasharray="4 2"/>
+      <circle cx="94" cy="133" r="3" fill="#dd6b20"/><circle cx="145" cy="122" r="3" fill="#dd6b20"/><circle cx="192" cy="110" r="3" fill="#dd6b20"/>
+
+      <!-- N=214M (green) -->
+      <polygon points="88,162 378,103 378,91 88,150" fill="#2f855a" opacity="0.16"/>
+      <line x1="88" y1="156" x2="378" y2="97" stroke="#2f855a" stroke-width="1.8" stroke-dasharray="4 2"/>
+      <circle cx="145" cy="144" r="3" fill="#2f855a"/><circle cx="242" cy="125" r="3" fill="#2f855a"/><circle cx="376" cy="99" r="3" fill="#2f855a"/>
+
+      <!-- N=429M (purple) -->
+      <polygon points="88,196 378,137 378,125 88,184" fill="#6b46c1" opacity="0.16"/>
+      <line x1="88" y1="190" x2="378" y2="131" stroke="#6b46c1" stroke-width="1.8" stroke-dasharray="4 2"/>
+      <circle cx="145" cy="179" r="3" fill="#6b46c1"/><circle cx="268" cy="153" r="3" fill="#6b46c1"/><circle cx="376" cy="134" r="3" fill="#6b46c1"/>
+
+      <!-- N=1B (pink) -->
+      <polygon points="88,228 332,178 332,166 88,216" fill="#d53f8c" opacity="0.18"/>
+      <line x1="88" y1="222" x2="332" y2="172" stroke="#d53f8c" stroke-width="2" stroke-dasharray="4 2"/>
+      <circle cx="94" cy="222" r="3" fill="#d53f8c"/><circle cx="195" cy="199" r="3" fill="#d53f8c"/><circle cx="268" cy="184" r="3" fill="#d53f8c"/>
+
+      <!-- Legend inside left -->
+      <rect x="314" y="160" width="72" height="72" rx="4" fill="#ffffff" fill-opacity="0.92" stroke="#e5dfd0"/>
+      <g font-family="monospace" font-size="8.2" fill="#4d4736">
+        <circle cx="324" cy="172" r="2.6" fill="#3182ce"/><text x="332" y="175">N=59M</text>
+        <circle cx="324" cy="185" r="2.6" fill="#dd6b20"/><text x="332" y="188">N=119M</text>
+        <circle cx="324" cy="198" r="2.6" fill="#2f855a"/><text x="332" y="201">N=214M</text>
+        <circle cx="324" cy="211" r="2.6" fill="#6b46c1"/><text x="332" y="214">N=429M</text>
+        <circle cx="324" cy="224" r="2.6" fill="#d53f8c"/><text x="332" y="227">N=1B</text>
+      </g>
+
+      <g font-family="monospace" font-size="8.8" fill="#78705d" text-anchor="middle">
+        <text x="90" y="250">2×10⁹</text>
+        <text x="195" y="250">10¹⁰</text>
+        <text x="378" y="250">10¹¹</text>
+      </g>
+      <g font-family="monospace" font-size="8.8" fill="#78705d" text-anchor="end">
+        <text x="71" y="106">3×10⁻³</text>
+        <text x="71" y="176">10⁻³</text>
+        <text x="71" y="232">4×10⁻⁴</text>
+      </g>
+      <text x="234" y="266" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#4d4736">训练数据量 D（Tokens，对数）</text>
+      <text x="38" y="157" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#4d4736" transform="rotate(-90 38 157)">最优 LR η_opt</text>
+
+      <!-- Right Panel: Batch Size vs D -->
+      <rect x="428" y="44" width="388" height="232" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="622" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">B_opt = 0.58 · D⁰·⁵⁷¹（全参数量坍缩至同一条线！）</text>
+
+      <rect x="480" y="76" width="316" height="162" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#ece6d8" stroke-width="0.8">
+        <line x1="559" y1="76" x2="559" y2="238"/>
+        <line x1="638" y1="76" x2="638" y2="238"/>
+        <line x1="717" y1="76" x2="717" y2="238"/>
+        <line x1="480" y1="116" x2="796" y2="116"/>
+        <line x1="480" y1="157" x2="796" y2="157"/>
+        <line x1="480" y1="198" x2="796" y2="198"/>
+      </g>
+
+      <!-- Single tight collapsed band across all N -->
+      <polygon points="494,230 782,102 782,88 494,216" fill="#7c4d3a" opacity="0.28"/>
+      <line x1="494" y1="223" x2="782" y2="95" stroke="#1f5a4c" stroke-width="2.2" stroke-dasharray="5 3"/>
+
+      <!-- Mixed color dots along the exact same line -->
+      <circle cx="496" cy="218" r="3.2" fill="#d53f8c"/>
+      <circle cx="502" cy="224" r="3.2" fill="#8b4513"/>
+      <circle cx="545" cy="200" r="3.2" fill="#6b46c1"/>
+      <circle cx="552" cy="195" r="3.2" fill="#d53f8c"/>
+      <circle cx="598" cy="172" r="3.2" fill="#3182ce"/>
+      <circle cx="602" cy="177" r="3.2" fill="#dd6b20"/>
+      <circle cx="648" cy="156" r="3.2" fill="#2f855a"/>
+      <circle cx="672" cy="144" r="3.2" fill="#c53030"/>
+      <circle cx="696" cy="136" r="3.2" fill="#6b46c1"/>
+      <circle cx="732" cy="120" r="3.2" fill="#8b4513"/>
+      <circle cx="744" cy="117" r="3.2" fill="#d53f8c"/>
+      <circle cx="776" cy="96" r="3.2" fill="#2f855a"/>
+      <circle cx="780" cy="87" r="3.2" fill="#c53030"/>
+
+      <!-- Callout inside right -->
+      <rect x="500" y="92" width="166" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="583" y="109" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">N 从 59M 暴涨到 1B（17×）</text>
+      <text x="583" y="125" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#4d4736">最优 Batch Size 几乎纹丝不动！</text>
+
+      <g font-family="monospace" font-size="8.8" fill="#78705d" text-anchor="middle">
+        <text x="494" y="250">2×10⁹</text>
+        <text x="598" y="250">10¹⁰</text>
+        <text x="782" y="250">10¹¹</text>
+      </g>
+      <g font-family="monospace" font-size="8.8" fill="#78705d" text-anchor="end">
+        <text x="475" y="106">10⁶</text>
+        <text x="475" y="172">3×10⁵</text>
+        <text x="475" y="232">10⁵</text>
+      </g>
+      <text x="638" y="266" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#4d4736">训练数据量 D（Tokens，对数）</text>
+      <text x="442" y="157" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#4d4736" transform="rotate(-90 442 157)">最优 Batch Size B_opt</text>
+
+      <!-- Bottom note -->
+      <text x="420" y="302" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">关键警示：批大小仅依赖 D 在各调度下高度稳健；但 LR 随 D 上扬 (+0.307) 依赖 Cosine 调度，换用 WSD 需重验！</text>
+    </svg>
+    <div class="diagram-cap">图 5-2：复现幻灯片 p.36（StepFun Fig. a）。左图展示最优学习率 \(\lropt\) 按参数量 \(N\) 平行分层下移（\(N^{-0.713}\)）、在固定 \(N\) 下随 \(D\) 呈正斜率上扬（\(D^{+0.307}\)）；右图展示跨 17 倍参数量的 7 组模型在最优批大小上全部坍缩至单幂律 \(\Bopt = 0.58 D^{0.571}\)。</div>
+  </div>
+
+  <h3>3.3 发现 3（?）（PDF p.37）：跨 MoE 稀疏度与多语料配比的鲁棒性边界</h3>
+  <p>请注意幻灯片 p.37 标题中 Tatsu 刻意加上的那个耐人寻味的问号——<strong><code>Observation 3 (?) robustness</code></strong>。为什么 StepFun 宣称 Step Law 具有良好的跨架构与跨数据泛化鲁棒性，而 Tatsu 却用 <code>(?)</code> 表达了一份审慎的学术保留？逐一细读 p.37 上下两排共 6 张等高线图，真相立现：</p>
+  <ol>
+    <li><strong>向 MoE 稀疏架构泛化（p.37 上排 Figure 7）</strong>：StepFun 固定总参数量 \(N \approx 2.16\text{B}\)、数据量 \(D = 8.0\text{B}\)，在三种不同激活参数比例（\(N_a / N\)）的 MoE 上测试直接套用稠密 Step Law 的预测精度：
+      <ul>
+        <li>左图：\(N = 2.155\text{B}, N_a = 586.6\text{M}\)（\(N_a/N = 0.27\)）；</li>
+        <li>中图：\(N = 2.156\text{B}, N_a = 1.251\text{B}\)（\(N_a/N = 0.58\)）；</li>
+        <li>右图：\(N = 2.161\text{B}, N_a = 188.0\text{M}\)（\(N_a/N = 0.09\)，高稀疏度；注：原论文 Figure 7 图注中误将右图 \(0.09\) 亦写作 “Medium sparsity”）。</li>
+      </ul>
+      实测结果表明：在三种截然不同的 MoE 稀疏度下，Step Law 预测点（黄色 ★）虽然不再每次都和红色 <code>×</code> 严丝合缝重合（例如中图 \(N_a/N = 0.58\) 时真实最优的批大小略偏低），但它几乎始终稳稳落在 <strong><code>+0.125%</code> 至 <code>+0.250%</code> 的宽平盆底之内</strong>，远胜于 DeepSeek（▲）、Microsoft 与 OpenAI 虚线！值得玩味的是，这里 Step Law 代入的是 MoE 的<strong>总参数量 \(N\)</strong> 而非激活参数量 \(N_a\)，依然能落入核心盆底。</li>
+    <li><strong>向不同语料配比泛化（p.37 下排）</strong>：在 <code>(a) Bilingual Corpus</code>（双语语料）、<code>(b) Code Integration</code>（代码混入）与 <code>(c) Code-Dominante</code>（代码主导；注：原论文图注存在拼写小瑕 <code>Code-Dominante</code>）三份差异巨大的数据集上，Step Law（★）同样稳定位于 <code>+0.125%</code>–<code>+0.250%</code> 等高线内部，尽管在 <code>(b) Code Integration</code> 中真实全局最优 <code>×</code> 向右上方漂移了一段距离。</li>
+    <li><strong>读懂 Tatsu 的 <code>(?)</code></strong>：Step Law 之所以看起来“很鲁棒”，一半功劳来自其解耦 \((N, D)\) 形式确实抓住了核心主导趋势，另一半功劳则来自发现 1 的<strong>平坦凸碗红利</strong>——只要预测偏差在 \(30\%\) 以内，验证损失只涨不到 \(0.2\%\)！但如果你追求极致压榨最后 \(0.1\%\) 损失，或者切换到了与预训练默认设定迥异的新模态/新调度器（如 \(\WSD\)），依然需要小规模校准！</li>
+  </ol>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=34">PDF p.34</a> <a class="chip" href="../../lecture_11.pdf#page=35">PDF p.35</a> <a class="chip" href="../../lecture_11.pdf#page=36">PDF p.36</a> <a class="chip" href="../../lecture_11.pdf#page=37">PDF p.37</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-opt-pitfalls">4 · 优化器缩放研究的三大致命陷阱（PDF p.38–41）</h2>
+
+  <p>掌握了单个优化器的超参缩放后，让我们把镜头切向一个更加血雨腥风的战场——<strong>不同优化器之间的横向评测与缩放外推（Optimizers and Scale, PDF p.38）</strong>。打开今天的 arXiv，每周都有新论文高呼：“我们发明了 XXX 优化器，在 GPT-2 / 130M 模型上把 \(\AdamW\) 吊打到 \(2\times\) 加速！”</p>
+
+  <p>幻灯片 p.38 左右两张图构成了一记辛辣的现实对照：左图是 8×H100 上的 <strong>NanoGPT Speedrun</strong>（124M 小模型），\(\Muon\)（<code>142 ms/step</code>）以近乎零额外时间开销把 \(\Adam\)（<code>139 ms/step</code>）、<code>DistributedShampoo</code>（<code>154–179 ms/step</code>）和 <code>SOAP</code>（<code>301 ms/step</code>）甩在身后；而右图则是把模型一路放大到 \(1.2\text{B}\)（\(8\times\) Chinchilla）后的实测加速比——<strong>\(\Muon\) 与 <code>SOAP</code> 相对 \(\AdamW\) 的加速比从 \(130\text{M}\) 时的 \(\approx 1.4\times\) 一路缩水到了 \(1.2\text{B}\) 时的 \(\approx 1.1\times\)！</strong></p>
+
+  <p>为什么优化器研究领域充斥着“小模型吹上天、大模型打回原形”的惨案？Tatsu 借助 Stanford 团队（Kaiyue Wen, David Hall, Tengyu Ma, Percy Liang）的系统评测基准以及 William Held 的真实灾难复盘，为我们总结出优化器缩放研究的<strong>三大致命陷阱（Problem 1、Problem 2、Problem 2.5）</strong>。</p>
+
+  <div class="paper-card" id="card-wen-2025">
+    <h3>Fantastic Pretraining Optimizers and Where to Find Them</h3>
+    <div class="paper-meta"><span class="org">Stanford University</span> · Kaiyue Wen, David Hall, Tengyu Ma, Percy Liang · arXiv 2025 · <a href="https://arxiv.org/abs/2509.02046">arXiv:2509.02046</a></div>
+    <div class="tldr">一句话定位：迄今为止最严苛、最公平的大语言模型预训练优化器横评基准。在横跨 \(130\text{M}\) 至 \(1.2\text{B}\) 参数、\(1\times\) 至 \(8\times\) Chinchilla 过训比的统一测试床上，对 10 余种主流与新兴优化器（AdamW、NAdamW、Lion、Mars、Muon、SOAP、Kron 等）逐一执行独立的超参网格精调，彻底揭穿了“未调好基线导致的伪 2× 加速”与“优势随模型放大而衰减”两大行业幻觉。</div>
+
+    <h4>关键实证发现速览</h4>
+    <ul>
+      <li><strong>基线调优即能抹平“伪 2× 加速”</strong>：在 \(130\text{M}\) C4/EN 上，把 \(\AdamW\) 的学习率从常见大模型默认值 <code>6e-4</code> 正确调至该尺度最优的 <code>8e-3</code>，\(\AdamW\) 自身就立刻提速 <strong>2×</strong>（10,000 步缩至 5,000 步），直接追平号称 2× 提速的 <code>Mars</code> 与 <code>Nesterov AdamW</code>！</li>
+      <li><strong>矩阵类优化器（Matrix-based）存在真实但温和的领先</strong>：在所有优化器都独立调优到各自最佳学习率与权重衰减后，矩阵结构感知类优化器（\(\Muon\)、<code>SOAP</code>、<code>Kron</code>）在各 Chinchilla 配比下稳定胜过标量逐元素类优化器（\(\AdamW\)、<code>Mars</code>、<code>NAdamW</code>），但其相对 \(\AdamW\) 的算力加速比在 \(1.2\text{B}\)（\(8\times\) Chinchilla）处收敛在 <strong>\(\approx 1.1\times\)</strong>（而非小模型上常见的 \(1.4\times\text{--}2\times\)）。</li>
+    </ul>
+  </div>
+
+  <h3>4.1 陷阱 1（PDF p.39）：超参数调优偏差（Hyperparameter Tuning Bias）—— 拿“精装新秀”打“毛坯基线”</h3>
+  <p>这是优化器论文中<strong>最泛滥、也最隐蔽</strong>的方法论错误。请细看幻灯片 p.39 的左右两张铁证：</p>
+  <ol>
+    <li><strong>左图 · 130M C4/EN 步数-损失曲线（学习率错配制造“假 2× 加速”）</strong>：
+      <ul>
+        <li>很多研究者在 \(130\text{M}\) 玩具模型上做实验时，顺手把 GPT-3 / LLaMA 7B 的经典默认学习率（<code>lr = 6e-4</code>）填给了 \(\AdamW\) 基线（图中棕色曲线），结果 \(\AdamW\) 磨蹭了整整 <strong>10,000 步</strong>才爬到验证损失 \(\approx 3.59\)；</li>
+        <li>与此同时，作者对自家新优化器（如 <code>Mars</code> 蓝线或 <code>Nesterov AdamW</code> 紫线）做了细致调参，它们仅用 <strong>5,000 步</strong>就达到了更低的损失（\(\approx 3.53\)），论文顺理成章地宣称“我们取得了 <strong>2× 收敛加速</strong>”！</li>
+        <li>然而，按照我们第 2 节刚学过的 Step Law（\(\lropt \propto N^{-0.713}\)），\(130\text{M}\) 小模型的最优学习率本来就比 \(7\text{B}\) 大模型高出一个多数量级！一旦把 \(\AdamW\) 的学习率调到它在该尺度真正该用的 <strong><code>lr = 8e-3</code></strong>（图中红线），<strong>\(\AdamW\) 自己就从 10,000 步直接提速到 5,000 步（2× speedup），瞬间把所谓新优化器的 2× 优势清零！</strong></li>
+      </ul>
+    </li>
+    <li><strong>右图 · C4/EN 损失 vs 权重衰减（Weight Decay 错配反向误杀好优化器）</strong>：
+      <ul>
+        <li>反过来，如果你懒得给候选优化器单独扫权重衰减，统一锁死行业默认的 <code>wd = 0.1</code>，就会发生惨烈的反向误杀！</li>
+        <li>图中红色曲线（\(\AdamW\)）在 <strong><code>wd = 0.1</code></strong> 处精准触底（Loss \(\approx 3.321\)），一旦增至 <code>wd = 0.2</code> 立刻恶化至 \(\approx 3.335\)；</li>
+        <li>但绿色曲线（<code>Lion</code>，一种符号梯度优化器，由于其学习率通常只有 \(\AdamW\) 的 \(1/3\text{--}1/10\)，必须配合大得多的耦合权重衰减才能维持同等级别的有效衰减量 \(\eta \cdot \text{wd}\)！）在 <code>wd = 0.1</code> 时惨不忍睹（Loss \(\approx 3.356\)），直到 <strong><code>wd ≈ 0.6</code></strong> 才真正落到谷底（Loss \(\approx 3.329\)，蓝色五角星）！</li>
+      </ul>
+    </li>
+  </ol>
+  <p><strong>陷阱 1 铁律</strong>：<em>“Different optimizers can require different hyperparameters! (and likely have different optimal hyperparameter scaling.)”</em> 只要没有为<strong>每一个参与对比的优化器</strong>在<strong>每一个测试尺度</strong>上都独立扫描其核心超参（至少覆盖 LR 与 WD），任何胜负结论都毫无科学效力！</p>
+
+  <h3>4.2 陷阱 2（PDF p.40）：剧烈的算力规模与 Chinchilla 过训比依赖（Scale &amp; Ratio Dependence）</h3>
+  <p>即便你彻底清除了陷阱 1，为所有优化器都花重金做了公平的独立超参网格搜索，幻灯片 p.40 依然会给你当头一棒：<strong>小模型上的胜出幅度，根本不会原封不动地继承到大模型！</strong></p>
+  <ul>
+    <li><strong>左图 · 加速比随模型规模衰减（<code>Speedup vs Model Size</code>，固定 \(8\times\) Chinchilla）</strong>：
+      <ul>
+        <li>在 \(130\text{M}\) 尺度上，<code>SOAP</code> 享有 <strong>\(1.40\times\)</strong> 加速，\(\Muon\) 享有 <strong>\(1.38\times\)</strong> 加速，<code>NAdamW</code> 也有 <strong>\(1.18\times\)</strong>——看起来矩阵优化器宛如降维打击；</li>
+        <li>放大到 \(300\text{M}\) 与 \(520\text{M}\)：\(\Muon\) 与 <code>SOAP</code> 降至 <strong>\(1.24\times\text{--}1.29\times\)</strong>，<code>NAdamW</code> 跌至 <strong>\(1.06\times\text{--}1.10\times\)</strong>；</li>
+        <li>再放大到 \(1.2\text{B}\)：\(\Muon\)、<code>SOAP</code> 与 <code>NAdamW</code> 几乎全部收敛到了 <strong>\(\approx 1.10\times\)</strong>！为什么加速比会随宽度衰减？一种合理解释是：在小模型（窄宽度、低秩表征瓶颈）上，梯度各奇异方向之间的条件数畸变极其剧烈，二阶/正交预条件化（SOAP/Muon）能瞬间撬开瓶颈；而当模型宽度增大、参数冗余度提高后，损失曲面条件数自然改善，且高倍过训（\(8\times\) Chinchilla）迫使所有优化器共同逼近不可约误差与模型容量上限，拉近了算力效率差距。</li>
+      </ul>
+    </li>
+    <li><strong>右图 · 520M 模型跨 Chinchilla 配比曲线（<code>1×, 2×, 4×, 8×</code>）</strong>：
+      <ul>
+        <li>尽管加速比随尺度收窄，但一个清晰的<strong>结构性分层</strong>依然稳固成立：图中三条<strong>实线（矩阵类优化器：\(\Muon\)、<code>SOAP</code>、<code>Kron</code>）</strong>在从 \(1\times\) 到 \(8\times\) Chinchilla 的所有过训比上，<strong>无一例外地一致压过三条虚线（标量逐元素优化器：\(\AdamW\)、<code>Mars</code>、<code>NAdamW</code>）</strong>（例如在 \(1\times\) 处 \(\approx 3.07\) vs \(\approx 3.11\)，在 \(8\times\) 处 \(\approx 2.900\) vs \(\approx 2.913\)）。</li>
+      </ul>
+    </li>
+  </ul>
+  <p><strong>陷阱 2 铁律</strong>：<em>“always check scaling with respect to compute and chinchilla ratios. These are often major confounders to performance!”</em> 算力规模 \(C\) 与过训比 \(D/N\) 是优化器评测中最大的两个混淆变量（Confounders）；只报单一规模单一点数的论文，永远不足以指导百亿级训练决策。</p>
+
+  <h3>4.3 陷阱 2.5（PDF p.41）：建立缩放律本身绝非易事——看似完美的幂律也会突然爆炸！</h3>
+  <p>如果说陷阱 1 和陷阱 2 还能靠“老老实实多尺度独立调参 + 拟合 IsoFLOPs 缩放曲线”来规避，那么幻灯片 p.41 放出的真实工业事故复盘，则直接把全场的警觉拉到了最高级别——<strong><code>Problem 2.5 – establishing scaling is nontrivial! Sometimes, a good looking scaling can blow up.</code></strong></p>
+
+  <p>这份触目惊心的案例来自 <strong>William Held 的 Delphi 博客</strong>（<a href="https://oa.williamheld.com/blog/delphi/"><code>https://oa.williamheld.com/blog/delphi/</code></a>），实验对象是一套在中小尺度上表现极其抢眼的组合配方：<strong><code>Cautious AdamC + Sqrt batch-size scaling of learning rates</code></strong>（谨慎版 AdamC 优化器 + 学习率按批量平方根 \(\eta \propto \sqrt{B}\) 缩放）。请按时间顺序回放这场从“教科书级完美”滑向“彻底炸毁”的外推灾难（PDF p.41 左右两图）：</p>
+  <ol>
+    <li><strong>拟合区间的梦幻表现（\(3\times 10^{18} \to 3\times 10^{20}\,\FLOPs\)，左图 + 右图虚线左侧）</strong>：团队横跨整整 <strong>2 个数量级</strong>算力，精心训练了 7 组 IsoFLOP 算力桶（\(3\times 10^{18}\)、\(9\times 10^{18}\)、\(1.8\times 10^{19}\)、\(3\times 10^{19}\)、\(9\times 10^{19}\)、\(1.8\times 10^{20}\)、\(3\times 10^{20}\,\FLOPs\)）。左图中的 7 条 Paloma macro loss 抛物线如教科书般圆润光滑；右图中这 7 个 IsoFLOP 最优点严丝合缝地钉在一条直直的幂律虚线上——任谁看到这张图，都会信心满满地签字放行百倍算力外推！</li>
+    <li><strong>留出验证第 1 站（\(10^{21}\,\FLOPs\)）</strong>：外推半个数量级，实测损失比幂律预测 <strong><code>0.8% worse</code></strong>——看起来只是微不足道的噪声，很容易被团队忽略。</li>
+    <li><strong>留出验证第 2 站（\(10^{22}\,\FLOPs\)）</strong>：再放大 10 倍，实测点已经明显抬离虚线，比预测 <strong><code>2.5% worse</code></strong>（实测 \(\approx 2.53\) vs 预测 \(\approx 2.46\)），裂痕开始肉眼可见！</li>
+    <li><strong>终极大尺度（\(10^{23}\,\FLOPs\)）</strong>：当真正烧下 \(10^{23}\,\FLOPs\) 时，图中只剩下一枚刺眼的棕色大 <strong><code>×</code></strong>，高悬在 Loss \(\approx 2.77\)（远高于幂律预测的 \(\approx 2.22\)），旁边写着四个令所有炼丹师脊背发凉的词：<strong><code>Run Diverged（训练发散爆炸）</code></strong>！</li>
+  </ol>
+
+  <div class="insight">
+    <span class="tag">机理侦破 · 为什么“平方根批缩放（\(\eta \propto \sqrt{B}\)）”在小尺度丝滑、到 \(10^{23}\,\FLOPs\) 却突然引爆？</span>
+    结合 Lecture 9 的临界批量公式 \(\epsilon_{\text{opt}}(B) = \frac{\epsilon_{\max}}{1 + \mathcal{B}_{\text{noise}}/B}\) 与二阶稳定性边界 \(\eta < 2 / \lambda_{\max}(H)\)，这场爆炸的数学机理其实一目了然：<br>
+    1. 在中小算力桶（\(10^{18}\text{--}10^{20}\,\FLOPs\)）里，批量 \(B\) 尚小，且学习率距离损失曲面的局部最大曲率上限（Edge of Stability, \(2/\lambda_{\max}\)）还有充足余量，按 \(\eta \propto \sqrt{B}\) 同步放大步长能有效对冲随机梯度噪声方差的下降，因此前 7 条 IsoFLOP 抛物线漂亮得无懈可击；<br>
+    2. 然而随着算力飙升 300 倍至 \(10^{23}\,\FLOPs\)，模型宽度同步扩大（在非完美参数化下最大特征值 \(\lambda_{\max}\) 上升或有效步长逼近稳定边界），同时批量 \(B\) 急剧膨胀，盲目套用 \(\eta \propto \sqrt{B}\) 不断推高学习率，终于在 \(10^{21} \to 10^{22}\,\FLOPs\) 触发了轻度振荡退化（<code>0.8% → 2.5% worse</code>），并在 \(10^{23}\,\FLOPs\) 彻底跨过稳定悬崖、引发梯度与损失雪崩发散！<br>
+    3. <strong>修复之道（p.41 底部注记）</strong>：Delphi 团队随后通过<strong>更严谨的参数化（如 \(\muP\) / 合理宽度缩放）+ 修正学习率-批量缩放规则 + 优化器稳定性改进</strong>彻底修复了这一外推崩溃。它给所有前沿实验室敲响了终极警钟：<strong>永远不要直接跨 3 个数量级“盲跳”押注大训练！必须在中间算力阶梯（\(10^{21}, 10^{22}\)）设置留出验证哨兵，一旦观察到相对幂律出现系统性向上弯折（如 \(0.8\% \to 2.5\%\)），立刻停机诊断稳定性，绝不能抱侥幸心理硬冲 \(10^{23}\)！</strong>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="优化器缩放三大致命陷阱全景图：调参偏差、尺度衰减与外推爆炸">
+      <rect x="0" y="0" width="840" height="330" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 5-3：优化器缩放研究的三大致命陷阱全景解剖（复现 PDF p.39–41）</text>
+
+      <!-- Trap 1: Hyperparameter Tuning Bias (p.39) -->
+      <rect x="20" y="44" width="258" height="242" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="149" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">陷阱 1：超参调优偏差（p.39）</text>
+      <text x="149" y="79" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#78705d">130M C4/EN：调好 AdamW 即抹平 2× 差距</text>
+
+      <rect x="52" y="90" width="212" height="142" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#ece6d8" stroke-width="0.7">
+        <line x1="105" y1="90" x2="105" y2="232"/>
+        <line x1="158" y1="90" x2="158" y2="232"/>
+        <line x1="211" y1="90" x2="211" y2="232"/>
+        <line x1="52" y1="126" x2="264" y2="126"/>
+        <line x1="52" y1="162" x2="264" y2="162"/>
+        <line x1="52" y1="198" x2="264" y2="198"/>
+      </g>
+      <!-- AdamW lr=6e-4 (slow brown curve) -->
+      <path d="M 88 94 Q 134 156 196 196 Q 230 208 252 210" fill="none" stroke="#8b5a2b" stroke-width="2"/>
+      <circle cx="252" cy="210" r="3" fill="#2b6cb0"/>
+      <!-- Mars (blue) & AdamW lr=8e-3 (red) -->
+      <path d="M 74 94 Q 106 164 148 222" fill="none" stroke="#3182ce" stroke-width="2"/>
+      <path d="M 68 94 Q 98 166 146 223" fill="none" stroke="#d62828" stroke-width="2.2"/>
+      <circle cx="146" cy="223" r="3.2" fill="#d62828"/>
+
+      <!-- Horizontal 2x speedup arrow -->
+      <line x1="138" y1="210" x2="245" y2="210" stroke="#2a251d" stroke-width="1.5" stroke-dasharray="3 2"/>
+      <polygon points="136,210 144,206 144,214" fill="#2a251d"/>
+      <rect x="148" y="176" width="110" height="28" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+      <text x="203" y="188" text-anchor="middle" font-family="sans-serif" font-size="8.2" font-weight="700" fill="#a1522c">调高 AdamW LR</text>
+      <text x="203" y="199" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#4d4736">6e-4 → 8e-3：自提 2×！</text>
+
+      <!-- Mini legend -->
+      <text x="156" y="106" font-family="sans-serif" font-size="8" fill="#8b5a2b">— AdamW (6e-4)</text>
+      <text x="156" y="118" font-family="sans-serif" font-size="8" font-weight="700" fill="#d62828">— AdamW (8e-3)</text>
+      <text x="156" y="130" font-family="sans-serif" font-size="8" fill="#3182ce">— Mars / NAdamW</text>
+
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="middle">
+        <text x="105" y="244">4k</text><text x="158" y="244">6k</text><text x="211" y="244">8k</text><text x="252" y="244">10k</text>
+      </g>
+      <text x="158" y="259" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#4d4736">Step（另：Lion 最优 wd≈0.6 ≠ 0.1）</text>
+      <text x="34" y="162" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#4d4736" transform="rotate(-90 34 162)">Loss</text>
+
+      <!-- Trap 2: Scale Dependence (p.40) -->
+      <rect x="291" y="44" width="258" height="242" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="420" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#605690">陷阱 2：算力尺度依赖（p.40）</text>
+      <text x="420" y="79" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#78705d">8× Chinchilla 下加速比随模型放大骤缩</text>
+
+      <rect x="326" y="90" width="210" height="142" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#ece6d8" stroke-width="0.7">
+        <line x1="340" y1="90" x2="340" y2="232"/>
+        <line x1="406" y1="90" x2="406" y2="232"/>
+        <line x1="454" y1="90" x2="454" y2="232"/>
+        <line x1="522" y1="90" x2="522" y2="232"/>
+        <line x1="326" y1="118" x2="536" y2="118"/>
+        <line x1="326" y1="147" x2="536" y2="147"/>
+        <line x1="326" y1="175" x2="536" y2="175"/>
+        <line x1="326" y1="204" x2="536" y2="204"/>
+      </g>
+      <!-- y map: 1.5->90, 1.0->220 (260px per 1.0 => 26px per 0.1) -->
+      <!-- AdamW baseline = 1.0 (y=220) -->
+      <line x1="340" y1="220" x2="522" y2="220" stroke="#d62828" stroke-width="1.6" stroke-dasharray="4 2"/>
+      <!-- Soap: 1.40(116), 1.24(158), 1.29(145), 1.10(194) -->
+      <polyline points="340,116 406,158 454,145 522,194" fill="none" stroke="#a6a614" stroke-width="2"/>
+      <!-- Muon: 1.38(121), 1.26(152), 1.25(155), 1.10(194) -->
+      <polyline points="340,121 406,152 454,155 522,194" fill="none" stroke="#e67e22" stroke-width="2.2"/>
+      <!-- NAdamW: 1.18(173), 1.06(204), 1.10(194), 1.10(194) -->
+      <polyline points="340,173 406,204 454,194 522,194" fill="none" stroke="#7e57c2" stroke-width="1.6" stroke-dasharray="3 2"/>
+
+      <g>
+        <circle cx="340" cy="116" r="2.8" fill="#a6a614"/><circle cx="522" cy="194" r="3.2" fill="#e67e22"/>
+        <circle cx="340" cy="121" r="2.8" fill="#e67e22"/><circle cx="406" cy="152" r="2.6" fill="#e67e22"/>
+        <circle cx="454" cy="155" r="2.6" fill="#e67e22"/>
+      </g>
+
+      <rect x="392" y="96" width="138" height="34" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="0.9"/>
+      <text x="461" y="110" text-anchor="middle" font-family="sans-serif" font-size="8.2" font-weight="700" fill="#605690">Muon / SOAP 加速比：</text>
+      <text x="461" y="122" text-anchor="middle" font-family="sans-serif" font-size="8.2" fill="#4d4736">1.4× (130M) → 1.1× (1.2B)</text>
+
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="middle">
+        <text x="340" y="244">130M</text><text x="406" y="244">300M</text><text x="454" y="244">520M</text><text x="522" y="244">1.2B</text>
+      </g>
+      <g font-family="monospace" font-size="7.8" fill="#78705d" text-anchor="end">
+        <text x="322" y="120">1.4</text><text x="322" y="172">1.2</text><text x="322" y="223">1.0</text>
+      </g>
+      <text x="431" y="259" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#4d4736">Model Size（必测 C 与 Chinchilla 比）</text>
+
+      <!-- Trap 2.5: Deceptive Scaling Blow-Up (p.41) -->
+      <rect x="562" y="44" width="258" height="242" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="691" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#c0392b">陷阱 2.5：完美外推突然爆炸（p.41）</text>
+      <text x="691" y="79" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#78705d">Delphi：Cautious AdamC + √B 缩放</text>
+
+      <rect x="596" y="90" width="212" height="142" fill="#faf8f3" stroke="#e5dfd0"/>
+      <!-- Shaded extrapolation region -->
+      <rect x="696" y="90" width="112" height="142" fill="#fbf0e5" opacity="0.65"/>
+      <line x1="696" y1="90" x2="696" y2="232" stroke="#78705d" stroke-width="1.2" stroke-dasharray="4 3"/>
+      <text x="670" y="102" text-anchor="middle" font-family="sans-serif" font-size="8" font-weight="700" fill="#1f5a4c">← 完美拟合</text>
+      <text x="742" y="102" text-anchor="middle" font-family="sans-serif" font-size="8" font-weight="700" fill="#a1522c">外推留出验证 →</text>
+
+      <!-- Power-law dashed line from (608, 108) to (794, 224) -->
+      <line x1="608" y1="108" x2="794" y2="224" stroke="#8b5a2b" stroke-width="1.6" stroke-dasharray="4 3"/>
+
+      <!-- Fit points hugging line -->
+      <g fill="#8b5a2b">
+        <circle cx="608" cy="108" r="3"/><circle cx="628" cy="121" r="3"/><circle cx="645" cy="131" r="3"/>
+        <circle cx="664" cy="143" r="3"/><circle cx="680" cy="153" r="3"/><circle cx="690" cy="159" r="3"/>
+      </g>
+      <!-- Held-out 10^21 (0.8% worse) -->
+      <circle cx="722" cy="177" r="3.4" fill="#b7791f"/>
+      <text x="734" y="170" font-family="sans-serif" font-size="7.8" fill="#7c5400">+0.8%</text>
+      <!-- Held-out 10^22 (2.5% worse) -->
+      <circle cx="758" cy="193" r="3.6" fill="#c05621"/>
+      <text x="756" y="212" text-anchor="middle" font-family="sans-serif" font-size="7.8" font-weight="700" fill="#c05621">+2.5%</text>
+      <!-- 10^23 Run Diverged! -->
+      <g stroke="#c0392b" stroke-width="2.6" stroke-linecap="round">
+        <line x1="788" y1="166" x2="798" y2="176"/>
+        <line x1="798" y1="166" x2="788" y2="176"/>
+      </g>
+      <text x="766" y="154" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#c0392b">Run Diverged!</text>
+      <line x1="774" y1="158" x2="790" y2="168" stroke="#c0392b" stroke-width="1"/>
+
+      <g font-family="monospace" font-size="7.8" fill="#78705d" text-anchor="middle">
+        <text x="628" y="244">10¹⁹</text><text x="676" y="244">10²⁰</text><text x="722" y="244">10²¹</text><text x="758" y="244">10²²</text><text x="793" y="244">10²³</text>
+      </g>
+      <g font-family="monospace" font-size="7.8" fill="#78705d" text-anchor="end">
+        <text x="592" y="110">3.8</text><text x="592" y="168">3.0</text><text x="592" y="226">2.2</text>
+      </g>
+      <text x="702" y="259" text-anchor="middle" font-family="sans-serif" font-size="9.2" font-weight="700" fill="#4d4736">Compute (FLOPs) · Paloma Loss</text>
+
+      <!-- Bottom synthesis bar -->
+      <text x="420" y="313" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">工业铁律：独立调参消偏差（陷阱 1）→ 多尺度测斜率防缩水（陷阱 2）→ 阶梯留出校验防爆炸（陷阱 2.5）</text>
+    </svg>
+    <div class="diagram-cap">图 5-3：综合复现幻灯片 p.39–41 的三大优化器缩放陷阱。左图（陷阱 1，Wen+ 2025）展示未调优 \(\AdamW\) 基线制造的假 2× 加速；中图（陷阱 2，Wen+ 2025）展示 \(\Muon\)/<code>SOAP</code> 在 \(8\times\) Chinchilla 下加速比随规模从 \(1.4\times\) 收敛至 \(1.1\times\)；右图（陷阱 2.5，William Held Delphi）展示看似完美的前 7 个 IsoFLOP 桶在 \(10^{21}\to 10^{22}\) 出现裂痕并在 \(10^{23}\,\FLOPs\) 彻底发散爆炸的真实案例。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=38">PDF p.38</a> <a class="chip" href="../../lecture_11.pdf#page=39">PDF p.39</a> <a class="chip" href="../../lecture_11.pdf#page=40">PDF p.40</a> <a class="chip" href="../../lecture_11.pdf#page=41">PDF p.41</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-practitioner-checklist">5 · 优化器评测与超参缩放的“反欺骗”审稿清单</h2>
+
+  <p>当你今后自己设计新优化器、评审顶会论文，或者在团队里决定要不要把主力预训练从 \(\AdamW\) 切换到新方案时，把下面这张由 p.31–41 提炼出的<strong>五维审稿清单</strong>贴在屏幕旁，足以过滤掉市面上 90% 的无效宣传：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>审查维度</th>
+        <th>常见伪科学写法（红灯）</th>
+        <th>黄金工业标准（绿灯）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. 基线超参公平性</strong></td>
+        <td>在 130M 模型上给 \(\AdamW\) 套用 7B 默认 <code>lr=6e-4</code>，或所有优化器共用 <code>wd=0.1</code></td>
+        <td>对所有候选与基线优化器独立扫描 \((\log \eta, \log B, \lambda)\)，验证各自处于凸碗谷底（如 \(\AdamW\) <code>8e-3</code>、<code>Lion</code> <code>wd=0.6</code>）</td>
+      </tr>
+      <tr>
+        <td><strong>2. 超参缩放自变量</strong></td>
+        <td>偏离 Chinchilla 配比（如 \(200\text{:}1\) 过训）仍硬套单变量算力公式 \(C^{\alpha}\)</td>
+        <td>区分 \(N\) 与 \(D\) 的解耦作用（如 Step Law \(\Bopt(D)\)），并显式校验所用调度器（Cosine vs \(\WSD\)）对 \(\lropt(D)\) 斜率的影响</td>
+      </tr>
+      <tr>
+        <td><strong>3. 算力与过训比矩阵</strong></td>
+        <td>只在 124M NanoGPT 单一配比上报一次壁钟时间加速比</td>
+        <td>至少跨越 3 个模型量级（如 \(150\text{M}\to 500\text{M}\to 1.5\text{B}+\)）及多个 Chinchilla 比（\(1\times, 4\times, 8\times\)），汇报等价算力加速比的变化斜率</td>
+      </tr>
+      <tr>
+        <td><strong>4. 墙上时间与显存账本</strong></td>
+        <td>只按 Step 数对比损失，隐瞒二阶矩阵求逆带来的 2× 每步耗时与显存翻倍</td>
+        <td>同步披露 <code>ms/step</code>（如 p.38 中 SOAP <code>301 ms</code> vs \(\Muon\) <code>142 ms</code> vs \(\Adam\) <code>139 ms</code>）、总 \(\FLOPs\) 与优化器状态显存开销</td>
+      </tr>
+      <tr>
+        <td><strong>5. 阶梯外推与防爆哨兵</strong></td>
+        <td>用 \(10^{18}\text{--}10^{20}\) 完美曲线直接盲跳 \(10^{23}\,\FLOPs\)</td>
+        <td>在中间算力阶梯（\(10^{21}, 10^{22}\)）做留出验证，严密监控相对预测偏差（警惕 \(0.8\% \to 2.5\%\) 抬升）与注意力 logit / 梯度范数上界</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">承上启下 · 谁通过了这五道魔鬼审查？</span>
+    在看清了无数“伪 2× 加速优化器”倒在这三大陷阱之下后，一个名字却以极低的每步额外开销（<code>142 ms</code> vs <code>139 ms</code>）、清晰的矩阵算子几何原理，以及从 NanoGPT 到 <strong>1T 万亿参数 Kimi K2</strong> 的硬核实战战绩脱颖而出——那就是 <strong>\(\Muon\)（MomentUm Orthogonalized by Newton-schulz）</strong>！下一模块，我们就把 \(\Muon\) 从奇异值分解一路拆解到万亿级 QK-Clip 稳定机制。
+  </div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-quiz">6 · 分层自测题</h2>
+  <p>先独立完成推导与数值计算，再点击展开核对参考解答。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [概念与结构辨析] 为什么在 StepFun（2025）p.33 的七大超参缩放律对比中，DeepSeek Law（相对误差 \(9.26\)‰）和 OpenAI Law（\(9.51\)‰）的误差几乎是 Step Law（\(0.94\)‰）的 10 倍？请从“自变量耦合”与“过训时代失配”两个角度解释。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        1. <strong>DeepSeek Law 的算力耦合盲区</strong>：DeepSeek 把最优超参写成总算力 \(C = 6ND\) 的单变量幂律（\(\lropt \propto C^{-0.125}\)，\(\Bopt \propto C^{0.3271}\)）。当 \(N\) 与 \(D\) 偏离固定 Chinchilla 比例时（例如相同总算力 \(C\) 下“小模型重度过训”与“大模型欠训”），DeepSeek 只能给出完全相同的超参建议；但实际上 \(\lropt\) 强烈反向依赖模型宽度（\(N^{-0.713}\)），而 \(\Bopt\) 几乎纯粹由数据量决定（\(D^{0.571}\)），把 \(N\) 和 \(D\) 强行揉进单一变量 \(C\) 必然在非 Chinchilla 区域产生系统性漂移。<br>
+        2. <strong>OpenAI Law 的双重局限</strong>：其学习率公式只含 \(\log(N)\) 对数线性项（在大尺度甚至会跌成负数，且完全忽略 \(D\)）；其批量公式 \(\Bopt \propto \mathcal{L}^{-4.76}\) 高度依赖目标验证损失的绝对数值，一旦语料分布或词表变化导致损失基线偏移，预测批大小立刻大幅失真。Step Law 彻底解耦 \((N, D)\)，从而在宽广的 \((N, D)\) 平面上把相对损失误差压低至 <strong>\(0.94\)‰</strong>。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [定量计算与调度反思] 套用 Step Law（\(\lropt = 1.79 N^{-0.713} D^{0.307}\)，\(\Bopt = 0.58 D^{0.571}\)）与 DeepSeek Law（\(\lropt = 0.3188 C^{-0.1250}\)，\(\Bopt = 0.2920 C^{0.3271}\)，取 \(C = 6ND\)），分别计算以下两种 \(7\text{B}\) 训练场景下的推荐超参：(a) 标准 20:1 Chinchilla 训练（\(N = 7\times 10^9, D = 1.4\times 10^{11}\)）；(b) 200:1 推理最优过训（\(N = 7\times 10^9, D = 1.4\times 10^{12}\)）。对比两套公式在 (a)→(b) 时对学习率给出的<strong>截然相反方向</strong>，并结合 p.36 讨论如果改用 \(\WSD\) 调度该如何谨慎取舍。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) \(7\text{B} \times 140\text{B}\)（\(20\text{:}1\)，\(C = 5.88\times 10^{21}\,\FLOPs\)）</strong>：<br>
+        • <strong>Step Law</strong>：\(\lropt = 1.79 \times (7\times 10^9)^{-0.713} \times (1.4\times 10^{11})^{0.307} \approx \mathbf{4.52\times 10^{-4}}\)；\(\Bopt = 0.58 \times (1.4\times 10^{11})^{0.571} \approx \mathbf{1.34\times 10^6\text{ tokens}}\)（1.34M）。<br>
+        • <strong>DeepSeek Law</strong>：\(\lropt = 0.3188 \times (5.88\times 10^{21})^{-0.125} \approx \mathbf{6.06\times 10^{-4}}\)；\(\Bopt = 0.2920 \times (5.88\times 10^{21})^{0.3271} \approx \mathbf{3.86\times 10^6\text{ tokens}}\)（3.86M）。<br><br>
+        <strong>(b) \(7\text{B} \times 1.4\text{T}\)（\(200\text{:}1\)，\(C = 5.88\times 10^{22}\,\FLOPs\)，数据量扩 10 倍）</strong>：<br>
+        • <strong>Step Law</strong>：由于 \(10^{0.307} \approx 2.028\)、\(10^{0.571} \approx 3.724\)，推荐学习率反而<strong>翻倍上升</strong>至 \(\lropt \approx \mathbf{9.17\times 10^{-4}}\)，批大小升至 \(\Bopt \approx \mathbf{5.00\times 10^6\text{ tokens}}\)（5.00M）。<br>
+        • <strong>DeepSeek Law</strong>：由于总算力增 10 倍，推荐学习率<strong>下降 25%</strong>至 \(\lropt \approx 6.06\times 10^{-4} \times 10^{-0.125} \approx \mathbf{4.54\times 10^{-4}}\)，批大小升至 \(\Bopt \approx \mathbf{8.19\times 10^6\text{ tokens}}\)（8.19M）。<br><br>
+        <strong>调度器取舍（PDF p.36 警示）</strong>：Step Law 的 \(D^{+0.307}\) 正指数建立在<strong>余弦退火调度</strong>之下；如果目标 \(7\text{B} \times 1.4\text{T}\) 训练采用的是 <strong>\(\WSD\) 恒定平台调度</strong>（如 InternLM Zhou+ 2026 所指出的脆弱性），直接把恒定平台学习率从 \(4.5\times 10^{-4}\) 翻倍拉高到 \(9.2\times 10^{-4}\) 极易在长程稳定期后期引发发散！实战中应保留 Step Law 稳健的批大小缩放（\(\approx 5\text{M}\)），而学习率应在小规模 \(\WSD\) 代理实验上复核，通常取更保守的平稳或微降值。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [审稿实战诊断] 你审到一篇投稿，声称其新优化器 <code>SuperOpt</code> 在 \(130\text{M}\) Transformer 预训练上比 \(\AdamW\) 快 <strong>2.1×</strong>。细看附录发现：作者为 <code>SuperOpt</code> 网格搜索了 12 个学习率和 5 个权重衰减，而 \(\AdamW\) 基线直接沿用了 GPT-3 论文中的 <code>lr = 6e-4, wd = 0.1</code>；此外作者还对比了 <code>Lion</code>，同样统一固定 <code>wd = 0.1</code>。请结合 Wen et al. (2025)（PDF p.39）写出精准的拒稿评审意见。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>评审意见（Major Revision / Reject）—— 存在严重的“陷阱 1：超参数调优偏差”</strong>：<br>
+        1. <strong>\(\AdamW\) 基线被严重欠调（Strawman Baseline）</strong>：在 \(130\text{M}\) 规模下，沿用大模型默认的 <code>lr = 6e-4</code> 比该尺度真实最优学习率低了超过一个数量级。正如 Wen et al. (2025) 在 C4/EN 130M 基准上证实的，仅仅将 \(\AdamW\) 的学习率从 <code>6e-4</code> 调优到 <code>8e-3</code>，\(\AdamW\) 自身就能获得 <strong>2× 收敛加速</strong>（步数从 10,000 减半至 5,000）。因此，<code>SuperOpt</code> 宣称的 2.1× 提速极可能完全源自对 \(\AdamW\) 的欠调。<br>
+        2. <strong><code>Lion</code> 对比存在权重衰减错配</strong>：不同优化器的有效正则化强度与学习率尺度不同。Wen et al. (2025) 明确显示，\(\AdamW\) 的最优 <code>wd = 0.1</code>，而 <code>Lion</code> 的最优 <code>wd ≈ 0.6</code>；把 <code>Lion</code> 锁死在 <code>wd = 0.1</code> 会人为导致其损失暴涨（约 \(+0.027\)），对比完全不公平。<br>
+        3. <strong>整改要求</strong>：必须为 \(\AdamW\)、<code>Lion</code> 与 <code>SuperOpt</code> 分配<strong>完全等价的独立超参搜索预算</strong>（覆盖 LR 与 WD），并至少扩展至 \(500\text{M}\text{--}1.2\text{B}\) 及多组 Chinchilla 配比验证加速比是否随规模衰减（陷阱 2）。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [尺度衰减与混淆变量] 观察幻灯片 p.40 两张图：(a) 为什么在 \(8\times\) Chinchilla 下，\(\Muon\) 和 <code>SOAP</code> 相对 \(\AdamW\) 的加速比从 \(130\text{M}\) 的 \(\approx 1.4\times\) 滑落到了 \(1.2\text{B}\) 的 \(\approx 1.1\times\)？(b) 在 \(1.2\text{B}\) 规模下“仅剩 \(1.1\times\) 算力加速”，这是否意味着矩阵优化器在千亿级训练中毫无价值？请结合工业成本算一笔经济账。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 加速比随规模与高过训比收窄的原因</strong>：小模型（\(130\text{M}\)）宽度窄、容量紧，梯度矩阵的条件数畸变更为极端，矩阵预条件化/正交化（\(\Muon\)/<code>SOAP</code>）能带来巨大的早期优化增益；随着模型变宽（\(1.2\text{B}\)），表征冗余度上升使损失曲面局部条件数自然改善，且在高达 \(8\times\) Chinchilla 的深度过训区，所有优化器都贴近模型容量与数据熵极限，压缩了相对加速倍数。<br><br>
+        <strong>(b) 工业经济账</strong>：绝不意味着毫无价值！对于一次耗资 <strong>5,000 万美元</strong>算力的前沿万亿模型预训练而言，只要新优化器的每步墙上时间开销极低（例如 \(\Muon\) 仅比 \(\AdamW\) 慢 \(\approx 2\%\)，而非 <code>SOAP</code> 早期实现的 \(2\times\) 慢），哪怕在万亿尺度上只保留 <strong>\(1.10\times\)（节省 9% 总算力）</strong>的真实净加速，就直接对应 <strong>450 万美元</strong>的真金白银节省与数周的集群排期压缩！关键在于绝不能轻信 \(130\text{M}\) 的 \(1.4\times\) 幻觉，而要以大尺度净收益（扣除墙上耗时开销后）为准。
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [事故复盘与工程防线] 在 William Held 的 Delphi 案例（PDF p.41）中，团队在 \(3\times 10^{18}\) 到 \(3\times 10^{20}\,\FLOPs\) 之间做出了 7 条极其干净的 IsoFLOP 抛物线，为何最终在 \(10^{23}\,\FLOPs\) 上依然遭遇了 <code>Run Diverged</code>？假设你是该千卡集群的训练负责人，在看到 \(10^{21}\)（<code>0.8% worse</code>）和 \(10^{22}\)（<code>2.5% worse</code>）两个留出验证点时，你会采取哪三条具体的工程止损与排障措施？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>爆炸根因</strong>：配方采用 <code>Cautious AdamC + Sqrt batch-size scaling of learning rates</code>（\(\eta \propto \sqrt{B}\)）。在 \(10^{18}\text{--}10^{20}\,\FLOPs\) 小尺度时，学习率远低于局部曲率稳定阈值 \(2/\lambda_{\max}\)，因此 7 个桶完美贴合幂律；但跨 2–3 个数量级放大到 \(10^{23}\,\FLOPs\) 后，批大小与模型宽度剧增导致按 \(\sqrt{B}\) 外推的学习率越过了优化稳定性悬崖（Edge of Stability），触发振荡与彻底发散。<br><br>
+        <strong>三条具体工程防线</strong>：<br>
+        1. <strong>立即熔断，禁止直跳 \(10^{23}\)</strong>：从 \(10^{21}\) 的 <code>+0.8%</code> 扩大到 \(10^{22}\) 的 <code>+2.5%</code> 已经呈现明确的系统性上翘（非随机噪声！），这正是优化动力学逼近失稳边界的强烈预警，必须暂停终极全量训练；<br>
+        2. <strong>重检超参缩放律与参数化</strong>：摒弃无上界的 \(\eta \propto \sqrt{B}\) 盲目外推，改用宽度感知参数化（\(\muP\) 或模块 3/5 的独立解耦缩放律），在 \(10^{22}\,\FLOPs\) 附近做窄范围学习率回退扫描（例如降 LR 2×、校验梯度裁剪与权重衰减解耦），核查能否把 <code>+2.5%</code> 偏差压回幂律线上；<br>
+        3. <strong>增加内部动力学遥测探针</strong>：不仅盯最终验证 Loss，还须实时监控各层激活范数、注意力最大 Logit（预防如模块 6 中 Kimi K2 遇到的 logit 爆炸）、梯度信噪比与更新相对权重范数比 \(\|\Delta W\| / \|W\|\)，确保跨越数量级时内部尺度保持不变。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_04.html"><span class="dir">← 上一模块</span>4 · 2024–2025 前沿大模型缩放配方全景对比</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>6 · Muon 优化器深度剖析：矩阵正交化与万亿级缩放</a>
+  </div>
+
+</div></main>
+</body>
+</html>

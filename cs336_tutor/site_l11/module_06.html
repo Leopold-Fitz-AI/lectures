@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · Muon 优化器深度剖析：矩阵正交化与万亿级缩放 · CS336 Lecture 11 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L11</a><span>缩放实战与细节深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 开源大模型缩放配方深解</div>
+    <a href="module_01.html">1 · 从理论到实战：MiniCPM 与 μP 超参稳定化</a>
+    <a href="module_02.html">2 · WSD 学习率调度与 MiniCPM 的高配比发现</a>
+    <a href="module_03.html">3 · DeepSeek 缩放配方：无 μP 实证拟合与精准预测</a>
+    <a href="module_04.html">4 · 2024–2025 前沿大模型缩放配方全景对比</a>
+    <div class="nav-group">第二部分 · 优化器缩放科学、StepFun 与 Muon</div>
+    <a href="module_05.html">5 · StepFun 实证研究与优化器缩放三大陷阱</a>
+    <a href="module_06.html" class="active">6 · Muon 优化器深度剖析：矩阵正交化与万亿级缩放</a>
+    <div class="nav-group">第三部分 · 最大更新参数化（μP）推导与工程总复盘</div>
+    <a href="module_07.html">7 · 最大更新参数化（μP）数学第一性原理推导</a>
+    <a href="module_08.html">8 · μP 现代鲁棒性边界与工业缩放总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 11 (Tatsu Hashimoto)<br><a href="../../lecture_11.pdf">原始 PDF · 58 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">CS336 · Lecture 11 · 模块 6（PDF p.42–43）</div>
+  <h1>\(\Muon\) 优化器深度剖析：矩阵正交化与万亿级缩放</h1>
+  <p class="lede">十余年来，从 GPT-2 到 LLaMA 3、DeepSeek-V3，大语言模型预训练几乎清一色由 \(\AdamW\) 统领天下。无数号称颠覆 \(\AdamW\) 的新优化器，要么因为每步求逆开销太重（如二阶预条件器），要么像模块 5 揭示的那样在真正放大后原形毕露。然而从 2024 年底 Keller Jordan 的 <strong>NanoGPT Speedrun</strong> 出圈，到 2025 年月之暗面（Moonshot AI）先后推出 <strong>Moonlight（3B/16B MoE）</strong> 与 <strong>万亿参数 Kimi K2（15.5T tokens 零 Loss Spike！）</strong>，<strong>\(\Muon\)（MomentUm Orthogonalized by Newton-schulz）</strong>成为了近十年来第一个真正跑通万亿级工业预训练的矩阵结构感知优化器。本模块虽仅对应 2 页精炼的幻灯片（PDF p.42–43），我们将为你做一次彻底的<strong>导师级全栈深挖</strong>：从谱范数最速下降的 4 行严格证明，到五次 Newton-Schulz 奇多项式的逐迭代数值追踪与 BF16 Tensor Core 算力账本，再到 Moonlight 的 RMS 匹配与 Kimi K2 的 MuonClip（QK-Clip）防爆秘钥。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页目录</div>
+    <ol>
+      <li><a href="#sec-matrix-geometry">从标量几何到矩阵算子几何：谱范数最速下降第一性原理（PDF p.42）</a></li>
+      <li><a href="#sec-newton-schulz">Newton-Schulz 五次奇多项式迭代：5 次 BF16 矩阵乘取代昂贵 SVD（PDF p.42）</a></li>
+      <li><a href="#sec-moonlight-scaling">工业级缩放配方：参数路由、Moonlight RMS 匹配与显存红利（PDF p.42–43）</a></li>
+      <li><a href="#sec-empirical-evidence">三层实证证据全景：NanoGPT、受控缩放研究与 Kimi K2 万亿级 MuonClip（PDF p.43）</a></li>
+      <li><a href="#sec-balanced-verdict">导师总评：主流优化器全景对照与通往 \(\muP\) 的理论合流</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-matrix-geometry">1 · 从标量几何到矩阵算子几何：谱范数最速下降第一性原理（PDF p.42）</h2>
+
+  <p>在写下任何一行算法代码之前，请先停下来思考一个被整个深度学习界习以为常了十年的底层假设：<strong>\(\SGD\) 与 \(\AdamW\) 究竟把 Transformer 里的权重矩阵 \(W \in \mathbb{R}^{m \times n}\) 当成了什么？</strong></p>
+
+  <p>答案令人意外——它们把 \(W\) 当成了一根毫无结构的<strong>扁平一维长向量</strong> \(\operatorname{vec}(W) \in \mathbb{R}^{mn}\)！当你把一个线性映射 \(h_{\text{out}} = W h_{\text{in}}\) 的权重拆散成几千万个互不相干的标量并分别做更新时，优化器完全看不见矩阵的行-列耦合结构、奇异值谱以及它作为<strong>线性算子（Linear Operator）</strong>的真实几何意义。</p>
+
+  <h3>1.1 三种范数，三种优化器：最速下降的统一几何视角</h3>
+  <p>几乎所有一阶优化器都可以写成同一个变分问题——在给定某种“步长信任域范数 \(\|\Delta\| \le \eta\)”的约束下，最小化一阶线性化损失增量 \(\langle B_t, \Delta \rangle = \tr(B_t^\top \Delta)\)（其中 \(B_t\) 为动量累积梯度）：</p>
+
+  <div class="formula">\[
+    \Delta_t^* \;=\; \arg\min_{\|\Delta\| \le \eta} \langle B_t, \Delta \rangle
+  \]<small>仅仅改变信任域所用的范数 \(\|\cdot\|\)，就会瞬间衍生出三种截然不同的优化器家族：</small></div>
+
+  <ol>
+    <li><strong>欧几里得 / Frobenius 范数（\(\Frob{\Delta} \le \eta\)）\(\Longrightarrow\) 动量 \(\SGD\)</strong>：
+      \[\Delta_{\SGD} = -\eta \frac{B_t}{\Frob{B_t}}\]
+      其致命缺陷是<strong>奇异值严重马太效应</strong>：语言模型中高频词与常见语法结构会在梯度动量 \(B_t = U S V^\top\) 中制造出极度畸高的头几个主奇异值（\(\sigma_1 \gg \sigma_2 \gg \dots \gg \sigma_r\)）。按 Frobenius 范数更新时，几乎全部更新能量都被前几个主方向垄断，代表长尾知识、罕见推理模式的微小奇异方向彻底“饿死”！</li>
+    <li><strong>逐元素无穷范数（\(\|\Delta\|_\infty = \max_{i,j} |\Delta_{ij}| \le \eta\)）\(\Longrightarrow\) SignSGD / \(\AdamW\)（近似）</strong>：
+      \[\Delta_{\text{Sign}} = -\eta \operatorname{sign}(B_t)\]
+      \(\AdamW\) 通过二阶动量 \(\sqrt{v_t}\) 逐元素归一化梯度，本质上把每个坐标的步长都压平到 \(\approx \eta\)（相当于带平滑记忆的 \(\ell_\infty\) 最速下降）。它确实比 \(\SGD\) 强得多，但它依然是<strong>坐标轴绑定的（Coordinate-Dependent）</strong>：如果把隐藏层激活做一次正交旋转，矩阵的算子作用完全不变，但 \(\AdamW\) 的更新方向却面目全非；更重要的是，即使逐元素幅度都被拉平，矩阵 \(B_t\) 的真实奇异谱依然高度低秩（条件数高达 \(10^2\text{--}10^4\)），导致大量特征子空间更新极其缓慢！</li>
+    <li><strong>矩阵谱范数 / 算子范数（\(\opnorm{\Delta} = \sigma_{\max}(\Delta) \le \eta\)）\(\Longrightarrow\) \(\Muon\)！</strong>
+      为什么谱范数才是神经网络隐藏层线性算子的<strong>天然几何范数</strong>？因为对任意输入激活 \(h_{\text{in}}\)，权重更新 \(\Delta W\) 所引起的输出激活变化严格受谱范数控制：
+      \[\|\Delta W \cdot h_{\text{in}}\|_2 \;\le\; \opnorm{\Delta W}\,\|h_{\text{in}}\|_2\]
+      要想在“不炸毁下一层激活”的前提下，让每一步权重更新榨出最大的一阶损失下降量，最优解正是对动量矩阵 \(B_t = U S V^\top\) 做<strong>极分解正交化（Polar Decomposition / Matrix Sign）</strong>！</li>
+  </ol>
+
+  <h3>1.2 四行严格证明：为什么谱范数最速下降的唯一解是 \(O_t = U V^\top\)？</h3>
+  <p>设动量矩阵 \(B_t \in \mathbb{R}^{m \times n}\) 的紧奇异值分解（Compact SVD）为 \(B_t = U S V^\top\)，其中 \(S = \operatorname{diag}(\sigma_1, \dots, \sigma_r)\)（\(\sigma_i > 0\)），\(U \in \mathbb{R}^{m\times r}, V \in \mathbb{R}^{n\times r}\) 满足 \(U^\top U = V^\top V = I_r\)。对任意满足 \(\opnorm{\Delta} \le \eta\) 的矩阵更新 \(\Delta\)，由 <strong>von Neumann 迹不等式</strong>（即核范数与谱范数的对偶性）立得：</p>
+
+  <div class="formula">\[
+    \langle B_t, \Delta \rangle
+    \;=\; \tr(B_t^\top \Delta)
+    \;\ge\; -\|B_t\|_* \cdot \opnorm{\Delta}
+    \;=\; -\left(\sum_{i=1}^{r} \sigma_i\right) \eta
+  \]<small>何时精准取到下界等号？令 \(\Delta^* = -\eta\, U V^\top\)：一方面，\(\opnorm{\Delta^*} = \eta \opnorm{U V^\top} = \eta\)（严格落在信任域边界上）；另一方面，代入内积立刻得 \(\tr(B_t^\top \Delta^*) = -\eta \tr(V S U^\top U V^\top) = -\eta \tr(S) = -\eta \sum_{i=1}^{r} \sigma_i\)，<strong>严丝合缝取到全局最小值！</strong></small></div>
+
+  <p>看看 \(B_t = U S V^\top \;\longmapsto\; O_t = U V^\top\) 在几何上施展了什么魔法：它把动量矩阵的<strong>全部非零奇异值强制压平为 \(1\)</strong>（\(S \mapsto I_r\)），同时完整保留了左、右奇异方向 \(U\) 与 \(V\)！这意味着：</p>
+  <ul>
+    <li><strong>抑制高频主方向霸权</strong>：原本大出 100 倍的头部奇异值被硬生生削到 \(1\)，不再把整层权重的更新额度独占；</li>
+    <li><strong>唤醒长尾罕见子空间</strong>：原本只有 \(0.01\) 的尾部奇异方向被一举放大 100 倍拉升至 \(1\)，让模型在每一步都沿着所有正交特征子空间齐头并进地学习！</li>
+  </ul>
+
+  <h3>1.3 幻灯片 p.42 原版算法精读（Algorithm 2 Muon）</h3>
+  <p>对照幻灯片 p.42 左侧的 <strong>Algorithm 2 Muon</strong>，整个优化器的核心逻辑干净得令人惊叹（全篇仅 6 行核心循环）：</p>
+
+  <div class="formula formula-code">
+    <strong>Algorithm 2 · Muon</strong>（PDF p.42，Require: Learning rate \(\eta\), momentum \(\mu\)）<br>
+    1: Initialize \(B_0 \leftarrow 0\)<br>
+    2: <strong>for</strong> \(t = 1, \dots\) <strong>do</strong><br>
+    3: &nbsp;&nbsp;&nbsp;&nbsp;Compute gradient \(G_t \leftarrow \nabla_\theta \mathcal{L}_t(\theta_{t-1})\)<br>
+    4: &nbsp;&nbsp;&nbsp;&nbsp;\(B_t \leftarrow \mu B_{t-1} + G_t\) &nbsp;&nbsp;<em>（注：Keller Jordan 原版实现常启用 Nesterov 前瞻 \(B_t^{\text{nes}} = G_t + \mu B_t\)）</em><br>
+    5: &nbsp;&nbsp;&nbsp;&nbsp;\(O_t \leftarrow \operatorname{NewtonSchulz5}(B_t)\) &nbsp;&nbsp;<em>（近似正交化 \(U S V^\top \mapsto U V^\top\)）</em><br>
+    6: &nbsp;&nbsp;&nbsp;&nbsp;Update parameters \(\theta_t \leftarrow \theta_{t-1} - \eta O_t\) &nbsp;&nbsp;<em>（大规模版加解耦 WD 与 RMS 缩放，见第 3 节）</em><br>
+    7: <strong>end for</strong><br>
+    8: <strong>return</strong> \(\theta_t\)
+  </div>
+
+  <div class="note">
+    <span class="tag">细节点拨 · 幻灯片 p.42 底部的一处拼写小瑕</span>
+    细心的同学看幻灯片 p.42 底部说明时会注意到：Algorithm 2 框内第 5 行拼写为正确的 <code>NewtonSchulz5</code>（源自德国数学家 <strong>Günther Schulz</strong>, 1933），而底部小字手误多打了一个 <code>t</code> 写作 <code>NewtonSchultz</code>。写论文与代码时请统一使用标准拼写 <strong>Newton-Schulz</strong>。
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=42">PDF p.42</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-newton-schulz">2 · Newton-Schulz 五次奇多项式迭代：5 次 BF16 矩阵乘取代昂贵 SVD（PDF p.42）</h2>
+
+  <p>既然极分解正交化 \(B_t = U S V^\top \mapsto U V^\top\) 在几何上如此优雅，为什么以前没人把 SVD 塞进大模型优化器？因为<strong>精确 SVD 是 GPU 硬件的头号天敌</strong>！对一个 \(4096 \times 4096\) 的矩阵做精确 SVD，依赖高度串行的 Householder 双对角化与 QR 迭代，几乎吃不满 H100/B200 的 Tensor Core，而且必须在 FP32 下运行，单步优化器耗时动辄比整个前向+反向传播还要慢几倍！</p>
+
+  <p><strong>\(\Muon\) 真正的工程灵魂</strong>，就在于用短短 <strong>5 步纯矩阵乘法（BF16 Tensor Core 满速狂飙！）</strong> 的 <strong>Newton-Schulz 奇多项式迭代</strong>，以不到 \(1\%\) 的总算力开销完美取代了昂贵的 SVD！</p>
+
+  <h3>2.1 数学奇迹：为什么奇数次矩阵多项式只改奇异值、不动 \(U\) 和 \(V\)？</h3>
+  <p>对任意矩阵 \(X = U \Sigma V^\top\)，先除以它的 Frobenius 范数做归一化：\(X_0 = B_t / (\Frob{B_t} + \varepsilon)\)。因为对任意矩阵恒有 \(\sigma_{\max}(X_0) \le \Frob{X_0} = 1\)，这一步保证归一化后的全部奇异值都安全落在区间 <strong>\([0, 1]\)</strong> 内（不会发散！）。</p>
+  <p>接下来考察任意<strong>奇次矩阵多项式</strong> \(p(X) = a X + b (X X^\top) X + c (X X^\top)^2 X\)。代入 \(X = U \Sigma V^\top\) 并利用 \(V^\top V = I\) 与 \(U^\top U = I\)：</p>
+  <ul>
+    <li>\((X X^\top) X = (U \Sigma V^\top V \Sigma U^\top) U \Sigma V^\top = U \Sigma^3 V^\top\)；</li>
+    <li>\((X X^\top)^2 X = (U \Sigma^2 U^\top)^2 U \Sigma V^\top = U \Sigma^5 V^\top\)！</li>
+  </ul>
+  <p>于是，整个矩阵多项式竟然在<strong>完全不计算 SVD 的情况下</strong>，精准地等价于对每一个奇异值 \(\sigma_i\) 独立施加同一个一维标量奇多项式 \(p(\sigma)\)：</p>
+
+  <div class="formula">\[
+    X_{k+1} \;=\; a X_k + b (X_k X_k^\top) X_k + c (X_k X_k^\top)^2 X_k
+    \;\Longleftrightarrow\;
+    \sigma_i^{(k+1)} \;=\; a\,\sigma_i^{(k)} + b\,(\sigma_i^{(k)})^3 + c\,(\sigma_i^{(k)})^5
+  \]<small>我们想要的理想目标函数是把 \((0, 1]\) 上所有的奇异值瞬间拍平到常数 \(1\)（即阶跃函数 \(\operatorname{sign}(\sigma) = 1\)）。经典的三次 Newton-Schulz 公式取 \(p_{\text{cubic}}(x) = \frac{3}{2}x - \frac{1}{2}x^3\)，它在 \(x=1\) 附近二次收敛，但原点处斜率只有 \(1.5\)——对于一个微小奇异值 \(\sigma_0 = 0.01\)，迭代 5 次后仅爬升到 \(0.0758\)，必须跑 15–20 步才能收敛！</small></div>
+
+  <h3>2.2 Keller Jordan 的神来之笔：用“不精确收敛到 1”换取 5 步暴力起飞！</h3>
+  <p>Keller Jordan 敏锐地意识到：<strong>深度学习优化器根本不需要把所有奇异值精确打到 \(1.00000\)！</strong>只要在短短 5 步迭代内，把几乎所有有效奇异值（包括低至 \(0.01\) 的尾部方向）全部快速拉进一个紧致的良态区间（约 \([0.7, 1.3]\)，均值中心在 \(\approx 0.87\)，常数倍率自然被学习率 \(\eta\) 吸收），正交化的全部优化红利就已经收入囊中！</p>
+  <p>因此，Keller Jordan 通过数值优化刻意放弃了 \(p(1) = 1\) 的传统不动点约束，把原点斜率 \(a\) 一举拉爆到 <strong>\(3.4445\)</strong>，得到了如今家喻户晓的<strong>五次 Newton-Schulz 黄金系数</strong>：</p>
+
+  <div class="formula">\[
+    (a,\; b,\; c) \;=\; (\mathbf{3.4445},\;\; \mathbf{-4.7750},\;\; \mathbf{2.0315})
+  \]<small>让我们用真实数值对比一下经典三次 Newton-Schulz 与 Keller Jordan 五次多项式的“起飞速度”！</small></div>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>初始奇异值 \(\sigma_0\)</th>
+        <th>算法版本</th>
+        <th>第 1 步</th>
+        <th>第 2 步</th>
+        <th>第 3 步</th>
+        <th>第 4 步</th>
+        <th>第 5 步结果</th>
+        <th>评注</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td rowspan="2"><strong>\(\sigma_0 = 0.01\)</strong><br>（极弱尾部方向）</td>
+        <td>经典三次 NS（\(1.5x - 0.5x^3\)）</td>
+        <td>0.0150</td>
+        <td>0.0225</td>
+        <td>0.0337</td>
+        <td>0.0506</td>
+        <td><strong>0.0758</strong></td>
+        <td>依然濒临归零，几乎无效</td>
+      </tr>
+      <tr>
+        <td><strong>\(\Muon\) 五次 NS</strong></td>
+        <td>0.0344</td>
+        <td>0.1184</td>
+        <td>0.4001</td>
+        <td>1.0931</td>
+        <td><strong>0.6989</strong></td>
+        <td><strong>5 步暴拉 70 倍</strong>，稳入良态带！</td>
+      </tr>
+      <tr>
+        <td rowspan="2"><strong>\(\sigma_0 = 0.05\)</strong><br>（弱尾部方向）</td>
+        <td>经典三次 NS</td>
+        <td>0.0749</td>
+        <td>0.1122</td>
+        <td>0.1676</td>
+        <td>0.2490</td>
+        <td>0.3658</td>
+        <td>尚未拉平，收敛缓慢</td>
+      </tr>
+      <tr>
+        <td><strong>\(\Muon\) 五次 NS</strong></td>
+        <td>0.1716</td>
+        <td>0.5673</td>
+        <td>1.2016</td>
+        <td>0.9436</td>
+        <td><strong>0.7581</strong></td>
+        <td>3 步即破 1.0，稳居区间内</td>
+      </tr>
+      <tr>
+        <td rowspan="2"><strong>\(\sigma_0 = 0.90\)</strong><br>（头部主方向）</td>
+        <td>经典三次 NS</td>
+        <td>0.9855</td>
+        <td>0.9997</td>
+        <td>1.0000</td>
+        <td>1.0000</td>
+        <td>1.0000</td>
+        <td>快速锁定 1.0</td>
+      </tr>
+      <tr>
+        <td><strong>\(\Muon\) 五次 NS</strong></td>
+        <td>0.8187</td>
+        <td>0.9470</td>
+        <td>0.7539</td>
+        <td>1.0455</td>
+        <td><strong>0.6820</strong></td>
+        <td>在不动点 \(x^* \approx 0.868\) 附近有界微振</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>经严格数值遍历验证：经过 5 步 \(\Muon\) 五次迭代后，整个 \([0.01, 1.0]\) 区间内<strong>全部奇异值</strong>（横跨整整 <strong>100 倍动态范围</strong>！）都被强力压缩进紧凑的 <strong>\([0.6818, 1.1344]\)</strong> 区间内（动态范围从 \(100\text{:}1\) 骤降至仅 <strong>\(1.66\text{:}1\)</strong>，整体位于 Keller Jordan 所述的 \(\sim[0.7, 1.3]\) 良态包络中），而且全过程在 <strong>BF16</strong> 精度下数值完全稳定不溢出！</p>
+
+  <h3>2.3 生产级 PyTorch 伪代码与严格 FLOPs 开销账本</h3>
+  <p>下面这段仅有 15 行的 PyTorch 函数，就是跑在 NanoGPT Speedrun、Moonlight 与 Kimi K2 万卡集群底层最核心的正交化算子（注意一个精妙的工程优化：若矩阵是“高瘦型” \(m > n\)，先转置成“矮胖型”再算 \(A = X X^\top\)，保证 Gram 矩阵始终是较小的 \(\min(m, n) \times \min(m, n)\) 尺寸！）：</p>
+
+<pre class="code-block"><code>@torch.compile
+def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -&gt; torch.Tensor:
+    """用 5 步 BF16 五次 Newton-Schulz 迭代近似极分解正交化 G = U S V^T -&gt; ~U V^T"""
+    assert G.ndim == 2
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    X = G.bfloat16()
+    transposed = G.size(0) &gt; G.size(1)
+    if transposed:
+        X = X.T                                  # 确保行数 &lt;= 列数，最小化 X @ X.T 的尺寸
+    X = X / (X.norm() + eps)                     # Frobenius 归一化，保证全部奇异值落在 [0, 1]
+    for _ in range(steps):
+        A = X @ X.T                              # 1st GEMM: (min, max) @ (max, min) -&gt; (min, min)
+        B = b * A + c * (A @ A)                  # 2nd GEMM: (min, min) @ (min, min)
+        X = a * X + B @ X                        # 3rd GEMM: (min, min) @ (min, max)
+    return X.T if transposed else X</code></pre>
+
+  <p><strong>算一笔精确的 FLOPs 开销账（为什么 \(\Muon\) 几乎免费？）</strong>：考察一个典型方阵隐藏层 \(W \in \mathbb{R}^{d \times d}\)，全局每步处理 \(B_{\text{tok}}\) 个 token：</p>
+  <ul>
+    <li><strong>前向 + 反向传播算力</strong>：该层在一步训练中消耗的矩阵乘算力为 \(C_{\text{FB}} = 6\, B_{\text{tok}}\, d^2\) FLOPs（前向 \(2 B_{\text{tok}} d^2\) + 反向激活梯度与权重梯度 \(4 B_{\text{tok}} d^2\)）；</li>
+    <li><strong>5 步 Newton-Schulz 算力</strong>：每一步迭代包含 3 次 \(d \times d\) 矩阵乘（<code>X @ X.T</code>、<code>A @ A</code>、<code>B @ X</code>），共 \(3 \times 2 d^3 = 6 d^3\) FLOPs；5 步合计 \(C_{\text{NS5}} = 5 \times 6 d^3 = 30 d^3\) FLOPs；</li>
+    <li><strong>额外计算占比</strong>：</li>
+  </ul>
+
+  <div class="formula">\[
+    \frac{C_{\text{NS5}}}{C_{\text{FB}}}
+    \;=\; \frac{30\, d^3}{6\, B_{\text{tok}}\, d^2}
+    \;=\; \frac{5\, d}{B_{\text{tok}}}
+  \]<small>代入真实大模型数字验算！对于一个 7B–70B 级模型（\(d = 4096\)），当全局批量为常规的 \(B_{\text{tok}} = 4 \times 10^6\) tokens 时，Newton-Schulz 的额外算力占比仅为 \(\dfrac{5 \times 4096}{4 \times 10^6} = \mathbf{0.51\%}\)（<strong>不到 1%！</strong>）；即便是批量极小的 124M NanoGPT Speedrun（\(d = 768, B_{\text{tok}} = 524{,}288\)），理论占比也仅为 \(0.73\%\)，与幻灯片 p.42 实测的 <code>142 ms/step</code> vs \(\Adam\) <code>139 ms/step</code>（墙上时间仅增 <strong>+2.2%</strong>）高度吻合！</small></div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="五次 Newton-Schulz 奇多项式奇异值映射曲线与奇异谱正交化前后对比">
+      <rect x="0" y="0" width="840" height="330" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 6-1：Newton-Schulz 五次奇多项式映射曲线（左）与动量奇异谱“削峰填谷”效应（右）</text>
+
+      <!-- Left Panel: Transfer function after 5 iterations -->
+      <rect x="24" y="44" width="388" height="244" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="218" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">5 步迭代后的奇异值映射：五次 NS vs 经典三次 NS</text>
+
+      <!-- Plot area: x in [72, 392] for sigma in [0, 1.0] (320px); y in [80, 246] for output in [0, 1.35] (166px -> 123px per 1.0) -->
+      <rect x="72" y="80" width="320" height="166" fill="#faf8f3" stroke="#e5dfd0"/>
+      <!-- Benign band [0.68, 1.15]: y(1.15)=246-141=105, y(0.68)=246-84=162 -->
+      <rect x="72" y="102" width="320" height="60" fill="#e9f2ee" opacity="0.8"/>
+      <line x1="72" y1="123" x2="392" y2="123" stroke="#78705d" stroke-width="1.1" stroke-dasharray="4 3"/>
+      <text x="386" y="118" text-anchor="end" font-family="monospace" font-size="8.5" fill="#4d4736">理想极分解 σ = 1.0</text>
+      <text x="386" y="156" text-anchor="end" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#1f5a4c">良态包络 [0.68, 1.14]</text>
+
+      <!-- Identity diagonal y = x: (72,246) to (392,123) -->
+      <line x1="72" y1="246" x2="392" y2="123" stroke="#b5ada0" stroke-width="1.2" stroke-dasharray="3 3"/>
+      <text x="210" y="216" font-family="sans-serif" font-size="8.2" fill="#8b8270" transform="rotate(-21 210 216)">未正交化 y = σ</text>
+
+      <!-- Classical Cubic NS after 5 steps:
+           0->0(246), 0.05->0.366(201), 0.1->0.659(165), 0.2->0.94(130), 0.3->0.995(124), 1.0->1.0(123) -->
+      <path d="M 72 246 C 84 226, 94 190, 104 165 C 118 134, 140 125, 172 123 L 392 123" fill="none" stroke="#a1522c" stroke-width="2" stroke-dasharray="5 3"/>
+
+      <!-- Muon Quintic NS after 5 steps:
+           0->0(246), 0.01(75)->0.70(160), 0.03(82)->1.08(113), 0.05(88)->0.76(153), 0.10(104)->0.71(159),
+           0.20(136)->1.06(116), 0.35(184)->0.74(155), 0.50(232)->0.77(151), 0.70(296)->1.05(117), 0.90(360)->0.68(162), 1.0(392)->0.70(160) -->
+      <path d="M 72 246 L 75 160 Q 81 108 88 153 Q 97 166 108 148 Q 126 106 144 134 Q 172 162 204 132 Q 236 148 274 114 Q 318 136 358 161 L 392 160" fill="none" stroke="#1f5a4c" stroke-width="2.4"/>
+      <!-- Highlight tiny s0=0.01 point -->
+      <circle cx="75" cy="160" r="4" fill="#d62828" stroke="#ffffff" stroke-width="1.2"/>
+      <text x="148" y="182" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#d62828">σ₀=0.01 直接飙升至 0.70!</text>
+      <line x1="100" y1="175" x2="79" y2="163" stroke="#d62828" stroke-width="1"/>
+
+      <!-- Legend -->
+      <rect x="218" y="194" width="166" height="44" rx="4" fill="#ffffff" fill-opacity="0.92" stroke="#e5dfd0"/>
+      <line x1="226" y1="208" x2="246" y2="208" stroke="#1f5a4c" stroke-width="2.4"/>
+      <text x="252" y="211" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#1f5a4c">Muon 五次 NS（5 步）</text>
+      <line x1="226" y1="226" x2="246" y2="226" stroke="#a1522c" stroke-width="2" stroke-dasharray="4 2"/>
+      <text x="252" y="229" font-family="sans-serif" font-size="8.5" fill="#a1522c">经典三次 NS（5 步慢）</text>
+
+      <g font-family="monospace" font-size="8.5" fill="#78705d" text-anchor="middle">
+        <text x="72" y="259">0.0</text><text x="136" y="259">0.2</text><text x="200" y="259">0.4</text><text x="264" y="259">0.6</text><text x="328" y="259">0.8</text><text x="392" y="259">1.0</text>
+      </g>
+      <g font-family="monospace" font-size="8.5" fill="#78705d" text-anchor="end">
+        <text x="66" y="248">0.0</text><text x="66" y="187">0.5</text><text x="66" y="126">1.0</text><text x="66" y="90">1.3</text>
+      </g>
+      <text x="232" y="276" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#4d4736">归一化初始奇异值 σ₀ ∈ [0, 1]</text>
+      <text x="39" y="164" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#4d4736" transform="rotate(-90 39 164)">5 步输出奇异值</text>
+
+      <!-- Right Panel: Bar Spectrum Before vs After NS5 -->
+      <rect x="428" y="44" width="388" height="244" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="622" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">动量矩阵奇异值谱：正交化前（重尾）vs 正交化后（拉平）</text>
+
+      <rect x="476" y="80" width="320" height="166" fill="#faf8f3" stroke="#e5dfd0"/>
+      <!-- Equalized band -->
+      <rect x="476" y="126" width="320" height="32" fill="#e9f2ee" opacity="0.85"/>
+      <line x1="476" y1="142" x2="796" y2="142" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="4 3"/>
+
+      <!-- Before bars (orange/brown heavy-tail decay) & After bars (teal nearly flat around y=142, height=104) -->
+      <!-- 10 singular modes i=1..10, x starts at 492, step=30 -->
+      <!-- Mode 1: Before very tall (y=88), After ~148 -->
+      <rect x="488" y="88" width="10" height="158" fill="#c96b3b" opacity="0.85"/>
+      <rect x="499" y="146" width="10" height="100" fill="#1f5a4c" opacity="0.9"/>
+      <!-- Mode 2 -->
+      <rect x="518" y="122" width="10" height="124" fill="#c96b3b" opacity="0.85"/>
+      <rect x="529" y="136" width="10" height="110" fill="#1f5a4c" opacity="0.9"/>
+      <!-- Mode 3 -->
+      <rect x="548" y="164" width="10" height="82" fill="#c96b3b" opacity="0.85"/>
+      <rect x="559" y="142" width="10" height="104" fill="#1f5a4c" opacity="0.9"/>
+      <!-- Mode 4 -->
+      <rect x="578" y="192" width="10" height="54" fill="#c96b3b" opacity="0.85"/>
+      <rect x="589" y="132" width="10" height="114" fill="#1f5a4c" opacity="0.9"/>
+      <!-- Mode 5 -->
+      <rect x="608" y="210" width="10" height="36" fill="#c96b3b" opacity="0.85"/>
+      <rect x="619" y="144" width="10" height="102" fill="#1f5a4c" opacity="0.9"/>
+      <!-- Mode 6 -->
+      <rect x="638" y="222" width="10" height="24" fill="#c96b3b" opacity="0.85"/>
+      <rect x="649" y="138" width="10" height="108" fill="#1f5a4c" opacity="0.9"/>
+      <!-- Mode 7 -->
+      <rect x="668" y="230" width="10" height="16" fill="#c96b3b" opacity="0.85"/>
+      <rect x="679" y="146" width="10" height="100" fill="#1f5a4c" opacity="0.9"/>
+      <!-- Mode 8 -->
+      <rect x="698" y="236" width="10" height="10" fill="#c96b3b" opacity="0.85"/>
+      <rect x="709" y="140" width="10" height="106" fill="#1f5a4c" opacity="0.9"/>
+      <!-- Mode 9 -->
+      <rect x="728" y="240" width="10" height="6" fill="#c96b3b" opacity="0.85"/>
+      <rect x="739" y="148" width="10" height="98" fill="#1f5a4c" opacity="0.9"/>
+      <!-- Mode 10 -->
+      <rect x="758" y="242" width="10" height="4" fill="#c96b3b" opacity="0.85"/>
+      <rect x="769" y="152" width="10" height="94" fill="#1f5a4c" opacity="0.9"/>
+
+      <!-- Annotations -->
+      <rect x="560" y="86" width="224" height="36" rx="4" fill="#ffffff" fill-opacity="0.94" stroke="#e5dfd0"/>
+      <rect x="568" y="94" width="10" height="8" fill="#c96b3b"/>
+      <text x="584" y="102" font-family="sans-serif" font-size="8.4" fill="#a1522c">原始动量 B_t：头部垄断，尾部枯竭</text>
+      <rect x="568" y="108" width="10" height="8" fill="#1f5a4c"/>
+      <text x="584" y="116" font-family="sans-serif" font-size="8.4" font-weight="700" fill="#1f5a4c">NS5 后 O_t：削平主峰，唤醒所有尾部！</text>
+
+      <g font-family="monospace" font-size="8.2" fill="#78705d" text-anchor="middle">
+        <text x="498" y="259">σ₁</text><text x="528" y="259">σ₂</text><text x="558" y="259">σ₃</text><text x="588" y="259">σ₄</text>
+        <text x="618" y="259">σ₅</text><text x="648" y="259">σ₆</text><text x="678" y="259">σ₇</text><text x="708" y="259">σ₈</text>
+        <text x="738" y="259">σ₉</text><text x="768" y="259">σ₁₀</text>
+      </g>
+      <text x="636" y="276" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#4d4736">奇异方向序号（从高频主方向到长尾子空间）</text>
+
+      <!-- Bottom takeaway -->
+      <text x="420" y="314" text-anchor="middle" font-family="sans-serif" font-size="10.4" font-weight="700" fill="#1f5a4c">核心开销：5 步 BF16 Tensor Core 矩阵乘仅占总训练算力 5d / B_tok（大批量下 &lt;1%），彻底告别昂贵 SVD！</text>
+    </svg>
+    <div class="diagram-cap">图 6-1：左图精确绘制 5 步迭代后的标量奇异值映射函数——Keller Jordan 五次多项式 \((3.4445, -4.7750, 2.0315)\) 在短短 5 步内便将 \(\sigma_0 = 0.01\) 的极弱方向拉升 70 倍至 \(0.70\)，全谱落入 \([0.68, 1.14]\) 紧凑区间；右图直观展示正交化前后动量矩阵的奇异谱对比，头部高频方向被压低，尾部罕见特征方向全面苏醒。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=42">PDF p.42</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-moonlight-scaling">3 · 工业级缩放配方：参数路由、Moonlight RMS 匹配与显存红利（PDF p.42–43）</h2>
+
+  <p>当你把 Keller Jordan 的原版 NanoGPT \(\Muon\) 直接套到 3B、16B 乃至千亿参数的大语言模型上时，会立刻撞上三道致命的工程墙：（1）哪些参数该走 \(\Muon\)、哪些参数绝不能走 \(\Muon\)？（2）缺少权重衰减导致万亿 token 后期权重范数失控；（3）不同长宽比的隐藏层矩阵（如 \(d_{\text{model}}\times d_{\text{model}}\) 注意力投影 vs \(4 d_{\text{model}}\times d_{\text{model}}\) FFN 投影）更新尺度不一致，导致无法直接复用 \(\AdamW\) 精心调好的学习率！</p>
+
+  <p>2025 年 2 月，月之暗面（Moonshot AI）联合 UCLA 发表了里程碑论文 <strong>Moonlight（<em>Muon is Scalable for LLM Training</em>）</strong>，用两项极其优雅的数学修正一举打通了 \(\Muon\) 迈向工业级大模型的“最后一公里”。</p>
+
+  <div class="paper-card" id="card-moonlight-2025">
+    <h3>Muon is Scalable for LLM Training (Moonlight)</h3>
+    <div class="paper-meta"><span class="org">Moonshot AI · UCLA</span> · Jingyuan Liu, Jianlin Su, Xingcheng Yao, Zhejun Jiang, Guokun Lai, Yulun Du, Yidao Qin, Weixin Xu, Enzhe Lu, Junjie Yan, Yanru Chen, Huabin Zheng, Yibo Liu, Shaowei Liu, Bohong Yin, Weiran He, Han Zhu, Yuzhi Wang, Jianzhou Wang, Mengnan Dong, Zheng Zhang, Yongsheng Kang, Hao Zhang, Xinran Xu, Yutao Zhang, Yuxin Wu, Xinyu Zhou, Zhilin Yang · arXiv 2025 · <a href="https://arxiv.org/abs/2502.16982">arXiv:2502.16982</a></div>
+    <div class="tldr">一句话定位：首次将 \(\Muon\) 成功扩展至 3B 激活 / 16B 总参数 MoE 大模型（训练 5.7T tokens），提出 <strong>Decoupled Weight Decay</strong> 与 <strong>Consistent Update RMS（\(0.2\sqrt{\max(A, B)}\)）</strong> 两大关键修正，使 \(\Muon\) 能够零成本直接复用 \(\AdamW\) 的学习率与权重衰减超参，并在受控 Chinchilla 缩放曲线上取得了约 <strong>2× 算力效率（仅需 \(\AdamW\) 约 52% FLOPs 追平验证损失）</strong>与 <strong>50% 优化器显存节省</strong>。</div>
+
+    <h4>关键工程突破一：严格的混合参数路由表（2D 隐藏矩阵 \(\to \Muon\)，其余 \(\to \AdamW\)）</h4>
+    <p>并非模型里的所有参数都是“稠密线性算子”！混合优化器必须严格按张量的物理角色分流：</p>
+    <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>参数类别</th>
+          <th>典型模块示例</th>
+          <th>指定优化器</th>
+          <th>几何与工程原因</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>2D 隐藏层权重矩阵</strong></td>
+          <td>\(W_Q, W_K, W_V, W_O\)，\(W_{\text{up}}, W_{\text{gate}}, W_{\text{down}}\)，MoE 专家线性层</td>
+          <td><strong>\(\Muon\)</strong></td>
+          <td>真正的稠密线性算子，奇异谱条件数高，正交化带来最大收益（占模型总参数 85%–95%+）</td>
+        </tr>
+        <tr>
+          <td><strong>1D 标量 / 向量参数</strong></td>
+          <td>\(\RMSNorm\)/\(\LN\) 缩放向量 \(\gamma\)，偏置 \(b\)，MoE 路由门控标量</td>
+          <td><strong>\(\AdamW\)</strong></td>
+          <td>1D 向量没有非平凡奇异谱（对向量做“正交化”仅退化为 L2 单位归一化，破坏尺度适应）</td>
+        </tr>
+        <tr>
+          <td><strong>输入词嵌入层与输出头</strong></td>
+          <td><code>embed_tokens</code> (\(V \times d\))、<code>lm_head</code> (\(d \times V\))</td>
+          <td><strong>\(\AdamW\)</strong></td>
+          <td>Embedding 是按词频稀疏查表的字典，<code>lm_head</code> 输出各词独立 logit；若对 \(V \times d\) 整张大表做矩阵正交化，会把罕见词与高频词强行耦合、摧毁词频自适应更新幅度！</td>
+        </tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h4>关键工程突破二：解耦权重衰减 + Consistent Update RMS（\(0.2\sqrt{\max(A, B)}\)）</h4>
+    <p>对一个任意长宽的二维矩阵 \(W \in \mathbb{R}^{A \times B}\)，正交化后的更新矩阵 \(O_t = U V^\top\) 有 \(\min(A, B)\) 个等于 \(1\) 的奇异值，因此其 Frobenius 范数恒为 \(\Frob{O_t} = \sqrt{\min(A, B)}\)。除以元素总数 \(A \cdot B\) 并开方，立刻得出未缩放 \(\Muon\) 更新的<strong>逐元素均方根（Element-wise RMS）</strong>：</p>
+    <p>\[\operatorname{RMS}(O_t) \;=\; \sqrt{\frac{\Frob{O_t}^2}{A \cdot B}} \;=\; \sqrt{\frac{\min(A, B)}{A \cdot B}} \;=\; \frac{1}{\sqrt{\max(A, B)}}\]</p>
+    <p>问题立刻暴露无遗：一个 \(4096 \times 4096\) 的注意力投影矩阵，\(\operatorname{RMS}(O_t) = 1/64 \approx 0.0156\)；而同一个模型里 \(16384 \times 4096\) 的 FFN 升维矩阵，\(\operatorname{RMS}(O_t) = 1/128 \approx 0.0078\)——足足小了一半！与此同时，Moonshot AI 实测发现：在稳定训练的 Transformer 中，\(\AdamW\) 各层更新步的逐元素 RMS 几乎恒定在 <strong>\(\approx 0.2\)</strong>！</p>
+    <p>因此，只要在 \(\Muon\) 更新步前乘上一个精准的形状对齐系数 <strong>\(0.2\sqrt{\max(A, B)}\)</strong>，并补上解耦权重衰减 \(\lambda \theta_{t-1}\)，即可写出工业标准 <strong>Moonlight-\(\Muon\) 更新方程</strong>：</p>
+  </div>
+
+  <div class="formula">\[
+    \theta_t \;=\; \theta_{t-1} \;-\; \eta \Big(\,\mathbf{0.2\sqrt{\max(A, B)}}\, O_t \;+\; \lambda\, \theta_{t-1}\,\Big)
+  \]<small>代入验证：更新主项的逐元素 RMS 恒为 \(0.2\sqrt{\max(A, B)} \times \frac{1}{\sqrt{\max(A, B)}} = \mathbf{0.2}\)，与 \(\AdamW\) 完全严丝合缝！结果是革命性的：工程师把训练脚本从 \(\AdamW\) 切换到 Moonlight-\(\Muon\) 时，<strong>连为 \(\AdamW\) 调好的学习率 \(\eta\)、权重衰减 \(\lambda\) 和调度曲线都可以直接即插即用（Drop-in Replacement）！</strong></small></div>
+
+  <div class="insight">
+    <span class="tag">系统红利 · 相比 AdamW 凭空省下 50% 优化器状态显存！</span>
+    别忘了我们在 Lecture 8（并行与显存账本）里算过的账：\(\AdamW\) 必须为每一个参数同时维护两份 FP32 状态——一阶动量 \(m_t\)（4 bytes/param）与二阶动量 \(v_t\)（4 bytes/param），合计 <strong>8 bytes/param</strong>！而 <strong>\(\Muon\) 只需要维护一份一阶动量 \(B_t\)（4 bytes/param），彻底消灭了二阶方差张量 \(v_t\)！</strong>这意味着对占据全模型 90%+ 参数的隐藏矩阵，\(\Muon\) 直接把优化器状态显存砍掉了一半！在 ZeRO-1 分布式实现（Moonlight Distributed Muon）中，每个数据并行 rank 只需对分配给自己的完整 2D 矩阵在本地跑 BF16 <code>NewtonSchulz5</code>，再做一次常规参数 <code>All-Gather</code>，零通信膨胀！
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 326" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Muon 与 AdamW 混合参数路由及 Moonlight 更新流水线图">
+      <rect x="0" y="0" width="840" height="326" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 6-2：工业级混合优化器流水线 —— Muon（2D 隐藏算子）与 AdamW（嵌入/输出/1D）参数路由</text>
+
+      <defs>
+        <marker id="muon-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d4736"/>
+        </marker>
+        <marker id="muon-arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+      </defs>
+
+      <!-- Input Box: Transformer Parameters -->
+      <rect x="24" y="106" width="132" height="106" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.6"/>
+      <text x="90" y="130" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#9c7a2a">Transformer</text>
+      <text x="90" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#9c7a2a">全部梯度 G_t</text>
+      <line x1="40" y1="158" x2="140" y2="158" stroke="#e5dfd0"/>
+      <text x="90" y="176" text-anchor="middle" font-family="sans-serif" font-size="9.2" fill="#4d4736">按张量几何角色</text>
+      <text x="90" y="191" text-anchor="middle" font-family="sans-serif" font-size="9.2" fill="#4d4736">自动分流路由</text>
+
+      <!-- Branch arrows from input -->
+      <path d="M 156 132 C 180 132, 180 102, 204 102" fill="none" stroke="#1f5a4c" stroke-width="2" marker-end="url(#muon-arr-g)"/>
+      <path d="M 156 186 C 180 186, 180 232, 204 232" fill="none" stroke="#a1522c" stroke-width="2" marker-end="url(#muon-arr)"/>
+
+      <!-- TOP LANE: Muon Pipeline (2D Hidden Matrices) -->
+      <rect x="206" y="48" width="610" height="122" rx="8" fill="#e9f2ee" fill-opacity="0.55" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="220" y="67" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#1f5a4c">主干通道（90%+ 参数）：2D 隐藏权重矩阵 W_Q, W_K, W_V, W_O, W_up, W_gate, W_down, MoE Experts</text>
+
+      <!-- Step 1: Momentum -->
+      <rect x="220" y="79" width="122" height="76" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="281" y="98" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">1. 一阶动量</text>
+      <text x="281" y="116" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#2a251d">B_t = μB_{t-1}+G_t</text>
+      <text x="281" y="133" text-anchor="middle" font-family="sans-serif" font-size="8.4" fill="#78705d">仅存 1 份状态 (4B/p)</text>
+      <text x="281" y="146" text-anchor="middle" font-family="sans-serif" font-size="8.4" fill="#1f5a4c">省 50% 优化器显存！</text>
+
+      <line x1="342" y1="117" x2="364" y2="117" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#muon-arr-g)"/>
+
+      <!-- Step 2: Newton-Schulz 5 -->
+      <rect x="366" y="79" width="144" height="76" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="438" y="98" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">2. BF16 NS5 正交化</text>
+      <text x="438" y="116" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#2a251d">O_t = NS5(B_t) ≈ UVᵀ</text>
+      <text x="438" y="133" text-anchor="middle" font-family="sans-serif" font-size="8.4" fill="#78705d">5 步五次多项式矩阵乘</text>
+      <text x="438" y="146" text-anchor="middle" font-family="sans-serif" font-size="8.4" fill="#1f5a4c">仅占总 FLOPs &lt;1%</text>
+
+      <line x1="510" y1="117" x2="532" y2="117" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#muon-arr-g)"/>
+
+      <!-- Step 3: Moonlight RMS Match + WD -->
+      <rect x="534" y="79" width="142" height="76" rx="6" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="605" y="98" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">3. RMS 对齐 + WD</text>
+      <text x="605" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#2a251d">× 0.2·√max(A,B)</text>
+      <text x="605" y="133" text-anchor="middle" font-family="sans-serif" font-size="8.4" fill="#78705d">令更新 RMS 恒等于 0.2</text>
+      <text x="605" y="146" text-anchor="middle" font-family="sans-serif" font-size="8.4" fill="#1f5a4c">直接复用 AdamW LR！</text>
+
+      <line x1="676" y1="117" x2="696" y2="117" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#muon-arr-g)"/>
+
+      <!-- Step 4: Optional QK-Clip -->
+      <rect x="698" y="79" width="106" height="76" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+      <text x="751" y="98" text-anchor="middle" font-family="sans-serif" font-size="9.8" font-weight="700" fill="#9c7a2a">4. QK-Clip 护栏</text>
+      <text x="751" y="115" text-anchor="middle" font-family="sans-serif" font-size="8.4" fill="#4d4736">仅作用于 W_Q, W_K</text>
+      <text x="751" y="130" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#a1522c">若 S_max &gt; τ:</text>
+      <text x="751" y="144" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#a1522c">缩 √(τ/S_max)</text>
+
+      <!-- BOTTOM LANE: AdamW Pipeline (Embeddings, LM Head, 1D) -->
+      <rect x="206" y="186" width="610" height="96" rx="8" fill="#fbf0e5" fill-opacity="0.55" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="220" y="205" font-family="sans-serif" font-size="10.8" font-weight="700" fill="#a1522c">辅助通道（&lt;10% 参数）：Token Embedding、LM Head（Unembedding）、RMSNorm / Bias（1D）</text>
+
+      <rect x="220" y="216" width="174" height="54" rx="6" fill="#ffffff" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="307" y="236" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#a1522c">标准 AdamW 更新</text>
+      <text x="307" y="254" text-anchor="middle" font-family="monospace" font-size="9" fill="#4d4736">m_t / (√v_t + ε) + λθ</text>
+
+      <line x1="394" y1="243" x2="424" y2="243" stroke="#a1522c" stroke-width="1.8" marker-end="url(#muon-arr)"/>
+
+      <rect x="426" y="216" width="378" height="54" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="615" y="236" text-anchor="middle" font-family="sans-serif" font-size="9.6" font-weight="700" fill="#4d4736">为什么绝不能对 Embedding / LM Head 用 Muon？</text>
+      <text x="615" y="254" text-anchor="middle" font-family="sans-serif" font-size="8.8" fill="#78705d">它们是稀疏词频查表/独立分类头，非稠密线性算子；整表正交化会破坏词频自适应步长！</text>
+
+      <!-- Bottom synthesis -->
+      <text x="420" y="310" text-anchor="middle" font-family="sans-serif" font-size="10.4" font-weight="700" fill="#2a251d">共享同一套学习率 η 与调度曲线：RMS 对齐使 Muon 通道与 AdamW 通道保持完全一致的逐元素更新尺度（≈ 0.2η）</text>
+    </svg>
+    <div class="diagram-cap">图 6-2：生产级 Moonlight / Kimi K2 混合优化器架构图。2D 隐藏权重矩阵进入 \(\Muon\) 主干通道，经由一阶动量、5 步 BF16 Newton-Schulz、\(0.2\sqrt{\max(A,B)}\) RMS 匹配与解耦权重衰减（以及 Kimi K2 的 QK-Clip 护栏）完成更新；1D 参数与稀疏查表型 Embedding / LM Head 走经典 \(\AdamW\) 通道，双通道共享学习率表。</div>
+  </div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-empirical-evidence">4 · 三层实证证据全景：NanoGPT、受控缩放研究与 Kimi K2 万亿级 MuonClip（PDF p.43）</h2>
+
+  <p>回到模块 5 末尾那个严厉的审稿问题：<strong>\(\Muon\) 到底是不是又一个“小模型吹上天、大模型打回原形”的幻觉？</strong></p>
+
+  <p>幻灯片 p.43 用三幅从“玩具级”一路跃升到“万亿工业级”的并排实证图，给出了 Tatsu 极具分寸感的最终评语——<strong><em>“Scaling gains are tricky to measure, but clearly muon ‘works’ at scale（缩放净增益很难精确量化，但 Muon 在超大尺度上显然真实有效！）”</em></strong>。让我们逐一精读这三层证据，并解开表面矛盾背后的深层原因！</p>
+
+  <h3>4.1 第一层证据（p.43 左图）：NanoGPT Speedrun（极小尺度速度冠军，但不足以定案）</h3>
+  <p>左图记录了 Keller Jordan 社区著名的 <strong>modded-nanogpt 8×H100 竞速赛</strong>（124M GPT-2 架构在 FineWeb 上以最快壁钟时间达到目标验证损失 \(3.28\)）：</p>
+  <ul>
+    <li><strong>\(\Adam\)</strong>：<code>139 ms/step</code>（基线速度参考）；</li>
+    <li><strong><code>DistributedShampoo (UpdateFreq=10 / 32)</code></strong>：<code>179 ms/step</code>（+28.8% 耗时）/ <code>154 ms/step</code>（+10.8% 耗时），分别在约 15.2 与 13.2 单位时间撞线；</li>
+    <li><strong><code>SOAP*</code></strong>（Shampoo + Adam 特征基融合）：虽然按步数很强，但每步耗时高达 <code>301 ms/step</code>（超过 \(\Adam\) 的 <strong>2.16×</strong>！），壁钟时间反而拖到 25.5 单位垫底；</li>
+    <li><strong>\(\Muon\)</strong>：每步仅需 <strong><code>142 ms/step</code></strong>（只比 \(\Adam\) 慢区区 <code>3 ms</code>，即 <strong>+2.2%</strong>！），在约 12 单位时间一骑绝尘率先撞线！</li>
+  </ul>
+  <p>然而 Tatsu 在图下刻意加了括号感叹号：<strong><code>NanoGPT speedrun (very small!)</code></strong>——牢记模块 5 的陷阱 2，124M 小模型上的壁钟冠军只是入场券，绝不是大模型胜负手！</p>
+
+  <h3>4.2 第二层证据（p.43 中图）：受控缩放研究的微妙拉锯——为什么 Wen+ 测出 ~1.1×，而 Moonlight 测出 ~2×？</h3>
+  <p>中间面板再次亮出了 Stanford 团队 <strong>Wen et al. (2025)</strong> 的受控缩放曲线（<code>8× Chinchilla</code> 下，\(\Muon\) 与 <code>SOAP</code> 相对 \(\AdamW\) 的算力加速比从 \(130\text{M}\) 的 \(1.38\times\) 降至 \(300\text{M}\text{--}520\text{M}\) 的 \(1.25\times\)，再到 \(1.2\text{B}\) 的 <strong>\(1.10\times\)</strong>）。</p>
+  <p>许多同学读到这里会立刻产生一个尖锐的疑问：<strong>“等等！为什么 Moonshot AI 的 Moonlight 论文（2025）在受控缩放实验里报告 \(\Muon\) 相比 \(\AdamW\) 有 \(\approx 2\times\) 的算力效率提升，而 Wen et al.（2025）在 \(1.2\text{B}\) 上只测出 \(\approx 1.1\times\)？到底谁在说谎？”</strong></p>
+  <p>真相是<strong>两篇顶尖工作都没说谎</strong>——这恰恰印证了 Tatsu 那句“Scaling gains are tricky to measure”！二者测得数值差异背后有四大硬核实验条件分歧：</p>
+  <ol>
+    <li><strong>过训比（Chinchilla Ratio）截然不同</strong>：Moonlight 的 2× 效率曲线主要测在 <strong>\(1\times\) Chinchilla 算力最优区</strong>（模型仍在快速消化主干特征，正交化拉开梯度的收益最大）；而 p.43 中图 Wen et al. 展示的是 <strong>\(8\times\) Chinchilla 重度过训区</strong>（正如 p.40 右图所示，过训比越高、所有优化器共同贴近容量天花板，相对算力加速比必然收窄！）；</li>
+    <li><strong>稠密模型（Dense）vs 稀疏混合专家（MoE）</strong>：Moonlight 的主力验证对象是 3B/16B <strong>MoE</strong>（每个专家在每步仅分摊一小部分路由 token，专家梯度信噪比更低、子空间更新更不均衡，矩阵正交化在 MoE 上往往比 Dense 获得更高红利）；</li>
+    <li><strong>基线 \(\AdamW\) 调优极限与超参搜索半径</strong>：Wen et al. 对 \(\AdamW\) 在每个模型尺寸上都做了极其彻底的独立 LR + WD 穷举（把 \(\AdamW\) 榨到了绝对极限），压缩了任何对手的相对领先空间；</li>
+    <li><strong>工业配方差异（RMS 对齐 + 解耦 WD + 调度细节）</strong>：Moonlight 使用了精确的 \(0.2\sqrt{\max(A, B)}\) 形状匹配与解耦权重衰减，避免了长宽矩阵步长失配。</li>
+  </ol>
+
+  <h3>4.3 第三层证据（p.43 右图）：Kimi K2 万亿参数、15.5T Tokens 零 Spike 工业级封神！</h3>
+  <p>如果学术界还在为“\(1.1\times\) 还是 \(2\times\)”争论不休，那么幻灯片 p.43 最右侧那张堪称艺术品的蓝色损失曲线，彻底终结了“\(\Muon\) 能不能训超大规模前沿模型”的悬疑——它就是月之暗面 2025 年发布的开源万亿参数旗舰 <strong>Kimi K2（1 Trillion 总参数 / 32B 激活参数的 DeepSeek-V3 风格 MLA+MoE 架构）</strong>！</p>
+
+  <p>仔细观察 p.43 右图：横轴是 <strong><code>Tokens (Trillion)</code> 从 \(0\) 一路延伸到 \(15.5\text{T}\)</strong>，纵轴是预训练 <code>Loss</code> 从 \(2.0\) 丝滑下探至 <strong>\(\approx 1.28\)</strong>（在 12–15.5T 尾部可见一段干净的退火崖降），<strong>整整 15.5 万亿 Token 全程零 Loss Spike、零人工回滚重启！</strong></p>
+
+  <div class="paper-card" id="card-kimi-k2-2025">
+    <h3>Kimi K2: Open Agentic Intelligence — 万亿级 MuonClip 与 QK-Clip 防爆机理</h3>
+    <div class="paper-meta"><span class="org">Moonshot AI</span> · Kimi Team · Technical Report 2025 · <a href="https://arxiv.org/abs/2507.20534">arXiv:2507.20534</a></div>
+    <div class="tldr">一句话定位：全球首个全程采用 \(\Muon\) 家族优化器训练的 <strong>1T 万亿参数（32B 激活）</strong>开源前沿大模型，完整消化 <strong>15.5T tokens 零训练发散</strong>。通过发明 <strong>MuonClip（核心为 QK-Clip）</strong>，精准驯服了纯 \(\Muon\) 在超大规模下特有的“注意力 Logit 爆炸（Attention Logit Explosion）”顽疾。</div>
+
+    <h4>为什么纯 \(\Muon\) 放大到万亿级会触发注意力 Logit 爆炸？</h4>
+    <p>在预训练数万亿 token 后，由于 \(\Muon\) 持续把 \(W_Q\) 与 \(W_K\) 的全部奇异方向拉平到全额更新，部分注意力头（Attention Heads）的查询投影 \(W_Q^{(h)}\) 与键投影 \(W_K^{(h)}\) 会逐渐产生强烈的<strong>奇异向量共线对齐</strong>，导致点积注意力分数（Attention Logits）\(S_{\max}^{(h)} = \frac{1}{\sqrt{d}}\max_{i,j} \big(q_i^{(h)\top} k_j^{(h)}\big)\) 突破数百甚至飙升至上千！一旦最大值破千，\(\softmax\) 瞬间饱和为尖锐的 one-hot，梯度消失或反向数值溢出，整场价值数千万美元的万亿训练便会像模块 5 里的 Delphi 案例一样瞬间炸毁！</p>
+
+    <h4>优雅到极致的手术刀：MuonClip / QK-Clip 机制</h4>
+    <p>传统修复方法（如 Logit Soft-capping <code>tanh</code>）会永久改变前向架构计算图并拖慢 FlashAttention 吞吐。Kimi K2 团队提出直接在每步 \(\Muon\) 权重更新之后，对注意力头权重执行一步<strong>阈值触发式参数重缩放（QK-Clip）</strong>：监控当前微批中每个注意力头 \(h\) 实测到的最大注意力分数 \(S_{\max}^{(h)}\)。设定安全上限 \(\tau\)（Kimi K2 取 <strong>\(\tau = 100\)</strong>）：</p>
+    <ul>
+      <li>若 \(S_{\max}^{(h)} \le \tau\)：<strong>什么都不做！</strong>完全不干涉正常优化动力学；</li>
+      <li>若 \(S_{\max}^{(h)} > \tau\)：计算缩放比 \(\gamma = \tau / S_{\max}^{(h)} < 1\)，按对称幂次（\(\alpha = 0.5\)）直接等比例收缩该头的查询与键权重矩阵（在 MLA 架构中针对非共享的解耦 RoPE 分量或对应投影分别精准缩放，避免破坏共享压缩潜在空间）：</li>
+    </ul>
+    <p>\[W_Q^{(h)} \;\leftarrow\; \gamma^{\alpha}\, W_Q^{(h)}, \qquad W_K^{(h)} \;\leftarrow\; \gamma^{1-\alpha}\, W_K^{(h)}, \qquad \gamma \;=\; \frac{\tau}{S_{\max}^{(h)}}, \quad \alpha = 0.5\]</p>
+    <p>因为 \(q^{(h)\top} k^{(h)} = (x W_Q^{(h)})(x W_K^{(h)})^\top\) 对 \(W_Q^{(h)}\) 与 \(W_K^{(h)}\) 呈双线性，两者各乘 \(\sqrt{\gamma}\) 后，最大注意力分数立刻精准降回 \(\gamma \cdot S_{\max}^{(h)} = \tau\)！最妙的是，在 Kimi K2 的 15.5T 真实训练中，QK-Clip 仅在早期剧烈磨合阶段（约前 70B tokens）频繁介入护航，之后最大注意力 logit 自然回落并稳定在 \(\tau = 100\) 以下——<strong>QK-Clip 自动静默退场，对后期表示零永久偏差，却换来了 15.5T tokens 全程零 Spike 的完美直线！</strong></p>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 326" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Muon 三层缩放证据全景：NanoGPT Speedrun、受控缩放研究与 Kimi K2 万亿级 MuonClip 曲线">
+      <rect x="0" y="0" width="840" height="326" rx="8" fill="#faf8f3"/>
+      <text x="420" y="25" text-anchor="middle" font-family="sans-serif" font-size="14" font-weight="700" fill="#2a251d">图 6-3：Muon 缩放实证三部曲 —— 从 124M Speedrun 到 1T Kimi K2 的完整证据链（复现 PDF p.43）</text>
+
+      <!-- Panel 1: NanoGPT Speedrun -->
+      <rect x="20" y="44" width="258" height="238" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="149" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.2" font-weight="700" fill="#605690">① NanoGPT Speedrun (124M)</text>
+      <text x="149" y="79" text-anchor="middle" font-family="sans-serif" font-size="8.8" fill="#a1522c">极小尺度：壁钟速度全面领跑</text>
+
+      <rect x="52" y="90" width="212" height="136" fill="#faf8f3" stroke="#e5dfd0"/>
+      <!-- Curves vs wallclock time (0..26) -->
+      <!-- Muon (purple, fastest: finishes at x=148, y=220) -->
+      <path d="M 60 94 Q 76 164 114 190 Q 134 202 150 220" fill="none" stroke="#6b46c1" stroke-width="2.4"/>
+      <!-- Shampoo-32 (green: finishes at x=162) -->
+      <path d="M 64 94 Q 82 162 126 184 Q 146 200 162 218" fill="none" stroke="#2f855a" stroke-width="1.7"/>
+      <!-- Adam (blue: stops mid-way or slower) -->
+      <path d="M 68 94 Q 88 158 134 176" fill="none" stroke="#3182ce" stroke-width="1.6"/>
+      <!-- Shampoo-10 (orange: finishes at x=176) -->
+      <path d="M 66 94 Q 86 164 140 184 Q 160 202 178 218" fill="none" stroke="#dd6b20" stroke-width="1.6"/>
+      <!-- SOAP (red: slow wallclock 301ms/step, finishes at x=256) -->
+      <path d="M 74 94 Q 102 156 172 184 Q 214 198 256 220" fill="none" stroke="#c53030" stroke-width="1.7"/>
+
+      <!-- Speed table inset -->
+      <rect x="136" y="96" width="122" height="68" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#e5dfd0"/>
+      <g font-family="monospace" font-size="7.8" fill="#4d4736">
+        <text x="142" y="109" fill="#6b46c1" font-weight="700">Muon     142ms/s</text>
+        <text x="142" y="121" fill="#3182ce">Adam     139ms/s</text>
+        <text x="142" y="133" fill="#2f855a">Shamp32  154ms/s</text>
+        <text x="142" y="145" fill="#dd6b20">Shamp10  179ms/s</text>
+        <text x="142" y="157" fill="#c53030">SOAP*    301ms/s</text>
+      </g>
+
+      <text x="158" y="242" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#4d4736">Wallclock Time (8×H100)</text>
+      <text x="149" y="264" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#78705d">耗时仅比 Adam 多 2.2%，率先触达 3.28</text>
+
+      <!-- Panel 2: Controlled Scaling Study -->
+      <rect x="291" y="44" width="258" height="238" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="420" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.2" font-weight="700" fill="#9c7a2a">② 受控缩放研究 (130M–16B)</text>
+      <text x="420" y="79" text-anchor="middle" font-family="sans-serif" font-size="8.8" fill="#78705d">加速比依赖过训比与架构配置</text>
+
+      <rect x="322" y="90" width="214" height="136" fill="#faf8f3" stroke="#e5dfd0"/>
+      <!-- 2x Moonlight band (1x Chinchilla MoE) -->
+      <rect x="322" y="96" width="214" height="24" fill="#e9f2ee" opacity="0.85"/>
+      <text x="429" y="112" text-anchor="middle" font-family="sans-serif" font-size="8.6" font-weight="700" fill="#1f5a4c">Moonlight (1× Chinchilla MoE)：~2× 效率</text>
+
+      <!-- Wen et al. 8x Chinchilla Dense curve -->
+      <line x1="336" y1="210" x2="520" y2="210" stroke="#c53030" stroke-width="1.4" stroke-dasharray="4 2"/>
+      <text x="518" y="205" text-anchor="end" font-family="sans-serif" font-size="7.8" fill="#c53030">AdamW = 1.0×</text>
+
+      <polyline points="340,136 404,162 452,164 516,192" fill="none" stroke="#e67e22" stroke-width="2.2"/>
+      <circle cx="340" cy="136" r="3" fill="#e67e22"/><circle cx="404" cy="162" r="2.8" fill="#e67e22"/>
+      <circle cx="452" cy="164" r="2.8" fill="#e67e22"/><circle cx="516" cy="192" r="3.2" fill="#e67e22"/>
+      <text x="430" y="148" text-anchor="middle" font-family="sans-serif" font-size="8.4" font-weight="700" fill="#dd6b20">Wen+ (8× Chinchilla Dense)</text>
+      <text x="430" y="184" text-anchor="middle" font-family="monospace" font-size="8.2" fill="#4d4736">1.38× → 1.25× → 1.10×</text>
+
+      <g font-family="monospace" font-size="8" fill="#78705d" text-anchor="middle">
+        <text x="340" y="238">130M</text><text x="404" y="238">300M</text><text x="452" y="238">520M</text><text x="516" y="238">1.2B</text>
+      </g>
+      <text x="420" y="264" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#78705d">矩阵类稳定胜出，净倍数为 1.1×–2.0×</text>
+
+      <!-- Panel 3: Kimi K2 (1T MoE, 15.5T tokens) -->
+      <rect x="562" y="44" width="258" height="238" rx="6" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="691" y="64" text-anchor="middle" font-family="sans-serif" font-size="11.2" font-weight="700" fill="#1f5a4c">③ Kimi K2 (1T MoE · 15.5T Tok)</text>
+      <text x="691" y="79" text-anchor="middle" font-family="sans-serif" font-size="8.8" fill="#1f5a4c">万亿级 MuonClip：全程零 Loss Spike！</text>
+
+      <rect x="594" y="90" width="212" height="136" fill="#faf8f3" stroke="#e5dfd0"/>
+      <g stroke="#ece6d8" stroke-width="0.7">
+        <line x1="636" y1="90" x2="636" y2="226"/>
+        <line x1="690" y1="90" x2="690" y2="226"/>
+        <line x1="744" y1="90" x2="744" y2="226"/>
+        <line x1="594" y1="124" x2="806" y2="124"/>
+        <line x1="594" y1="158" x2="806" y2="158"/>
+        <line x1="594" y1="192" x2="806" y2="192"/>
+      </g>
+
+      <!-- Smooth noisy loss band (blue ribbon like p.43 right) from 2.0 down to 1.28 -->
+      <path d="M 600 94 Q 612 140 644 152 Q 698 164 756 172 Q 782 184 802 198 L 802 216 Q 782 204 756 192 Q 698 182 644 172 Q 610 160 600 112 Z" fill="#2563eb" opacity="0.28"/>
+      <path d="M 600 102 Q 612 150 644 162 Q 698 173 756 182 Q 782 194 802 208" fill="none" stroke="#1d4ed8" stroke-width="2.2"/>
+
+      <!-- QK-Clip callout -->
+      <rect x="646" y="98" width="152" height="44" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="0.9"/>
+      <text x="722" y="113" text-anchor="middle" font-family="sans-serif" font-size="8.4" font-weight="700" fill="#9c7a2a">QK-Clip（τ = 100）护航</text>
+      <text x="722" y="126" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#4d4736">早期防 Logit 爆炸，稳定后</text>
+      <text x="722" y="137" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#4d4736">自动静默退出，零回滚！</text>
+
+      <g font-family="monospace" font-size="7.8" fill="#78705d" text-anchor="middle">
+        <text x="600" y="238">0</text><text x="652" y="238">4T</text><text x="704" y="238">8T</text><text x="756" y="238">12T</text><text x="800" y="238">15.5T</text>
+      </g>
+      <g font-family="monospace" font-size="7.8" fill="#78705d" text-anchor="end">
+        <text x="590" y="96">2.0</text><text x="590" y="160">1.6</text><text x="590" y="216">1.3</text>
+      </g>
+      <text x="691" y="264" text-anchor="middle" font-family="sans-serif" font-size="8.6" fill="#1f5a4c">Loss 2.0 → 1.28，证实万亿级可行性</text>
+
+      <!-- Bottom takeaway -->
+      <text x="420" y="310" text-anchor="middle" font-family="sans-serif" font-size="10.4" font-weight="700" fill="#2a251d">Tatsu 结论：精确的缩放加速倍数难以一概而论（1.1×–2×），但 Muon 已无可争议地在万亿前沿尺度跑通并站稳脚跟！</text>
+    </svg>
+    <div class="diagram-cap">图 6-3：复现幻灯片 p.43 的三层递进证据链。左图（NanoGPT Speedrun）证明 \(\Muon\) 的极低单步开销（<code>142 ms</code> vs <code>139 ms</code>）；中图并列展示 Wen et al. (2025) 在 \(8\times\) Chinchilla Dense 下的加速比收敛与 Moonlight 在 \(1\times\) Chinchilla MoE 下的 \(\approx 2\times\) 效率；右图展示 Kimi K2 依托 MuonClip（QK-Clip）跨越 15.5T tokens 全程零 Spike 收敛的工业级终局验证。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=43">PDF p.43</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-balanced-verdict">5 · 导师总评：主流优化器全景对照与通往 \(\muP\) 的理论合流</h2>
+
+  <p>把当前大语言模型预训练的四大代表性优化器放在同一张架构账本里横向审视，你会彻底明白为什么工业界正迅速向 <strong>\(\AdamW\) 与 \(\Muon\) 双雄并立</strong>的格局收敛：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th>优化器</th>
+        <th>几何信任域范数</th>
+        <th>每参数状态显存（FP32）</th>
+        <th>每步计算开销</th>
+        <th>缩放效率与工业成熟度</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>\(\AdamW\)</strong></td>
+        <td>近似逐元素 \(\ell_\infty\)（对角预条件）</td>
+        <td>8 bytes（\(m_t, v_t\)）</td>
+        <td>基准（<code>139 ms</code>）</td>
+        <td>1.0× 基准；生态最稳健，千亿/万亿模型十年检验</td>
+      </tr>
+      <tr>
+        <td><strong><code>Lion</code></strong></td>
+        <td>严格逐元素 \(\ell_\infty\)（符号动量）</td>
+        <td>4 bytes（仅 \(m_t\)）</td>
+        <td>极低（略快于 \(\AdamW\)）</td>
+        <td>省一半显存，但超参（尤其 WD \(\approx 0.6\)）与 \(\muP\) 敏感（见模块 8）</td>
+      </tr>
+      <tr>
+        <td><strong><code>Shampoo / SOAP</code></strong></td>
+        <td>Kronecker 因子近似二阶预条件</td>
+        <td>高（需存左右协方差因子与特征基）</td>
+        <td>偏高（<code>154–301 ms</code>）</td>
+        <td>步数效率极强，但通信与特征分解开销大，工程落地门槛高</td>
+      </tr>
+      <tr>
+        <td><strong>\(\Muon\) / <code>MuonClip</code></strong></td>
+        <td><strong>矩阵谱范数 \(\opnorm{\Delta}\)（极分解正交化）</strong></td>
+        <td><strong>4 bytes（仅 \(B_t\)，省 50%！）</strong></td>
+        <td><strong>极低（&lt;1% FLOPs，<code>142 ms</code>）</strong></td>
+        <td><strong>1.1×–2.0× 算力效率</strong>；Moonlight（16B）与 Kimi K2（1T, 15.5T tok）已工业验证</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">理论合流预告 · \(\Muon\) 与模块 7 \(\muP\) 推导的惊人血缘！</span>
+    当你翻开下一模块（模块 7 · 最大更新参数化 \(\muP\) 的第一性原理推导）时，你会看到一条令人拍案叫绝的定理（幻灯片 p.48）：要让深度网络在宽度 \(n_l \to \infty\) 时既不梯度爆炸也不退化，每一层权重更新的<strong>谱范数</strong>必须精准满足：
+    \[\opnorm{\Delta W_l} \;=\; \Theta\!\left(\sqrt{\frac{n_l}{n_{l-1}}}\right)\]
+    回头看我们本模块刚推导过的 \(\Muon\)！\(\Muon\) 恰恰是把每一步更新的谱范数严格锁死在 \(\opnorm{\eta O_t} = \eta\) 的优化器！正如 Jeremy Bernstein 与 Laker Newhouse（<em>Old Optimizer, New Norm</em> / <em>Modular Duality</em>, 2024）所指出的：只要把 \(\Muon\) 的逐层学习率乘上 \(\sqrt{n_{\text{out}} / n_{\text{in}}}\)（也即 Moonlight 形状缩放的理论孪生形式），<strong>\(\Muon\) 天生就是满足 \(\muP\) 算子范数不变性的“原生 \(\muP\) 优化器”！</strong>带着这把金钥匙，我们立刻进入第三部分——从头推导 \(\muP\) 的全部第一性原理！
+  </div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-quiz">6 · 分层自测题</h2>
+  <p>先独立完成证明与数值演算，再点击展开核对参考解答。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [变分几何证明] 请严格证明：给定动量矩阵 \(B_t \in \mathbb{R}^{m \times n}\) 及其紧奇异值分解 \(B_t = U S V^\top\)，约束优化问题 \(\min_{\opnorm{\Delta} \le \eta} \langle B_t, \Delta \rangle\) 的全局最优解为 \(\Delta^* = -\eta U V^\top\)。并说明为何相比 Frobenius 范数（\(\SGD\)）和 \(\ell_\infty\) 范数（\(\AdamW\)），谱范数最适合 2D 隐藏层权重矩阵？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>证明</strong>：利用内积与迹的等价性及核范数-谱范数对偶（von Neumann 迹不等式）：
+        \[\langle B_t, \Delta \rangle = \tr(B_t^\top \Delta) = \tr(V S U^\top \Delta) = \tr\big(S (U^\top \Delta V)\big) = \sum_{i=1}^{r} \sigma_i \,(U^\top \Delta V)_{ii}\]
+        因为 \(U, V\) 列正交，对任意单位基向量 \(e_i\)，有 \(|(U^\top \Delta V)_{ii}| = |(U e_i)^\top \Delta (V e_i)| \le \opnorm{\Delta} \|U e_i\|_2 \|V e_i\|_2 = \opnorm{\Delta} \le \eta\)。又因 \(\sigma_i > 0\)，立得严格下界：
+        \[\langle B_t, \Delta \rangle \;\ge\; -\eta \sum_{i=1}^{r} \sigma_i\]
+        取 \(\Delta^* = -\eta U V^\top\)：一方面 \(\opnorm{\Delta^*} = \eta\) 满足约束；另一方面 \(U^\top \Delta^* V = -\eta I_r\)，每个对角元均为 \(-\eta\)，精准取到全局下界！<br><br>
+        <strong>物理原因</strong>：2D 隐藏权重是把输入激活映射为输出激活的线性算子，\(\|\Delta W h_{\text{in}}\|_2 \le \opnorm{\Delta W}\|h_{\text{in}}\|_2\) 表明谱范数直接控制输出激活的最大扰动幅度。\(\SGD\) 放任前几个高频奇异值垄断更新，\(\AdamW\) 仅逐坐标归一化而破坏了旋转不变性且保留高矩阵条件数；\(\Muon\) 将所有非零奇异值拉平为 \(1\)，在严格锁死激活扰动上界的同时，令所有正交特征子空间齐头并进。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [Newton-Schulz 数值追踪] 已知经典三次 Newton-Schulz 为 \(p_3(x) = 1.5 x - 0.5 x^3\)，\(\Muon\) 五次 Newton-Schulz 为 \(p_5(x) = 3.4445 x - 4.7750 x^3 + 2.0315 x^5\)。(a) 请手工追踪初始奇异值 \(\sigma_0 = 0.05\) 经过 <strong>3 步</strong> \(p_3\) 与 \(p_5\) 后的数值；(b) 解释为什么 Keller Jordan 宁愿让 \(p_5(1.0) = 0.701 \ne 1.0\)，也不强制保持 \(p_5(1) = 1\)？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 3 步数值追踪（\(\sigma_0 = 0.05\)）</strong>：<br>
+        • <strong>经典三次 \(p_3\)</strong>：<br>
+        &nbsp;&nbsp;第 1 步：\(1.5(0.05) - 0.5(0.05)^3 = 0.075 - 0.0000625 \approx \mathbf{0.0749}\)；<br>
+        &nbsp;&nbsp;第 2 步：\(1.5(0.0749) - 0.5(0.0749)^3 \approx \mathbf{0.1122}\)；<br>
+        &nbsp;&nbsp;第 3 步：\(1.5(0.1122) - 0.5(0.1122)^3 \approx \mathbf{0.1676}\)（3 步后仍在 0.17 徘徊）。<br>
+        • <strong>\(\Muon\) 五次 \(p_5\)</strong>：<br>
+        &nbsp;&nbsp;第 1 步：\(3.4445(0.05) - 4.7750(0.05)^3 + 2.0315(0.05)^5 \approx 0.1722 - 0.0006 \approx \mathbf{0.1716}\)；<br>
+        &nbsp;&nbsp;第 2 步：\(3.4445(0.1716) - 4.7750(0.1716)^3 + 2.0315(0.1716)^5 \approx 0.5911 - 0.0241 + 0.0003 \approx \mathbf{0.5673}\)；<br>
+        &nbsp;&nbsp;第 3 步：\(3.4445(0.5673) - 4.7750(0.5673)^3 + 2.0315(0.5673)^5 \approx 1.9541 - 0.8718 + 0.1193 \approx \mathbf{1.2016}\)（仅 3 步便完全起飞拉平！）。<br><br>
+        <strong>(b) 放弃 \(p_5(1)=1\) 的工程智慧</strong>：如果强制要求 \(a+b+c=1\) 且在 \(1\) 附近单调，原点斜率 \(a\) 会受到严格上界限制，导致弱尾部奇异值需要 15+ 步才能爬上来。优化器并不要求最终奇异值精确等于 \(1.000\)，只需要所有有效奇异值在 5 步内落入均值约 \(0.85\)、宽度紧凑的良态带 \([0.68, 1.14]\)（整体常系数可直接由学习率 \(\eta\) 吸收），从而用 <strong>3× 更少的矩阵乘步数</strong>实现了几乎无损的正交化效果！
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [FLOPs 与显存定量核算] 设一个 7B Transformer 隐藏维度 \(d = 4096\)（其中 90% 参数为 2D 隐藏权重矩阵，10% 为 Embedding/LM Head/RMSNorm）。(a) 若全局批大小为 \(B_{\text{tok}} = 2\times 10^6\) tokens，求方阵隐藏层上 5 步 Newton-Schulz 的算力占该层前向+反向总算力的百分比；(b) 相比全量 \(\AdamW\)（FP32 优化器状态），采用混合 \(\Muon + \AdamW\) 可为这个 7B 模型节省多少 GB 的优化器状态显存？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) FLOPs 开销占比</strong>：<br>
+        利用公式 \(\dfrac{C_{\text{NS5}}}{C_{\text{FB}}} = \dfrac{30 d^3}{6 B_{\text{tok}} d^2} = \dfrac{5 d}{B_{\text{tok}}}\)：<br>
+        \[\frac{5 \times 4096}{2 \times 10^6} \;=\; \frac{20{,}480}{2{,}000{,}000} \;=\; \mathbf{1.024\%}\]
+        若全局批进一步扩至常见的大模型批量 \(4\times 10^6\) tokens，开销占比即降至 <strong>\(0.512\%\)</strong>（远小于 1%）。<br><br>
+        <strong>(b) 优化器状态显存节省</strong>：<br>
+        • 全量 \(\AdamW\)（7B 参数 × 8 bytes/param，存 FP32 \(m_t, v_t\)）：\(7\times 10^9 \times 8 = 56\text{ GB}\)（按十进制 GB 计；若按 GiB 约为 \(52.15\text{ GiB}\)）。<br>
+        • 混合 \(\Muon + \AdamW\)：90% 隐藏矩阵（\(6.3\text{B}\) 参数）仅存 FP32 一阶动量 \(B_t\)（4 bytes/param）占 \(25.2\text{ GB}\)；10% 其余参数（\(0.7\text{B}\)）用 \(\AdamW\)（8 bytes/param）占 \(5.6\text{ GB}\)，合计 \(30.8\text{ GB}\)。<br>
+        • <strong>净节省显存</strong>：\(56 - 30.8 = \mathbf{25.2\text{ GB}}\)（相对 \(\AdamW\) 直接砍掉 <strong>45%</strong> 的优化器状态显存！）。
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [Moonlight RMS 形状匹配] 考察一个 LLaMA 风格的 SwiGLU FFN 升维矩阵 \(W_{\text{up}} \in \mathbb{R}^{16384 \times 4096}\) 与同层注意力输出矩阵 \(W_O \in \mathbb{R}^{4096 \times 4096}\)。(a) 分别计算二者在精确正交化 \(O_t = U V^\top\) 后的未缩放逐元素 RMS；(b) 计算 Moonlight 为两者施加的缩放系数 \(0.2\sqrt{\max(A, B)}\)，并说明如果不加这个系数直接共用 \(\AdamW\) 学习率会发生什么故障？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) 未缩放逐元素 RMS（\(\operatorname{RMS}(U V^\top) = 1 / \sqrt{\max(A, B)}\)）</strong>：<br>
+        • \(W_O\)（\(4096 \times 4096\)）：\(\operatorname{RMS} = \dfrac{1}{\sqrt{4096}} = \dfrac{1}{64} = \mathbf{0.015625}\)；<br>
+        • \(W_{\text{up}}\)（\(16384 \times 4096\)）：\(\operatorname{RMS} = \dfrac{1}{\sqrt{16384}} = \dfrac{1}{128} = \mathbf{0.0078125}\)（仅有 \(W_O\) 的一半！）。<br><br>
+        <strong>(b) Moonlight 缩放系数与故障诊断</strong>：<br>
+        • \(W_O\) 缩放系数：\(0.2 \times \sqrt{4096} = 0.2 \times 64 = \mathbf{12.80}\)；<br>
+        • \(W_{\text{up}}\) 缩放系数：\(0.2 \times \sqrt{16384} = 0.2 \times 128 = \mathbf{25.60}\)。<br>
+        乘上各自系数后，两者的更新逐元素 RMS 均严格等于 <strong>\(0.2\)</strong>，与同模型里走 \(\AdamW\) 的 Embedding / LM Head / RMSNorm 通道保持完全一致的步长标度。如果不加该系数而直接照搬 \(\AdamW\) 的学习率（例如 \(3\times 10^{-4}\)）：不仅所有 \(\Muon\) 层的有效更新幅度比 \(\AdamW\) 暴跌 12–25 倍导致严重欠训，而且 FFN 层还会比 Attention 层再慢一倍，破坏各子模块之间的学习速率同步！
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [万亿实战与辩证思维] 综合 PDF p.43 与本模块内容回答以下三个核心实战问题：(a) 为什么 Embedding 和 LM Head 绝不能直接用 \(\Muon\) 更新？(b) Kimi K2 的 QK-Clip 如何在不改变模型推理架构的前提下根治注意力 Logit 爆炸，且为何后期不会引入偏差？(c) 如何客观调和 Wen et al. (2025) 测得的 ~1.1× 与 Moonlight 测得的 ~2× 加速比？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        <strong>(a) Embedding / LM Head 禁用 \(\Muon\) 的原因</strong>：词嵌入表的每一行对应词表里一个独立 token 的表示，前向传播仅做稀疏查表（而非稠密矩阵混合所有维度），且高频词与低频词的梯度统计量相差数个数量级。若对整张 \(V \times d\) 矩阵做奇异值正交化，会强行把不同词行混在一起并破坏词频自适应步长，实测显著恶化交叉熵损失；因此必须交给 \(\AdamW\) 处理。<br><br>
+        <strong>(b) QK-Clip 机理与零后期偏差</strong>：每步更新后检查每个注意力头 \(h\) 的最大点积 logit \(S_{\max}^{(h)}\)；仅当超过安全阈值 \(\tau = 100\) 时，将 \(W_Q^{(h)}, W_K^{(h)}\) 同步乘以 \(\sqrt{\tau / S_{\max}^{(h)}}\)，直接把权重拉回安全区而不修改任何前向 <code>tanh</code>/soft-cap 算子，对 FlashAttention 与推理部署完全透明。训练度过早期磨合期后，\(S_{\max}^{(h)}\) 自然回落至 \(\tau\) 以下，条件分支永不再触发，故对后期表征学习零永久偏差。<br><br>
+        <strong>(c) 调和 ~1.1× 与 ~2× 差异</strong>：两者测试条件不同——Wen et al. (2025) 报告的 \(\approx 1.1\times\) 是在 \(1.2\text{B}\) <strong>稠密模型 + \(8\times\) Chinchilla 重度过训 + 极限调优 \(\AdamW\)</strong> 条件下测得；而 Moonlight 的 \(\approx 2\times\) 主要对应 <strong>\(1\times\) Chinchilla 算力最优区 + 稀疏 MoE 架构 + 完整 RMS 对齐与解耦 WD</strong>。综合两者的正确结论正是 Tatsu 在 p.43 写下的判断：在真实前沿训练中，\(\Muon\) 提供的净算力加速受模型结构与过训比显著调制，但鉴于它兼具 <strong>&lt;1% 算力开销、省 50% 优化器显存、以及 1T 参数 15.5T tokens 零 Spike</strong> 的硬核实战表现，它已成为当前极具性价比的大规模预训练首选矩阵优化器之一。
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_05.html"><span class="dir">← 上一模块</span>5 · StepFun 实证研究与优化器缩放三大陷阱</a>
+    <a class="next" href="module_07.html"><span class="dir">下一模块 →</span>7 · 最大更新参数化（μP）数学第一性原理推导</a>
+  </div>
+
+</div></main>
+</body>
+</html>

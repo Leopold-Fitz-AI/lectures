@@ -1,0 +1,850 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 8 · μP 现代鲁棒性边界与工业缩放总复盘 · CS336 Lecture 11 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L11</a><span>缩放实战与细节深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 开源大模型缩放配方深解</div>
+    <a href="module_01.html">1 · 从理论到实战：MiniCPM 与 μP 超参稳定化</a>
+    <a href="module_02.html">2 · WSD 学习率调度与 MiniCPM 的高配比发现</a>
+    <a href="module_03.html">3 · DeepSeek 缩放配方：无 μP 实证拟合与精准预测</a>
+    <a href="module_04.html">4 · 2024–2025 前沿大模型缩放配方全景对比</a>
+    <div class="nav-group">第二部分 · 优化器缩放科学、StepFun 与 Muon</div>
+    <a href="module_05.html">5 · StepFun 实证研究与优化器缩放三大陷阱</a>
+    <a href="module_06.html">6 · Muon 优化器深度剖析：矩阵正交化与万亿级缩放</a>
+    <div class="nav-group">第三部分 · 最大更新参数化（μP）推导与工程总复盘</div>
+    <a href="module_07.html">7 · 最大更新参数化（μP）数学第一性原理推导</a>
+    <a href="module_08.html" class="active">8 · μP 现代鲁棒性边界与工业缩放总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 11 (Tatsu Hashimoto)<br><a href="../../lecture_11.pdf">原始 PDF · 58 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a></div>
+</aside>
+
+<main><div class="content">
+
+<div class="kicker">CS336 · Lecture 11 · 模块 8（PDF p.52–58 · 全讲收官）</div>
+<h1>μP 现代鲁棒性边界与工业缩放总复盘</h1>
+<p class="lede">在模块 7 里，我们用谱范数从第一性原理推演出了 \(\muP\) 的全套优雅方程——在纸面上，它简直是解决大模型调参焦虑的终极银弹。但真实的大语言模型代码库从来不是教科书里的“深度线性网络”：里面塞满了 SwiGLU 门控激活、可学习增益的 \(\RMSNorm\)、Lion 等前沿符号优化器，以及几乎每家实验室都会默认打开的强解耦权重衰减（<code>weight_decay = 0.1</code>）。<strong>当理论走进泥泞的现代工程现场，\(\muP\) 到底还管不管用？哪些组件能安然兼容，又有哪些“隐形地雷”会悄无声息地炸断超参迁移？</strong>本收官模块逐页解剖 PDF p.52–58：先系统精读 <strong>Lucas Dax Lingle (2024)</strong> 对现代 Transformer 展开的大规模 \(\mu\)-Transfer 压力测试，彻底拆解 \(\muP\) 的<strong>三大失效模式（可学习 \(\RMSNorm\) Gain、Lion 符号优化器、强权重衰减 0.1）</strong>及各自的一线修复处方；再对比 SP 与 10B 级 \(\muP\) 实测数据，给出不偏不倚的导师裁决；最后站在 PDF p.58 的山顶，把 <strong>Lecture 9（缩放定律理论）+ Lecture 11（缩放实战细节）</strong>整整两讲的精华熔铸为一套端到端的<strong>“野生环境缩放（Scaling in the Wild）”工业决策手册</strong>！</p>
+
+<div class="page-toc">
+  <div class="toc-title">本页目录</div>
+  <ol>
+    <li><a href="#sec-replicate">现代 LLM 复现检验：宽度放大 16 倍，最优 LR 真的纹丝不动吗？（PDF p.52）</a></li>
+    <li><a href="#sec-robust">鲁棒性边界全景：μP 扛住了什么，又倒在了哪三道坎？（PDF p.53）</a></li>
+    <li><a href="#sec-failures">三大失效模式深度法医剖析与精准修复方案（PDF p.54–56）</a></li>
+    <li><a href="#sec-verdict">理性导师裁决：SP 灾难 vs 10B 实证，μP 到底值不值得用？（PDF p.57）</a></li>
+    <li><a href="#sec-grand-recap">CS336 缩放全篇大统一复盘：Scaling in the Wild 实战手册（PDF p.58）</a></li>
+    <li><a href="#sec-quiz">全讲收官综合自测题（6 题）</a></li>
+  </ol>
+</div>
+
+<h2 id="sec-replicate">1 · 现代 LLM 复现检验：宽度放大 16 倍，最优 LR 真的纹丝不动吗？</h2>
+
+<p>翻开幻灯片 p.52（<em>Replicating muP</em>），Tatsu Hashimoto 没有盲目背书原论文，而是提出了一个最硬核的科学复现问题：<strong>Q1: Does muP work as claimed? When we scale widths, is optimal LR constant?</strong>（在独立第三方搭建的现代 LLM 训练管线上，\(\muP\) 真的如宣称的那样，在宽度剧烈缩放时保持最优基础学习率 \(\alpha\) 恒定不变吗？）</p>
+
+<p>回答这个问题的核心文献，正是我们在模块 7（<a class="chip" href="../../lecture_11.pdf#page=51">PDF p.51</a>）已经打过照面的独立大规模复现研究——<strong>Lucas Dax Lingle (2024)</strong>：</p>
+
+<div class="paper-card">
+  <h3>A Large-Scale Exploration of \(\mu\)-Transfer</h3>
+  <div class="paper-meta">
+    <strong>Lucas Dax Lingle</strong> · <span class="org">Independent Preprint (arXiv:2404.05728, 2024)</span> · 幻灯片锚点：<a class="chip" href="../../lecture_11.pdf#page=51">PDF p.51</a> <a class="chip" href="../../lecture_11.pdf#page=52">PDF p.52</a> <a class="chip" href="../../lecture_11.pdf#page=54">p.54–57</a>
+  </div>
+  <div class="tldr">核心定位：迄今对现代解码器 Transformer 上 \(\muP\) 零样本迁移性质最系统、最干净的独立压力测试！作者从基础 \(\muP\)（无 RMSNorm 可学习增益、无权重衰减、使用 \(1/d_{\text{head}}\) 注意力缩放）出发，依次对<strong>宽度 128 → 512 → 2048</strong>（每次宽 4×、主体参数大 16×，跨度整整 <strong>256× 参数量</strong>！）并在最终实验推至 <strong>10B（宽度 8192）</strong>，逐一消融检验现代 LLM 架构与优化器组件究竟谁能保住迁移、谁会破坏迁移。</div>
+
+  <h4>基准复现成绩单（逐字复刻 PDF p.52 Table 1 验证损失）</h4>
+  <p>下表忠实呈现 PDF p.52 中的每一组实测验证损失，每行加粗数字为该宽度下的最优验证损失：</p>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr>
+        <th rowspan="2">消融配置（Ablation）</th>
+        <th rowspan="2">模型宽度 \(M\)</th>
+        <th colspan="5">基础学习率 Base LR（\(\alpha\)）</th>
+        <th rowspan="2">迁移成功？</th>
+      </tr>
+      <tr>
+        <th>\(2^{-10}\)</th>
+        <th>\(2^{-8}\)</th>
+        <th>\(2^{-6}\)</th>
+        <th>\(2^{-4}\)</th>
+        <th>\(2^{-2}\)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td rowspan="3"><strong>Baseline \(\muP\)</strong><br><small>（无 Gain、无 WD、\(1/D\) 注意力）</small></td>
+        <td><strong>128</strong></td>
+        <td>3.846</td>
+        <td>3.743</td>
+        <td><strong>3.695</strong></td>
+        <td>3.884</td>
+        <td>4.143</td>
+        <td rowspan="3"><strong>✓ 完美锁死<br>\(\alpha^* = 2^{-6}\)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>512</strong>（+16× 参数）</td>
+        <td>3.114</td>
+        <td>2.993</td>
+        <td><strong>2.953</strong></td>
+        <td>3.221</td>
+        <td>3.506</td>
+      </tr>
+      <tr>
+        <td><strong>2048</strong>（+256× 参数）</td>
+        <td>2.711</td>
+        <td>2.553</td>
+        <td><strong>2.511</strong></td>
+        <td>2.563</td>
+        <td>3.244</td>
+      </tr>
+      <tr>
+        <td rowspan="3"><strong>Projection Biases</strong><br><small>（为线性投影层加入可学习偏置）</small></td>
+        <td><strong>128</strong></td>
+        <td>3.838</td>
+        <td>3.735</td>
+        <td><strong>3.705</strong></td>
+        <td>3.911</td>
+        <td>4.269</td>
+        <td rowspan="3"><strong>✓ 完美锁死<br>\(\alpha^* = 2^{-6}\)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>512</strong></td>
+        <td>3.108</td>
+        <td>2.986</td>
+        <td><strong>2.947</strong></td>
+        <td>2.970</td>
+        <td>3.557</td>
+      </tr>
+      <tr>
+        <td><strong>2048</strong></td>
+        <td>2.710</td>
+        <td>2.552</td>
+        <td><strong>2.529</strong></td>
+        <td>2.672</td>
+        <td>3.418</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<p>请细看这份成绩单背后的惊人事实：从宽度 \(128\) 到 \(512\) 再到 \(2048\)，每一档的隐藏宽度放大 4 倍、非嵌入参数量暴涨 16 倍（从 128 到 2048 足足跨越 <strong>256 倍模型容量</strong>），然而无论是否加入线性投影偏置，最优基础学习率都像被磁铁吸住一样精准落在了同一列 <strong>\(\alpha^* = 2^{-6}\)</strong>，且连极大激进学习率 \(2^{-2}\) 都没有出现灾难性梯度爆炸！<strong>结论：在干净的基准设定下，\(\muP\) 的零样本学习率迁移完全可复现、绝非纸上谈兵！</strong></p>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=52">PDF p.52</a></div>
+
+<h2 id="sec-robust">2 · 鲁棒性边界全景：μP 扛住了什么，又倒在了哪三道坎？</h2>
+
+<p>然而，没有哪家实验室会拿“既没有 SwiGLU、又没有 \(\RMSNorm\) 增益、又不加 Weight Decay”的极简教学版 Transformer 去训旗舰模型。幻灯片 p.53（<em>What is muP robust to?</em>）直接列出了现代大语言模型里 <strong>6 类显著偏离理想 \(\muP\) 理论假设的实战组件</strong>，向这套理论发起全面拷问：<em>“Which of these (if any) break muP?”</em></p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>现代 LLM 偏离组件（PDF p.53 清单）</th>
+      <th>具体测试变体</th>
+      <th>\(\muP\) 迁移判定</th>
+      <th>原理解读与工程结论</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>1. 现代激活函数</strong><br>（Activations）</td>
+      <td><strong>\(\SwiGLU\)</strong>（门控双线性乘积）与 <strong>Squared ReLU</strong>（\(\max(0, x)^2\)）</td>
+      <td><strong>✓ 鲁棒通过</strong></td>
+      <td>虽然门控乘积和平方项改变了激活高阶矩，但在 \(\Theta(1)\) 分量尺度下仍保持逐元素 \(\Theta(1)\) 映射，不破坏谱范数缩放律。</td>
+    </tr>
+    <tr>
+      <td><strong>2. 批量大小变化</strong><br>（Batch sizes）</td>
+      <td>大 Batch / 小 Batch</td>
+      <td><strong>✓ 鲁棒通过</strong></td>
+      <td>只要比较不同宽度时固定 Batch（或小批量秩远小于宽度 \(M\)），梯度相干累加机制保持不变（注意：改变 Batch 本身仍会移动临界批量对应的最优 LR，见模块 5）。</td>
+    </tr>
+    <tr>
+      <td><strong>3. 初始化变体</strong><br>（Init variations）</td>
+      <td><strong>Zero Attention</strong>（零初始化 \(W^{AQ}\)/\(W^{AO}\)）、零初始化输出层 \(W^U\) 等</td>
+      <td><strong>✓ 鲁棒通过</strong></td>
+      <td>零初始化满足 \(\|W\|_*\le \Theta(\sqrt{n_l/n_{l-1}})\) 的谱范数上界，第一步更新后权重自然进入 \(\Theta(\sqrt{n_l/n_{l-1}})\) 轨道。</td>
+    </tr>
+    <tr>
+      <td><strong>4. \(\RMSNorm\) 可学习增益</strong><br>（RMSNorm gains）</td>
+      <td>Vector Gain（逐维 \(\gamma \in \mathbb{R}^M\)）与 Scalar Gain（标量 \(\gamma \in \mathbb{R}\)）</td>
+      <td><strong>✗ 迁移失效！</strong><br><a class="chip" href="../../lecture_11.pdf#page=54">PDF p.54</a></td>
+      <td>\(\Theta(1)\) 学习率的可学习增益在 2048 宽处导致最优 LR 左移且<strong>伤害最终性能</strong>；直接移除增益（<code>affine=False</code>）即可完美治愈！</td>
+    </tr>
+    <tr>
+      <td><strong>5. 奇异符号优化器</strong><br>（Exotic optimizers）</td>
+      <td><strong>Lion</strong>（基于动量插值符号 <code>sign(c_t)</code> 的优化器）</td>
+      <td><strong>✗ 迁移失效！</strong><br><a class="chip" href="../../lecture_11.pdf#page=55">PDF p.55</a></td>
+      <td>最优 LR 在 128→512 处右移，且右侧发散悬崖（Loss \(\approx 10.38\)）随宽度急剧向左逼近！</td>
+    </tr>
+    <tr>
+      <td><strong>6. 正则化器 / 强权重衰减</strong><br>（Regularizers）</td>
+      <td><strong>强解耦权重衰减（<code>wd = 0.1</code>）</strong></td>
+      <td><strong>✗ 重大失效！</strong><br><a class="chip" href="../../lecture_11.pdf#page=56">PDF p.56</a></td>
+      <td>Tatsu 称其为<strong>“或许是唯一真正重大的 \(\muP\) 失效”</strong>——标准解耦 WD 随 \(\eta_l \propto 1/M\) 退化，但可通过<strong>独立权重衰减</strong>精准修复！</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>先别急着对三个红叉感到失望——恰恰相反，<strong>前三大现代主力组件（\(\SwiGLU\)、Squared ReLU、批量缩放、零初始化、投影偏置）全部稳健过关</strong>本身就已经极其惊人；而接下来的三页幻灯片（p.54–56）更将逐一解剖三个红叉背后的物理根源，让你一眼看穿它们为什么会坏、以及怎么用一两行代码轻松修好！</p>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=53">PDF p.53</a></div>
+
+<h2 id="sec-failures">3 · 三大失效模式深度法医剖析与精准修复方案</h2>
+
+<h3>3.1 失效模式一：可学习 \(\RMSNorm\) 增益（Learnable RMSNorm Gains · PDF p.54）</h3>
+
+<p>在现代 Llama / Qwen / DeepSeek 架构中，每一层注意力和 MLP 之前的 \(\RMSNorm\) 通常带有一个可学习的缩放向量 \(\gamma \in \mathbb{R}^M\)（即 \(\RMSNorm(x) = \gamma \odot \frac{x}{\operatorname{RMS}(x)}\)，PyTorch 里 <code>elementwise_affine=True</code>）。按经典 \(\muP\) 张量分类规则，\(\gamma\) 是 1D 向量（<code>others</code> 类），所以默认给它分配不随宽度缩放的学习率 \(\eta_\gamma = \alpha = \Theta(1)\)。然而翻开 <a class="chip" href="../../lecture_11.pdf#page=54">PDF p.54</a>，实测表格却给出了响亮的打脸：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th rowspan="2">消融配置（PDF p.54 原表）</th>
+      <th rowspan="2">宽度 \(M\)</th>
+      <th colspan="5">基础学习率 Base LR（\(\alpha\)）</th>
+      <th rowspan="2">迁移与质量诊断</th>
+    </tr>
+    <tr>
+      <th>\(2^{-10}\)</th>
+      <th>\(2^{-8}\)</th>
+      <th>\(2^{-6}\)</th>
+      <th>\(2^{-4}\)</th>
+      <th>\(2^{-2}\)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="3"><strong>Baseline \(\muP\)</strong><br><small>（无增益参数）</small></td>
+      <td>128</td><td>3.846</td><td>3.743</td><td><strong>3.695</strong></td><td>3.884</td><td>4.143</td>
+      <td rowspan="3"><strong>✓ 完美锁死 \(2^{-6}\)</strong><br>2048 最佳损失 <strong>2.511</strong></td>
+    </tr>
+    <tr><td>512</td><td>3.114</td><td>2.993</td><td><strong>2.953</strong></td><td>3.221</td><td>3.506</td></tr>
+    <tr><td>2048</td><td>2.711</td><td>2.553</td><td><strong>2.511</strong></td><td>2.563</td><td>3.244</td></tr>
+    <tr>
+      <td rowspan="3"><strong>RMSNorm Gains (Vector)</strong><br><small>（逐维可学习 \(\gamma \in \mathbb{R}^M\)）</small></td>
+      <td>128</td><td>3.842</td><td>3.744</td><td>3.689</td><td><strong>3.670</strong></td><td>3.681</td>
+      <td rowspan="3"><strong>✗ 迁移彻底断裂！</strong><br>最优 LR 从 \(2^{-4} \to 2^{-4} \to \mathbf{2^{-8}}\)（左跳 4×）<br>且 2048 最佳仅 2.553（比基线<strong>差 +0.042</strong>！）</td>
+    </tr>
+    <tr><td>512</td><td>3.101</td><td>2.992</td><td>2.951</td><td><strong>2.950</strong></td><td>3.412</td></tr>
+    <tr><td>2048</td><td>2.692</td><td><strong>2.553</strong></td><td>2.609</td><td>2.605</td><td>3.169</td></tr>
+    <tr>
+      <td rowspan="3"><strong>RMSNorm Gains (Scalar)</strong><br><small>（标量可学习 \(\gamma \in \mathbb{R}\)）</small></td>
+      <td>128</td><td>3.843</td><td>3.749</td><td>3.692</td><td><strong>3.670</strong></td><td>4.471</td>
+      <td rowspan="3"><strong>✗ 迁移同样断裂！</strong><br>最优 LR 从 \(2^{-4} \to 2^{-4} \to \mathbf{2^{-6}}\)<br>且 2048 最佳仅 2.525（比基线<strong>差 +0.014</strong>！）</td>
+    </tr>
+    <tr><td>512</td><td>3.106</td><td>3.000</td><td>2.961</td><td><strong>2.959</strong></td><td>3.515</td></tr>
+    <tr><td>2048</td><td>2.704</td><td>2.570</td><td><strong>2.525</strong></td><td>2.542</td><td>3.334</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p><strong>为什么连一个区区标量增益都会搞砸 \(\muP\)？</strong>这正是 Lingle 在 p.54 文字框里指出的深刻反常：从“静态坐标大小（coordinate size）”看，\(\RMSNorm\) 前后的特征分量明明都是 \(\Theta(1)\)，按常规 \(\muP\) 检查似乎一切合法。但动态动力学暴露了暗礁：</p>
+<ul>
+  <li><strong>相对演化速度失衡</strong>：在宽度 \(M = 2048\) 时，紧跟在 \(\RMSNorm\) 后面的线性矩阵 \(W_l\) 的 \(\AdamW\) 学习率已经被压缩为 \(\alpha P / M = \alpha / 16\)，而 1D 增益 \(\gamma\) 却依然享有未经缩放的满血学习率 \(\alpha\)！由于 \(\gamma\) 与下游矩阵 \(W_l\) 形成乘法耦合 \(W_l (\gamma \odot \tilde{x})\)，当宽度增大时，\(\gamma\) 相对于矩阵权重的更新速率暴涨了 \(M/P\) 倍，导致归一化层的通道缩放剧烈抢跑、甚至在宽度 2048 时反过来拉胯大模型最终收敛质量（<code>2.553</code> vs <code>2.511</code>）！</li>
+  <li><strong>最简单粗暴且双赢的修复处方（PDF p.54 底行）</strong>：<strong>直接移除 \(\RMSNorm\) 的可学习增益</strong>（即 <code>nn.RMSNorm(dim, elementwise_affine=False)</code>）！因为紧接在 \(\RMSNorm\) 之后的线性投影层 \(W^{AQ}, W^{AK}, W^{AV}, W^{FI}\) 本身就完全可以吸收逐通道缩放因子，去掉 \(\gamma\) 不仅零损失（在 2048 宽大模型上反而<strong>显著提升</strong>了 0.042 nats 的验证损失！），而且一步永绝迁移隐患。如果因架构兼容（如必须加载旧权重）无法移除增益，则应将 \(\gamma\) 的学习率同步缩放到矩阵组 \(\alpha P / M\) 或将其冻结为 1。</li>
+</ul>
+
+<h3>3.2 失效模式二：奇异符号优化器（Exotic Optimizers · Lion · PDF p.55）</h3>
+
+<p>接着看 <a class="chip" href="../../lecture_11.pdf#page=55">PDF p.55</a>：现代优化器探索中涌现了一批直接对动量取符号 \(\operatorname{sign}(\cdot)\) 的超省显存优化器，最具代表性的是 Google Brain 通过程序搜索发现的 <strong>Lion（EvoLved Sign Momentum，Chen et al., 2023）</strong>。对比幻灯片 p.55 并排展示的两个核心算法：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr><th>算法核心步骤（PDF p.55 并排算法框）</th><th>Algorithm 1 · \(\AdamW\) Optimizer</th><th>Algorithm 2 · Lion Optimizer</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>维护状态</strong></td>
+      <td>一阶矩 \(m_t\) + 二阶矩 \(v_t\)（双份优化器显存）</td>
+      <td>仅维护单一动量 \(m_t\)（省去 50% 优化器显存！）</td>
+    </tr>
+    <tr>
+      <td><strong>更新方向计算</strong></td>
+      <td>\(\hat{m}_t / (\sqrt{\hat{v}_t} + \epsilon)\)（平滑自适应幅值）</td>
+      <td>先插值 \(c_t = \beta_1 m_{t-1} + (1-\beta_1) g_t\)，再硬量化 <strong>\(\operatorname{sign}(c_t) \in \{\pm 1\}\)</strong></td>
+    </tr>
+    <tr>
+      <td><strong>参数更新方程</strong></td>
+      <td>\(\theta_t \leftarrow \theta_{t-1} - \eta_t \left(\dfrac{\hat{m}_t}{\sqrt{\hat{v}_t}+\epsilon} + \lambda \theta_{t-1}\right)\)</td>
+      <td>\(\theta_t \leftarrow \theta_{t-1} - \eta_t \bigl(\operatorname{sign}(c_t) + \lambda \theta_{t-1}\bigr)\)</td>
+    </tr>
+    <tr>
+      <td><strong>动量后更新</strong></td>
+      <td>在参数更新前以 \(\beta_1, \beta_2\) 更新 EMA</td>
+      <td>在参数更新<strong>之后</strong>以 \(\beta_2\) 更新 \(m_t \leftarrow \beta_2 m_{t-1} + (1-\beta_2) g_t\)</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>从模块 7 的“SignSGD 近似推导”来看，你可能满怀期待：既然我们推 \(\Adam\) 的 \(\muP\) 时就是拿 \(\operatorname{sign}(\cdot)\) 来近似的，那纯正的符号优化器 Lion 岂不是应该天然支持 \(\muP\)？请看 PDF p.55 底部的实测数据（从左到右 5 档递增的基础学习率网格）：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>优化器（PDF p.55 底部原表）</th>
+      <th>宽度 \(M\)</th>
+      <th>LR 档 1（最左）</th>
+      <th>LR 档 2</th>
+      <th>LR 档 3</th>
+      <th>LR 档 4</th>
+      <th>LR 档 5（最右）</th>
+      <th>迁移判定</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="3"><strong>Lion Optimizer</strong></td>
+      <td><strong>128</strong></td>
+      <td><strong>3.708</strong></td>
+      <td>3.736</td>
+      <td>4.057</td>
+      <td>4.344</td>
+      <td>10.380（发散）</td>
+      <td rowspan="3"><strong>✗ 迁移失效！</strong><br>最优档从 1 → 2 偏移<br>发散悬崖向左逼近</td>
+    </tr>
+    <tr>
+      <td><strong>512</strong></td>
+      <td>2.952</td>
+      <td><strong>2.947</strong></td>
+      <td>3.416</td>
+      <td>3.961</td>
+      <td>10.285（发散）</td>
+    </tr>
+    <tr>
+      <td><strong>2048</strong></td>
+      <td>2.519</td>
+      <td><strong>2.511</strong></td>
+      <td>3.151</td>
+      <td><strong>10.377（发散!）</strong></td>
+      <td><strong>10.377（发散!）</strong></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p><strong>深入解读 Lion 为什么会在 \(\muP\) 边缘出现裂痕</strong>：第一，在宽度 128 时最优 LR 落在第 1 档（<code>3.708</code>），而放大到 512 和 2048 后最优 LR 右移到了第 2 档（<code>2.947</code>、<code>2.511</code>）；第二，更具工程危险性的是<strong>右侧的发散悬崖</strong>——在 128 和 512 宽时第 4 档还能收敛（<code>4.344</code>、<code>3.961</code>），到了 2048 宽第 4 档瞬间直接撞墙发散到 \(\ln V \approx 10.377\)（随机猜词表损失）！根源在于：\(\AdamW\) 面对梯度极小或噪声主导的坐标时，\(\hat{m}_t / (\sqrt{\hat{v}_t} + \epsilon)\) 会被平滑阻尼至远小于 1，而 Lion 的硬符号函数 \(\operatorname{sign}(c_t)\) 强制把哪怕极微弱的噪声梯度也放大成满幅 \(\pm 1\) 冲击，导致高维相干误差在临界学习率右侧剧烈放大。<strong>工程启示</strong>：每当你切换非 \(\AdamW\) 家族的新优化器（如 Lion、Adafactor 或模块 6 的 \(\Muon\)），绝不能想当然地照搬 \(\AdamW\) 的 \(\muP\) 缩放表，必须重新验证该优化器专属的谱范数缩放条件与稳定边界！</p>
+
+<h3>3.3 失效模式三：强解耦权重衰减 0.1（Strong Weight Decay · PDF p.56）</h3>
+
+<p>翻到 <a class="chip" href="../../lecture_11.pdf#page=56">PDF p.56</a>，这是 Tatsu 专门画上最高警示标的一页——<strong>“What about strong (0.1) weight decay? – this is maybe the only significant muP failure”</strong>。为什么 RMSNorm 增益失效大家不慌（删掉还更强），Lion 失效也还好（大多数团队用 AdamW 或 Muon），唯独 <code>weight_decay = 0.1</code> 的失效被称为<strong>“真正重大的失败”</strong>？请先看 p.56 原表数据里的玄机：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th rowspan="2">消融配置（PDF p.56 原表）</th>
+      <th rowspan="2">宽度 \(M\)</th>
+      <th colspan="5">基础学习率 Base LR（\(\alpha\)）</th>
+      <th rowspan="2">关键发现</th>
+    </tr>
+    <tr>
+      <th>\(2^{-10}\)</th>
+      <th>\(2^{-8}\)</th>
+      <th>\(2^{-6}\)</th>
+      <th>\(2^{-4}\)</th>
+      <th>\(2^{-2}\)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="3"><strong>Decoupled Weight Decay</strong><br><small>（标准 PyTorch AdamW <code>wd = 0.1</code>）</small></td>
+      <td><strong>128</strong></td>
+      <td>3.760</td>
+      <td><strong>3.679</strong></td>
+      <td>3.694</td>
+      <td>3.741</td>
+      <td>4.011</td>
+      <td rowspan="3"><strong>✗ 最优 LR 右移（\(2^{-8} \to 2^{-6}\)）！</strong><br>但注意：2048 宽最低损失 <strong>2.502</strong> 竟<strong>优于</strong>无 WD 基线的 2.511！</td>
+    </tr>
+    <tr>
+      <td><strong>512</strong></td>
+      <td>3.057</td>
+      <td>2.963</td>
+      <td><strong>2.957</strong></td>
+      <td>3.139</td>
+      <td>3.373</td>
+    </tr>
+    <tr>
+      <td><strong>2048</strong></td>
+      <td>2.686</td>
+      <td>2.535</td>
+      <td><strong>2.502</strong></td>
+      <td>3.123</td>
+      <td>6.594</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>一眼看穿两难困境：和 RMSNorm 增益不同，<strong>强权重衰减（0.1）是真的能显著提升大模型泛化与训练稳定性的</strong>（宽度 128 从 <code>3.695</code> 降到 <code>3.679</code>，宽度 2048 从 <code>2.511</code> 降到 <strong><code>2.502</code></strong>），现代大模型预训练几乎不敢把它关掉！可只要一打开 PyTorch 默认的解耦权重衰减（PDF p.56 底部展示的 Loshchilov &amp; Hutter, 2019 <em>SGDW / AdamW</em> 算法），小模型（128）的最优 LR 就会莫名其妙地掉到 \(2^{-8}\)，而中大模型（512、2048）却停在 \(2^{-6}\)——迁移直接错位 4 倍！</p>
+
+<h4>两行代数彻底揭开“强权重衰减破坏 \(\muP\)”的数学真相与完美解药！</h4>
+
+<p>盯住 PDF p.56 底部绿色高亮的<strong>解耦权重衰减（Decoupled Weight Decay）</strong>更新行（在 PyTorch <code>torch.optim.AdamW(lr=eta_l, weight_decay=lambda)</code> 中精确如此实现）：</p>
+
+<div class="formula">\[
+  W_{l}^{(t)}
+  \;=\; \bigl(1 - \eta_l \lambda\bigr) W_{l}^{(t-1)} - \eta_l \, u_l^{(t)}
+  \qquad \text{（其中 } u_l^{(t)} = \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}\text{ 为 Adam 归一化步长）}
+\]<small>现在把模块 7 推导的 \(\muP\) 隐藏层学习率 <strong>\(\eta_l = \alpha \cdot \dfrac{P}{M}\)</strong> 代入衰减项 \(\eta_l \lambda\)——真相瞬间大白！</small></div>
+
+<div class="formula">\[
+  \text{标准 PyTorch }\AdamW\text{（固定 }\lambda = 0.1\text{）：}\quad
+  \text{每步权重衰减率} \;=\; \eta_l \lambda \;=\; \alpha \lambda \cdot \frac{P}{M} \;\propto\; \mathbf{\frac{1}{M}} \;\longrightarrow\; 0!
+\]<small><strong>算一笔触目惊心的账！</strong>从宽度 \(M = 128\) 放大到 \(M = 2048\)（16 倍宽度），虽然隐藏层激活更新 \(\Delta h_l = \Theta(1)\) 保持不变，但每一步的权重指数衰减因子 \(\eta_l \lambda\) 却莫名其妙地<strong>缩小了整整 16 倍</strong>！换言之，在宽度 128 上，每步权重衰减强度是 2048 宽的 16 倍（过于凶猛！），迫使小模型必须把基础学习率砍小 4 倍（从 \(2^{-6}\) 降到 \(2^{-8}\)）来喘口气；到了宽度 2048，权重衰减几乎变弱了 16 倍，最优学习率又回到了 \(2^{-6}\)！同时，Embedding 层因为学习率没除以 \(M\)，其衰减率仍保持 \(\alpha \lambda\)，导致“嵌入层狂衰减、隐藏层几乎不衰减”的荒谬劈叉！</small></div>
+
+<div class="insight">
+  <span class="tag">工程黄金解药：独立权重衰减（Independent Weight Decay · Wang &amp; Aitchison 2024 / Blake et al. 2024）</span>
+  看穿病根，药方只需一行代码！既然 \(\muP\) 要求隐藏层权重在相同训练步数内保持<strong>与宽度无关的恒定衰减时间尺度（constant decay timescale）</strong>，那么权重衰减率乘积 \(\gamma_{\text{wd}} \triangleq \eta_l \lambda_l\) 必须是一个不随宽度 \(M\) 变化的常数！因此，对于所有应用了 \(\eta_l = \alpha \cdot (P/M)\) 缩放的矩阵层，只需将其传入 <code>AdamW</code> 的 <code>weight_decay</code> 参数<strong>同步反向放大 \(M/P\) 倍</strong>：
+  <div class="formula">\[
+    \lambda_l^{\text{ind}} \;=\; \lambda_{\text{base}} \cdot \frac{M}{P}
+    \;\Longrightarrow\;
+    \eta_l \lambda_l^{\text{ind}}
+    = \left(\alpha \frac{P}{M}\right)\left(\lambda_{\text{base}} \frac{M}{P}\right)
+    = \mathbf{\alpha \lambda_{\text{base}} = \Theta(1)} \quad (\text{完全宽度不变!})
+  \]<small>等价且更干净的写法（如部分现代框架所采用）：在优化器里直接实现<strong>独立权重衰减</strong> \(W_t = (1 - \lambda_{\text{ind}}) W_{t-1} - \eta_l u_t\)，彻底切断衰减率与学习率 \(\eta_l\) 的耦合（注意学习率调度器 cosine/WSD 的标量乘子 \(s(t) \in [0, 1]\) 仍可同步乘在衰减项上以保持末期收敛）。</small></div>
+</div>
+
+<pre class="code-block"><code># 在模块 7 的 μP 参数组基础上，仅需改写 1 行即可修复强权重衰减 0.1 导致的迁移失效！
+width_mult = width_M / base_width_P   # r = M / P
+
+param_groups = [
+    # Embedding / 1D 参数：lr = base_lr，不随宽度缩放，wd 保持 base_wd（或按惯例置 0.0）
+    {"params": base_lr_params,   "lr": base_lr,              "weight_decay": 0.0},
+    # 2D 隐藏矩阵 &amp; 解码头：lr 缩小 r 倍，weight_decay 反向放大 r 倍 -> 乘积 lr * wd 严格恒定！
+    {"params": scaled_lr_params, "lr": base_lr / width_mult, "weight_decay": base_wd * width_mult},
+]
+optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)</code></pre>
+
+<!-- 原创高清 SVG 8-1：μP 鲁棒性边界与三大失效模式诊断图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 375" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="μP 现代鲁棒性边界与三大失效模式诊断图：展示 128、512、2048 宽度下各配置的最优 LR 漂移与工程修复处方">
+    <rect x="0" y="0" width="820" height="375" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">μP 现代鲁棒性诊断地图：最优 LR 跨宽度（128 → 512 → 2048）轨迹对比（PDF p.52–57）</text>
+    <text x="410" y="43" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">圆点垂直对齐 = 零样本迁移成功（✓） · 折线左/右漂移 = 迁移失效（✗） · 右侧给出精准一线修复处方</text>
+
+    <!-- 左侧主轨迹区 (x=20..520, y=58..356) -->
+    <rect x="20" y="58" width="500" height="298" rx="8" fill="#ffffff" stroke="#d5cebd" stroke-width="1.2"/>
+
+    <!-- 表头列 (Base LR 5 档: 2^-10, 2^-8, 2^-6, 2^-4, 2^-2 -> x=228, 286, 344, 402, 460) -->
+    <text x="112" y="80" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">实验配置（宽 128→512→2048）</text>
+    <g font-family="ui-monospace,Menlo,monospace" font-size="10" font-weight="700" fill="#4c4636" text-anchor="middle">
+      <text x="228" y="80">2^-10</text>
+      <text x="286" y="80">2^-8</text>
+      <text x="344" y="80" fill="#1f5a4c">2^-6</text>
+      <text x="402" y="80">2^-4</text>
+      <text x="460" y="80">2^-2</text>
+    </g>
+    <line x1="28" y1="89" x2="512" y2="89" stroke="#e5dfd0" stroke-width="1"/>
+
+    <!-- 竖向参考虚线 -->
+    <g stroke="#ece7da" stroke-width="1">
+      <line x1="228" y1="90" x2="228" y2="346"/>
+      <line x1="286" y1="90" x2="286" y2="346"/>
+      <line x1="344" y1="90" x2="344" y2="346" stroke="#1f5a4c" stroke-opacity="0.35" stroke-dasharray="4,3"/>
+      <line x1="402" y1="90" x2="402" y2="346"/>
+      <line x1="460" y1="90" x2="460" y2="346"/>
+    </g>
+
+    <!-- 行 1: Baseline μP + SwiGLU/Bias (y_center=118: 128=107, 512=118, 2048=129) -->
+    <rect x="28" y="95" width="484" height="44" rx="5" fill="#edf6f3" fill-opacity="0.7"/>
+    <text x="36" y="114" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">Baseline μP / SwiGLU / Bias</text>
+    <text x="36" y="129" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">2048 最佳: 2.511 (10B 仍锁 2^-6!)</text>
+    <line x1="344" y1="106" x2="344" y2="130" stroke="#1f5a4c" stroke-width="2.4"/>
+    <circle cx="344" cy="106" r="4" fill="#68b09c"/><circle cx="344" cy="118" r="4.5" fill="#2f7d68"/><circle cx="344" cy="130" r="5" fill="#1f5a4c"/>
+    <text x="496" y="122" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="700" fill="#1f5a4c">✓</text>
+
+    <!-- 行 2: RMSNorm Gain Vector (y: 158, 170, 182; opt: 2^-4 -> 2^-4 -> 2^-8!) -->
+    <text x="36" y="166" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">失效 1：RMSNorm Gain (Vec)</text>
+    <text x="36" y="181" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">2048 退化至 2.553 (+0.042 差)</text>
+    <polyline points="402,158 402,170 286,182" fill="none" stroke="#a1522c" stroke-width="2.2"/>
+    <circle cx="402" cy="158" r="4" fill="#e09a78"/><circle cx="402" cy="170" r="4.5" fill="#c76e45"/><circle cx="286" cy="182" r="5" fill="#a1522c"/>
+    <text x="496" y="174" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="700" fill="#a1522c">✗</text>
+    <line x1="28" y1="194" x2="512" y2="194" stroke="#f0ebe0" stroke-width="1"/>
+
+    <!-- 行 3: Lion Optimizer (y: 210, 222, 234; opt: col1 -> col2 -> col2, col4/5 diverge!) -->
+    <text x="36" y="218" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">失效 2：Lion 符号优化器</text>
+    <text x="36" y="233" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">右移 + 档4/5 炸至 10.38!</text>
+    <polyline points="228,210 286,222 286,234" fill="none" stroke="#b45309" stroke-width="2.2"/>
+    <circle cx="228" cy="210" r="4" fill="#f3b778"/><circle cx="286" cy="222" r="4.5" fill="#d97706"/><circle cx="286" cy="234" r="5" fill="#b45309"/>
+    <text x="402" y="238" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.5" font-weight="700" fill="#dc2626">炸10.4</text>
+    <text x="460" y="238" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.5" font-weight="700" fill="#dc2626">炸10.4</text>
+    <text x="496" y="226" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="700" fill="#a1522c">✗</text>
+    <line x1="28" y1="246" x2="512" y2="246" stroke="#f0ebe0" stroke-width="1"/>
+
+    <!-- 行 4: Strong Weight Decay 0.1 (y: 262, 274, 286; opt: 2^-8 -> 2^-6 -> 2^-6) -->
+    <rect x="28" y="250" width="484" height="44" rx="5" fill="#fbf0e5" fill-opacity="0.65"/>
+    <text x="36" y="268" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">失效 3：强权重衰减 (wd=0.1)</text>
+    <text x="36" y="283" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">2048 最佳 2.502 (优于基线!)</text>
+    <polyline points="286,262 344,274 344,286" fill="none" stroke="#a1522c" stroke-width="2.4"/>
+    <circle cx="286" cy="262" r="4" fill="#e09a78"/><circle cx="344" cy="274" r="4.5" fill="#c76e45"/><circle cx="344" cy="286" r="5" fill="#a1522c"/>
+    <text x="496" y="276" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="13" font-weight="700" fill="#a1522c">✗</text>
+
+    <!-- 行 5: SP 基线惨烈对照 (y: 312, 324, 336; opt: 2^-6 -> 2^-8 -> 2^-10!) -->
+    <text x="36" y="320" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#605690">反面教材：标准参数化 (SP)</text>
+    <text x="36" y="335" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#78705d">一路左漂 + 2048 仅 2.738!</text>
+    <polyline points="344,312 286,324 228,336" fill="none" stroke="#605690" stroke-width="2.4" stroke-dasharray="4,2"/>
+    <circle cx="344" cy="312" r="4" fill="#a89fd1"/><circle cx="286" cy="324" r="4.5" fill="#7e72b5"/><circle cx="228" cy="336" r="5" fill="#605690"/>
+    <text x="344" y="340" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.3" font-weight="700" fill="#dc2626">炸7.25</text>
+    <text x="402" y="340" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.3" font-weight="700" fill="#dc2626">炸7.48</text>
+    <text x="496" y="328" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#605690">崩!</text>
+
+    <!-- 右侧修复处方卡片栏 (x=536..800, y=58..356) -->
+    <rect x="536" y="58" width="264" height="298" rx="8" fill="#ffffff" stroke="#d5cebd" stroke-width="1.2"/>
+    <rect x="536" y="58" width="264" height="31" rx="8" fill="#2a251d"/>
+    <text x="668" y="78" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">工程排雷与精准修复处方</text>
+
+    <!-- 处方 1 -->
+    <rect x="548" y="99" width="240" height="62" rx="6" fill="#edf6f3" stroke="#1f5a4c" stroke-opacity="0.35"/>
+    <text x="558" y="116" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#1f5a4c">✓ 放心使用（已验证鲁棒）</text>
+    <text x="558" y="133" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">SwiGLU / Squared ReLU / 零初始化注意力</text>
+    <text x="558" y="149" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">投影偏置 / 1/d_head 注意力缩放</text>
+
+    <!-- 处方 2 -->
+    <rect x="548" y="170" width="240" height="54" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-opacity="0.35"/>
+    <text x="558" y="187" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">修 1 · RMSNorm Gain → 直接移除！</text>
+    <text x="558" y="203" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">设 elementwise_affine=False（零掉点</text>
+    <text x="558" y="216" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">且 2048 宽反升 0.042 nats！）</text>
+
+    <!-- 处方 3 -->
+    <rect x="548" y="232" width="240" height="52" rx="6" fill="#faf4e1" stroke="#b45309" stroke-opacity="0.4"/>
+    <text x="558" y="249" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#b45309">修 2 · 奇异优化器 → 勿直接套用！</text>
+    <text x="558" y="265" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">Lion/新优化器须单独推导谱范数缩放，</text>
+    <text x="558" y="278" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">切忌直接照搬 AdamW 的 1/M 规则</text>
+
+    <!-- 处方 4 -->
+    <rect x="548" y="292" width="240" height="54" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+    <text x="558" y="309" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#a1522c">修 3 · 强 WD 0.1 → 独立权重衰减！</text>
+    <text x="558" y="325" font-family="ui-monospace,Menlo,monospace" font-size="8.8" font-weight="700" fill="#2a251d">wd_l = base_wd × (M / P)</text>
+    <text x="558" y="339" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.9" fill="#4c4636">保住 η_l·λ_l = Θ(1)，兼得迁移与低损失</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 8-1</strong> · 汇总 PDF p.52–57（Lingle 2024）全部消融实验的最优学习率跨宽度漂移轨迹（浅点=128，中点=512，深点=2048）。清晰可见：三大失效模式各有精确可行的排雷手段，而反面教材 SP 的灾难性左漂与大面积发散（<code>7.25–7.48</code>）衬托出了 \(\muP\) 的核心工程价值。</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=54">PDF p.54</a> <a class="chip" href="../../lecture_11.pdf#page=55">PDF p.55</a> <a class="chip" href="../../lecture_11.pdf#page=56">PDF p.56</a></div>
+
+<h2 id="sec-verdict">4 · 理性导师裁决：SP 灾难 vs 10B 实证，μP 到底值不值得用？</h2>
+
+<p>看完了三个失效案例，你可能会犹豫：“既然 \(\muP\) 有这么多细节要小心，那我干脆退回标准参数化（SP）算了？”翻到 <a class="chip" href="../../lecture_11.pdf#page=57">PDF p.57</a>（<em>Is muP useful? At least to some extent..</em>），Lingle 用左右两张极具冲击力的对比表给出了掷地有声的回答——<strong>退回 SP 往往比小心翼翼维护 \(\muP\) 惨得多！</strong></p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th colspan="6">左表 · Table 3：标准参数化（SP）验证损失（PDF p.57）</th>
+      <th colspan="5">右表 · Table 4：\(\muP\) 大规模 10B 迁移验证损失（PDF p.57）</th>
+    </tr>
+    <tr>
+      <th>宽度 \(M\)</th><th>\(2^{-10}\)</th><th>\(2^{-8}\)</th><th>\(2^{-6}\)</th><th>\(2^{-4}\)</th><th>\(2^{-2}\)</th>
+      <th>参数量</th><th>宽度 \(M\)</th><th>\(2^{-8}\)</th><th>\(2^{-6}\)</th><th>\(2^{-4}\)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>128</strong></td><td>3.841</td><td>3.757</td><td><strong>3.706</strong></td><td>3.879</td><td>4.030</td>
+      <td><strong>2M</strong></td><td>128</td><td>3.791</td><td><strong>3.766</strong></td><td>3.814</td>
+    </tr>
+    <tr>
+      <td><strong>512</strong></td><td>3.013</td><td><strong>2.967</strong></td><td>2.987</td><td>3.383</td><td>7.403</td>
+      <td><strong>40M</strong></td><td>512</td><td>3.016</td><td><strong>2.983</strong></td><td>3.004</td>
+    </tr>
+    <tr>
+      <td><strong>2048</strong></td><td><strong>2.738</strong></td><td>2.902</td><td>7.247</td><td>7.477</td><td>7.314</td>
+      <td><strong>600M</strong></td><td>2048</td><td>2.513</td><td><strong>2.459</strong></td><td>2.466</td>
+    </tr>
+    <tr>
+      <td colspan="6"><strong>SP 惨状总结</strong>：每宽 4×，最优 LR 左跳 4×（\(2^{-6}\to 2^{-8}\to 2^{-10}\)）；2048 宽从 \(2^{-6}\) 起全线炸成 <code>7.25–7.48</code>；且最佳损失 <strong>2.738</strong> 竟比同规模 \(\muP\)（<code>2.511</code>）<strong>惨败整整 +0.227 nats</strong>！</td>
+      <td><strong>10B</strong></td><td><strong>8192</strong></td><td>2.238</td><td><strong>2.167</strong></td><td>2.169</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<p>请驻足惊叹右表 <strong>Table 4</strong> 的数字奇迹：从 <strong>2M 参数（宽度 128）</strong>一路跨越 <strong>5,000 倍参数量</strong>与 <strong>64 倍宽度</strong>，直抵 <strong>10B 旗舰规模（宽度 8192）</strong>，四个量级的最优基础学习率全部丝滑锁定在 <strong>\(\alpha^* = 2^{-6}\)</strong>（<code>3.766 → 2.983 → 2.459 → 2.167</code>），且相邻挡位 \(2^{-4}\)（<code>2.169</code>）也仅仅相差 0.002 nats，展现出了惊人的平坦宽谷与抗发散韧性！</p>
+
+<h3>4.1 现代工业界三大超参缩放学派全景对比</h3>
+
+<p>把整个 Lecture 11（模块 1–8）串联起来，你会发现 2024–2026 年的顶级开源实验室围绕“如何确定大模型超参”分化出了<strong>三大主流工程学派</strong>，并没有哪一家是一招鲜吃遍天的——成熟的架构师要懂得按团队预算与场景精准选型：</p>
+
+<div class="table-scroll">
+<table class="kv">
+  <thead>
+    <tr>
+      <th>工程学派</th>
+      <th>代表项目（对应本讲模块）</th>
+      <th>核心机制</th>
+      <th>最大优势</th>
+      <th>主要风险与适用边界</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>学派一：\(\muP\) + WSD 零样本迁移派</strong></td>
+      <td><strong>MiniCPM</strong>（模块 1–2）<br><strong>Cerebras-GPT</strong>（模块 7）<br><strong>Lingle 10B</strong>（模块 8）</td>
+      <td>用谱范数改写初始化与逐层 LR，把小模型（2M–40M）最优超参直接锁定并迁移至目标大模型</td>
+      <td>小代理调参极省算力；跨宽度损失谷底平坦、不易发散；缩放曲线噪声极低</td>
+      <td>须避开三大地雷（去掉 \(\RMSNorm\) Gain、改用独立 WD、新优化器须重推）；同时加深层数 \(L\) 时须叠加深度缩放（\(1/\sqrt{L}\)）</td>
+    </tr>
+    <tr>
+      <td><strong>学派二：无 \(\muP\) 实证幂律拟合派</strong></td>
+      <td><strong>DeepSeek LLM</strong>（模块 3）<br><strong>Qwen 2.5/3</strong>（模块 4）<br><strong>StepFun</strong>（模块 5）</td>
+      <td>保持标准 SP 架构，在小中尺度网格搜索最优 \((\eta, B)\)，直接拟合幂律 \(\lropt(C), \Bopt(C)\)（或函数 \((N, D)\)）外推大模型</td>
+      <td>零架构魔改，完美兼容任意新组件（MoE、RMSNorm Gain、原生 AdamW WD=0.1）；受益于 0.25% 宽平谷底</td>
+      <td>拟合实验本身需要中等规模多点网格扫描（前期实验算力更贵）；如 DeepSeek LR 拟合噪声大或 William Held 案例所示，外推存在突然失稳风险</td>
+    </tr>
+    <tr>
+      <td><strong>学派三：现代务实混合派（推荐！）</strong></td>
+      <td>前沿 2025–2026 工业实战<br>（含 <strong>Kimi K2 / MuonClip</strong>）</td>
+      <td><strong>采用 \(\muP\) 风格初始化与缩放</strong>作为稳定底座（配独立 WD、无 Gain 或缩放 Gain），再在中尺度的目标宽/深上做一次轻量 3 点 LR 复核 + <strong>WSD 单主干分叉</strong></td>
+      <td>兼得 \(\muP\) 的超强防炸稳定性和实证复核的绝对安全感，把调参风险压至最低</td>
+      <td>工程实现稍需纪律性（必须跑一遍 <code>CoordCheck</code> 坐标检查验证各层激活 \(\Theta(1)\) 未写错 bug！）</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=57">PDF p.57</a></div>
+
+<h2 id="sec-grand-recap">5 · CS336 缩放全篇大统一复盘：Scaling in the Wild 实战手册</h2>
+
+<p>走到整场讲座的最后一页——<a class="chip" href="../../lecture_11.pdf#page=58">PDF p.58</a>（<em>Recap: scaling in the wild</em>），Tatsu Hashimoto 用极简的三问三答，为整个 Lecture 11 乃至横跨 Lecture 9 与 Lecture 11 的 <strong>CS336 大模型缩放科学体系</strong>画上了铿锵有力的句号：</p>
+
+<div class="insight">
+  <span class="tag">PDF p.58 原文核对：野外实战缩放的“三大核心挑战”与“三大破解之道”</span>
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>编号</th><th>实战缩放的核心挑战（What are challenges in scaling ‘in practice’）</th><th>现代工业破解之道（Some solutions?）</th><th>本讲对应模块回溯</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1</strong></td>
+        <td><strong>设定模型架构超参数</strong>（宽度、深宽比、注意力头、MoE 稀疏度等）</td>
+        <td><strong>假设架构尺度不变性，或使用 \(\muP\) 稳定化</strong>（固定合理宽高比，如 MiniCPM / DeepSeek）</td>
+        <td>模块 1（MiniCPM）、模块 4（Kimi K2 / MiniMax-01）、模块 7–8（\(\muP\)）</td>
+      </tr>
+      <tr>
+        <td><strong>2</strong></td>
+        <td><strong>设定优化器超参数</strong>（学习率 \(\eta\)、批量大小 \(B\)、优化器选型与权重衰减）</td>
+        <td><strong>在小尺度搜索最优 LR / Batch，随后要么靠 \(\muP\) 保持固定，要么用幂律预测其缩放规律</strong>（DeepSeek / StepFun）</td>
+        <td>模块 1、模块 3（DeepSeek 0.25% 带）、模块 5（StepFun）、模块 6（\(\Muon\)）</td>
+      </tr>
+      <tr>
+        <td><strong>3</strong></td>
+        <td><strong>拟合大型 Chinchilla 扫描所需的巨额实验算力</strong>（传统 Cosine 调度需要 \(O(n^2)\) 次从零重训！）</td>
+        <td><strong>采用替代学习率调度策略（WSD 类 Warmup–Stable–Decay 或多阶段阶梯衰减）</strong>，一条主干多点分叉，实验算力立降一个量级！</td>
+        <td>模块 2（MiniCPM WSD）、模块 3（DeepSeek Multi-Step）</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+  <p style="margin-top:0.6em;"><em>导师闭环补充（第四支柱）</em>：在打通上述 p.58 三大训练侧挑战之后，结合 <strong>Lecture 9（模块 5–8）</strong> 与 <strong>Lecture 11（模块 4–6）</strong>，现代实验室还会加上第四道上线保险——<strong>端到端下游可预测性与防崩监控</strong>：用两阶段映射（算力 \(C \to\) 验证 NLL \(\to\) 下游任务 Sigmoid，如 Llama 3）校验真实能力收益，结合<strong>推理最优过训练</strong>（\(6ND + 2ND_{\text{inf}}\)）确定最终 \(D/N\) 配比，并部署梯度/Logits 防炸护栏（如 Kimi K2 的 QK-Clip / MuonClip 与坐标检查）以防出现 William Held 式的半路崩盘！</p>
+</div>
+
+<!-- 原创高清 SVG 8-2：Scaling in the Wild 端到端工业决策流程图 -->
+<div class="diagram-box">
+  <svg viewBox="0 0 820 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Scaling in the Wild 端到端工业大模型缩放决策流程图：串联预算分析、参数化与架构、优化器与 WSD 调度、IsoFLOPs 拟合到最终旗舰训练">
+    <rect x="0" y="0" width="820" height="420" rx="10" fill="#faf8f3"/>
+    <text x="410" y="25" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">CS336 终极实战路线图：Scaling in the Wild 端到端大模型缩放决策流（L9 + L11 大统一）</text>
+    <text x="410" y="43" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">拿到千万美元级算力预算 C 与预期推理流量 D_inf 后，顶级实验室从第 1 天到上线发布的标准 6 步工程闭环</text>
+
+    <!-- 第 1 排：步骤 1 -> 步骤 2 -> 步骤 3 (y=64..196) -->
+    <!-- Step 1 -->
+    <rect x="20" y="64" width="236" height="132" rx="8" fill="#ffffff" stroke="#2b6cb0" stroke-width="1.6"/>
+    <rect x="20" y="64" width="236" height="30" rx="8" fill="#2b6cb0"/>
+    <text x="138" y="83" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">STEP 1 · 锁定预算与架构骨架</text>
+    <text x="32" y="112" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">• 明确总算力 C 与推理量 D_inf</text>
+    <text x="32" y="130" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">• 选型 Dense vs MoE（稀疏度缩放）</text>
+    <text x="32" y="148" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">• 固定合理宽高比（d/L）与词表 V</text>
+    <text x="32" y="166" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#2b6cb0">• 计入全量总参数 N_T 与末层 FLOPs!</text>
+    <text x="32" y="184" font-family="ui-monospace,Menlo,monospace" font-size="8.6" fill="#78705d">参考: L9 M7 + L11 M1/M4</text>
+
+    <!-- 箭头 1 -> 2 -->
+    <line x1="256" y1="130" x2="282" y2="130" stroke="#4c4636" stroke-width="2"/>
+    <polygon points="280,125 289,130 280,135" fill="#4c4636"/>
+
+    <!-- Step 2 -->
+    <rect x="292" y="64" width="236" height="132" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+    <rect x="292" y="64" width="236" height="30" rx="8" fill="#1f5a4c"/>
+    <text x="410" y="83" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">STEP 2 · 超参稳定化路线二选一</text>
+    <text x="304" y="112" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">路线 A（μP 派）：40M 代理锁死 α*</text>
+    <text x="304" y="128" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">  → 无 RMSNorm Gain + 独立 WD + 1/D</text>
+    <text x="304" y="148" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">路线 B（实证派）：网格拟合 (η, B)</text>
+    <text x="304" y="164" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">  → DeepSeek 0.25% 带 / StepFun 凸碗</text>
+    <text x="304" y="184" font-family="ui-monospace,Menlo,monospace" font-size="8.6" fill="#78705d">参考: L11 M1/M3/M5/M7-8</text>
+
+    <!-- 箭头 2 -> 3 -->
+    <line x1="528" y1="130" x2="554" y2="130" stroke="#4c4636" stroke-width="2"/>
+    <polygon points="552,125 561,130 552,135" fill="#4c4636"/>
+
+    <!-- Step 3 -->
+    <rect x="564" y="64" width="236" height="132" rx="8" fill="#ffffff" stroke="#d97706" stroke-width="1.6"/>
+    <rect x="564" y="64" width="236" height="30" rx="8" fill="#d97706"/>
+    <text x="682" y="83" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">STEP 3 · 优化器与 WSD 省算力调度</text>
+    <text x="576" y="112" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">• 稳健首选 AdamW；2D 矩阵可评估</text>
+    <text x="576" y="128" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">  Muon (+RMS 匹配与 QK-Clip 护栏)</text>
+    <text x="576" y="148" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#b45309">• 弃用全重训 Cosine → 改用 WSD!</text>
+    <text x="576" y="164" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">  一条 Stable 主干分叉 ~10% Decay 尾</text>
+    <text x="576" y="184" font-family="ui-monospace,Menlo,monospace" font-size="8.6" fill="#78705d">参考: L11 M2/M5/M6</text>
+
+    <!-- 折返箭头 3 -> 4 (右侧向下折向左) -->
+    <path d="M 682 196 L 682 222 L 138 222 L 138 240" fill="none" stroke="#4c4636" stroke-width="2"/>
+    <polygon points="133,238 138,246 143,238" fill="#4c4636"/>
+
+    <!-- 第 2 排：步骤 4 -> 步骤 5 -> 步骤 6 (y=248..384) -->
+    <!-- Step 4 -->
+    <rect x="20" y="248" width="236" height="136" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.6"/>
+    <rect x="20" y="248" width="236" height="30" rx="8" fill="#605690"/>
+    <text x="138" y="267" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">STEP 4 · IsoFLOPs 确定最优 N* 与 D*</text>
+    <text x="32" y="296" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">• 优先用 Method 2（IsoFLOPs 抛物线）</text>
+    <text x="32" y="313" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">• 若做 Method 3：必画残差图验均值=0</text>
+    <text x="32" y="331" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#605690">• 纳入推理算力 2ND_inf 适度过训！</text>
+    <text x="32" y="348" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">  检查独特语料 ≤ 4 epochs (防重复饱和)</text>
+    <text x="32" y="370" font-family="ui-monospace,Menlo,monospace" font-size="8.6" fill="#78705d">参考: L9 M3/M6-8 + L11 M2-4</text>
+
+    <!-- 箭头 4 -> 5 -->
+    <line x1="256" y1="316" x2="282" y2="316" stroke="#4c4636" stroke-width="2"/>
+    <polygon points="280,311 289,316 280,321" fill="#4c4636"/>
+
+    <!-- Step 5 -->
+    <rect x="292" y="248" width="236" height="136" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.6"/>
+    <rect x="292" y="248" width="236" height="30" rx="8" fill="#a1522c"/>
+    <text x="410" y="267" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">STEP 5 · 下游预测与防崩审计</text>
+    <text x="304" y="296" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">• 两阶段预测: C → 验证 NLL → 下游 Acc</text>
+    <text x="304" y="313" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">  （如 Llama 3 Sigmoid 精准预测 ARC）</text>
+    <text x="304" y="331" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">• 警惕虚假缩放与半路发散陷阱！</text>
+    <text x="304" y="348" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">  跑 CoordCheck + 中尺度试训校验斜率</text>
+    <text x="304" y="370" font-family="ui-monospace,Menlo,monospace" font-size="8.6" fill="#78705d">参考: L11 M4 (Llama3) + M5 (Held)</text>
+
+    <!-- 箭头 5 -> 6 -->
+    <line x1="528" y1="316" x2="554" y2="316" stroke="#4c4636" stroke-width="2"/>
+    <polygon points="552,311 561,316 552,321" fill="#4c4636"/>
+
+    <!-- Step 6 -->
+    <rect x="564" y="248" width="236" height="136" rx="8" fill="#edf6f3" stroke="#1f5a4c" stroke-width="2"/>
+    <rect x="564" y="248" width="236" height="30" rx="8" fill="#1f5a4c"/>
+    <text x="682" y="267" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#ffffff">STEP 6 · 旗舰训练与持续预训练</text>
+    <text x="576" y="296" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">• 按预测曲线实时对照线上验证 Loss</text>
+    <text x="576" y="313" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">• 实时监控激活 RMS、最大 Attention</text>
+    <text x="576" y="329" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#2a251d">  Logit 与梯度范数尖峰</text>
+    <text x="576" y="348" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">• 借 WSD 退火末期注入高质量数据，</text>
+    <text x="576" y="364" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">  且保留 Stable 断点无缝续训下一代！</text>
+
+    <!-- 底部金句条 -->
+    <text x="410" y="406" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#5c4d22">核心心法：小模型不是玩具，而是大模型在数学上严格对齐的“风洞”——缩放科学的目标，是让千万美元的一次开机变成毫无悬念的验收！</text>
+  </svg>
+  <div class="diagram-cap"><strong>图 8-2</strong> · 贯通 CS336 Lecture 9 与 Lecture 11 的“Scaling in the Wild”端到端工业决策流程图。六步环环相扣，把 Chinchilla 理论、推理最优过训练、\(\muP\) 谱范数稳定化、WSD 单主干分叉、\(\Muon\) 优化器与 Llama 3 下游预测全部落到可执行的工程动作上。</div>
+</div>
+
+<div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=58">PDF p.58</a></div>
+
+<h2 id="sec-quiz">6 · 全讲收官综合自测题（6 题）</h2>
+
+<div class="quiz">
+  <details>
+    <summary>1. [机制诊断 · RMSNorm 增益的双重打击] 查阅 PDF p.54（Lingle 2024 Table 1）：开启可学习 <code>RMSNorm Gains (Vector)</code> 后，宽度 128、512、2048 的最优基础学习率分别落在 \(2^{-4}, 2^{-4}, 2^{-8}\)，且 2048 宽的最佳验证损失为 2.553（无增益的 Baseline \(\muP\) 为 2.511）。请回答：(1) 为什么明明 \(\RMSNorm\) 前后的特征坐标幅值都是 \(\Theta(1)\)，可学习增益依然破坏了 \(\muP\) 迁移？(2) 在你的生产级 \(\muP\) 代码库里，处理 \(\RMSNorm\) 增益最推荐的工程方案是什么？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>为何破坏迁移</strong>：虽然静态激活幅值为 \(\Theta(1)\)，但在动态更新中，\(\RMSNorm\) 增益 \(\gamma\) 作为 1D 参数享有未经缩放的 \(\Theta(1)\) 学习率 \(\alpha\)，而紧跟其后的线性矩阵权重 \(W_l\) 的 \(\AdamW\) 学习率已缩小为 \(\alpha P / M\)。随着宽度 \(M\) 增大，乘法耦合 \(W_l (\gamma \odot \tilde{x})\) 中增益的相对更新速率被放大了 \(M/P\) 倍，打破了跨宽度的动力学等价性，导致宽模型上的最优基础学习率被迫大幅左移且收敛更差。</li>
+        <li><strong>最推荐方案</strong>：直接移除 \(\RMSNorm\) 的可学习增益（<code>elementwise_affine=False</code>）！其逐通道缩放能力完全可被后续线性层吸收；实证表明移除后不仅完美恢复 \(\alpha^* = 2^{-6}\) 的零样本迁移，而且在 2048 宽大模型上反而将验证损失从 <code>2.553</code> 改善至 <code>2.511</code>（降幅 0.042 nats）。若因外部权重格式无法移除，则需将增益冻结为 1 或同步缩小其学习率。</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>2. [定量推导 · 破解强权重衰减 0.1 的“16 倍失衡”] 在 PyTorch 的 <code>AdamW(lr=eta_l, weight_decay=0.1)</code> 下，我们用 \(\muP\) 把模型宽度从基础模型 \(P = 128\) 放大到 \(M = 2048\)。(1) 请计算隐藏层矩阵权重每一步的真实乘法衰减率 \(\eta_l \lambda\) 从 \(P=128\) 到 \(M=2048\) 变化了多少倍？(2) 结合 PDF p.56 原表（128 宽最优 LR 为 \(2^{-8}\)，2048 宽最优 LR 为 \(2^{-6}\)），解释为何衰减率变化会导致最优 LR 朝这个方向漂移；(3) 写出<strong>独立权重衰减（Independent Weight Decay）</strong>的精确参数配置公式。</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>衰减率变化倍数</strong>：\(\muP\) 将隐藏层 \(\AdamW\) 学习率缩放为 \(\eta_l = \alpha \cdot \frac{P}{M}\)。当宽度从 128 扩大 16 倍至 2048 时，固定 <code>weight_decay = 0.1</code> 导致有效每步衰减率 \(\eta_l \lambda = \alpha \cdot 0.1 \cdot \frac{128}{2048}\) <strong>缩小了整整 16 倍</strong>！</li>
+        <li><strong>为何导致最优 LR 从 \(2^{-8}\) 右移到 \(2^{-6}\)？</strong>：在 \(M=128\) 处，有效权重衰减率是 2048 宽的 16 倍（过于剧烈），如果使用 \(2^{-6}\) 的基础学习率，每步衰减 \(\eta_l \lambda\) 太大，会把权重过快压向零，因此小模型被迫降低基础学习率到 \(2^{-8}\) 来缓和过强衰减；而在 \(M=2048\) 处，衰减率已削弱 16 倍，权重不再被过度压制，于是最优学习率自然回到正常的 \(2^{-6}\)（且得益于适度正则化，还达到了优于无 WD 的 <code>2.502</code> 损失！）。</li>
+        <li><strong>精确修复公式</strong>：保持乘积 \(\eta_l \lambda_l = \text{const}\)，即在传入 PyTorch <code>AdamW</code> 时，令所有按 \(P/M\) 缩小学习率的矩阵组采用：
+          \[\lambda_l^{\text{ind}} = \lambda_{\text{base}} \cdot \frac{M}{P}\]
+          若在 \(P = 128\) 处标定的理想基础衰减为 \(\lambda_{\text{base}} = 0.01\)（或按目标大模型的 \(\lambda_{\text{target}} = 0.1\) 反推 \(\lambda_{\text{base}} = 0.1 \times \frac{128}{2048} = 0.00625\)），则 \(M=2048\) 时有效衰减率 \(\eta_l \lambda_l\) 与小模型严格一致！</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>3. [实证法医学 · 精读 SP vs μP 大规模成绩单] 对比 PDF p.57 的 Table 3（SP）与 Table 4（\(\muP\) 2M→10B），请用精确数字说明：(1) 即使我们<strong>不在乎零样本迁移</strong>、愿意在宽度 2048 上重新做一遍 5 点学习率网格搜索（\(2^{-10}\) 到 \(2^{-2}\)），SP 依然暴露出哪两个致命劣势？(2) 在 Table 4 的 10B（宽度 8192）模型上，\(\muP\) 的最优学习率及相邻两档损失表现出什么极其宝贵的工程特性？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>SP 在宽度 2048 上的两大致命劣势</strong>：
+          <ul>
+            <li><strong>性能断崖式落后</strong>：哪怕重搜了全部 5 个 LR，SP 在 2048 宽上的最佳损失仅为 <strong>2.738</strong>（位于最左端 \(2^{-10}\)，甚至还没摸到谷底左边！），比同架构、同算力的 Baseline \(\muP\)（<code>2.511</code>）整整<strong>差了 +0.227 nats</strong>——在语言模型缩放律里，0.23 nats 的差距相当于白白浪费数倍甚至一个数量级的训练算力！</li>
+            <li><strong>灾难性发散悬崖</strong>：SP 在 2048 宽处从 \(2^{-6}\) 到 \(2^{-2}\) 全线崩盘（<code>7.247, 7.477, 7.314</code>），可用学习率窗口极其狭窄；若团队按小模型经验稍微高估一点学习率，价值数百万美元的训练就会当场发散。</li>
+          </ul>
+        </li>
+        <li><strong>10B \(\muP\)（Table 4）的宝贵特性</strong>：从 2M（宽 128）一路扩到 10B（宽 8192，参数扩大 5,000 倍），最优 Base LR 丝毫不差地停留在 <strong>\(2^{-6}\)</strong>（损失 <code>2.167</code>）；更可贵的是，哪怕学习率放大 4 倍至 \(2^{-4}\)，10B 模型的验证损失也仅微升 0.002 nats 至 <code>2.169</code>，既无发散悬崖又具备极宽容错盆地！</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>4. [跨模块融合 · Lion、AdamW 与 Muon 的缩放本质对比] 结合模块 6（\(\Muon\)）与模块 8（PDF p.55 Lion），请从矩阵范数几何的角度比较 <strong>AdamW</strong>、<strong>Lion</strong> 与 <strong>Muon</strong> 三种优化器：(1) Lion 为什么在 p.55 上比 AdamW 更容易在宽模型高 LR 处突然炸到 10.38？(2) 为什么模块 6 中 Moonshot AI（Moonlight / Kimi K2）在把 Muon 推向万亿规模时，除了 Newton-Schulz 正交化外，还必须补上 RMS 匹配缩放（\(0.2\sqrt{\max(A, B)}\)）、权重衰减以及 QK-Clip？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>Lion vs AdamW 几何与稳定性差异</strong>：两者本质上都近似于逐元素 \(\ell_\infty\) 最速下降，但 \(\AdamW\) 通过 \(\hat{m}_t / (\sqrt{\hat{v}_t}+\epsilon)\) 对信噪比低、方向震荡的坐标自动提供平滑幅值阻尼；而 Lion 的 <code>sign(c_t)</code> 是非平滑硬量化，无论梯度多小或多噪，都强制施加满幅 \(\pm 1\) 步长，在宽模型高维求和下更容易跨越局部曲率稳定上界，导致右侧发散悬崖向左逼近（2048 宽第 4 档直接炸到 \(\ln V \approx 10.38\)）。</li>
+        <li><strong>Muon 与 \(\muP\) 谱范数条件的天作之合及工程补丁</strong>：
+          <ul>
+            <li>Muon 通过 Newton-Schulz 将动量矩阵正交化为 \(O_t \approx U V^\top\)，使其<strong>谱范数天然精准等于 1</strong>（彻底消除奇异值病态谱），直接呼应了模块 7 的第二光谱条件 \(\|\Delta W_l\|_* = \Theta(\sqrt{n_l / n_{l-1}})\)！</li>
+            <li>然而正交矩阵 \(O_t \in \mathbb{R}^{A\times B}\) 的均方根元素大小为 \(1/\sqrt{\max(A,B)}\)，与 AdamW 的 \(\approx 0.2\) 更新 RMS 不一致，因此 Moonlight 乘以 <strong>\(0.2\sqrt{\max(A,B)}\)</strong> 让 Muon 可以直接复用 AdamW 的学习率；同时补上权重衰减防止权重范数漂移，并针对万亿级训练中的注意力 Logits 爆炸引入 <strong>QK-Clip（MuonClip）</strong>——这与 \(\muP\) 的 \(1/d_{\text{head}}\) 注意力防炸异曲同工！</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>5. [跨讲大综合 · WSD + μP 如何联手终结“Chinchilla 扫描太贵”的魔咒？] 回顾 PDF p.58 挑战 3 与模块 2（MiniCPM WSD）。假设你想测绘 \(K = 8\) 个不同模型大小、每个模型在 \(T = 6\) 个不同训练 Token 长度下的最优表现（共 \(48\) 个 \((N, D)\) 坐标点）来拟合 Chinchilla 缩放律：(1) 使用传统匹配步数的 Cosine LR 调度需要从零跑多少次完整训练？(2) 改用 <strong>\(\muP\) + WSD（10% Decay 分支）</strong>后，只需跑多少条主干（Stable）和多少条短退火分支？算力大约能节省几倍？(3) 这一组合为什么还能顺带解决“语料中途加新数据、想把 1T 模型续训到 5T”的工业刚需？</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <ol>
+        <li><strong>传统 Cosine 调度开销</strong>：因为 Cosine 衰减必须预先指定总步数，提前截断时学习率偏高导致欠收敛，所以 8 个模型 × 6 个数据长度必须<strong>全部从零独立训练 48 次</strong>！若 6 个长度按等差或几何递增（如 \(1, 2, 3, 4, 5, 6\) 倍单位），单模型总计算量为 \(1+2+3+4+5+6 = 21\) 份，8 个模型共需 <strong>168 份</strong>基准算力（二次方 \(O(T^2)\) 增长）！</li>
+        <li><strong>\(\muP\) + WSD 开销</strong>：首先 \(\muP\) 免去了为 8 个模型逐一重搜最优 LR 的巨大成本（只需在最小模型搜一次！）；其次每个模型只需跑 <strong>1 条长度为 6 份的 Stable 主干</strong>，再从 6 个检查点各自拉出一条仅占 10% 长度的 <strong>Decay 短分支</strong>（6 条分支总长 \(0.1 \times (1+2+3+4+5+6) = 2.1\) 份）！单模型总算力从 21 份骤降至 \(6 + 2.1 = \mathbf{8.1\text{ 份}}\)（若长度更密，降幅可达 5×–10×，渐近复杂度从 \(O(T^2)\) 降为 \(O(T)\)）！</li>
+        <li><strong>无缝持续预训练（Continual Pretraining）</strong>：因为始终保存着未退火的 <strong>Stable 阶段检查点</strong>（学习率处于恒定高平台），当新一批高质量数据到达时，直接从最后一个 Stable 检查点加载权重继续拉长训练，等新数据训完再做最后 10% 退火即可，彻底免除了 Cosine 退火到零后“重热身（re-warmup）破坏表征”的顽疾！</li>
+      </ol>
+    </div>
+  </details>
+
+  <details>
+    <summary>6. [终极架构师实战 · 一场 100B 旗舰模型的全流程评审] 你担任一家 AI 实验室的预训练总负责人，手握 2,048 张 B200 GPU 为期 60 天的算力预算，目标是训练并开源一个<strong>面向高频高并发 API 部署</strong>的旗舰大语言模型。工程团队交来了一份初版缩放方案：① 沿用标准 SP 架构 + 可学习 \(\RMSNorm\) Gain + PyTorch 默认 <code>AdamW(wd=0.1)</code>，打算在 100M、300M 上跑一遍 Cosine 网格搜索，再用 Method 3 五参数拟合算出 20 tokens/param 的 Chinchilla 最优规模；② 顺手把优化器换成网上风评极好的 Lion 以省显存。请运用 <strong>Lecture 9 + Lecture 11 全部 16 个模块的知识</strong>，一口气指出该初版方案里的 <strong>6 处重大架构/缩放隐患</strong>，并给出你的终极升级蓝图！</summary>
+    <div class="answer"><span class="tag">参考解答</span>
+      <p>这份初版方案几乎精准踩遍了 CS336 两讲揭示的所有经典坑位！<strong>6 处重大隐患与对应升级处方如下</strong>：</p>
+      <ol>
+        <li><strong>隐患 1（误用训练最优 20× 应对高频 API 部署）</strong>：面向高频高并发推理，全生命周期算力 \(C_{\text{total}} = 6ND + 2ND_{\text{inf}}\) 由推理项主导，死守 20 tokens/param 会造出推理奇慢、成本高昂的虚胖模型！<br>
+          <em>升级</em>：采用<strong>推理最优过训练</strong>（如 100×–200× tokens/param，同时确保独特高质量数据不超过 ~4 epochs 防饱和），或直接采用 <strong>MoE 稀疏架构</strong>（大总参保容量、小激活参省推理，参照 Hunyuan / Kimi K2）。</li>
+        <li><strong>隐患 2（在 100M/300M 上用 SP 盲目外推且缺少尺度验证）</strong>：SP 最优 LR 随宽度急剧左漂且易在宽模型上发散（p.57 Table 3 血案），仅凭 100M–300M 两个小点根本无法可靠外推百倍算力。<br>
+          <em>升级</em>：改用 <strong>\(\muP\) 参数化</strong>（注意移除 \(\RMSNorm\) 可学习增益、加入 \(1/d_{\text{head}}\) 注意力缩放、按 \(1/\sqrt{L}\) 缩放深度残差，并用 <code>CoordCheck</code> 验真）+ <strong>独立权重衰减</strong>（\(\lambda_l = \lambda_{\text{base}} \cdot M/P\)），再在中尺度（如 1B–3B）做一次 3 点 LR 复核双保险。</li>
+        <li><strong>隐患 3（用 Cosine 调度做缩放实验浪费海量算力）</strong>：Cosine 无法复用检查点，扫描多个数据长度代价呈 \(O(T^2)\) 爆炸。<br>
+          <em>升级</em>：全面切换至 <strong>WSD（Warmup–Stable–Decay，如 10% 退火）</strong>或 DeepSeek 多阶段阶梯衰减，单主干分叉完成多长度扫描，并保留 Stable 断点以便未来注入新数据续训。</li>
+        <li><strong>隐患 4（单靠 Method 3 五参数拟合而非 IsoFLOPs）</strong>：Chinchilla Method 3 存在高度共线性与残差偏置风险（Besiroglu et al., 2024），且若剔除词表参数还会触发 Kaplan 式的 Pearce &amp; Song 局部曲率畸变。<br>
+          <em>升级</em>：以 <strong>Method 2（IsoFLOPs 抛物线，计入包含词表投影在内的总参数 \(N_T\) 与总 FLOPs \(C_T\)）</strong>为主方法；若辅以 Method 3 交叉验证，必画残差图检验均值归零。</li>
+        <li><strong>隐患 5（未经跨尺度验证盲换 Lion 优化器）</strong>：正如 p.55 与模块 5（Problem 1 / 2 / 2.5）所警示，Lion 在宽模型上存在发散悬崖左移且破坏 \(\muP\) 迁移，小模型赢不代表大模型不崩。<br>
+          <em>升级</em>：以调优充分的 <strong>\(\AdamW\)</strong>（配合独立 WD）作为稳健底盘；若追求 2× 算力效率提升，应在严格控制的跨算力 IsoFLOPs 曲线上评测 <strong>\(\Muon\)</strong>（仅用于 2D 隐藏矩阵 + \(0.2\sqrt{\max(A,B)}\) RMS 匹配 + QK-Clip 防炸），验证不同算力斜率无反转后再上旗舰。</li>
+        <li><strong>隐患 6（只看预训练 Loss，缺乏下游能力预测闭环）</strong>：验证集 NLL 下降不等于所有下游基准同步线性变强，且训练中途可能突发梯度尖峰。<br>
+          <em>升级</em>：引入 <strong>Llama 3 式两阶段预测管线（\(C \to \text{NLL} \to \text{Downstream Sigmoid}\)）</strong>提前锁定核心基准预期，并在旗舰训练全程监控预测损失曲线、最大 Attention Logit 与梯度范数。</li>
+      </ol>
+    </div>
+  </details>
+</div>
+
+<div class="nav-footer">
+  <a href="module_07.html"><span class="dir">← 上一模块</span>模块 7 · 最大更新参数化（μP）数学第一性原理推导</a>
+  <a class="next" href="index.html"><span class="dir">返回总览 →</span>CS336 Lecture 11 总览与学习路线</a>
+</div>
+
+</div></main>
+</body>
+</html>

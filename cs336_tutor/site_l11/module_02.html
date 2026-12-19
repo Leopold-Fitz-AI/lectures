@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 2 · WSD 学习率调度与 MiniCPM 的高配比发现 · CS336 Lecture 11 深度导师讲义</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L11</a><span>缩放实战与细节深度讲义</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 开源大模型缩放配方深解</div>
+    <a href="module_01.html">1 · 从理论到实战：MiniCPM 与 μP 超参稳定化</a>
+    <a href="module_02.html" class="active">2 · WSD 学习率调度与 MiniCPM 的高配比发现</a>
+    <a href="module_03.html">3 · DeepSeek 缩放配方：无 μP 实证拟合与精准预测</a>
+    <a href="module_04.html">4 · 2024–2025 前沿大模型缩放配方全景对比</a>
+    <div class="nav-group">第二部分 · 优化器缩放科学、StepFun 与 Muon</div>
+    <a href="module_05.html">5 · StepFun 实证研究与优化器缩放三大陷阱</a>
+    <a href="module_06.html">6 · Muon 优化器深度剖析：矩阵正交化与万亿级缩放</a>
+    <div class="nav-group">第三部分 · 最大更新参数化（μP）推导与工程总复盘</div>
+    <a href="module_07.html">7 · 最大更新参数化（μP）数学第一性原理推导</a>
+    <a href="module_08.html">8 · μP 现代鲁棒性边界与工业缩放总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 11 (Tatsu Hashimoto)<br><a href="../../lecture_11.pdf">原始 PDF · 58 页</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">CS336 · Lecture 11 · 模块 2（PDF p.13–18）</div>
+  <h1>\(\WSD\) 学习率调度与 MiniCPM 的高配比发现</h1>
+  <p class="lede">对应 Lecture 11 幻灯片第 13–18 页。在模块 1 里，MiniCPM 已经靠 \(\muP\) 锁死了最优学习率 \(\eta = 0.01\)，又靠三规模扫描拟合出了最优批量规律 \(\Bopt \propto L^{-6.24}\)。可当团队准备执行最后一步——拟合模型规模 \(N\) 与语料量 \(D\) 的 Chinchilla 缩放律时，却迎面撞上了余弦退火（Cosine Annealing）最致命的工程软肋：<strong>中途早停会因学习率过高而严重欠收敛，导致每测一个新数据量就必须从零重训，把数据轴扫点开销从 \(O(n)\) 推爆到 \(O(n^2)\)！</strong>本模块将深度拆解 MiniCPM 提出的破局利器——<strong>\(\WSD\)（Warmup–Stable–Decay）学习率调度</strong>：揭示它为何能靠“单主干 + \(\sim 10\%\) 退火分支”把缩放实验成本砍回线性、为什么模型在 Stable 阶段缓慢下行却在 Decay 阶段上演剧烈的“损失悬崖暴跌”（河谷地形几何直觉），并最终精读 MiniCPM 用 \(\WSD\) 测出的 Chinchilla Method 1 与 Method 3 惊人结论——最优 \(D/N\) 配比竟飙升至 <strong>\(95.6:1\)（Ultratext）乃至约 \(192:1\)（五集平均）</strong>，远超 Chinchilla 经典的 \(20:1\)！</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页目录</div>
+    <ol>
+      <li><a href="#sec-cosine-bottleneck">余弦退火的缩放死穴：为什么成本会从 \(O(n)\) 暴涨至 \(O(n^2)\)？</a></li>
+      <li><a href="#sec-wsd-schedule">MiniCPM 的破局利器：\(\WSD\) 学习率调度与线性成本复用</a></li>
+      <li><a href="#sec-wsd-dynamics">“主干慢爬、退火雪崩”：损失悬崖实测与河谷地形几何直觉</a></li>
+      <li><a href="#sec-chinchilla-m1-m3">MiniCPM 的 Chinchilla Method 1 与 Method 3 精确解构</a></li>
+      <li><a href="#sec-why-high-ratio">深度归因：为什么 MiniCPM 得出 \(95.6:1\text{–}192:1\) 的超高配比？</a></li>
+      <li><a href="#sec-quiz">自测题（概念 · 推导 · 核算 · 权衡 · 诊断）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-cosine-bottleneck">1 · 余弦退火的缩放死穴：为什么成本会从 \(O(n)\) 暴涨至 \(O(n^2)\)？</h2>
+
+  <p>在 <a class="chip" href="../../lecture_11.pdf#page=13">PDF p.13</a>（<code>What remains – model size vs data tradeoffs.</code>），Tatsu 直指 Chinchilla 缩放律落地时最烧钱的一个隐形障碍：<strong>“From chinchilla – to fit a scaling law, we need to train from scratch, not just early stop.（正如 Chinchilla 论文所揭示的，为了准确拟合缩放定律，你必须在每个目标步数上从零重新训练，绝不能只跑一次超长训练然后中途截断取值。）”</strong></p>
+
+  <h3>1.1 精读 PDF p.13 六连图：余弦早停为什么严重失真？</h3>
+
+  <p>PDF p.13 中间嵌入了 Chinchilla（Hoffmann et al., 2022）经典的余弦周期消融实验（上下两排分别对应总训练量 <code>8M sequences</code> 与 <code>12.8M sequences</code>，三列分别为学习率曲线 <code>Learning Rate/Max LR</code>、训练集损失 <code>Training Loss</code> 与验证集 <code>C4 Loss</code>），横向对比了 <strong>6 种不同的余弦衰减周期设定</strong>（相对于实际停止步数的倍率）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>余弦周期设定（Cosine Cycle Length）</th><th>到达实际停止点时的剩余学习率</th><th>12.8M 步终点 Training Loss 读数</th><th>12.8M 步终点 C4 Loss 读数</th><th>作为缩放律采样点的失真诊断</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>\(1.0\times\) num. steps（蓝线）</strong></td><td>精准衰减至 \(0.10\,\eta_{\max}\)</td><td><strong>\(\approx 2.70\)（最优）</strong></td><td><strong>\(\approx 2.86\)（最优）</strong></td><td>黄金基准：完整走完衰减尾翼，充分收敛</td></tr>
+      <tr><td><strong>\(1.1\times\) num. steps（橙线）</strong></td><td>约 \(0.12\text{–}0.13\,\eta_{\max}\)</td><td>\(\approx 2.71\)</td><td>\(\approx 2.865\)</td><td>误差极小（Chinchilla 由此容许 \(\le 1.1\times\) 轻微超长）</td></tr>
+      <tr><td><strong>\(1.25\times\) num. steps（绿线）</strong></td><td>约 \(0.20\,\eta_{\max}\)</td><td>\(\approx 2.72\)</td><td>\(\approx 2.87\)</td><td>开始出现可观测的欠收敛抬升</td></tr>
+      <tr><td><strong>\(1.5\times\) num. steps（红线）</strong></td><td>约 \(0.33\,\eta_{\max}\)</td><td>\(\approx 2.735\)</td><td>\(\approx 2.885\)</td><td>明显高估真实最优损失，若混入拟合将扭曲指数</td></tr>
+      <tr><td><strong>\(2.0\times\) num. steps（紫线）</strong></td><td>约 \(0.55\,\eta_{\max}\)</td><td>\(\approx 2.76\)</td><td>\(\approx 2.905\)</td><td>严重失真：停止时还剩一半多最大学习率！</td></tr>
+      <tr><td><strong>\(5.0\times\) num. steps（棕线）</strong></td><td>高达 <strong>\(\approx 0.91\,\eta_{\max}\)</strong></td><td><strong>\(\approx 2.785\)（劣化 \(+0.085\)）</strong></td><td><strong>\(\approx 2.935\)（劣化 \(+0.075\)）</strong></td><td>灾难性欠收敛！相当于在平坦高学习率区直接截断</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>背后的优化学根源非常直观：在余弦衰减 \(\eta(t) = \eta_{\min} + \frac{1}{2}(\eta_{\max}-\eta_{\min})\left(1 + \cos\frac{\pi t}{T_{\text{cycle}}}\right)\) 中，<strong>学习率与预设总步数 \(T_{\text{cycle}}\) 强绑定</strong>。假如你原本计划训 \(50\mathrm{B}\) tokens，却想顺便读取训练进行到 \(10\mathrm{B}\) tokens 时的检查点作为“\(10\mathrm{B}\) 预算的缩放采样点”，那么此时 \(\cos(\pi/5) \approx 0.809\)，学习率仍然高达 \(0.91\,\eta_{\max}\)！模型参数仍在损失盆地的高处剧烈震荡，根本没有下沉到谷底。结果正如我们在 Lecture 9 模块 7 拆解的 <strong>Kaplan vs Chinchilla 悬案</strong>——用单条长余弦曲线中途截断采点，会系统性地惩罚较小数据量 \(D\)、扭曲整个幂律拟合！</p>
+
+  <h3>1.2 精确算账：为何从 \(O(n)\) 恶化到 \(O(n^2)\)？</h3>
+
+  <p>Tatsu 在 PDF p.13 底部抛出核心痛点：<strong>“This turns the cost of fitting a scaling law from \(n\) to \(n^2\).. Can we avoid this?（这把拟合缩放定律的计算成本从 \(n\) 推高到了 \(n^2\)……我们能避开它吗？）”</strong>让我们用三行代数把这个二次方爆炸算得明明白白。</p>
+
+  <p>假设对某一个固定参数量 \(N\) 的模型，你想沿着数据轴等间距测量 \(n\) 个不同语料预算下的最优终态损失：\(D_1 = \Delta D,\; D_2 = 2\Delta D,\; \dots,\; D_n = n\,\Delta D\)：</p>
+
+  <div class="formula">\[\text{若能复用单次轨迹：}\quad C_{\text{single}} = 6 N D_n = 6 N \Delta D \cdot n = \Theta(n)\]
+  \[\text{余弦必须次次从零重训：}\quad C_{\text{cosine}} = \sum_{k=1}^{n} 6 N (k\,\Delta D) = 6 N \Delta D \cdot \frac{n(n+1)}{2} = \Theta(n^2)\]<small>与理想单轨迹相比，余弦从零重跑的额外算力倍率恰好为 \(\dfrac{C_{\text{cosine}}}{C_{\text{single}}} = \dfrac{n+1}{2}\)。</small></div>
+
+  <p>代入 MiniCPM 的真实实验设定（见 PDF p.14 原文）：每个模型规模沿数据轴采样 \(n = 6\) 个预算点，分别是 \(10N, 20N, 30N, 40N, 50N, 60N\) tokens。如果全部用标准余弦退火从零独立训练，单是一个模型尺寸就要消耗 \((10+20+30+40+50+60)N = \mathbf{210N}\) tokens 的总算力——是最大单次训练 \(60N\) 的整整 <strong>\(3.5\times\)</strong>！如果你需要更密的 20 个采样点来提升拟合精度，余弦重跑就会白白烧掉 <strong>\(10.5\times\)</strong> 的算力；而且更致命的是，对于最终正式训练的大模型，余弦调度强迫你<strong>在按下启动键的第一天就必须把总训练量 \(T_{\text{cycle}}\) 彻底焊死</strong>——哪怕训到一半突然拿到一批极佳的新语料，你也无法无缝续训！</p>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=13">PDF p.13</a></div>
+
+  <h2 id="sec-wsd-schedule">2 · MiniCPM 的破局利器：\(\WSD\) 学习率调度与线性成本复用</h2>
+
+  <p>如何既保住余弦退火在终点处的极低损失，又打破“总步数必须提前焊死、不同预算点无法共享主干”的魔咒？在 <a class="chip" href="../../lecture_11.pdf#page=14">PDF p.14</a>（<code>(partial) solution in miniCPM – WSD learning rate</code>），MiniCPM 团队提出了如今已席卷整个大模型工业界（包括 DeepSeek、Qwen、Llama 3 退火、OLMo 2 等）的明星方案——<strong>\(\WSD\)（Warmup–Stable–Decay，升温–稳定–退火）三阶段学习率调度</strong>。</p>
+
+  <h3>2.1 \(\WSD\) 的三阶段分段公式与 Figure 15 精读</h3>
+
+  <p>对照 PDF p.14 左侧的 <strong>Figure 15（<code>Illustrative comparison between Cosine LRS and WSD LRS</code>）</strong>，\(\WSD\) 干脆利落地把整个训练周期拆成物理职责截然不同的三段（设最大学习率为 \(\eta_{\max}\)，如 MiniCPM 图中所示的 <code>0.0200</code>；终止学习率为 \(\eta_{\min}\)，图中约 <code>0.0020</code>；升温步数 \(W\)，稳定阶段结束步数 \(S\)，快速衰减步数 \(D_{\text{dec}}\)，通常取 \(\rho = D_{\text{dec}} / (S + D_{\text{dec}}) \approx 10\%\)）：</p>
+
+  <div class="formula">\[\eta_{\WSD}(t) = \begin{cases} \dfrac{t}{W}\,\eta_{\max}, & 0 \le t \le W \quad \text{（Warmup 升温阶段）} \\[8pt] \eta_{\max}, & W &lt; t \le S \quad \text{（Stable 恒定高学习率主干）} \\[8pt] f_{\text{decay}}\!\left(\dfrac{t - S}{D_{\text{dec}}}\right)\,\eta_{\max}, & S &lt; t \le S + D_{\text{dec}} \quad \text{（Decay 快速退火尾翼，约占 } 10\%\text{）} \end{cases}\]<small>在 MiniCPM 原论文与实践中，Decay 阶段常采用指数衰减 \(f_{\text{decay}}(u) = 0.5^{u / \tau}\) 或线性 / \(1-\sqrt{u}\) 退火，在仅约 \(10\%\) 的总步数内将学习率从 \(\eta_{\max}\) 快速拉降至 \(\sim 0.1\,\eta_{\max}\) 或接近 0。</small></div>
+
+  <p>细看 PDF p.14 左侧 Figure 15 的三条曲线（横轴 <code>Iteration</code> <code>0–10,000</code>，纵轴 <code>Learning Rate</code> <code>0.0000–0.0200</code>）：</p>
+  <ul>
+    <li><strong>橙线 <code>Cosine(40N)</code></strong>：极短 Warmup 到 <code>0.0200</code> 后，从第 1 步开始就缓慢弯曲下滑，直到约 5,000 iters 处平滑落到 <code>0.0020</code>；若想测 <code>80N</code>，整条橙线必须彻底作废重画；</li>
+    <li><strong>亮绿线 <code>WSD(40N, 4N)</code></strong>：先在 <code>0.0200</code> 上笔直走完 Stable 主干（直到约 4,400 iters），再花仅 <code>4N</code>（约 10%）的步数陡峭直线/指数滑落到 <code>0.0020</code>；</li>
+    <li><strong>深橄榄绿线 <code>WSD(80N, 8N)</code></strong>：注意它前 4,400 iters 与 <code>WSD(40N, 4N)</code> <strong>100% 共享完全相同的 Stable 主干！</strong>你只需要从 Stable 主干的第 <code>36N</code>（或 <code>40N</code> 附近）检查点分叉出一条 <code>4N</code> 衰减支线，而主干本身继续维持 <code>0.0200</code> 往前跑，到 <code>72N</code> 时再分叉出一条 <code>8N</code> 衰减支线即可！</li>
+  </ul>
+
+  <h3>2.2 精确算账：从 \(O(n^2)\) 砍回线性成本 \(O(mC)\)（对照 PDF p.14 右框原文）</h3>
+
+  <p>现在我们来严格核算 \(\WSD\) 的算力节省！设沿数据轴测量 \(n\) 个目标长度 \(D_1, D_2, \dots, D_n\)，每条退火分支占比均为 \(\rho\)（如 \(\rho = 0.10\)）。由于全部 \(n\) 个终态模型共享同一条长度为 \((1-\rho) D_n\) 的 Stable 主干，总计算量严格等于“1 条最长主干 + \(n\) 条极短退火尾翼”：</p>
+
+  <div class="formula">\[C_{\WSD} = 6 N \left[ (1 - \rho)\,D_n + \rho \sum_{k=1}^{n} D_k \right]\]<small>当 \(D_k = k\,\Delta D\) 且 \(n\) 适中（如 \(n=6, \rho=0.1\)）时，第二项仅是主干的一个小附加常数！对照 PDF p.14 右框原话：“explore the scaling law with linear cost \(O(mC)\)”（其中 \(m\) 为模型尺寸数，\(C\) 为最大单次运行算力）。</small></div>
+
+  <p>把 MiniCPM 真实实验数据（PDF p.14 右框：<strong>6 个模型尺寸从 <code>0.04B</code> 到 <code>2B</code>，每个模型从 <code>10N</code> 到 <code>60N</code> 共 6 个退火检查点</strong>，取 \(\rho = 0.10\)）直接代入上式，对比 Cosine 与 \(\WSD\) 单个模型尺寸的总 Token 消耗：</p>
+  <ul>
+    <li><strong>传统 Cosine 从零重训</strong>：\(10N + 20N + 30N + 40N + 50N + 60N = \mathbf{210N}\) tokens；</li>
+    <li><strong>\(\WSD\) 单主干 + 6 条 10% 退火分支</strong>：主干跑至 \(54N\)（支持 <code>60N</code> 的 10% 退火起点），加上 6 条短退火尾翼 \((1 + 2 + 3 + 4 + 5 + 6)N = 21N\)，总计仅需 \(54N + 21N = \mathbf{75N}\) tokens（若主干直跑 \(60N\) 再各自外挂衰减则约 \(81N\)）——<strong>直接省下 \(64.3\%\)（将近三分之二）的缩放实验算力！</strong></li>
+  </ul>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 320" width="820" height="320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Cosine 多次从零重训与 WSD 单主干多分支复用算力对比图">
+      <rect x="0" y="0" width="820" height="320" rx="10" fill="#faf8f3"/>
+      <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">数据轴缩放扫点算力对决：Cosine 多次重跑 (210N) vs WSD 单主干分叉 (75N)</text>
+
+      <!-- 上半区：Cosine 多次独立重训 -->
+      <rect x="24" y="42" width="772" height="118" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="40" y="62" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">传统 Cosine 方案（每测一个预算必须从 0 重训）：总计 10N+20N+30N+40N+50N+60N = 210N tokens [Θ(n²)]</text>
+
+      <!-- 6 条独立 Cosine 进度条 -->
+      <rect x="44" y="72" width="90" height="11" rx="3" fill="#e59a6e"/>
+      <text x="142" y="81" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">Run 1: 10N</text>
+
+      <rect x="44" y="86" width="180" height="11" rx="3" fill="#dc8655"/>
+      <text x="232" y="95" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">Run 2: 20N</text>
+
+      <rect x="44" y="100" width="270" height="11" rx="3" fill="#cf723f"/>
+      <text x="322" y="109" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">Run 3: 30N</text>
+
+      <rect x="44" y="114" width="360" height="11" rx="3" fill="#bd5f2f"/>
+      <text x="412" y="123" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">Run 4: 40N</text>
+
+      <rect x="44" y="128" width="450" height="11" rx="3" fill="#a94d22"/>
+      <text x="502" y="137" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">Run 5: 50N</text>
+
+      <rect x="44" y="142" width="540" height="11" rx="3" fill="#8b3614"/>
+      <text x="592" y="151" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#8b3614">Run 6: 60N（大量重复前置计算！）</text>
+
+      <!-- 下半区：WSD 单主干 + 6 条短衰减分支 -->
+      <rect x="24" y="172" width="772" height="132" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.8"/>
+      <text x="40" y="192" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">MiniCPM WSD 方案（1 条 Stable 主干 + 6 条 ~10% 退火尾翼）：54N + 21N = 75N tokens（立省 64.3%！）</text>
+
+      <!-- Warmup + Stable 主干 -->
+      <rect x="44" y="210" width="24" height="18" rx="3" fill="#9c7a2a"/>
+      <rect x="68" y="210" width="462" height="18" rx="3" fill="#1f5a4c"/>
+      <text x="298" y="223" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">共享 Stable 恒定高学习率主干（仅跑 1 次：0 → 54N，随时可继续往后延展！）</text>
+
+      <!-- 6 个分支节点与 10% Decay 支线 -->
+      <!-- 10N (branch at 9N -> x=125) -->
+      <circle cx="125" cy="228" r="4" fill="#d4a017"/>
+      <path d="M 125 228 L 134 268" stroke="#2d8a68" stroke-width="2.4"/>
+      <circle cx="134" cy="268" r="3.5" fill="#1f5a4c"/>
+      <text x="134" y="284" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.2" fill="#1f5a4c">10N (1N)</text>
+
+      <!-- 20N (branch at 18N -> x=206) -->
+      <circle cx="206" cy="228" r="4" fill="#d4a017"/>
+      <path d="M 206 228 L 224 268" stroke="#2d8a68" stroke-width="2.4"/>
+      <circle cx="224" cy="268" r="3.5" fill="#1f5a4c"/>
+      <text x="224" y="284" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.2" fill="#1f5a4c">20N (2N)</text>
+
+      <!-- 30N (branch at 27N -> x=287) -->
+      <circle cx="287" cy="228" r="4" fill="#d4a017"/>
+      <path d="M 287 228 L 314 268" stroke="#2d8a68" stroke-width="2.4"/>
+      <circle cx="314" cy="268" r="3.5" fill="#1f5a4c"/>
+      <text x="314" y="284" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.2" fill="#1f5a4c">30N (3N)</text>
+
+      <!-- 40N (branch at 36N -> x=368) -->
+      <circle cx="368" cy="228" r="4" fill="#d4a017"/>
+      <path d="M 368 228 L 404 268" stroke="#2d8a68" stroke-width="2.4"/>
+      <circle cx="404" cy="268" r="3.5" fill="#1f5a4c"/>
+      <text x="404" y="284" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.2" fill="#1f5a4c">40N (4N)</text>
+
+      <!-- 50N (branch at 45N -> x=449) -->
+      <circle cx="449" cy="228" r="4" fill="#d4a017"/>
+      <path d="M 449 228 L 494 268" stroke="#2d8a68" stroke-width="2.4"/>
+      <circle cx="494" cy="268" r="3.5" fill="#1f5a4c"/>
+      <text x="494" y="284" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.2" fill="#1f5a4c">50N (5N)</text>
+
+      <!-- 60N (branch at 54N -> x=530) -->
+      <circle cx="530" cy="228" r="4" fill="#d4a017"/>
+      <path d="M 530 228 L 584 268" stroke="#2d8a68" stroke-width="2.4"/>
+      <circle cx="584" cy="268" r="3.5" fill="#1f5a4c"/>
+      <text x="584" y="284" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.2" fill="#1f5a4c">60N (6N)</text>
+
+      <!-- 持续预训练虚线延伸 -->
+      <line x1="534" y1="219" x2="770" y2="219" stroke="#1f5a4c" stroke-width="2" stroke-dasharray="6,4"/>
+      <polygon points="768,214 780,219 768,224" fill="#1f5a4c"/>
+      <rect x="614" y="236" width="168" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="698" y="253" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">附赠红利：持续预训练</text>
+      <text x="698" y="269" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.4" fill="#5c4d22">随时从主干续训或退火注入高质语料</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-1：Cosine 重头复算与 \(\WSD\) 单主干分叉的算力结构对比（对照 PDF p.13–14）。</strong>黄点代表 Stable 主干上保存的检查点，向下斜出的绿线代表仅占 \(10\%\) 长度的快速 Decay 分支；主干还可向右无限延展以支撑持续预训练与多版本发布。</div>
+  </div>
+
+  <div class="insight">
+    <span class="tag">细读导师用词 · 为什么 Tatsu 在 PDF p.14 标题里特意加了 “(partial) solution”？</span>
+    留意 PDF p.14 的标题：<code>(partial) solution in miniCPM – WSD learning rate</code>！为什么 \(\WSD\) 是<strong>“部分（partial）”</strong>而非“彻底”的解决方案？三层原因值得深思：（1）\(\WSD\) 只解决了<strong>数据轴 \(D\)</strong> 上的二次方重复计算，但沿着<strong>模型规模轴 \(N\)</strong>（6 个模型尺寸）依然需要各自独立跑一条完整主干；（2）随着采样点 \(n\) 趋于很大，哪怕衰减比例 \(\rho = 0.10\)，衰减尾翼之和 \(\rho \sum_{k=1}^n D_k = \frac{\rho}{2} n(n+1)\Delta D\) 严格来说依然含有一个小系数 \(0.05\,n^2\)（只是把二次项常数压小了 10 倍，在常规 \(n \le 10\) 范围内近似呈线性 \(O(mC)\)）；（3）正如 PDF p.15 与模块 5（StepFun / InternLM）所示，\(\WSD\) 的退火长度、退火形状与最优学习率耦合存在微妙边界，并非无脑随手截断都能完美等价于最优余弦。
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=14">PDF p.14</a></div>
+
+  <h2 id="sec-wsd-dynamics">3 · “主干慢爬、退火雪崩”：损失悬崖实测与河谷地形几何直觉</h2>
+
+  <p>如果把一个刚刚习惯余弦退火的工程师放到 \(\WSD\) 监控面板前，他多半会在训练进行到 70% 时吓得立刻报警停机——因为 \(\WSD\) 的损失曲线实在太反直觉了！让我们精读 <a class="chip" href="../../lecture_11.pdf#page=15">PDF p.15</a>（<code>WSD learning rates work well in miniCPM</code>）上那张标志性的 <strong>C4 验证损失轨迹图</strong>（横轴 <code>Tokens (B)</code> 标注为 <code>20N, 40N, 60N, 80N, 100N, 120N, 140N</code>，纵轴 <code>Loss on C4</code> 跨越 <code>3.6–4.5</code>）：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>调度配置（PDF p.15 图例全部 7 条曲线）</th><th>退火长度占比</th><th>退火起点前 C4 Loss</th><th>终点 C4 Loss 实测读数</th><th>与同位置 <code>Cosine(80N)</code> 对比结论</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong><code>Cosine(80N)</code>（橙线，延续至 ~130N）</strong></td><td>全程余弦衰减至 80N 后恒定低 LR</td><td>40N: \(\approx 3.84\) · 60N: \(\approx 3.71\)</td><td>80N: <strong>\(\approx 3.65\)</strong>（至 130N 几乎平台在 \(\approx 3.63\text{–}3.65\)）</td><td>中段（25N–72N）始终遥遥领先 WSD 主干，但 80N 之后因 LR 过低陷入停滞</td></tr>
+      <tr><td><code>WSD(40N, 2N)</code></td><td>\(5.0\%\)（过短）</td><td>38N 处 \(\approx 3.92\)</td><td>40N 处 \(\approx 3.85\)</td><td>仅勉强追近 Cosine(80N) 在 40N 处的表现</td></tr>
+      <tr><td><strong><code>WSD(40N, 4N)</code></strong></td><td><strong>\(10.0\%\)</strong></td><td>36N 处 \(\approx 3.94\)</td><td>40N 处 <strong>\(\approx 3.82\)</strong></td><td>短短 4N 内骤降 \(\sim 0.12\)，干净利落反超 40N 处的 Cosine(80N)！</td></tr>
+      <tr><td><code>WSD(60N, 2N)</code></td><td>\(3.3\%\)（过短）</td><td>58N 处 \(\approx 3.83\)</td><td>60N 处 \(\approx 3.77\)</td><td>衰减太短，落后 60N 处 Cosine 约 \(0.06\)</td></tr>
+      <tr><td><strong><code>WSD(60N, 6N)</code></strong></td><td><strong>\(10.0\%\)</strong></td><td>54N 处 \(\approx 3.85\)</td><td>60N 处 <strong>\(\approx 3.71\)</strong></td><td>6N 内骤降 \(\sim 0.14\)，精准追平 60N 处 Cosine(80N)！</td></tr>
+      <tr><td><code>WSD(80N, 2N)</code></td><td>\(2.5\%\)（严重过短）</td><td>78N 处 \(\approx 3.78\)</td><td>80N 处 \(\approx 3.70\)</td><td>留有约 \(0.05\text{–}0.08\) 显著缺口，未能充分下沉</td></tr>
+      <tr><td><strong><code>WSD(80N, 8N)</code></strong></td><td><strong>\(10.0\%\)</strong></td><td>72N 处 \(\approx 3.80\)</td><td>80N 处 <strong>\(\approx 3.62\)</strong></td><td>最后 8N 内垂直雪崩 <strong>\(-0.18\) nats</strong>，一举<strong>击败</strong> 80N 乃至 130N 的 Cosine(80N)！</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>Tatsu 用极其精炼的一句话概括了整张图的精髓：<strong>“Slower during the stable phase, rapid loss decay during decay phase. Decay ~ 10%.（稳定阶段损失下降较慢，进入退火阶段后损失断崖式骤降；有效退火时长约占总训练量的 10%。）”</strong></p>
+
+  <h3>3.1 为什么损失会在最后 10% 垂直雪崩？——“高山河谷地形（River-Valley）”物理直觉</h3>
+
+  <p>为什么模型在长达 90% 的 Stable 阶段里看起来一直输给 Cosine 超过 \(0.12\) nats，却能在短短 10% 的 Decay 阶段里瞬间反超？这背后并没有魔法，而是高维非凸优化中极为深刻的<strong>河谷地形（River-Valley Loss Landscape）几何动力学</strong>（导师机理延伸，后续 Wen et al. 2024 等理论研究对此给出了严格二阶刻画）：</p>
+
+  <ol>
+    <li><strong>损失曲面像一条极其狭窄、坡度平缓的“高山河谷”</strong>：把参数空间分解为两个正交子空间——<strong>陡峭谷壁方向（高曲率大特征值 \(\lambda_{\perp} \gg 1\)）</strong>对应词频、局部语法等高频特征；<strong>平坦河道方向（低曲率小特征值 \(\lambda_{\parallel} \ll 1\)）</strong>对应抽象语义、长程推理等深层能力；</li>
+    <li><strong>Stable 阶段（高 \(\eta_{\max}\)）= “在两面谷壁之间来回剧烈撞击，同时沿河道顺流狂奔”</strong>：高学习率超过了陡峭方向稳定步长的一半（接近 Edge of Stability 边缘），导致参数在谷壁两侧高空持续横向振荡——由于振荡幅度大，验证损失的瞬时读数一直悬在高空（这就是为什么 Stable 阶段损失显得比 Cosine 高出 \(0.13\) nats！）。然而恰恰因为学习率一直保持满格，参数沿着平坦河道方向的推进速度（正比于 \(\eta_{\max} \nabla_{\parallel} L\)）达到了物理极限，远远快于早早开始降低学习率的 Cosine！</li>
+    <li><strong>Decay 阶段（骤降 \(\eta\)）= “熄灭横向振荡，垂直坠入谷底溪流”</strong>：一旦启动 10% Decay，陡峭方向的横向弹跳瞬间被指数级阻尼吸收，参数直直落入此刻河道最深处的谷底！瞬间暴跌的 \(0.15\text{–}0.18\) nats 并不是模型在最后 10% 突然“开窍”学到了新知识，而是<strong>把 Stable 阶段沿河谷狂奔攒下的全部势能一次性兑现出来</strong>！</li>
+    <li><strong>为什么 <code>2N</code>（2.5%）太短而 <code>10%</code> 刚刚好？</strong>如果退火步数太短（如 <code>WSD(80N, 2N)</code>），不仅横向振荡还没完全平息，参数在中等曲率子空间也没来得及滑到谷底；约 \(10\%\) 的退火预算正好给出足够多的阻尼步数，又不会像 Cosine 那样把宝贵的前 70% 步数浪费在过早减速上。</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 330" width="820" height="330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="WSD 损失悬崖实测轨迹与河谷地形优化动力学双联示意图">
+      <rect x="0" y="0" width="820" height="330" rx="10" fill="#faf8f3"/>
+      <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">WSD “慢爬 + 雪崩” 实测轨迹 (PDF p.15) 与河谷地形 (River-Valley) 物理机制</text>
+
+      <!-- 左面板：忠实复刻 PDF p.15 C4 Loss 曲线 -->
+      <rect x="24" y="44" width="404" height="244" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="226" y="65" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.2" font-weight="700" fill="#1f5a4c">PDF p.15 实测：C4 Loss vs Tokens（10% 退火反超 Cosine）</text>
+
+      <!-- 坐标轴 -->
+      <line x1="68" y1="250" x2="408" y2="250" stroke="#2a251d" stroke-width="1.2"/>
+      <line x1="68" y1="84" x2="68" y2="250" stroke="#2a251d" stroke-width="1.2"/>
+      <!-- X 轴刻度: 20N, 40N, 60N, 80N, 120N -->
+      <text x="108" y="263" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">20N</text>
+      <text x="172" y="263" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">40N</text>
+      <text x="236" y="263" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">60N</text>
+      <text x="300" y="263" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">80N</text>
+      <text x="386" y="263" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">120N</text>
+      <text x="238" y="278" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#78705d">Tokens Processed</text>
+
+      <!-- Y 轴刻度: 3.6 -> 4.4 -->
+      <text x="61" y="246" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">3.6</text>
+      <text x="61" y="206" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">3.8</text>
+      <text x="61" y="166" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">4.0</text>
+      <text x="61" y="126" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">4.2</text>
+      <text x="61" y="92" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">4.4</text>
+
+      <!-- 橙线 Cosine(80N) -->
+      <path d="M 78 90 Q 108 152 140 176 Q 172 195 236 221 Q 272 232 300 236 L 396 240" fill="none" stroke="#e69524" stroke-width="2.4"/>
+      <text x="352" y="232" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#c77a10">Cosine(80N)</text>
+
+      <!-- WSD 共享 Stable 主干（高高悬在 Cosine 上方） -->
+      <path d="M 78 88 Q 108 144 140 164 Q 172 178 236 196 Q 272 203 292 208" fill="none" stroke="#538077" stroke-width="2.2"/>
+      <text x="208" y="176" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.8" font-weight="600" fill="#3a635b">WSD Stable 主干（看似落后）</text>
+
+      <!-- 40N 分支: 4N (10%) -->
+      <path d="M 159 175 Q 168 189 172 200" fill="none" stroke="#1f5a4c" stroke-width="2.2"/>
+      <!-- 60N 分支: 6N (10%) -->
+      <path d="M 218 192 Q 230 208 236 222" fill="none" stroke="#1f5a4c" stroke-width="2.2"/>
+      <!-- 80N 短分支: 2N (2.5% - 虚线，未跌到底) -->
+      <path d="M 292 208 Q 297 216 300 226" fill="none" stroke="#8ab5ad" stroke-width="2" stroke-dasharray="3,2"/>
+      <!-- 80N 完整分支: 8N (10% - 实线雪崩反超!) -->
+      <path d="M 276 203 Q 290 222 300 243" fill="none" stroke="#14473c" stroke-width="2.8"/>
+      <circle cx="300" cy="243" r="4" fill="#14473c"/>
+
+      <!-- 悬崖标注框 -->
+      <rect x="242" y="92" width="154" height="58" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="319" y="108" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">WSD(80N, 8N) 悬崖反超</text>
+      <text x="319" y="123" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.4" fill="#2a251d">最后 10% 骤降 -0.18 nats</text>
+      <text x="319" y="138" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#78705d">3.80 → 3.62（击败 Cosine 3.65）</text>
+      <line x1="306" y1="150" x2="294" y2="216" stroke="#1f5a4c" stroke-width="1.1" stroke-dasharray="3,2"/>
+
+      <!-- 右面板：河谷地形几何直觉 -->
+      <rect x="444" y="44" width="352" height="244" rx="8" fill="#ffffff" stroke="#605690" stroke-width="1.6"/>
+      <text x="620" y="65" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.2" font-weight="700" fill="#605690">物理直觉：高山河谷 (River-Valley) 损失地形</text>
+
+      <!-- 等高线椭圆（拉长的狭长河谷） -->
+      <ellipse cx="620" cy="176" rx="154" ry="84" fill="#f6f3ea" stroke="#d9d0be" stroke-width="1.2" transform="rotate(-14 620 176)"/>
+      <ellipse cx="625" cy="175" rx="126" ry="60" fill="#efe9da" stroke="#c8bda5" stroke-width="1.2" transform="rotate(-14 625 175)"/>
+      <ellipse cx="632" cy="173" rx="94" ry="37" fill="#e5eef0" stroke="#99b5b0" stroke-width="1.2" transform="rotate(-14 632 173)"/>
+      <ellipse cx="642" cy="170" rx="58" ry="18" fill="#d3e6e1" stroke="#1f5a4c" stroke-width="1.2" transform="rotate(-14 642 170)"/>
+
+      <!-- 河道中心线 -->
+      <line x1="482" y1="208" x2="732" y2="146" stroke="#1f5a4c" stroke-width="1.2" stroke-dasharray="4,3"/>
+      <text x="514" y="226" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c" transform="rotate(-14 514 226)">平坦河道轴（低曲率，需高 LR 推进）</text>
+
+      <!-- 陡峭谷壁方向箭头 -->
+      <line x1="538" y1="112" x2="554" y2="162" stroke="#a1522c" stroke-width="1.3"/>
+      <polygon points="556,166 549,159 558,157" fill="#a1522c"/>
+      <text x="462" y="105" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="600" fill="#a1522c">陡峭谷壁（高曲率）</text>
+
+      <!-- Stable 高 LR 锯齿弹跳轨迹 -->
+      <polyline points="492,162 522,226 554,142 586,214 618,128 650,202 678,124" fill="none" stroke="#a1522c" stroke-width="2.2"/>
+      <text x="615" y="106" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">Stable：高空弹跳但轴向狂奔</text>
+
+      <!-- Decay 骤降垂直坠入谷底 -->
+      <path d="M 678 124 Q 684 148 688 159" fill="none" stroke="#1f5a4c" stroke-width="3"/>
+      <circle cx="688" cy="159" r="5" fill="#1f5a4c"/>
+      <rect x="650" y="218" width="134" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.1"/>
+      <text x="717" y="234" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Decay (最后 10%)</text>
+      <text x="717" y="249" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.4" fill="#2a251d">熄灭震荡，直坠谷底！</text>
+      <line x1="712" y1="218" x2="692" y2="165" stroke="#1f5a4c" stroke-width="1.2"/>
+
+      <!-- 底部总结 -->
+      <text x="410" y="312" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" fill="#78705d">实战红利：工业界常在最后 10% Decay 阶段同时切换为超高质代码/数学/教材退火语料（Mid-training Annealing），实现双重跃升</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-2：\(\WSD\) 实测损失悬崖与“高山河谷”优化机理对照。</strong>左图忠实还原 PDF p.15：过短的 <code>2N</code> 退火无法抵达谷底，而 <code>10%</code> 退火（<code>4N/6N/8N</code>）让模型瞬间兑现 Stable 阶段攒下的全部进度；右图阐释为何 Stable 阶段高空震荡恰恰是高速推进的必要代价。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=15">PDF p.15</a></div>
+
+  <h2 id="sec-chinchilla-m1-m3">4 · MiniCPM 的 Chinchilla Method 1 与 Method 3 精确解构</h2>
+
+  <p>手握 \(\muP\)（锚定 LR）、Kaplan 批量幂律（锁定 \(\Bopt\)）以及 \(\WSD\)（把数据轴扫点压回线性成本）三件神器，MiniCPM 团队终于可以低成本地铺开一张严密的 <strong>6 模型 × 6 检查点 = 36 个终态点</strong> 的缩放观测矩阵，正式解答核心命题：<strong>固定算力下，究竟该给模型分配多少倍于参数量的训练数据？</strong></p>
+
+  <h3>4.1 实验口径前置：别被纵轴 <code>0.25–1.05</code> 迷惑！（PDF p.14 &amp; p.16）</h3>
+
+  <p>很多读者翻到 PDF p.17–18 时会愣住：平时语言模型的交叉熵损失不是都在 <code>2.0–4.0</code> 左右吗，怎么 MiniCPM 图上的损失只有 <code>0.25</code> 到 <code>1.0</code>？答案藏在 <a class="chip" href="../../lecture_11.pdf#page=14">PDF p.14</a> 右侧那段容易被跳过的原文摘录里：</p>
+  <ul>
+    <li><strong>采样网格</strong>：6 个小模型尺寸跨越 <strong><code>0.04B</code> 到 <code>2B</code></strong>（对应 p.18 图上横轴 <code>Non-embedding Parameters (10^9)</code> 上的 6 竖列黑点，约 <code>0.036B, 0.11B, 0.24B, 0.5B, 0.85B, 1.9B</code>），每个模型从 Stable 主干的 <strong><code>10N</code> 至 <code>60N</code></strong>（每间隔 \(10N\) 取一个点）分叉出 6 个退火模型，共计 36 个终态观测点；</li>
+    <li><strong>损失度量口径（关键细节！）</strong>：为了能够跨不同分词器与词表公平对比，MiniCPM 效仿 GPT-4 技术报告（Achiam et al., 2023），在 <strong>5 个留出评测集</strong>上全部汇报<strong>按字节平均的交叉熵损失（average loss per byte，单位 nats/byte）</strong>，而非按 token 平均！因为一个中文或英文 token 通常涵盖 3–5 个字节，所以字节级损失天然约为 token 级损失的 \(1/4\) 左右（约 <code>0.25–1.0</code>）。</li>
+  </ul>
+
+  <p>在 <a class="chip" href="../../lecture_11.pdf#page=16">PDF p.16</a>（<code>Chinchilla-type analysis</code>），MiniCPM 选择了 Chinchilla 三大方法中的 <strong>Method 1（下包络法）</strong> 与 <strong>Method 3（联合参数曲面拟合法）</strong>。他们使用 <code>scipy.optimize.curve_fit</code> 拟合经典的联合损失方程 Eq. (2)，并结合算力近似 \(C = 6ND\)（Rae et al., 2021）给出最优配比 Eq. (3)：</p>
+
+  <div class="formula">\[L(N, D) = C_N N^{-\alpha} + C_D D^{-\beta} + L_0 \qquad (2)\]
+  \[\frac{\Nopt}{\Dopt} = K^2 \left(\frac{C}{6}\right)^{\eta} \qquad (3)\]<small>PDF p.16 原文双公式。下面我们用拉格朗日乘数法三步推导出 \(K^2\) 与 \(\eta\) 的严格闭式表达，直接对接 PDF p.18 的精确拟合数字！</small></div>
+
+  <p><strong>三步严密推导 Eq. (3) 中的 \(K^2\) 与 \(\eta\)</strong>：在固定算力 \(C = 6ND\) 约束下，将 \(D = \dfrac{C}{6N}\) 代入 \(L(N, D)\)，对 \(N\) 求导并令导数为零：</p>
+
+  <div class="formula">\[\frac{\mathrm{d}L}{\mathrm{d}N} = -\alpha C_N N^{-\alpha - 1} + \beta C_D \left(\frac{C}{6}\right)^{-\beta} N^{\beta - 1} = 0 \implies \alpha C_N N^{-\alpha} = \beta C_D D^{-\beta}\]</div>
+
+  <p>将 \(D = C / (6N)\) 再次代入整理，解得 \(\Nopt = K \left(\frac{C}{6}\right)^{a}\) 与 \(\Dopt = K^{-1} \left(\frac{C}{6}\right)^{b}\)，其中 \(a = \dfrac{\beta}{\alpha+\beta}\)、\(b = \dfrac{\alpha}{\alpha+\beta}\)。两式相除，立刻严丝合缝地得到 Eq. (3)：</p>
+
+  <div class="formula">\[\frac{\Nopt}{\Dopt} = K^2 \left(\frac{C}{6}\right)^{\eta}, \qquad \text{其中} \quad K = \left(\frac{\alpha C_N}{\beta C_D}\right)^{\frac{1}{\alpha + \beta}}, \qquad \eta = a - b = \frac{\beta - \alpha}{\alpha + \beta}\]<small>特例洞察：一旦拟合出 \(\alpha = \beta\)，立刻有 \(\eta = 0\)——这意味着<strong>最优数据-参数比 \(\Dopt/\Nopt = K^{-2} = (C_D/C_N)^{1/\alpha}\) 是一个与算力 \(C\) 无关的绝对常数！</strong></small></div>
+
+  <h3>4.2 Method 1 下包络诊断：为什么曲线微弯且单模型迟迟不饱和？（PDF p.17）</h3>
+
+  <p>先看 <a class="chip" href="../../lecture_11.pdf#page=17">PDF p.17</a>（原片标题 <code>Chinchlla method 1</code>，温柔注明此处有轻微拼写笔误，缺了字母 <code>i</code>，应为 <code>Chinchilla</code>）。图中并列展示了三大留出评测集上的 <code>Real Loss w.r.t. Compute</code>——<strong><code>Code</code></strong>（纵轴约 <code>0.24–0.60</code>）、<strong><code>English (Wikihow)</code></strong>（纵轴约 <code>0.46–0.85</code>）与 <strong><code>Chinese (Wikihow)</code></strong>（纵轴约 <code>0.60–1.05</code>），横轴为算力（单位 \(10^{18}\;\FLOPs\)，从 \(10^{-1}\) 跨到 \(10^{3}\)，即 \(10^{17}\text{–}10^{21}\;\FLOPs\)），6 种不同颜色分别代表 6 个不同尺寸的模型。</p>
+
+  <p>Tatsu 对这三幅图抛出了两条极其老辣的视觉观察，每一条都直戳缩放分析的要害：</p>
+  <ol>
+    <li><strong>“Fairly clear (though maybe not linear?) trends（趋势相当清晰，但也许并非严格直线？）”</strong>：盯着三幅双对数图里的彩色下包络，你会发现它从左上到右下呈现轻微的<strong>上凹弯曲</strong>（右侧斜率略微变缓）。原因正是不可约字节误差 \(L_0\)（在 Ultratext 上为 <code>0.25</code>）在总字节损失（<code>0.45–0.85</code>）中占据了高达 \(30\%\text{–}55\%\) 的可观比重！因为 \(\log(L_0 + k C^{-\gamma})\) 在 \(k C^{-\gamma}\) 逼近 \(L_0\) 时必然上翘变平，只有把不可约底线 \(L_0\) 减掉之后，\(\log(L - L_0)\) 才是一条笔直的幂律直线！</li>
+    <li><strong>“Different colors indicate different models. Their runs suggest relatively low diminishing returns due to data.（不同颜色代表不同模型；这些轨迹表明数据增加带来的边际收益递减非常缓慢！）”</strong>：这是全图最具冲击力的视觉线索！回想 Lecture 9 的 Chinchilla Method 1 原图：每个小模型在大约 \(20N\) tokens 处就开始明显“抬头”脱离下包络，被迫把接力棒交给更大的模型；但在 MiniCPM 这三幅图里，哪怕每一条彩色曲线（橙、绿、红、紫、棕）已经一路跑到 <strong>\(60N\) tokens</strong> 的最右端，它依然紧贴下包络陡峭下滑，几乎看不到明显的平缓饱和！这直接预告了 Method 3 的震撼数字。</li>
+  </ol>
+
+  <h3>4.3 Method 3 联合曲面拟合：现场验算 Ultratext 的 <code>95.60:1</code> 与五集平均 <code>~192:1</code>（PDF p.18）</h3>
+
+  <p>来到全章高潮 <a class="chip" href="../../lecture_11.pdf#page=18">PDF p.18</a>（<code>Chinchilla method 3</code>）：<em>“Their primary scaling approach is the joint fit – they find <strong>very</strong> high data-model ratios.”</em> 幻灯片展示了代表性留出评测集 <strong><code>Ultratext</code></strong> 的等损失等高线图（横轴 <code>Non-embedding Parameters (10^9)</code> 跨 \(10^{-1}\text{–}10^1\)，纵轴 <code>Compute (10^18 Flops)</code> 跨 \(10^{-1}\text{–}10^4\)，颜色条从深蓝 <code>0.34</code> 到深红 <code>3.37</code>，上面排列着清晰的 \(6\times 6 = 36\) 个黑色实测点）。图中赫然印着完整的拟合结果：</p>
+
+  <div class="formula">\[L(N, D) = \frac{7.54 \times 10^{-2}}{N^{0.30}} + \frac{2.92 \times 10^{-1}}{D^{0.30}} + 0.25\]
+  \[K^2 = 0.01, \qquad \eta = -0.00, \qquad \left.\frac{\Dopt}{\Nopt}\right|_{C = 10^{21}} = \mathbf{95.60}\]<small>PDF p.18 <code>Ultratext</code> 原图精确公式与参数读数。其中 \(N\) 与 \(D\) 均以 \(10^9\)（十亿非嵌入参数 / 十亿 tokens）为单位，\(L\) 为字节平均交叉熵损失。</small></div>
+
+  <p>让我们立刻拿刚刚推导的闭式公式，对 PDF p.18 印出的每一个数字做一次<strong>零水分现场验算</strong>：</p>
+  <ol>
+    <li><strong>核验指数差 \(\eta\)</strong>：原式给出 \(\alpha = 0.30, \beta = 0.30\)，故 \(\eta = \dfrac{\beta - \alpha}{\alpha + \beta} = \dfrac{0.30 - 0.30}{0.60} = \mathbf{0.00}\)，与图中标注的 <code>η = -0.00</code> 严丝合缝！这说明在 Ultratext 拟合下，最优 \(D/N\) 配比几乎不随算力规模 \(C\) 变化；</li>
+    <li><strong>核验系数 \(K^2\) 与最优配比 \(\Dopt/\Nopt\)</strong>：把四舍五入后的 \(C_N = 0.0754\)、\(C_D = 0.292\) 与 \(\alpha = \beta = 0.30\) 代入：
+      \[K^2 = \left(\frac{C_N}{C_D}\right)^{\frac{2}{\alpha+\beta}} = \left(\frac{0.0754}{0.292}\right)^{\frac{1}{0.30}} = (0.25822)^{3.3333} \approx \mathbf{0.01105} \approx 0.01\]
+      取倒数即得 \(\Dopt/\Nopt = 1 / K^2 \approx 90.5\)——而采用未截断两位小数的原始 <code>curve_fit</code> 浮点精度时，精确值为图中报告的 <strong>\(\mathbf{95.60:1}\)</strong>！</li>
+    <li><strong>核验具体点损失读数与单位</strong>：取 \(N = 1\)（即 \(1\mathrm{B}\) 非嵌入参数）与 \(D = 60\)（即 \(60\mathrm{B}\) tokens，对应 \(C = 6ND = 3.6\times 10^{20}\;\FLOPs = 3.6\times 10^2 \times 10^{18}\;\FLOPs\)），代入公式得：
+      \[L(1, 60) = 0.0754 + \frac{0.292}{60^{0.30}} + 0.25 = 0.0754 + \frac{0.292}{3.416} + 0.25 = 0.0754 + 0.0855 + 0.25 = \mathbf{0.411}\]
+      回看 PDF p.18 彩图上 \((N=10^0, C=3.6\times 10^2)\) 坐标处，恰好落在 <code>0.40–0.45</code> 的深蓝色区域，单位与量级 100% 吻合！</li>
+    <li><strong>核验五集全貌（Ultratext <code>95.60:1</code> vs 论文综合 <code>~192:1</code>）</strong>：细心的读者会发现，Tatsu 在 PDF p.18 展示的是 5 个留出评测集之一的 <code>Ultratext</code>（<code>95.60:1</code>，已是 Chinchilla <code>20:1</code> 的近 <strong>5 倍</strong>）；而在 MiniCPM 原论文（Hu et al., 2024）汇总全部 5 个留出评测集（含代码、WikiHow 中英文等）的平均最优配比时，甚至得出了惊人的 <strong>\(\approx \mathbf{192:1}\)</strong>（接近 Chinchilla 的 <strong>10 倍</strong>）！更耐人寻味的是，细看 PDF p.18 上那些黑色虚线 U 形等损失等高线：<strong>每一条虚线等高线的最低谷底（最小算力点）都明显偏在 36 个黑色采样点列的最左上方</strong>——直观印证了哪怕采样已经推到了 <code>60N</code>，真正的算力最优谷底依然在更高的 \(D/N \approx 95.6\) 处！</li>
+  </ol>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 820 330" width="820" height="330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Chinchilla 20:1 与 MiniCPM Method 3 超高配比等损失等高线谷底偏移示意图">
+      <rect x="0" y="0" width="820" height="330" rx="10" fill="#faf8f3"/>
+      <text x="410" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">Method 3 等损失等高线对比：为何 MiniCPM 谷底大幅左移至 95.6:1 ~ 192:1（还原 PDF p.18）</text>
+
+      <!-- 主坐标区 -->
+      <rect x="74" y="46" width="460" height="236" rx="6" fill="#ffffff" stroke="#2a251d" stroke-width="1.3"/>
+      <text x="304" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">Ultratext 联合曲面拟合：Compute vs Non-embedding Parameters</text>
+
+      <!-- 等损失 U 形虚线等高线（谷底偏左 = 高 D/N） -->
+      <path d="M 118 82 C 138 190, 212 224, 340 202 C 420 188, 478 164, 524 142" fill="none" stroke="#b5c9c4" stroke-width="1.4" stroke-dasharray="4,3"/>
+      <path d="M 152 82 C 174 176, 250 198, 370 176 C 440 163, 488 144, 524 126" fill="none" stroke="#7aa69c" stroke-width="1.5" stroke-dasharray="4,3"/>
+      <path d="M 192 82 C 218 156, 294 170, 412 146 C 466 135, 502 120, 524 108" fill="none" stroke="#3f7c70" stroke-width="1.6" stroke-dasharray="4,3"/>
+      <path d="M 244 82 C 272 128, 346 138, 460 116 C 492 109, 512 100, 524 92" fill="none" stroke="#1f5a4c" stroke-width="1.8" stroke-dasharray="4,3"/>
+
+      <!-- 两条配比参考斜线（log C = 2 log N + log(6 * ratio)） -->
+      <!-- Chinchilla 20:1 线（偏右下） -->
+      <line x1="158" y1="274" x2="496" y2="105" stroke="#a1522c" stroke-width="2" stroke-dasharray="6,4"/>
+      <text x="454" y="148" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#a1522c" transform="rotate(-26 454 148)">Chinchilla 20:1</text>
+
+      <!-- MiniCPM 95.6:1 最优脊线（穿过等高线谷底，显著偏左上） -->
+      <line x1="118" y1="252" x2="438" y2="92" stroke="#1f5a4c" stroke-width="2.6"/>
+      <text x="278" y="156" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c" transform="rotate(-26 278 156)">MiniCPM 最优脊线 95.6:1</text>
+
+      <!-- 6 列 × 6 行的黑色实测采样点 (10N..60N) -->
+      <!-- 列 1 (0.04B) -->
+      <circle cx="144" cy="262" r="2.8" fill="#2a251d"/><circle cx="144" cy="252" r="2.8" fill="#2a251d"/><circle cx="144" cy="244" r="2.8" fill="#2a251d"/><circle cx="144" cy="238" r="2.8" fill="#2a251d"/><circle cx="144" cy="232" r="2.8" fill="#2a251d"/><circle cx="144" cy="227" r="2.8" fill="#2a251d"/>
+      <!-- 列 2 (0.11B) -->
+      <circle cx="206" cy="232" r="2.8" fill="#2a251d"/><circle cx="206" cy="222" r="2.8" fill="#2a251d"/><circle cx="206" cy="214" r="2.8" fill="#2a251d"/><circle cx="206" cy="208" r="2.8" fill="#2a251d"/><circle cx="206" cy="202" r="2.8" fill="#2a251d"/><circle cx="206" cy="197" r="2.8" fill="#2a251d"/>
+      <!-- 列 3 (0.24B) -->
+      <circle cx="268" cy="201" r="2.8" fill="#2a251d"/><circle cx="268" cy="191" r="2.8" fill="#2a251d"/><circle cx="268" cy="183" r="2.8" fill="#2a251d"/><circle cx="268" cy="177" r="2.8" fill="#2a251d"/><circle cx="268" cy="171" r="2.8" fill="#2a251d"/><circle cx="268" cy="166" r="2.8" fill="#2a251d"/>
+      <!-- 列 4 (0.5B) -->
+      <circle cx="326" cy="172" r="2.8" fill="#2a251d"/><circle cx="326" cy="162" r="2.8" fill="#2a251d"/><circle cx="326" cy="154" r="2.8" fill="#2a251d"/><circle cx="326" cy="148" r="2.8" fill="#2a251d"/><circle cx="326" cy="142" r="2.8" fill="#2a251d"/><circle cx="326" cy="137" r="2.8" fill="#2a251d"/>
+      <!-- 列 5 (0.85B) -->
+      <circle cx="378" cy="146" r="2.8" fill="#2a251d"/><circle cx="378" cy="136" r="2.8" fill="#2a251d"/><circle cx="378" cy="128" r="2.8" fill="#2a251d"/><circle cx="378" cy="122" r="2.8" fill="#2a251d"/><circle cx="378" cy="116" r="2.8" fill="#2a251d"/><circle cx="378" cy="111" r="2.8" fill="#2a251d"/>
+      <!-- 列 6 (2B) -->
+      <circle cx="432" cy="120" r="2.8" fill="#2a251d"/><circle cx="432" cy="110" r="2.8" fill="#2a251d"/><circle cx="432" cy="102" r="2.8" fill="#2a251d"/><circle cx="432" cy="96" r="2.8" fill="#2a251d"/><circle cx="432" cy="90" r="2.8" fill="#2a251d"/><circle cx="432" cy="85" r="2.8" fill="#2a251d"/>
+
+      <!-- 坐标轴标注 -->
+      <text x="304" y="302" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d">Non-embedding Parameters N (10^9, log scale)</text>
+      <text x="38" y="164" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#2a251d" transform="rotate(-90 38 164)">Compute C (10^18 FLOPs, log)</text>
+
+      <!-- 右侧解读书签卡片 -->
+      <rect x="554" y="46" width="242" height="236" rx="8" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.5"/>
+      <rect x="554" y="46" width="242" height="30" rx="8" fill="#9c7a2a"/>
+      <rect x="554" y="64" width="242" height="12" fill="#9c7a2a"/>
+      <text x="675" y="66" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#ffffff">PDF p.18 关键拟合读数</text>
+
+      <text x="568" y="96" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">1. Ultratext 拟合公式：</text>
+      <text x="568" y="114" font-family="ui-monospace, monospace" font-size="10.2" fill="#2a251d">L = 0.0754/N^0.30</text>
+      <text x="568" y="129" font-family="ui-monospace, monospace" font-size="10.2" fill="#2a251d">  + 0.292/D^0.30 + 0.25</text>
+
+      <line x1="568" y1="141" x2="782" y2="141" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="568" y="159" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">2. 核心无量纲结果：</text>
+      <text x="568" y="177" font-family="ui-monospace, monospace" font-size="10.2" fill="#2a251d">• K² = 0.01, η = -0.00</text>
+      <text x="568" y="194" font-family="ui-monospace, monospace" font-size="10.2" font-weight="700" fill="#a1522c">• D_opt/N_opt = 95.60</text>
+      <text x="568" y="210" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">  (论文 5 集均值达 ~192:1)</text>
+
+      <line x1="568" y1="222" x2="782" y2="222" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="568" y="240" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.6" font-weight="700" fill="#605690">3. 几何警示：</text>
+      <text x="568" y="256" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">36 个黑点仅扫到 60N，最优谷底</text>
+      <text x="568" y="271" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#2a251d">95.6N 位于采样区左上方轻度外推处</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-3：MiniCPM Method 3 等损失曲面几何结构（对照 PDF p.18）。</strong>在 \((\log N, \log C)\) 平面上，固定 \(D/N\) 配比对应斜率为 2 的直线（因为 \(C = 6 N^2 (D/N)\)）。更高的 \(D/N\) 意味着更小的模型吃更多的数据（线向左上方平移）；由于每个小模型在 \(60N\) 处仍未见饱和，等损失谷底显著偏向左上方。</div>
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=16">PDF p.16</a> <a class="chip" href="../../lecture_11.pdf#page=17">PDF p.17</a> <a class="chip" href="../../lecture_11.pdf#page=18">PDF p.18</a></div>
+
+  <h2 id="sec-why-high-ratio">5 · 深度归因：为什么 MiniCPM 得出 \(95.6:1\text{–}192:1\) 的超高配比？</h2>
+
+  <p>看到这里，任何一个精读过 Lecture 9 的学习者都会脱口而出一个尖锐的疑问：<strong>Chinchilla 2022 费尽千辛万苦算出 \(20:1\)，Llama 3（模块 4）算出 \(39:1\)，为什么偏偏 MiniCPM 算出了高达 \(95.6:1\)（Ultratext）乃至 \(192:1\)（五集平均）的惊人高配比？</strong>难道 Chinchilla 错了吗？当然不是！把物理、数据、会计口径与统计敏感度全部拆开，你会发现这背后是<strong>五大真实机制叠加共振</strong>的结果：</p>
+
+  <div class="table-scroll">
+  <table class="kv">
+    <thead>
+      <tr><th>归因维度</th><th>具体作用机制</th><th>对最优配比 \(\Dopt/\Nopt\) 的推动方向与量级</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. \(\WSD\) 退火带来的数据消化红利</strong></td>
+        <td>相比 Chinchilla 使用的余弦退火（前中期过早减速），\(\WSD\) 在 90% 步数保持满格学习率、最后 10% 集中阻尼退火，让同等参数量的模型能够持续从更多 tokens 中榨取信息而更晚饱和（正对应 p.17 “数据边际递减慢”）。</td>
+        <td><strong>真实推高 \(\Dopt/\Nopt\)</strong>（延缓单模型容量触顶拐点）</td>
+      </tr>
+      <tr>
+        <td><strong>2. 2024 精洗语料与 2022 语料的质量代差</strong></td>
+        <td>2024 年经过深度去重、质量打分与代码/数学/百科配比的预训练语料，其有效信息密度远超 2022 年 MassiveText。数据越“耐嚼”、重复噪声越少，多喂数据的边际收益越高（模块 3 DeepSeek 同样验证了数据质量直接改变最优配比！）。</td>
+        <td><strong>真实推高 \(\Dopt/\Nopt\)</strong>（数据项系数 \(C_D\) 相对更大，多吃数据更划算）</td>
+      </tr>
+      <tr>
+        <td><strong>3. 非嵌入参数（Non-embedding）会计口径</strong></td>
+        <td>留意 PDF p.18 横轴明确标注 <strong><code>Non-embedding Parameters</code></strong>！MiniCPM 面向中英双语配置了较大词表（约 122k 级，后续版本 73k 级），在 0.04B–0.5B 的小风洞模型中，Embedding 占据了极高比例的总参数与显存/计算。把 Embedding 从分母 \(N\) 中剔除后，同样数据量对应的 \(D/N_{\text{non-emb}}\) 会被口径自动放大！</td>
+        <td><strong>口径放大 \(\Dopt/\Nopt\)</strong>（尤其对小模型影响可达 \(1.3\times\text{–}2\times\)）</td>
+      </tr>
+      <tr>
+        <td><strong>4. 联合拟合对指数 \(1/\alpha\) 的剧烈统计杠杆</strong></td>
+        <td>由我们的推导可知 \(\Dopt/\Nopt = (C_D / C_N)^{1/\alpha}\)。当拟合指数 \(\alpha = 0.30\) 时，幂次杠杆高达 \(1/0.30 = \mathbf{3.33}\)！这意味着只要小规模采样（仅到 <code>60N</code>，谷底 <code>95.6N</code> 处于轻度外推区）导致 \(C_D/C_N\) 比值向上波动区区 \(25\%\)，\((1.25)^{3.33} \approx \mathbf{2.10}\) 就会让推算出的最优配比直接翻倍！</td>
+        <td><strong>引入较大估计方差</strong>（提示：切勿把单次 Method 3 的精确小数当神谕）</td>
+      </tr>
+      <tr>
+        <td><strong>5. 端侧小模型的“推理最优”战略协同</strong></td>
+        <td>从产品目标看，MiniCPM 瞄准的是手机与 PC 端侧部署的 1.2B–2.4B 模型——部署后要被数百万用户反复推理，因此即便纯训练最优在 \(96:1\text{–}192:1\)，MiniCPM-2.4B 最终依然主动超训至约 <strong>\(1.06\text{–}1.1\mathrm{T}\) tokens（约 \(440:1\)）</strong>，以一次性训练算力换取终生推理低延迟与媲美 7B 的能力！</td>
+        <td><strong>工程实践中进一步拉高实际 \(D/N\)</strong>（对接 Lecture 9 模块 8 推理最优定律）</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="warn">
+    <span class="tag">导师总结 · MiniCPM 完整配方的得与失</span>
+    回顾整个模块 1 与模块 2，MiniCPM 交出了一份极具优雅美感的工业缩放答卷：<strong>\(\muP\)（稳 LR） + Kaplan 扫描（定 Batch） + \(\WSD\)（线性扫数据 + 持续预训练） + Method 1/3（定高配比）</strong>。但它也有两处不可回避的边界：（1）必须深度改造模型初始化与前向代码来落地 \(\muP\)（而正如模块 8 将看到的，强 Weight Decay 或 RMSNorm Gain 稍有不慎就可能破坏 \(\muP\) 迁移）；（2）Method 3 在小规模 \(10N\text{–}60N\) 上外推高配比存在较大的系数杠杆敏感度。那么，<strong>如果一支顶尖团队决定彻底不用 \(\muP\)、坚持最朴素的标准 Transformer 参数化，有没有另一条同样精准、甚至能直通 67B 模型的工业缩放之路？</strong>下一模块，我们立刻走进 <strong>DeepSeek LLM (2024)</strong> 的截然不同哲学！
+  </div>
+
+  <div class="steps-line">对应幻灯片：<a class="chip" href="../../lecture_11.pdf#page=17">PDF p.17</a> <a class="chip" href="../../lecture_11.pdf#page=18">PDF p.18</a></div>
+
+  <h2 id="sec-quiz">6 · 自测题</h2>
+  <p>完成本模块学习后，建议先独立思考以下 5 道分层自测题，再展开参考解答逐项核对。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】为什么在 Chinchilla 缩放实验中不能“只用超长余弦周期跑一次，再中途截取检查点”？同时，为什么 Tatsu 在 PDF p.14 称 MiniCPM 的 \(\WSD\) 学习率调度只是对 \(O(n^2)\) 成本问题的 <code>(partial) solution</code>（部分解决方案）？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>（1）为什么余弦早停不可用？</strong>对照 PDF p.13（Chinchilla Appendix Figure A1），余弦衰减公式将学习率与预设总步数 \(T_{\text{cycle}}\) 强耦合。如果把周期设为实际停止步数的 \(2.0\times\) 或 \(5.0\times\) 并中途截断，停止时学习率仍高达 \(0.55\,\eta_{\max}\text{–}0.91\,\eta_{\max}\)，参数仍在陡峭损失谷壁高空震荡、无法下沉到谷底，导致验证损失被系统性抬高 \(0.05\text{–}0.09\) nats，从而严重扭曲缩放律斜率与最优配比。</p>
+        <p><strong>（2）为什么 \(\WSD\) 是“部分（partial）”解决方案？</strong>三点原因：（a）\(\WSD\) 仅复用了同一模型规模下<strong>数据轴 \(D\)</strong> 的计算主干，沿<strong>模型参数轴 \(N\)</strong> 仍需为每个模型尺寸独立训练一条新主干；（b）当数据采样点数 \(n\) 极大时，各条长度为 \(\rho D_k\) 的退火分支之和 \(\rho \sum_{k=1}^n D_k\) 仍含小系数二次项 \(\frac{\rho}{2} n(n+1)\Delta D\)（只是把常数缩小了约 \(10\times\)）；（c）退火占比（约 \(10\%\)）与衰减曲线形状本身仍需经验校准，过短（如 <code>2N/80N = 2.5%</code>）会显著欠收敛。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【数学推导】给定 PDF p.16 的联合损失模型 \(L(N, D) = C_N N^{-\alpha} + C_D D^{-\beta} + L_0\) 与算力约束 \(C = 6ND\)，请完整推导 PDF p.16 Eq. (3) 中 \(\dfrac{\Nopt}{\Dopt} = K^2 \left(\dfrac{C}{6}\right)^{\eta}\) 的 \(K^2\) 与 \(\eta\) 闭式表达式，并说明当 \(\alpha = \beta\) 时，若拟合参数 \(C_D/C_N\) 出现 \(20\%\) 的估计误差，会对最优配比 \(\Dopt/\Nopt\) 产生多大倍率的放大误差（以 PDF p.18 的 \(\alpha = 0.30\) 为例）？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>（1）拉格朗日 / 代入法推导：</strong></p>
+        <p>将 \(D = \dfrac{C}{6N}\) 代入损失函数，对 \(N\) 求导令其为 0：</p>
+        <div class="formula">\[\frac{\mathrm{d}L}{\mathrm{d}N} = -\alpha C_N N^{-\alpha - 1} + \beta C_D \left(\frac{C}{6}\right)^{-\beta} N^{\beta - 1} = 0 \implies N^{\alpha+\beta} = \frac{\alpha C_N}{\beta C_D}\left(\frac{C}{6}\right)^{\beta}\]</div>
+        <p>由此解得最优参数量与最优数据量：</p>
+        <div class="formula">\[\Nopt = \left(\frac{\alpha C_N}{\beta C_D}\right)^{\frac{1}{\alpha+\beta}}\left(\frac{C}{6}\right)^{\frac{\beta}{\alpha+\beta}}, \qquad \Dopt = \frac{C}{6\Nopt} = \left(\frac{\alpha C_N}{\beta C_D}\right)^{-\frac{1}{\alpha+\beta}}\left(\frac{C}{6}\right)^{\frac{\alpha}{\alpha+\beta}}\]</div>
+        <p>两式相除即得 Eq. (3)：</p>
+        <div class="formula">\[\frac{\Nopt}{\Dopt} = K^2 \left(\frac{C}{6}\right)^{\eta}, \qquad K^2 = \left(\frac{\alpha C_N}{\beta C_D}\right)^{\frac{2}{\alpha+\beta}}, \qquad \eta = \frac{\beta - \alpha}{\alpha + \beta}\]</div>
+        <p><strong>（2）当 \(\alpha = \beta = 0.30\) 时的敏感度杠杆核算：</strong></p>
+        <p>此时 \(\eta = 0\)，且 \(\dfrac{\Dopt}{\Nopt} = K^{-2} = \left(\dfrac{C_D}{C_N}\right)^{1/\alpha} = \left(\dfrac{C_D}{C_N}\right)^{10/3}\)。若 \(C_D/C_N\) 偏高 \(20\%\)（乘以 \(1.2\)），则最优配比被放大为：</p>
+        <div class="formula">\[(1.2)^{10/3} = e^{\frac{10}{3}\ln(1.2)} \approx e^{3.3333 \times 0.18232} = e^{0.6077} \approx \mathbf{1.836}\]</div>
+        <p>也就是说，区区 \(20\%\) 的拟合系数抖动，经过 \(1/0.30 = 3.33\) 次幂的非线性放大，就会让最终推算出的最优 \(D/N\) 配比偏差高达 <strong>\(+83.6\%\)</strong>！</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【手算核算】假设你要对一个固定尺寸模型沿数据轴采样 \(n = 10\) 个等距检查点：\(10N, 20N, 30N, \dots, 100N\) tokens。（a）请分别计算传统 Cosine 重跑与 \(\WSD\)（取退火比例 \(\rho = 0.10\)，主干跑至 \(90N\) 后各检查点各自退火 \(0.10\,D_k\)）的总 Token 消耗与算力节省百分比；（b）使用 PDF p.18 的 Ultratext 拟合公式 \(L(N, D) = 7.54\times 10^{-2} N^{-0.30} + 2.92\times 10^{-1} D^{-0.30} + 0.25\)（\(N, D\) 以 \(10^9\) 计），计算 \(N = 2\)（2B）模型在 \(D = 120\)（120B tokens）处的预测字节级损失。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>（a）Cosine vs \(\WSD\) 算力精确对比（\(n=10, \Delta D = 10N\)）：</strong></p>
+        <ul>
+          <li><strong>传统 Cosine 从零重训</strong>：
+            \[D_{\text{cosine}} = \sum_{k=1}^{10} 10k N = 10N \times \frac{10 \times 11}{2} = \mathbf{550N\;\text{tokens}}\]
+          </li>
+          <li><strong>\(\WSD\)（主干至 \(90N\) + 10 条 10% 衰减支线）</strong>：
+            主干消耗 \((1 - 0.10) \times 100N = 90N\)；10 条退火支线合计 \(0.10 \times 550N = 55N\)；总计：
+            \[D_{\WSD} = 90N + 55N = \mathbf{145N\;\text{tokens}}\]
+          </li>
+          <li><strong>算力节省比例</strong>：
+            \[1 - \frac{145}{550} = \frac{405}{550} \approx \mathbf{73.6\%}\quad\text{（加速约 }3.79\times\text{！）}\]
+          </li>
+        </ul>
+        <p><strong>（b）PDF p.18 公式预测 \(N = 2, D = 120\) 的字节损失：</strong></p>
+        <p>先算幂次项：\(2^{0.30} = e^{0.30\ln 2} \approx e^{0.20794} \approx 1.2311\)；\(120^{0.30} = e^{0.30\ln 120} \approx e^{0.30 \times 4.7875} = e^{1.43625} \approx 4.2049\)。</p>
+        <p>代入三项求和：</p>
+        <div class="formula">\[L(2, 120) = \frac{0.0754}{1.2311} + \frac{0.292}{4.2049} + 0.25 \approx 0.06125 + 0.06944 + 0.25 \approx \mathbf{0.3807\;\text{nats/byte}}\]</div>
+        <p>（注意此时模型项 \(0.06125\) 与数据项 \(0.06944\) 已经非常接近平衡——恰好因为 \(120/2 = 60\) 已开始逼近 \(95.6\) 最优配比！）</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【系统权衡】在设计一次千亿级大模型正式预训练的 \(\WSD\) 调度方案时，如果把 Decay 阶段比例 \(\rho\) 分别设为（A）\(2.5\%\)、（B）\(10\%\) 或（C）\(30\%\)，各自会带来怎样的性能与工程权衡？进一步地，现代工业界为什么普遍把“高配比数学/代码/合成教材语料”集中放在 Decay 阶段（即 Mid-training Annealing），而不是从 Stable 第一天就均匀混入？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>（1）Decay 比例 \(\rho\) 的三方权衡：</strong></p>
+        <ul>
+          <li><strong>\(\rho = 2.5\%\)（过短，如 PDF p.15 的 <code>WSD(80N, 2N)</code>）</strong>：虽然省去了退火支线开销且延长了高 LR 主干，但阻尼步数严重不足，损失无法彻底滑入河谷底部，最终验证损失会残留 \(0.05\text{–}0.08\) nats 的明显缺口；</li>
+          <li><strong>\(\rho = 10\%\)（MiniCPM 实证甜点，如 <code>WSD(80N, 8N)</code>）</strong>：既保证了长达 \(90\%\) 的满格学习率主干（推进快、且便于随时保存 Stable 检查点继续预训练或分叉扫点），又给出充足的阻尼步数兑现全部势能，一举追平甚至超越完整 Cosine；</li>
+          <li><strong>\(\rho = 30\%\)（偏长）</strong>：虽然退火极其充分、容错性高，但代价是过早结束 Stable 阶段（降低了持续预训练复用率），且在缩放实验中每条分支耗费 \(30\%\) 长度，大幅削弱了 \(\WSD\) 相对于 Cosine 的算力节省优势（逐渐退化回余弦模式）。</li>
+        </ul>
+        <p><strong>（2）为什么把超高质量语料集中在 Decay 阶段退火？</strong></p>
+        <p>高质量数学、代码与教科书级语料总量往往有限（例如只有几百亿到上千亿 tokens）。若在数万亿 tokens 的 Stable 早期就稀释进去，不仅会被海量网页语料冲淡、在多轮高 LR 振荡中被遗忘，而且过度重复还会引发过拟合（Lecture 9 模块 3）。将其精准投放在仅占最后 \(10\%\) 的低 LR Decay 阶段，模型参数正顺着平滑河谷稳步收敛至最终解，此时的高质量梯度能够无损且极高效率地重塑最终权重，实现“小体量高质数据撬动下游推理分数暴涨”的杠杆效应。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【工程诊断】你的团队仿照 MiniCPM 使用 \(\WSD\)（\(\rho=0.10\)）在 0.05B–0.5B 模型上扫描了 \(10N\text{–}50N\) 共 5 个检查点，并用 Chinchilla Method 3 拟合出了 \(\Dopt/\Nopt = 160:1\) 的惊人结论。团队准备据此放弃训 14B 模型、改把全部算力砸向一个超训到 \(2\mathrm{T}\) tokens 的 3B 模型。作为技术负责人，你在签字批准前必须做哪四项严格诊断，以防被“统计伪影或口径错觉”误导？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p>在把整个集群预算押注到 \(160:1\) 之前，必须立刻执行以下四步诊断审查：</p>
+        <ol>
+          <li><strong>核查非嵌入参数口径（Embedding 占比陷阱）</strong>：确认拟合时用的是非嵌入参数 \(N_{\text{non-emb}}\) 还是总参数 \(N_{\text{total}}\)。在 0.05B–0.5B 小模型上，大词表 Embedding 可能占去 \(30\%\text{–}50\%\) 算力与参数；直接用小模型非嵌入 \(N\) 算出的 \(160:1\) 搬到 3B–14B 模型上时，Embedding 占比已急剧萎缩，真实总算力最优配比可能大幅回落！</li>
+          <li><strong>核查是否发生“采样区外推失真”与 Bootstrap 置信区间</strong>：你的数据只扫到了 \(50N\)，而拟合出的谷底 \(160N\) 远远落在采样区间之外（超过 \(3\times\) 外推）！必须对 <code>curve_fit</code> 做自助法（Bootstrap）重采样，检查 \(\alpha, \beta\) 与 \(C_D/C_N\) 的不确定度——正如自测题 2 所示，\(\alpha \approx 0.3\) 时 \(20\%\) 的拟合抖动就能让 \(D/N\) 翻倍！应立刻在 0.1B–0.3B 模型上补测 \(80N, 120N, 160N\) 三个验证点，实证确认等损失谷底确实在 \(160N\) 附近而非在 \(60N\text{–}80N\) 就已经拐头。</li>
+          <li><strong>交叉核验 Method 2（IsoFLOPs）与 Method 1</strong>：单独依赖 Method 3 易受初始值、加权方式与 \(L_0\) 耦合影响；必须在同一批数据上画固定算力切片（IsoFLOPs 抛物线），肉眼确认每个算力切片的谷底是否真的落在 \(160:1\) 而非 \(30:1\text{–}60:1\)。</li>
+          <li><strong>区分“上游字节 Loss 最优”与“下游知识/推理任务需求”</strong>：回看模块 1 PDF p.7 的 MiniCPM 成绩表——3B 超训模型在代码与数学推理上极强，但在依赖事实记忆容量的通用知识基准（如 MMLU）上仍受限于参数容量瓶颈。最终选 3B 超训还是 14B 均衡训，必须结合产品部署场景（端侧低延迟推理 vs 云端高知识上限）做总拥有成本（TCO）决策，而非盲从单一上游 Loss 拟合数字。</li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a href="module_01.html"><span class="dir">← 上一模块</span>模块 1 · 从理论到实战：MiniCPM 与 μP 超参稳定化</a>
+    <a class="next" href="module_03.html"><span class="dir">下一模块 →</span>模块 3 · DeepSeek 缩放配方：无 μP 实证拟合与精准预测</a>
+  </div>
+</div></main>
+</body>
+</html>

@@ -1,0 +1,757 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 6 · 迈向原生全模态：Chameleon、VQ-VAE、训练稳定性与全讲总复盘 · CS336 Lecture 17</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L17</a><span>多模态模型：视觉编码、VLM 与原生全模态</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 多模态基石与对比视觉表征（CLIP &amp; SigLIP）</div>
+    <a href="module_01.html">1 · 多模态全景与视觉对比表征基石：CLIP 深度剖析</a>
+    <a href="module_02.html">2 · 从 Softmax 到 Sigmoid：SigLIP、WebLI 与分布式对比优化</a>
+    <div class="nav-group">第二部分 · 视觉注入大语言模型：LLaVA 与 Qwen-VL 家族演进</div>
+    <a href="module_03.html">3 · 视觉指令微调演进：LLaVA 与 LLaVA-OneVision（AnyRes 与跨模态迁移）</a>
+    <a href="module_04.html">4 · 动态分辨率与三维位置编码：Qwen-VL 与 Qwen2-VL（M-RoPE）</a>
+    <a href="module_05.html">5 · 前沿多模态巅峰：Qwen3-VL（Interleaved MRoPE、DeepStack 与 256K）</a>
+    <div class="nav-group">第三部分 · 原生全模态（Omni）与全讲总复盘</div>
+    <a href="module_06.html" class="active">6 · 迈向原生全模态：Chameleon、VQ-VAE、训练稳定性与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 17<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=1">可执行 trace · 235 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a> · <a href="../site_l15/index.html">L15</a> · <a href="../site_l16/index.html">L16</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 6 · 第三部分 · 原生全模态（OMNI）与全讲压轴总复盘</div>
+  <h1>迈向原生全模态：Chameleon、VQ-VAE、训练稳定性与全讲总复盘</h1>
+  <p class="lede">走完模块 1 到模块 5，我们已经见证了“视觉编码器（\(\CLIP\)/\(\SigLIP\)/SigLIP-2）+ 适配器 + 大语言模型”这套<strong>晚融合视觉语言模型（Late-Fusion \(\VLM\)）</strong>路线如何一路狂飙到 Qwen3-VL 235B-A22B 与 256K 上下文。然而，回到 Lecture 17 开篇抛出的终极梦想——<strong>全模态（Omni）模型</strong>：既能理解任意模态，也能<strong>原生生成</strong>任意模态的图文交错输出！晚融合 \(\VLM\) 的致命局限在于：视觉特征是只在输入端出现的连续向量，模型无法在不外挂独立扩散模型（Diffusion Model）的情况下画出哪怕一个像素。本压轴模块严格对照 <code>chameleon()</code>（L268–L299，steps 203–229）与 <code>main()</code> 全讲总结（L40–L45，steps 230–235），深入剖析 Meta <strong>Chameleon</strong> 的早融合统一离散词表范式、<strong>\(\VQVAE\) 离散图像分词与直通估计器（STE）</strong>的严密数学推导、<strong>4.8T 混合模态预训练与熵不对称引发的训练爆炸危机（\(\QKNorm\) + \(z\)-loss 救火机制）</strong>；最终，我们将冷静审视离散分词对 \(\OCR\) 与理解力的代价，提炼当代前沿收敛的<strong>连续编码器 + Transformer + 扩散解码器</strong>三段式范式，并用一张贯通全部 <strong>8 大里程碑模型</strong>的总览演化表与 <strong>6 道全讲压轴综合题</strong>，为 CS336 Lecture 17 圆满收官！</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-chameleon">早融合原生全模态之梦：Chameleon 统一离散 Token 范式（Steps 203–211）</a></li>
+      <li><a href="#sec-vqvae">离散图像分词的数学心脏：\(\VQVAE\)、码本查找、STE 梯度直通与三项损失（Steps 212–218）</a></li>
+      <li><a href="#sec-stability">4.8T 两阶段混合训练与训练稳定性危机：熵失衡、范数爆炸、\(\QKNorm\) 与 \(z\)-loss（Steps 219–224）</a></li>
+      <li><a href="#sec-eval-frontier">诚实评估与当代前沿收敛：理解 vs 生成的内在张力与三大架构路线对比（Steps 225–235）</a></li>
+      <li><a href="#sec-master-table">Lecture 17 全讲压轴总复盘：8 大里程碑模型全景演化总表（Steps 1–235）</a></li>
+      <li><a href="#sec-quiz">全讲压轴综合自测题（6 题 · 贯通模块 1 至模块 6 的架构师实战考核）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== SECTION 1 ==================== -->
+  <h2 id="sec-chameleon">1 · 早融合原生全模态之梦：Chameleon 统一离散 Token 范式</h2>
+
+  <p>回顾模块 3 至模块 5 的所有 \(\VLM\)（LLaVA、LLaVA-OneVision、Qwen-VL、Qwen2-VL、Qwen3-VL），它们虽然在分辨率与跨层注入上花样百出，但在架构哲学上都属于同一阵营——<strong>晚融合（Late-Fusion）不对称管线</strong>：输入侧由专门的连续视觉编码器提取浮点特征向量喂给 \(\LLM\)，输出侧却只有一个面向文本词表的 Softmax 分类头。因此它们天生是“<strong>能看不能画</strong>”的单向理解模型；若想画图，只能像拼接乐高一样，让 \(\LLM\) 输出一段文字提示词去调用外部独立的扩散模型（Diffusion Model），跨模态生成与语言推理之间存在天然的断层（steps 206–207）。</p>
+
+  <p>2024 年 5 月，Meta FAIR 团队抛出了极具极简主义美感的 <strong>Chameleon</strong>（<a href="https://arxiv.org/pdf/2405.09818">arXiv:2405.09818</a>，steps 205–211），正面挑战这一不对称格局：<strong>既然 Transformer 最擅长的就是对离散整数 token 序列做自回归下一 token 预测（Next-Token Prediction），为什么不把图像也像文字一样彻底离散化成 token ID，塞进同一个词表、让同一个 Transformer 从第 0 层到输出头一视同仁地联合建模？</strong></p>
+
+  <div class="paper-card" id="paper-chameleon">
+    <h3>论文精读卡 · Chameleon: Mixed-Modal Early-Fusion Foundation Models</h3>
+    <div class="paper-meta"><span class="org">Meta FAIR (Chameleon Team)</span> · Chameleon Team（Armen Aghajanyan, Lili Yu 等领衔）· 2024 · <a href="https://arxiv.org/pdf/2405.09818">arXiv:2405.09818</a></div>
+    <div class="tldr">核心理念：彻底抛弃独立的连续视觉编码器与外挂扩散模型，提出<strong>端到端早融合（Early-Fusion）混合模态基础模型</strong>——通过 \(\VQVAE\) 将每张 \(512\times 512\) 图像量化为 <strong>1,024 个离散整数 token</strong>（码本大小 <strong>8,192</strong>），与全新训练的文本 \(\BPE\) 词表合并为统一 65,536 词表；单个纯粹的自回归 Transformer（7B / 34B）在 <strong>4.8T 混合模态 token</strong> 上统一做标准交叉熵训练，从而在同一次生成轨迹中无缝完成<strong>视觉理解、文本生成与任意图文交错创作</strong>，并首次系统揭示与攻克了多模态早融合的<strong>范数爆炸与 Logit 漂移</strong>稳定化难题。</div>
+
+    <h4>一、为什么叫“早融合（Early-Fusion）”？对比传统晚融合的本质差异</h4>
+    <ul>
+      <li><strong>表示空间从第 0 层就彻底统一</strong>：文本 token（如 <code>"banana"</code> → ID <code>4192</code>）与图像 patch token（如第 17 号视觉码字 → ID <code>58301</code>）全部映射到<strong>同一张词嵌入矩阵</strong>与<strong>同一个输出 LM Head</strong>；</li>
+      <li><strong>输入与输出完全对称</strong>：只需引入两个特殊边界标记 <code>&lt;Start Image&gt;</code>（<code>&lt;racm3:break&gt;</code>）与 <code>&lt;End Image&gt;</code>，模型就能自由决定何时说人话、何时切入画画模式吐出 1,024 个图像 token 再切回文字讲解；</li>
+      <li><strong>统一训练目标零特化分支</strong>：无论是看图说话（Image → Text）、文生图（Text → Image）、纯文本推理（Text → Text），还是图文交错创作（Text+Image → Text+Image），底层损失函数全部是同一行标准自回归交叉熵（仅对图像输入/输出按需设置损失掩码）！</li>
+    </ul>
+  </div>
+
+  <h3>1.1 逐图精读：一个 Transformer 如何同时“看香蕉给食谱”并“画出香蕉面包”</h3>
+
+  <p>请仔细对照课堂原图 <code>images/chameleon.png</code>（step 210）左右两半面板，感受早融合架构令人惊叹的对称美感：</p>
+
+  <div class="diagram-box">
+    <img src="images/chameleon.png" alt="Chameleon architecture diagram: (a) Mixed-Modal Pre-Training feeding green text prompt tokens and blue discrete Image Tokenizer tokens wrapped by Start/End Image into a single Mixed-Modal Auto-Regressive LM; (b) Mixed-Modal Generation autoregressively outputting interleaved text recipe and discrete image tokens decoded by Image De-Tokenizer into banana bread photo" style="max-width:740px;">
+    <div class="diagram-cap"><strong>课堂原图 · <code>images/chameleon.png</code>（Chameleon 早融合混合模态预训练与统一生成架构 · step 210）</strong> · 左图 (a) 展示了用户同时输入文本提问 <code>"What can I bake with this?"</code>（绿色文本 token）与一张切好的香蕉照片（经 <code>Image Tokenizer</code> 离散化为夹在 <code>Start Image</code> / <code>End Image</code> 之间的蓝色图像 token），共同送入单一的 <code>Mixed-Modal Auto-Regressive LM</code>；右图 (b) 展示了同一个 Transformer 在 <code>End Image</code> 之后，先自回归生成绿色的文字回复 <code>"Here is a recipe for banana bread."</code>，紧接着主动吐出 <code>Start Image</code> 与一串蓝色图像 token 直至 <code>End Image</code>，送入 <code>Image De-Tokenizer</code> 瞬间解码出一张热腾腾的切片香蕉面包成品图！</div>
+  </div>
+
+  <p>更令人惊艳的是课堂原图 <code>images/chameleon-example.png</code>（step 211）展示的真实多轮图文交错生成效果：用户只提了一句极其自然的日常请求——<em>“I'm bored. Could you show me some cool, quirky-looking birds? Also tell me about them in 2–3 sentences.”</em>（我好无聊，能给我看几种酷炫奇特的小鸟，并顺便用两三句话介绍一下吗？）</p>
+
+  <div class="diagram-box">
+    <img src="images/chameleon-example.png" alt="Chameleon interleaved mixed-modal generation example responding to a prompt asking for quirky-looking birds with descriptions and generated photos of a Keel-Billed Toucan, a Puffin, and a Golden Pheasant" style="max-width:680px;">
+    <div class="diagram-cap"><strong>课堂原图 · <code>images/chameleon-example.png</code>（Chameleon 原生图文交错输出实录 · step 211）</strong> · 在<strong>单次自回归前向解码</strong>中，Chameleon 先自然写出开场白与<strong>彩虹巨嘴鸟（Keel-Billed Toucan）</strong>的栖息地及彩色大喙介绍，随即在 <code>&lt;img&gt;</code> 处直接采样出巨嘴鸟照片；接着无缝切回文字介绍<strong>海鹦（Puffin）</strong>并当场生成海鹦立于礁石的照片；最后介绍产自中国森林的<strong>红腹锦鸡（Golden Pheasant）</strong>并配图收尾——全程没有调用任何外部文生图工具或 Agent 工作流！</div>
+  </div>
+
+  <p>看到这里，你一定会立刻追问最核心的技术命门：<strong>连续像素构成的二维彩色照片，究竟是怎么被压缩成一串可供 Transformer 逐个预测、并且还能无损/高保真还原回照片的离散整数 ID 的？</strong>这就引出了现代离散视觉分词的奠基之作——<strong>\(\VQVAE\)</strong>！</p>
+
+  <div class="steps-line">对照讲座（Chameleon 动机与原生交错示例）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=205">step 205</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=207">step 207</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=208">step 208</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=210">step 210</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=211">step 211</a></div>
+
+  <!-- ==================== SECTION 2 ==================== -->
+  <h2 id="sec-vqvae">2 · 离散图像分词的数学心脏：\(\VQVAE\)、码本查找与 STE 梯度直通</h2>
+
+  <p>为什么不能直接把图像的每一个 RGB 像素值（0–255）当作离散 token 喂给 Transformer？算一笔简单的账就知道了：一张 \(512 \times 512\) 的彩色图包含 \(512 \times 512 \times 3 = 786{,}432\) 个字节！光是单张图片就要吃掉近 80 万个 token，远远超出了任何常规自回归模型的注意力承受上限，而且相邻像素高度冗余。</p>
+
+  <p>我们需要一台专门面向图像的“有损语义压缩分词器（Image Tokenizer）”——它既要能把 78 万像素大幅压缩成几百上千个离散整数 ID，又要配套一台“反分词器（De-Tokenizer）”能把这些离散整数 ID 高保真还原回栩栩如生的像素照片。这正是 van den Oord 等人于 2017 年提出的<strong>向量量化变分自编码器（\(\VQVAE\)，Vector Quantized Variational Autoencoder</strong>，<a href="https://arxiv.org/pdf/1711.00937">arXiv:1711.00937</a>），以及 Gafni 等人于 2022 年在 Make-A-Scene 中进一步强化的高保真视觉分词器（<a href="https://arxiv.org/pdf/2203.13131">arXiv:2203.13131</a>，steps 212–218）所解决的核心问题。</p>
+
+  <h3>2.1 逐组件图解 \(\VQVAE\) 前向传播（对照 <code>images/vq-vae.png</code>）</h3>
+
+  <div class="diagram-box">
+    <img src="images/vq-vae.png" alt="VQ-VAE diagram: Input alpine lake image -> Encoder q_phi(z|x) -> continuous latent features grid -> Vector Quantization nearest code lookup -> discrete quantized latent indices grid [3,12,7; 4,4,1; 9,18,2] backed by Codebook E in R^{K x D} -> Decoder p_theta(x|z_q) -> Reconstructed image, with Loss = L_recon + L_vq box" style="max-width:740px;">
+    <div class="diagram-cap"><strong>课堂原图 · <code>images/vq-vae.png</code>（\(\VQVAE\) 离散向量量化自编码器全流程 · step 216）</strong> · 绿色卷积编码器 \(q_\phi(z \mid x)\) 将连续图像下采样为低分辨率连续潜特征网格；中间紫色 <code>Vector Quantization</code> 模块在可学习码本 \(E \in \mathbb{R}^{K \times D}\) 中为每个空间位置查找最近邻码字索引（如 <code>3, 12, 7, 4, 4, 1, 9, 18, 2</code>）；蓝色解码器 \(p_\theta(x \mid z_q)\) 仅凭查出的离散码字向量重建出原图；左下角给出总损失 \(\mathcal{L} = \mathcal{L}_{\text{recon}} + \mathcal{L}_{\text{vq}}\)。</div>
+  </div>
+
+  <p>让我们严格写出 \(\VQVAE\) 前向传播的每一步数学定义：</p>
+
+  <ol>
+    <li><strong>空间下采样连续编码（Encoder）</strong>：给定输入图像 \(x \in \mathbb{R}^{H \times W \times 3}\)，卷积编码器 \(E_\phi\) 将其空间分辨率下采样 \(f\) 倍（Chameleon 中 \(f = 16\)），输出连续潜特征网格
+      \[
+        z_e(x) = E_\phi(x) \;\in\; \mathbb{R}^{H' \times W' \times D}, \qquad H' = \frac{H}{f},\quad W' = \frac{W}{f}
+      \]
+      网格中每个空间坐标 \((u, v)\) 处都是一个 \(D\) 维连续特征向量 \(z_e^{(u,v)} \in \mathbb{R}^D\)。</li>
+    <li><strong>可学习码本与最近邻向量量化（Nearest-Neighbor Vector Quantization）</strong>：维护一张包含 \(K\) 个可学习原型向量的<strong>码本（Codebook / Embedding Table）</strong> \(E = [e_1, e_2, \dots, e_K]^\top \in \mathbb{R}^{K \times D}\)。对每个空间位置的特征向量 \(z_e\)，在欧氏距离意义下寻找距离最近的码本条目索引 \(k\)，并用对应的码字向量 \(e_k\) 强行替换它：</li>
+  </ol>
+
+  <div class="formula">\[
+    k \;=\; \argmin_{j \in \{1, 2, \dots, K\}} \bigl\|\, z_e(x) - e_j \,\bigr\|_2,
+    \qquad\qquad
+    z_q(x) \;=\; e_k \;\in\; \mathbb{R}^D
+  \]<small>正是这一步把无限连续的 \(\mathbb{R}^D\) 向量坍缩成了有限集合 \(\{1, 2, \dots, K\}\) 中的一个<strong>离散整数 ID \(k\)</strong>！反过来，只要记下这 \(H' \times W'\) 个整数索引，任何人拿着同一张码本 \(E\) 就能通过查表（Embedding Lookup）还原出 \(z_q(x)\)，再经解码器 \(D_\theta(z_q(x))\) 重建图像 \(\hat{x}\)！</small></div>
+
+  <h3>2.2 反向传播的致命死结与直通估计器（Straight-Through Estimator, STE）</h3>
+
+  <p>前向传播优雅无比，但到了反向传播计算梯度时，立刻撞上一堵铁壁：<strong>\(\argmin\) 是一个分段常数阶跃函数，它在几乎所有点上的导数严格为零（\(\frac{\partial z_q}{\partial z_e} = 0\)），在 Voronoi 单元边界上导数不存在！</strong>如果直接链式求导，来自解码器重建损失 \(\mathcal{L}_{\text{recon}}\) 的梯度会被 \(\argmin\) 彻底拦腰斩断，编码器 \(E_\phi\) 根本得不到任何更新信号！</p>
+
+  <p>van den Oord 等人的解法简单粗暴却奇迹般有效——<strong>直通估计器（Straight-Through Estimator, STE）</strong>：既然量化后的 \(z_q(x) = e_k\) 在欧氏空间里与量化前的 \(z_e(x)\) 极其接近，那么在反向传播时，直接把量化操作当成<strong>恒等映射（Identity）</strong>，原封不动地将损失对 \(z_q\) 的梯度<strong>复制拷贝</strong>给 \(z_e\)！在 PyTorch 等自动微分框架中，只需一行极其优雅的“停止梯度（Stop-Gradient, \(\sg[\cdot]\)）”恒等式即可同时实现“前向用 \(z_q\)、反向梯直通 \(z_e\)”：</p>
+
+  <div class="formula">\[
+    z_q^{\text{STE}}(x) \;=\; z_e(x) \;+\; \sg\!\bigl[\, z_q(x) - z_e(x) \,\bigr]
+    \quad\Longrightarrow\quad
+    \begin{cases}
+      \text{前向数值：} & z_q^{\text{STE}}(x) = z_q(x) \\[4pt]
+      \text{反向梯度：} & \dfrac{\partial \mathcal{L}_{\text{recon}}}{\partial z_e(x)} = \dfrac{\partial \mathcal{L}_{\text{recon}}}{\partial z_q(x)}
+    \end{cases}
+  \]<small>这里 \(\sg[\cdot]\) 表示前向计算时按原值输出、反向传播时梯度强制为零（对应 PyTorch 的 <code>.detach()</code>）。请细品这一行代码：<code>z_q_ste = z_e + (z_q - z_e).detach()</code>——堪称深度学习史上最经典的 1 行数值技巧之一！</small></div>
+
+  <h3>2.3 完整的 \(\VQVAE\) 三项训练目标（Why 必须有 Codebook + Commitment Loss？）</h3>
+
+  <p>注意 STE 带来了一个新问题：因为 \(\sg[z_q - z_e]\) 把重建损失对码本向量 \(e_k\) 的梯度截断了，如果不加额外损失项，码本 \(E\) 里的向量永远不会更新！此外，如果编码器输出 \(z_e(x)\) 的幅值随意漂移增大，而码本 \(e_k\) 追赶速度跟不上，就会导致 \(z_e\) 与 \(e_k\) 距离越来越远、STE 近似彻底失效。因此，完整的 \(\VQVAE\) 损失函数必须由<strong>精密咬合的三项</strong>组成：</p>
+
+  <div class="formula">\[
+    \mathcal{L}_{\VQVAE}
+    \;=\;
+    \underbrace{\bigl\|\, x - D_\theta\!\bigl(z_q^{\text{STE}}(x)\bigr) \,\bigr\|_2^2}_{\text{① 重建损失 }\mathcal{L}_{\text{recon}}\text{：同时更新编码器 }E_\phi\text{ 与解码器 }D_\theta}
+    \;+\;
+    \underbrace{\bigl\|\, \sg[z_e(x)] - e_k \,\bigr\|_2^2}_{\text{② 码本损失（Codebook Loss）：拉码本 }e_k\text{ 靠近 }z_e}
+    \;+\;
+    \underbrace{\beta \,\bigl\|\, z_e(x) - \sg[e_k] \,\bigr\|_2^2}_{\text{③ 承诺损失（Commitment Loss）：拴住 }z_e\text{ 不乱跑}}
+  \]<small>其中超参数 \(\beta \in [0.1, 2.0]\)（原论文默认 \(\beta = 0.25\)）控制编码器向选定码字“做出承诺（commit）”的约束力度。实际在 <strong>VQGAN / Make-A-Scene（Gafni et al., 2022）</strong>与 <strong>Chameleon</strong> 中，为了避免纯 \(L_2\) 重建损失导致的图像发糊，还会在 \(\mathcal{L}_{\text{recon}}\) 上叠加<strong>感知损失（LPIPS Perceptual Loss）</strong>与<strong>对抗判别器损失（PatchGAN Loss）</strong>，专门强化人脸与高频纹理清晰度（工程中码本损失也常替换为指数移动平均 EMA 更新以防“码本坍缩 / Codebook Collapse”）。</small></div>
+
+  <h3>2.4 Chameleon 精确分词规格与信息压缩账本（steps 217–218）</h3>
+
+  <p>把 \(\VQVAE\) 理论落到 Chameleon 的真实超参数上，我们来核对讲稿 steps 217–218 给出的每一个关键规格，并算一笔硬核的信息论账本：</p>
+
+  <ul>
+    <li><strong>图像分辨率与 token 长度</strong>：输入分辨率统一为 <strong>\(512 \times 512\)</strong>，下采样因子 \(f = 16\)，得到 <strong>\(32 \times 32 = 1{,}024\) 个离散图像 token</strong>（每个 token 覆盖 \(16 \times 16\) 像素块）；</li>
+    <li><strong>码本大小与压缩倍率</strong>：图像码本大小 <strong>\(K = 8{,}192 = 2^{13}\)</strong>，因此每个离散视觉 token 精确携带 <strong>13 bits</strong> 信息，整张 \(512 \times 512\) 图片总比特数为 \(1{,}024 \times 13 = 13{,}312\text{ bits}\)（仅约 1.66 KB！）。相比原始未压缩 RGB 图像的 \(512 \times 512 \times 3 \times 8 = 6{,}291{,}456\text{ bits}\)，实现了高达 <strong>\(472.6\times\)</strong> 的极致压缩率！</li>
+    <li><strong>全新训练统一 \(\BPE\) 分词器（step 218）</strong>：为了把图像码字与文本词表真正融为一体，Chameleon 没有沿用旧文本词表，而是专门重新训练了一套 <strong>65,536 词表大小的统一 \(\BPE\) 分词器</strong>（包含全部 <strong>8,192 个图像码本 token</strong>、文本子词 token 以及 <code>&lt;Start Image&gt;</code>/<code>&lt;End Image&gt;</code> 特殊控制符），让同一套词嵌入层与 Softmax 预测头原生“双语流利”！</li>
+  </ul>
+
+  <div class="steps-line">对照讲座（\(\VQVAE\) 离散分词器与规格）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=212">step 212</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=214">step 214</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=216">step 216</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=217">step 217</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=218">step 218</a></div>
+
+  <!-- ==================== SECTION 3 ==================== -->
+  <h2 id="sec-stability">3 · 4.8T 混合训练与稳定性危机：熵失衡、\(\QKNorm\) 与 \(z\)-loss</h2>
+
+  <h3>3.1 两阶段混合模态预训练数据配方（steps 219–221）</h3>
+
+  <p>有了统一离散分词器之后，Chameleon 将所有模态全部序列化为离散整数流，分两大阶段开展大规模混合模态自回归预训练（总计约 <strong>4.4T–4.8T tokens</strong>，讲稿精确列出 Stage 1 三项之和 <strong>4.8T</strong>）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>训练阶段</th><th>算力/步数占比</th><th>数据构成（精确核对 <code>lecture_17.py</code> L288–L289）</th><th>规模换算与工程作用</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Stage 1</strong><br>大规模无监督预训练</td><td><strong>80%</strong></td><td>• 纯文本：<strong>2.9T tokens</strong><br>• 图文配对（Text/Image pairs）：<strong>1.5T tokens</strong><br>• 图文交错文档（Interleaved）：<strong>400B tokens</strong><br>（合计 <strong>4.8T tokens</strong>）</td><td>按每张图 1,024 tokens 估算，1.5T 图文对相当于约 <strong>14 亿张</strong>高质量配对图片；同时维持 ~60% 纯文本基座以保住语言与逻辑推理能力，400B 网页图文交错文档打通自由切换模态的叙事流</td></tr>
+        <tr><td><strong>Stage 2</strong><br>高质量退火精炼</td><td><strong>20%</strong></td><td>• <strong>50%</strong> Stage 1 原分布数据<br>• <strong>50%</strong> 高质量精选数据（高美学图片、精细图文指令与高质语料）</td><td>典型的 <strong>Mid-training 退火（Annealing）</strong>策略（回扣 L13–L14）：在保留 50% 旧分布防止遗忘的同时，大幅拉高美学与语义纯度，显著提升图像生成观感与回答质量</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>3.2 为什么早融合混合模态 Transformer 会剧烈爆炸？（steps 222–223）</h3>
+
+  <p>如果故事到这里就结束，早融合听起来简直太轻松了——可惜，当 Meta 团队把 7B 模型顺利跑通、满怀信心地将参数规模拉升到 <strong>34B</strong> 并投入数万亿混合模态 token 训练时，遭遇了堪称噩梦的<strong>训练发散与 Loss Spike 崩溃</strong>！哪怕调低学习率、拉长 Warmup，只要跑过一定步数，损失曲线就突然垂直飙升成 <code>NaN</code>。</p>
+
+  <p>经过痛苦的根因排查，Chameleon 团队揭示了一条对所有多模态基础模型都具有普适意义的底层机制——<strong>跨模态熵不对称引发的“模态竞争（Modality Competition）”与范数/Logit 漂移</strong>（step 223）：</p>
+
+  <ol>
+    <li><strong>文本 token 是“低熵高密度”，图像 VQ token 是“高熵低密度”</strong>：
+      <ul>
+        <li>给定上文 <code>"The capital of France is"</code>，下一个文本 token 几乎确定就是 <code>"Paris"</code>——条件香农熵 \(H(y_t \mid y_{&lt;t})\) 极低（典型困惑度约 5–15，交叉熵约 1.5–2.5 nats），梯度信号锐利而高度集中；</li>
+        <li>反观 \(\VQVAE\) 图像序列：给定左上角一堆蓝天和草坪码字，下一个 \(16\times 16\) patch 在 8,192 个码字里可能有数百个视觉上几乎等价的候选（微小的纹理抖动、光影噪声），导致图像 token 的条件熵远高于文本（交叉熵常高达 4–6+ nats），且单位 token 的语义信息密度远低于文本！</li>
+      </ul>
+    </li>
+    <li><strong>模态竞争（Modality Competition）与激活范数失控增长（Norm Growth）</strong>：
+      在标准 Pre-Norm Transformer 中，文本 token 与图像 token 共享同一套注意力层、FFN 权重与输出 Softmax 词表。由于两种模态的熵水平、梯度方差和 token 频率截然不同，模型为了在共享隐藏空间里把“低熵文本”与“高熵图像”的表示彻底隔离开、或试图强行降低高熵图像 token 的高额交叉熵，倾向于不断放大不同模态的<strong>残差流激活范数（Activation Norm）</strong>；而一旦激活向量长度 \(\|x\|_2\) 随训练步数失控攀升，下游的 \(Q K^\top\) 点积与输出层 Logit 就会呈二次方爆炸！</li>
+    <li><strong>Softmax 平移不变性引发的 Logit 漂移（Logit Drift）</strong>：
+      请看 Softmax 概率公式一个极易被忽视的数学病根——对于任意标量平移量 \(\delta \in \mathbb{R}\)，给词表所有 logits \(u \in \mathbb{R}^{|V|}\) 同加常数 \(\delta\)，概率分布丝毫不变：
+      \[
+        \softmax(u + \delta \cdot \mathbf{1})_i
+        \;=\; \frac{e^{u_i + \delta}}{\sum_{j=1}^{|V|} e^{u_j + \delta}}
+        \;=\; \frac{e^\delta \, e^{u_i}}{e^\delta \sum_{j=1}^{|V|} e^{u_j}}
+        \;=\; \softmax(u)_i
+      \]
+      这意味着标准交叉熵损失对 logits 的<strong>整体均值偏移 \(\delta\) 没有任何惩罚</strong>！在多模态梯度剧烈拉扯以及 AdamW 权重衰减与 BF16 低精度舍入交互下，Logit 整体均值会无约束地向极大正值或极小负值漂移，配分函数 \(Z = \sum_j e^{u_j}\) 迅速突破 BF16 数值安全区，引发注意力熵坍缩（Attention Entropy Collapse）与梯度雪崩！</li>
+  </ol>
+
+  <h3>3.3 两记外科手术级定海神针：\(\QKNorm\) 与 \(z\)-loss 正则化（step 224）</h3>
+
+  <p>摸清了“激活范数增长”与“Logit 无界漂移”两条病根后，Chameleon 祭出了两项如今已被几乎所有前沿大模型与多模态架构奉为标配的稳定化铁律（step 224）：</p>
+
+  <h4>定海神针 ① · \(\QKNorm\)（Query-Key Layer Normalization）</h4>
+
+  <p>借鉴 Google ViT-22B（Dehghani et al., 2023）的洞见，在计算多头自注意力缩放点积之前，对每个注意力头的查询向量 \(Q\) 与键向量 \(K\) 分别强制施加 <strong>LayerNorm（或 RMSNorm）</strong>，将其模长牢牢锁死在受控常数尺度内：</p>
+
+  <div class="formula">\[
+    \operatorname{Attention}_{\QKNorm}(Q, K, V)
+    \;=\;
+    \softmax\!\left(\frac{\operatorname{LN}(Q)\,\operatorname{LN}(K)^\top}{\sqrt{d_k}}\right) V
+  \]<small>物理意义：无论前一层残差流中文本与图像模态的激活范数如何剧烈竞争或增长，一旦进入注意力点积前过一遍 \(\operatorname{LN}\)，单位向量的内积绝不可能失控发散！自注意力 logits 被死死钉在 \(\mathcal{O}(\sqrt{d_k})\) 安全带内，彻底终结注意力熵坍缩（同时 Chameleon 还在 34B 架构上配合了调整后的 Norm 位置与 Dropout 来压制 FFN 范数增长）。</small></div>
+
+  <h4>定海神针 ② · \(z\)-loss 正则化（Log-Partition-Function Regularization）</h4>
+
+  <p>为根治输出层（LM Head）由于 Softmax 平移不变性引发的 Logit 漂移，Chameleon 沿用 PaLM（Chowdhery et al., 2022）与 Wortsman 等人（2023）提出的 <strong>\(z\)-loss</strong>：令输出 logits 向量为 \(u \in \mathbb{R}^{|V|}\)，记配分函数 \(Z(u) = \sum_{v=1}^{|V|} e^{u_v}\)，在标准交叉熵损失之上额外加上一项极轻量的二次惩罚项：</p>
+
+  <div class="formula">\[
+    \mathcal{L}_{\text{total}}
+    \;=\;
+    \underbrace{-\log \frac{e^{u_{y^*}}}{Z(u)}}_{\mathcal{L}_{\CE}\text{（标准自回归交叉熵）}}
+    \;+\;
+    \underbrace{c \cdot \bigl(\log Z(u)\bigr)^2}_{\mathcal{L}_{z}\text{（}z\text{-loss，典型系数 } c = 10^{-5} \sim 10^{-4}\text{）}}
+  \]<small>推导直觉：因为 \(\log Z(u) = \operatorname{LogSumExp}(u) \approx \max_v u_v\)，最小化 \(c \cdot (\log Z)^2\) 等价于温柔地把 \(\log Z\) 拽向 \(0\)（即让配分函数 \(Z \approx 1\)、最大 logit 稳稳锚定在 \(0\) 附近），且因为系数 \(c \approx 10^{-5}\) 极小，它<strong>几乎不改变正确预测的概率相对排序</strong>，却像一根精准的弹簧彻底锁死了 Logit 整体漂移！</small></div>
+
+  <!-- 原创高清 SVG 6-1：VQ-VAE 量化+STE 与 Chameleon QK-Norm + z-loss 稳定化双联原理图 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 436" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="VQ-VAE 离散量化与 STE 梯度直通机制以及 Chameleon 混合模态稳定性 QK-Norm 与 z-loss 防爆机制原理图">
+      <defs>
+        <marker id="arr-c6-t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="arr-c6-w" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+        <marker id="arr-c6-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+        <marker id="arr-c6-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="840" height="436" rx="10" fill="#faf8f3"/>
+      <text x="420" y="27" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">Chameleon 核心引擎剖析：（上）VQ-VAE 量化与 STE 梯度直通 · （下）QK-Norm + z-loss 稳定化防爆</text>
+
+      <!-- ================= 上面板：VQ-VAE + STE ================= -->
+      <rect x="20" y="42" width="800" height="190" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.3"/>
+      <text x="36" y="63" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">（上）VQ-VAE 离散图像分词：512x512 像素 → 32x32 = 1,024 离散 Token（码本 K = 8,192，压缩 473x）</text>
+
+      <!-- 节点 1：输入图 -->
+      <rect x="34" y="84" width="96" height="62" rx="6" fill="#f3efe5" stroke="#a49a83" stroke-width="1.2"/>
+      <text x="82" y="108" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#2a251d">输入图像 x</text>
+      <text x="82" y="126" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#4c4636">512x512x3</text>
+      <text x="82" y="139" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.2" fill="#78705d">6.29M bits</text>
+
+      <line x1="130" y1="115" x2="152" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#arr-c6-t)"/>
+
+      <!-- 节点 2：Encoder -->
+      <rect x="158" y="84" width="108" height="62" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="212" y="106" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">卷积编码器 E</text>
+      <text x="212" y="123" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#2a251d">下采样 16x</text>
+      <text x="212" y="138" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#4c4636">连续特征 z_e(x)</text>
+
+      <line x1="266" y1="115" x2="294" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#arr-c6-t)"/>
+
+      <!-- 节点 3：最近邻查表量化 -->
+      <rect x="300" y="76" width="194" height="78" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="397" y="96" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" font-weight="700" fill="#605690">最近邻向量量化（不可导!）</text>
+      <text x="397" y="114" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9" fill="#2a251d">k = argmin_j || z_e - e_j ||_2</text>
+      <text x="397" y="131" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">输出 32x32 整数 ID 序列 (0..8191)</text>
+      <text x="397" y="146" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" font-weight="600" fill="#605690">查码本 E[k] 得到量化向量 z_q</text>
+
+      <line x1="494" y1="115" x2="522" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#arr-c6-t)"/>
+
+      <!-- 节点 4：Decoder -->
+      <rect x="528" y="84" width="112" height="62" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="584" y="106" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">反分词解码器 D</text>
+      <text x="584" y="123" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.8" fill="#2a251d">上采样 16x</text>
+      <text x="584" y="138" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#4c4636">重建像素 x_hat</text>
+
+      <line x1="640" y1="115" x2="664" y2="115" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#arr-c6-t)"/>
+
+      <!-- 节点 5：三项总损失 -->
+      <rect x="670" y="76" width="136" height="78" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.4"/>
+      <text x="738" y="95" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.8" font-weight="700" fill="#9c7a2a">三项联合损失</text>
+      <text x="738" y="113" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#2a251d">1. 重建 + 感知/GAN</text>
+      <text x="738" y="129" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#2a251d">2. 码本损失 (更新 E)</text>
+      <text x="738" y="145" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#2a251d">3. 承诺损失 (拴住 z_e)</text>
+
+      <!-- STE 红色反向直通虚线弯箭头（绕过不可导 argmin，从 Decoder 左侧直接连回 Encoder 右侧） -->
+      <path d="M 526 144 C 490 198, 292 198, 254 148" fill="none" stroke="#a1522c" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-c6-w)"/>
+      <rect x="294" y="182" width="212" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+      <text x="400" y="197" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.4" font-weight="700" fill="#a1522c">STE 直通梯度拷贝（绕过 argmin）</text>
+      <text x="400" y="212" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="8.4" fill="#4c4636">z_q_ste = z_e + (z_q - z_e).detach()</text>
+
+      <!-- 码本图标说明 -->
+      <rect x="34" y="166" width="224" height="52" rx="5" fill="#faf4e1" stroke="#c8bfa8" stroke-width="1"/>
+      <text x="146" y="184" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#9c7a2a">统一 65,536 词表（全新 BPE）</text>
+      <text x="146" y="200" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#4c4636">8,192 图像码字 + 文本 BPE + 边界符</text>
+      <text x="146" y="213" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#78705d">送入单个自回归 Transformer 统一预测</text>
+
+      <!-- ================= 下面板：训练稳定性危机与双保险 ================= -->
+      <rect x="20" y="246" width="800" height="176" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.3"/>
+      <text x="36" y="268" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">（下）混合模态训练稳定性危机（34B 爆炸根因）与 Chameleon 双保险修复方案</text>
+
+      <!-- 左框：病根 -->
+      <rect x="36" y="282" width="228" height="126" rx="7" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="150" y="302" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">① 病根：跨模态熵严重失衡</text>
+      <line x1="50" y1="311" x2="250" y2="311" stroke="#e8c8b6" stroke-width="1"/>
+      <text x="48" y="330" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="600" fill="#2a251d">• 文本 Token：低熵、高信息密度</text>
+      <text x="48" y="347" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="600" fill="#2a251d">• 图像 Token：高熵、低信息密度</text>
+      <text x="48" y="366" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#4c4636">→ 共享权重内发生模态竞争</text>
+      <text x="48" y="382" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#a1522c">→ 激活范数失控增长 + Logit 漂移</text>
+      <text x="48" y="398" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#78705d">→ 注意力熵坍缩 / BF16 溢出崩溃</text>
+
+      <line x1="264" y1="345" x2="294" y2="345" stroke="#a1522c" stroke-width="1.8" marker-end="url(#arr-c6-w)"/>
+
+      <!-- 中框：解药 1 QK-Norm -->
+      <rect x="300" y="282" width="240" height="126" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="420" y="302" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">② 解药 A：QK-Norm（控注意力）</text>
+      <line x1="314" y1="311" x2="526" y2="311" stroke="#bdd8ce" stroke-width="1"/>
+      <rect x="316" y="321" width="208" height="28" rx="4" fill="#ffffff" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="420" y="339" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#1f5a4c">softmax( LN(Q) LN(K)^T / sqrt(d) )</text>
+      <text x="314" y="368" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#2a251d">• 点积前强行归一化 Q 与 K 的模长</text>
+      <text x="314" y="384" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#2a251d">• 阻断残差范数放大向注意力传导</text>
+      <text x="314" y="400" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="700" fill="#1f5a4c">→ 彻底扼杀注意力熵坍缩！</text>
+
+      <line x1="540" y1="345" x2="564" y2="345" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-c6-t)"/>
+
+      <!-- 右框：解药 2 z-loss -->
+      <rect x="570" y="282" width="234" height="126" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="687" y="302" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#605690">③ 解药 B：z-loss（控输出头）</text>
+      <line x1="584" y1="311" x2="790" y2="311" stroke="#cfc8e4" stroke-width="1"/>
+      <rect x="586" y="321" width="202" height="28" rx="4" fill="#ffffff" stroke="#605690" stroke-width="1"/>
+      <text x="687" y="339" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#605690">L = L_CE + c * (log Z)^2</text>
+      <text x="584" y="368" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#2a251d">• 打破 Softmax 平移不变性死角</text>
+      <text x="584" y="384" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#2a251d">• 将配分函数 log Z 稳稳锚定在 0</text>
+      <text x="584" y="400" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="700" fill="#605690">→ 彻底消除 Logit 漂移与溢出！</text>
+    </svg>
+    <div class="diagram-cap"><strong>原理图 6-1 · \(\VQVAE\) 离散量化（STE 梯度直通）与 Chameleon 混合模态稳定化双机制</strong> · 上图剖析了如何跨越不可导的 \(\argmin\) 障碍完成 473 倍有损离散视觉分词；下图揭示了 34B 早融合多模态训练发散的数学根源，以及 \(\QKNorm\)（守住注意力层）与 \(z\)-loss（守住输出词表头）如何联手让 4.8T 混合模态训练稳如磐石。</div>
+  </div>
+
+  <div class="steps-line">对照讲座（两阶段混合训练与稳定性修复）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=219">step 219</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=220">step 220</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=221">step 221</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=223">step 223</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=224">step 224</a></div>
+
+  <!-- ==================== SECTION 4 ==================== -->
+  <h2 id="sec-eval-frontier">4 · 诚实评估与当代前沿收敛：理解 vs 生成的张力与三大范式对比</h2>
+
+  <h3>4.1 对 Chameleon 的冷静复盘：优雅的理想 vs 残酷的信息瓶颈（steps 225–228）</h3>
+
+  <p>在工程与科研中，最忌讳被架构表面的“数学优雅”冲昏头脑。讲师在 <code>chameleon()</code> 结尾用三句犀利的判断给出了极度诚实的定评（steps 225–228）：</p>
+
+  <ul>
+    <li><strong><code>Elegant (just autoregressive modeling of discrete tokens)</code></strong>：设计理念堪称绝美——用一个词表、一个 Transformer、一种交叉熵损失就一举贯通理解与图文交错生成；</li>
+    <li><strong><code>Not as performant (discretization loses information - think OCR)</code></strong>：<strong>但在细粒度视觉理解基准上，Chameleon 明显落后于连续视觉编码器阵营（如 Qwen2/3-VL、LLaVA-OneVision）！</strong>原因一针见血——<strong>离散量化天然是有损信息瓶颈！</strong>想想一张包含几百个微小字符的密集文档截图或数学公式（回想模块 5 的 Picture 1）：\(\VQVAE\) 把每个 \(16\times 16\) 像素块强行塞进仅有的 8,192 个离散码字之一，且全图固定缩放至 \(512\times 512\)——在这个 473 倍暴力压缩过程中，微小的字母笔画、小数点与密集表格线早已在量化误差中被彻底抹平，哪怕后端 Transformer 拥有 1000B 参数也“巧妇难为无米之炊”！</li>
+    <li><strong><code>Training with multiple modalities is tricky</code></strong>：把低熵文本与高熵视觉离散 token 揉在一起从零联合训练，不仅触发了范数爆炸和 Logit 漂移，还需要精心平衡数据配比与损失权重，容错率远低于“拿现成超强纯文本 \(\LLM\) + 冻结/微调现成连续 \(\ViT\)”的晚融合路线。</li>
+  </ul>
+
+  <h3>4.2 Lecture 17 全讲五条压轴洞察（<code>main()</code> Summary L40–L45，steps 230–235）</h3>
+
+  <p>站在全讲终点回望整整 235 步探索，讲师在 <code>main()</code> 末尾留下的 5 条压轴总结（steps 231–235）恰恰指明了 2025–2026 年多模态基础模型最核心的演进共识：</p>
+
+  <ol>
+    <li><strong>前沿模型必将全面全模态化（step 231）</strong>：多模态不再是纯文本 \(\LLM\) 的附加插件，而是所有前沿基础模型（Native Multimodal / Omni）的出厂默认配置；</li>
+    <li><strong>贯穿全讲的第一性难题——如何编码非文本模态？（step 232）</strong>：文本早已被 \(\BPE\) 优雅驯服，但图像、视频与音频天生是高维连续、强冗余、变分辨率的物理信号；从 \(\CLIP\) 固定 \(336\times 336\) 裁剪 → \(\AnyRes\) 动态切块 → Qwen2/3-VL 原生动态分辨率与 DeepStack → Chameleon \(\VQVAE\) 离散码本，全讲本质上都在与这一道难题搏斗；</li>
+    <li><strong>“理解”与“生成”对表征有着截然相反的胃口（step 233）</strong>：
+      <ul>
+        <li><strong>理解（Comprehension）</strong>渴望的是<strong>高层不变语义（辨认猫狗、读懂图表逻辑）+ 像素级无损细节（密集 \(\OCR\)、小字坐标）</strong>，讨厌低级像素重建噪声；</li>
+        <li><strong>生成（Generation）</strong>渴望的则是<strong>可逆的底层像素外观、高频纹理、光照色彩与空间连贯分布</strong>，仅靠高层语义向量根本画不出清晰细节！强行让一套离散 \(\VQVAE\) 码本同时服务于这两个互相撕扯的目标，必然两头妥协；</li>
+      </ul>
+    </li>
+    <li><strong>跨模态信息密度失衡决定训练成败（step 234）</strong>：图像与视频的单位 token 信息密度远低于文本、条件熵却远高于文本——在晚融合路线中，这表现为长视频淹没短文本梯度（需用 Qwen3-VL 的<strong>平方根归一化逐 token 损失</strong>平衡）；在早融合路线中，这表现为模态竞争引发范数与 Logit 爆炸（需用 Chameleon 的<strong>\(\QKNorm\) + \(z\)-loss</strong> 镇压）；</li>
+    <li><strong>当代前沿的务实收敛架构——“连续视觉编码器 + Transformer 统一主干 + 扩散 / 流匹配解码器”（step 235）</strong>：
+      既然离散 \(\VQVAE\) 伤害理解精度，而纯晚融合 \(\VLM\) 又无法生成图片，2025–2026 年最前沿的全模态路线（如 <strong>Transfusion</strong>、<strong>Show-o</strong>、<strong>BAGEL</strong>、<strong>Janus-Pro</strong> 以及各大闭源原生 Omni 旗舰）正迅速收敛于一种<strong>“各取所长”的混合连续-扩散全模态范式</strong>：
+      <ul>
+        <li><strong>理解入口</strong>：保留 <strong>SigLIP-2 / 原生分辨率连续 \(\ViT\)</strong>（高语义保真 + 极致 \(\OCR\)）；</li>
+        <li><strong>统一思考中枢</strong>：由单一 <strong>Transformer 主干</strong>在共享隐藏空间中对文本 token（离散自回归交叉熵）与图像连续潜变量（连续双向注意力）联合推理；</li>
+        <li><strong>生成出口</strong>：文本走标准自回归 LM Head，图像/视频则由紧耦合的<strong>扩散模型 / 流匹配（Diffusion / Flow-Matching）去噪头</strong>直接在连续 VAE 潜空间生成——既摆脱了 \(\VQVAE\) 离散量化带来的 \(\OCR\) 毁损，又获得了超越自回归采样的照片级图像生成品质！</li>
+      </ul>
+    </li>
+  </ol>
+
+  <!-- 原创高清 SVG 6-2：三大现代多模态架构范式终极对比图 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 412" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="对比三大现代多模态基础模型范式：晚融合视觉语言模型、早融合全离散全模态模型、以及连续编码器加Transformer加扩散解码器的当代前沿混合全模态范式">
+      <defs>
+        <marker id="arr-p3-t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="arr-p3-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+        <marker id="arr-p3-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="840" height="412" rx="10" fill="#faf8f3"/>
+      <text x="420" y="27" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.2" font-weight="700" fill="#2a251d">Lecture 17 终极架构视角：三大现代多模态范式全景对比</text>
+      <text x="420" y="45" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.2" fill="#78705d">对应 lecture_17.py main() 全讲总结（steps 230–235）· 在“理解保真度”与“原生多模态生成”之间的演进收敛</text>
+
+      <!-- ================= 卡片 1：晚融合 VLM ================= -->
+      <rect x="20" y="60" width="256" height="336" rx="9" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="20" y="60" width="256" height="40" rx="9" fill="#e9f2ee"/>
+      <rect x="20" y="90" width="256" height="10" fill="#e9f2ee"/>
+      <text x="148" y="79" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">范式 ① · 晚融合 VLM</text>
+      <text x="148" y="94" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">代表：LLaVA / OneVision / Qwen3-VL</text>
+
+      <!-- 数据流图 -->
+      <rect x="38" y="114" width="102" height="32" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="89" y="128" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">连续 ViT 编码器</text>
+      <text x="89" y="140" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#4c4636">CLIP / SigLIP-2</text>
+
+      <rect x="156" y="114" width="102" height="32" rx="5" fill="#f3efe5" stroke="#a49a83" stroke-width="1.2"/>
+      <text x="207" y="128" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#2a251d">文本 BPE 输入</text>
+      <text x="207" y="140" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#78705d">离散文本 token</text>
+
+      <line x1="106" y1="146" x2="122" y2="174" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-p3-t)"/>
+      <line x1="190" y1="146" x2="174" y2="174" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-p3-t)"/>
+      <rect x="28" y="153" width="74" height="16" rx="3" fill="#ffffff" stroke="#b9d4c9" stroke-width="0.9"/>
+      <text x="65" y="164" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="7.8" font-weight="600" fill="#1f5a4c">MLP / DeepStack</text>
+
+      <rect x="46" y="178" width="204" height="40" rx="6" fill="#faf8f3" stroke="#1f5a4c" stroke-width="1.4"/>
+      <text x="148" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#2a251d">大语言模型主干（LLM）</text>
+      <text x="148" y="211" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#4c4636">Qwen-3 235B-A22B · 256K MRoPE</text>
+
+      <line x1="148" y1="218" x2="148" y2="238" stroke="#1f5a4c" stroke-width="1.5" marker-end="url(#arr-p3-t)"/>
+
+      <rect x="64" y="242" width="168" height="28" rx="5" fill="#f3efe5" stroke="#a49a83" stroke-width="1.2"/>
+      <text x="148" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">仅输出文本 Token（不可生图）</text>
+
+      <line x1="36" y1="286" x2="260" y2="286" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="36" y="306" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">✓ 理解 / OCR / 3D 定位 SOTA 巅峰</text>
+      <text x="36" y="324" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">✓ 无损复用强文本 LLM，训练高效稳健</text>
+      <text x="36" y="344" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#a1522c">✗ 无法原生生成图像（需外挂扩散）</text>
+      <text x="36" y="364" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">适用：文档/代码/视频/GUI 理解智能体</text>
+
+      <!-- ================= 卡片 2：早融合离散 Omni ================= -->
+      <rect x="292" y="60" width="256" height="336" rx="9" fill="#ffffff" stroke="#605690" stroke-width="1.5"/>
+      <rect x="292" y="60" width="256" height="40" rx="9" fill="#f0edf8"/>
+      <rect x="292" y="90" width="256" height="10" fill="#f0edf8"/>
+      <text x="420" y="79" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#605690">范式 ② · 早融合全离散 Omni</text>
+      <text x="420" y="94" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">代表：Chameleon（Meta, 2024）</text>
+
+      <!-- 数据流图 -->
+      <rect x="310" y="114" width="102" height="32" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+      <text x="361" y="128" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#605690">VQ-VAE 离散化</text>
+      <text x="361" y="140" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#4c4636">1024 IDs (K=8192)</text>
+
+      <rect x="428" y="114" width="102" height="32" rx="5" fill="#f3efe5" stroke="#a49a83" stroke-width="1.2"/>
+      <text x="479" y="128" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#2a251d">统一 BPE 文本</text>
+      <text x="479" y="140" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#78705d">共享 65,536 词表</text>
+
+      <line x1="361" y1="146" x2="392" y2="174" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-p3-v)"/>
+      <line x1="479" y1="146" x2="448" y2="174" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-p3-v)"/>
+
+      <rect x="318" y="178" width="204" height="40" rx="6" fill="#faf8f3" stroke="#605690" stroke-width="1.4"/>
+      <text x="420" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#2a251d">统一自回归 Transformer</text>
+      <text x="420" y="211" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#605690">QK-Norm + z-loss · 纯交叉熵</text>
+
+      <line x1="382" y1="218" x2="362" y2="238" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-p3-v)"/>
+      <line x1="458" y1="218" x2="478" y2="238" stroke="#605690" stroke-width="1.5" marker-end="url(#arr-p3-v)"/>
+
+      <rect x="310" y="242" width="104" height="28" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+      <text x="362" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#605690">VQ 反分词 → 图像</text>
+      <rect x="426" y="242" width="104" height="28" rx="5" fill="#f3efe5" stroke="#a49a83" stroke-width="1.2"/>
+      <text x="478" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#2a251d">任意交错文本输出</text>
+
+      <line x1="308" y1="286" x2="532" y2="286" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="308" y="306" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#605690">✓ 架构极致统一，原生任意图文交错</text>
+      <text x="308" y="324" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#a1522c">✗ VQ 量化损细节，OCR 与理解力落败</text>
+      <text x="308" y="344" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#a1522c">✗ 跨模态熵冲突剧烈，规模化训练极难</text>
+      <text x="308" y="364" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" fill="#78705d">意义：奠定混合模态稳定性工程基石</text>
+
+      <!-- ================= 卡片 3：前沿混合收敛范式 ================= -->
+      <rect x="564" y="60" width="256" height="336" rx="9" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.8"/>
+      <rect x="564" y="60" width="256" height="40" rx="9" fill="#faf4e1"/>
+      <rect x="564" y="90" width="256" height="10" fill="#faf4e1"/>
+      <text x="692" y="79" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">范式 ③ · 连续编码+扩散前沿</text>
+      <text x="692" y="94" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">方向：Transfusion / BAGEL / 前沿 Omni</text>
+
+      <!-- 数据流图 -->
+      <rect x="582" y="114" width="102" height="32" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+      <text x="633" y="128" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">连续语义编码器</text>
+      <text x="633" y="140" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#4c4636">SigLIP-2 / 连续 VAE</text>
+
+      <rect x="700" y="114" width="102" height="32" rx="5" fill="#f3efe5" stroke="#a49a83" stroke-width="1.2"/>
+      <text x="751" y="128" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#2a251d">文本 BPE 输入</text>
+      <text x="751" y="140" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8" fill="#78705d">离散文本 token</text>
+
+      <line x1="633" y1="146" x2="664" y2="174" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#arr-p3-g)"/>
+      <line x1="751" y1="146" x2="720" y2="174" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#arr-p3-g)"/>
+
+      <rect x="590" y="178" width="204" height="40" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.5"/>
+      <text x="692" y="196" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="700" fill="#2a251d">统一多模态 Transformer 主干</text>
+      <text x="692" y="211" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.4" fill="#9c7a2a">文本因果 AR + 视觉双向潜表示</text>
+
+      <line x1="654" y1="218" x2="634" y2="238" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#arr-p3-g)"/>
+      <line x1="730" y1="218" x2="750" y2="238" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#arr-p3-g)"/>
+
+      <rect x="582" y="242" width="104" height="28" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="634" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#9c7a2a">扩散/流匹配 → 图像</text>
+      <rect x="698" y="242" width="104" height="28" rx="5" fill="#f3efe5" stroke="#a49a83" stroke-width="1.2"/>
+      <text x="750" y="260" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#2a251d">自回归 LM → 文本</text>
+
+      <line x1="580" y1="286" x2="804" y2="286" stroke="#e5dfd0" stroke-width="1"/>
+      <text x="580" y="306" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#1f5a4c">✓ 理解走连续无损，OCR/语义全保留</text>
+      <text x="580" y="324" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" font-weight="700" fill="#9c7a2a">✓ 生成走扩散/流匹配，照片级保真度</text>
+      <text x="580" y="344" font-family="-apple-system,PingFang SC,sans-serif" font-size="9" fill="#4c4636">✓ 兼得交错图文推理、编辑与高画质</text>
+      <text x="580" y="364" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.6" font-weight="700" fill="#9c7a2a">讲稿终章核心指向（L45 / step 235）</text>
+    </svg>
+    <div class="diagram-cap"><strong>原理图 6-2 · 三大现代多模态架构范式全景对比</strong> · 清晰刻画了 Lecture 17 的完整演进辩证法：范式 ①（LLaVA/Qwen3-VL）把视觉理解推至顶峰但不会画画；范式 ②（Chameleon）用离散 \(\VQVAE\) 打通原生图文生成却牺牲了理解精度并暴露稳定性难题；范式 ③（讲稿 L45 / step 235 终章指向的“连续编码器 + Transformer + 扩散模型”）正通过在输入侧保留连续表征、在输出侧引入连续去噪生成，优雅化解理解与生成之间的根本张力。</div>
+  </div>
+
+  <div class="steps-line">对照讲座（Chameleon 总结与全讲压轴五点）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=226">step 226</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=227">step 227</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=231">step 231</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=233">step 233</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=234">step 234</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=235">step 235</a></div>
+
+  <!-- ==================== SECTION 5: MASTER TABLE ==================== -->
+  <h2 id="sec-master-table">5 · Lecture 17 全讲压轴总复盘：8 大里程碑模型全景演化总表</h2>
+
+  <p>从 2021 年 \(\CLIP\) 的 4 亿图文对比学习，到 2025 年底 <code>Qwen3-VL-235B-A22B</code> 的 256K 视觉深度思考，再到 <code>Chameleon</code> 勇敢踏出的早融合离散全模态第一步——为了帮你把整整 6 个模块、235 步 trace 织成一张密不透风的知识地图，下表将 <strong>CS336 Lecture 17 全部 8 座里程碑模型</strong>在视觉编码、分辨率/Token 策略、适配器、语言底座、训练目标/数据规模、核心突破与遗留局限上做一次彻底的横向总清算：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>里程碑模型<br>（模块 · 年份）</th>
+          <th>视觉编码器</th>
+          <th>分辨率与视觉 Token 策略</th>
+          <th>跨模态连接 / 位置机制</th>
+          <th>语言底座与输出能力</th>
+          <th>训练目标与数据规模</th>
+          <th>历史突破与核心短板</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. CLIP</strong><br>（M1 · 2021）</td>
+          <td>ViT-L/14@336px（配 Attention Pooling）</td>
+          <td>短边双三次缩至 336 + <strong>中心裁剪</strong>至 \(336\times 336\)</td>
+          <td>双塔独立编码，末端余弦相似度对齐</td>
+          <td>63M 12 层 GPT-2（取 <code>[EOS]</code>）；仅检索/零样本分类</td>
+          <td>全批对称 Softmax \(\InfoNCE\)；400M 私有图文对，batch <strong>32,768</strong>，10d × 256 TPUv3</td>
+          <td><strong>突破</strong>：零样本 ImageNet 反超监督 ResNet-50；<strong>短板</strong>：大 batch 全局通信锁死，中心裁剪丢细节，偏全局语义</td>
+        </tr>
+        <tr>
+          <td><strong>2. SigLIP</strong><br>（M2 · 2023）</td>
+          <td>标准 \(\ViT\)</td>
+          <td>固定正方形网格</td>
+          <td>双塔点积 + 可学习温度与偏置 \(b\)</td>
+          <td>双塔文本编码器；服务检索与 \(\VLM\) 视觉底座</td>
+          <td><strong>逐对 Sigmoid 二分类损失</strong>；WebLI（100 语种，OCR 提字，留前 10%）；5d × 32 TPUv4</td>
+          <td><strong>突破</strong>：彻底解耦 batch 大小与损失，环形通信显存极省，32K 即饱和；<strong>短板</strong>：仍是纯全局对比，欠缺局部密集定位</td>
+        </tr>
+        <tr>
+          <td><strong>3. LLaVA</strong><br>（M3 · 2023）</td>
+          <td>冻结 \(\CLIP\) ViT-L/14</td>
+          <td>固定 \(224/336\) 正方形</td>
+          <td><strong>单层线性投影 \(W\)</strong>（极简替代 Q-Former）</td>
+          <td>Vicuna（LLaMA 微调）；单图理解 → 文本</td>
+          <td>GPT-4 基于 MS COCO 框/描述合成 <strong>158K</strong> 对话；2 阶段（先只训 \(W\)，再训 \(W\)+\(\LLM\)）</td>
+          <td><strong>突破</strong>：确立“\(\ViT\) + 投影器 + \(\LLM\)”极简黄金范式；<strong>短板</strong>：低分辨率裁剪毁 \(\OCR\)，不支持多图/视频</td>
+        </tr>
+        <tr>
+          <td><strong>4. LLaVA-OneVision</strong><br>（M3 · 2024）</td>
+          <td>\(\SigLIP\)（取末层前后网格特征）</td>
+          <td><strong>\(\AnyRes\) 动态切块</strong> + 过长双线性插值；三模态均衡 token 预算</td>
+          <td><strong>2 层 \(\MLP\) 投影器</strong></td>
+          <td>Qwen-2 <strong>72B</strong>；单图 + 多图 + 视频理解 → 文本</td>
+          <td>“质量胜于数量 + 由易到难”课程学习；重度合成精料</td>
+          <td><strong>突破</strong>：单模型打通三模态并涌现<strong>跨模态迁移</strong>（单图 \(\OCR\) + 多图关系 → GUI 智能体，单图画圈 → 视频追踪）；<strong>短板</strong>：切块仍有边界割裂</td>
+        </tr>
+        <tr>
+          <td><strong>5. Qwen-VL</strong><br>（M4 · 2023）</td>
+          <td>OpenCLIP <strong>ViT-bigG</strong>（1.9B，\(14\times 14\) patch）</td>
+          <td>固定分辨率输入，压缩至<strong>固定 256 tokens</strong></td>
+          <td><strong>1 层交叉注意力适配器</strong> + 2D 位置编码 + <code>&lt;img&gt;/&lt;box&gt;/&lt;ref&gt;</code></td>
+          <td>Qwen-7B；图像理解与边界框定位 → 文本</td>
+          <td>3 阶段（S1 冻 \(\LLM\) 训视+适；S2 全参提分；S3 冻视训适+\(\LLM\) 指令）</td>
+          <td><strong>突破</strong>：原生引入坐标定位特殊 token 与三阶段全参提分范式；<strong>短板</strong>：强压成固定 256 token 限制高密文档精度</td>
+        </tr>
+        <tr>
+          <td><strong>6. Qwen2-VL</strong><br>（M4 · 2024）</td>
+          <td>DFN 初始化 <strong>675M \(\ViT\)</strong>（带 2D-\(\RoPE\)）</td>
+          <td><strong>原生动态分辨率</strong>：\(14\times 14\) patch + \(2\times 2\) 合并（\(224^2 \to 66\) tokens）；视频 2 fps ≤16K</td>
+          <td><strong>连续分块 \(\MRoPE\)</strong> <code>[tttt|wwww|hhhh]</code>（3D 时空统一）</td>
+          <td>Qwen2；任意尺寸单图/多图/长视频 → 文本</td>
+          <td>3 阶段渐进（S1 视；S2 全参；S3 指令微调）</td>
+          <td><strong>突破</strong>：彻底抛弃切块缩放，实现真正任意长宽比原生输入；<strong>短板</strong>：连续分块 \(\MRoPE\) 存在三轴频谱偏科，Layer 0 单入口丢浅层细节</td>
+        </tr>
+        <tr>
+          <td><strong>7. Qwen3-VL</strong><br>（M5 · 2025）</td>
+          <td><strong>SigLIP-2</strong>（对比 + 描述 + 定位 + 自蒸馏）</td>
+          <td>原生动态分辨率（\(32\times 32\) 像素 = 1 token）+ <strong>显式文本时间戳</strong> + <strong>256K</strong></td>
+          <td><strong>Interleaved \(\MRoPE\)</strong> <code>[twhtwhtwhtwh]</code> + <strong>DeepStack</strong> 跨层残差注入</td>
+          <td><strong>Qwen-3 Dense / \(\MoE\)（最高 235B-A22B）</strong>；深度视觉思考 + GUI 智能体 → 文本</td>
+          <td><strong>平方根归一化损失</strong>；4 阶段预训练（S0 67B → S1 1T@8K → S2 1T@32K → S3 100B@256K）+ Long-\(\CoT\) \(\SFT\)/蒸馏/\(\RL\)</td>
+          <td><strong>突破</strong>：开源全面登顶，文档 \(\OCR\) / 3D 具身空间 / GUI 碾压闭源；<strong>短板</strong>：纯视觉无原生音轨（Video-MME 略逊 Gemini），仍无法原生画图</td>
+        </tr>
+        <tr>
+          <td><strong>8. Chameleon</strong><br>（M6 · 2024）</td>
+          <td><strong>\(\VQVAE\) 离散图像分词器</strong>（Make-A-Scene 系）</td>
+          <td>固定 \(512\times 512 \to\) <strong>1,024 离散 token</strong>（码本 <strong>8,192</strong>，473× 压缩）</td>
+          <td><strong>早融合统一 65,536 \(\BPE\) 词表</strong> + <strong>\(\QKNorm\) + \(z\)-loss</strong></td>
+          <td>单一混合模态自回归 \(\LM\)（7B / 34B）；<strong>原生任意图文交错理解与生成！</strong></td>
+          <td>2 阶段（S1 80%: 2.9T 文本 + 1.5T 图文 + 400B 交错 = 4.8T；S2 20%: 50/50 精料退火）</td>
+          <td><strong>突破</strong>：证明单一自回归 Transformer 可原生交错生图，攻克混合模态稳定化难题；<strong>短板</strong>：\(\VQVAE\) 量化损耗严重伤及 \(\OCR\) 与细粒度理解</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">全讲导师寄语 · 从“把一切变成 Token”出发的统一世界观</span>
+    合上 CS336 Lecture 17 的讲义，请你记住开篇步骤 10–15 那句最朴素却最深刻的第一性原理：<strong>“Transformer 只听得懂 Token，所以我们必须把世间万物转化为 Token。”</strong><br>
+    整整一讲 6 个模块、8 座里程碑，全部围绕着“<strong>视觉 Token 究竟该长什么样？</strong>”展开了三次层层递进的哲学追问：<br>
+    ① <em>如何让 Token 携带人类语言语义？</em> → <strong>\(\CLIP\) / \(\SigLIP\) / SigLIP-2</strong> 给出了对比 + 多任务对齐的答案；<br>
+    ② <em>如何让 Token 既保留任意物理几何分辨率、又在 256K 长上下文中不偏频不丢细节？</em> → <strong>LLaVA-OneVision / Qwen2-VL / Qwen3-VL</strong> 给出了原生动态分辨率 + Interleaved \(\MRoPE\) + 平方根损失 + DeepStack 的工程巅峰；<br>
+    ③ <em>如何让 Token 既能“读进来”又能“画出去”？</em> → <strong>Chameleon</strong> 用离散 \(\VQVAE\) + \(\QKNorm\) + \(z\)-loss 验证了统一自回归的可能性，也用 \(\OCR\) 短板为行业指明了最终的混合收敛之路——<strong>连续语义编码器负责精准看见世界，Transformer 负责深度思考世界，扩散与流匹配解码器负责栩栩如生地描绘世界！</strong>
+  </div>
+
+  <!-- ==================== SECTION 6: CAPSTONE QUIZZES ==================== -->
+  <h2 id="sec-quiz">6 · 全讲压轴综合自测题（6 题 · 贯通 Lecture 17 全 6 模块实战考核）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [\(\VQVAE\) 数学、STE 与信息压缩账本] 结合 Chameleon 的图像分词器规格（\(512\times 512\) RGB 图像 → 1,024 离散 token，码本大小 \(K = 8{,}192\)）：<br>
+      (a) 请推导每个离散视觉 token 对应的原图 patch 尺寸、单图总比特数以及相对于原始 24-bit RGB 图像的压缩倍率；<br>
+      (b) 写出 \(\VQVAE\) 的完整三项损失函数，并解释为什么<strong>没有 STE 编码器无法更新</strong>、<strong>没有 Commitment Loss 编码器输出会发散</strong>？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) 压缩率与信息量精确核算</strong>：
+            <ul>
+              <li>因为 \(1{,}024 = 32 \times 32\)，下采样倍数 \(f = 512 / 32 = 16\)，故每个离散 token 对应 \(16 \times 16\) 像素块；</li>
+              <li>码本大小 \(K = 8{,}192 = 2^{13}\)，每个 token 携带 \(\log_2(8192) = 13\text{ bits}\)，整图信息量为 \(1{,}024 \times 13 = 13{,}312\text{ bits}\)；</li>
+              <li>原始 24-bit RGB 图像为 \(512 \times 512 \times 24 = 6{,}291{,}456\text{ bits}\)，压缩倍率高达 \(6{,}291{,}456 / 13{,}312 \approx \mathbf{472.6\times}\)！</li>
+            </ul>
+          </li>
+          <li><strong>(b) 完整三项损失与 STE / Commitment 机理</strong>：
+            \[
+              \mathcal{L}_{\VQVAE}
+              = \bigl\|x - D_\theta(z_q^{\text{STE}}(x))\bigr\|_2^2
+              + \bigl\|\sg[z_e(x)] - e_k\bigr\|_2^2
+              + \beta \bigl\|z_e(x) - \sg[e_k]\bigr\|_2^2
+            \]
+            <ul>
+              <li><strong>为何必须有 STE</strong>：码本最近邻查找 \(k = \argmin_j \|z_e - e_j\|_2\) 几乎处处导数为零，会彻底截断重建损失回传给编码器 \(E_\phi\) 的梯度；借助 \(z_q^{\text{STE}} = z_e + \sg[z_q - z_e]\) 将解码器梯度直通拷贝给 \(z_e\)，编码器才能学到可重建的视觉潜表征；</li>
+              <li><strong>为何必须有 Commitment Loss</strong>：编码器参数体积与更新速度与离散码本不同步；若缺乏 \(\beta \|z_e - \sg[e_k]\|_2^2\) 约束，\(z_e(x)\) 的模长可以无界漂移，导致 \(z_e\) 与最近码字 \(e_k\) 距离拉大、STE 的局部近似假设崩塌。</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [Chameleon 训练稳定性机理：\(\QKNorm\) 与 \(z\)-loss] 在 34B 早融合多模态预训练中，为什么同时混合 2.9T 纯文本与 1.9T 图像/交错离散 token 会导致标准 Pre-Norm Transformer 剧烈崩溃？请从<strong>跨模态熵不对称</strong>与<strong>Softmax 平移不变性</strong>两个底层数学角度，分别推导 \(\QKNorm\) 与 \(z\)-loss 如何精准扑灭这两类不稳定源。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>跨模态熵失衡 → 模态竞争与激活范数爆炸</strong>：文本 token 是低熵、高信息密度序列，而 \(\VQVAE\) 图像 token 是高熵、低信息密度序列。当两者共享同一套注意力与 FFN 权重时，优化器为在残差流中分离两种统计特性迥异的模态、并试图压低图像高交叉熵，会诱发激活向量范数随步数失控增长；一旦 \(\|Q\|, \|K\|\) 爆炸，点积 \(Q K^\top / \sqrt{d_k}\) 迅速饱和，触发注意力熵坍缩与梯度尖峰。</li>
+          <li><strong>\(\QKNorm\) 的数学截断机制</strong>：强制在点积前对查询与键施加归一化 \(\softmax(\operatorname{LN}(Q)\operatorname{LN}(K)^\top / \sqrt{d_k})\)，将 \(Q, K\) 的模长锁定在常数尺度内，彻底斩断上游激活范数增长向注意力 logits 的传导链路。</li>
+          <li><strong>Softmax 平移不变性与 \(z\)-loss 锚定机制</strong>：对任意常数 \(\delta\)，\(\softmax(u + \delta \mathbf{1}) = \softmax(u)\)，因此纯交叉熵损失对输出 logits 的整体平移漂移完全盲目；在多模态梯度震荡下，logits 整体漂向极大值会使配分函数 \(Z = \sum_v e^{u_v}\) 在 BF16 中发生数值溢出或精度丧失。加入 \(c \cdot (\log Z)^2\) 后，任何偏离 \(\log Z = 0\) 的整体漂移都会产生平滑的二次恢复力，在不扭曲相对概率的前提下牢牢钉住输出头数值范围。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [贯通 M1 + M2 + M5 · 对比学习视觉底座三代跃迁] 沿着 <strong>\(\CLIP\)（M1） → \(\SigLIP\)（M2） → SigLIP-2（M5）</strong> 这条主线，回答以下三个连环问题：<br>
+      (a) 为什么 \(\SigLIP\) 仅仅把损失函数从 Softmax \(\InfoNCE\) 换成逐对 Sigmoid 二分类，就能在集群总算力更低的情况下（5 天 × 32 TPUv4 vs 10 天 × 256 TPUv3）实现更快更强扩展？<br>
+      (b) 为什么 \(\CLIP\) 与初版 \(\SigLIP\) 作为 \(\VLM\) 视觉编码器时，在密集 \(\OCR\) 与目标坐标定位上依然先天偏科？SigLIP-2 在<strong>不改 \(\ViT\) 架构</strong>的前提下加了哪三类训练信号将其彻底补齐？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) \(\SigLIP\) 打破全局通信与大 Batch 枷锁</strong>：\(\CLIP\) 的对称 Softmax 必须在全 batch（32,768 对）上做全局归一化分母，既需要昂贵的跨卡 <code>All-Gather</code> 构造巨大相似度矩阵，又在 batch 较小时负样本严重不足；\(\SigLIP\) 将每个图文对拆成独立的二分类（匹配为 \(+1\)，不匹配为 \(-1\)），可借环形流水线（Chunked / Ring All-Gather）在极低显存下高效并行计算，将 batch 大小与损失定义彻底解耦，在 \(&lt;16\text{K}\) 小 batch 时显著优于 \(\CLIP\)，32K 即达性能饱和。</li>
+          <li><strong>(b) 全局对比偏科与 SigLIP-2 四合一补强</strong>：纯图文对比损失只要求整图的全局池化向量对齐整句粗粒度标题，导致编码器学会“抓大放小”（记住主物体类别，丢掉背景小字和精确边界框坐标）。SigLIP-2 在完全相同的 \(\ViT\) 架构上叠加了：① <strong>自回归描述与区域定位损失（Captioning + Localization）</strong>，强迫局部 patch 编码精确字符与边界框；② <strong>自蒸馏与掩码局部预测（Self-Distillation）</strong>，赋予稠密几何一致性；③ <strong>原生多分辨率微调</strong>，从而在架构零改动下引爆 Qwen3-VL 的文档与 3D 空间表现。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [贯通 M3 + M4 + M5 · 高分辨率与多模态位置编码的演进路线] 从 <strong>\(\CLIP\) Center Crop</strong> → <strong>LLaVA-OneVision \(\AnyRes\)</strong> → <strong>Qwen-VL 固定 256 Tokens</strong> → <strong>Qwen2-VL 原生动态分辨率 + 连续 \(\MRoPE\)</strong> → <strong>Qwen3-VL 原生分辨率 + Interleaved \(\MRoPE\) + 显式时间戳 + DeepStack</strong>，请系统梳理这五代演进分别是如何一步步消灭“信息丢失”“边界割裂”“频谱偏科”与“浅层细节衰减”四大顽疾的。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>第一代（\(\CLIP\) / 初代 LLaVA）</strong>：暴力缩放到 \(336\times 336\) 并中心裁剪——边缘被切、高分文档小字糊成一团；</li>
+          <li><strong>第二代（Qwen-VL / LLaVA-OneVision \(\AnyRes\)）</strong>：Qwen-VL 虽扩大了视觉编码器（ViT-bigG）但交叉注意力仍压缩为固定 256 tokens；LLaVA-OneVision 引入 \(\AnyRes\) 动态网格切块 + 过长双线性插值，极大拯救了 \(\OCR\) 并平衡了单图/多图/视频长度，但人工切块仍带来块间边界割裂与冗余缩略图开销；</li>
+          <li><strong>第三代（Qwen2-VL）</strong>：引入<strong>原生动态分辨率（2D-\(\RoPE\) \(\ViT\) + \(2\times 2\) Spatial Merge）</strong>，按图像真实纵横比弹性产出 token（\(224^2 \to 66\) tokens），彻底消灭切块割裂；并首创三维 \(\MRoPE\) 统一文本/图像/视频位置编码，但连续分块排布 <code>[tttt|wwww|hhhh]</code> 造成了三轴频谱分配不均；</li>
+          <li><strong>第四代（Qwen3-VL）</strong>：用 <strong>Interleaved \(\MRoPE\)</strong> <code>[twhtwhtwhtwh]</code> 零成本实现三轴全频段均衡覆盖；把物理时间抽离为<strong>显式文本时间戳</strong>解放位置编码；用<strong>平方根归一化损失</strong>避免长视频梯度淹没短文本；并用 <strong>DeepStack</strong> 沿网络深度注入浅/中/深多尺度 \(\ViT\) 特征，在不增加 1 个序列 token 的前提下彻底治愈浅层 \(\OCR\) 与几何细节衰减！</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [贯通 M5 + M6 · 对比“信息密度失衡”在晚融合与早融合中的两种化身] 讲稿终章 L44（step 234）写到：<em>“Balance images + video (lower information density) and text for training stability.”</em> 请对比这条同一条底层物理规律在 <strong>Qwen3-VL（M5）</strong> 与 <strong>Chameleon（M6）</strong> 中分别诱发了什么不同的工程故障，以及两款模型各自采用了什么迥然不同的数学工具予以化解。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>在晚融合 Qwen3-VL（M5）中的化身——跨样本梯度权重淹没</strong>：由于视频/超长图动辄占据上万 token 而文本问答只有几十 token，若使用朴素逐 token 平均损失，单位信息密度很低的长视频会在 batch 梯度中以 \(100\times \sim 256\times\) 的绝对优势淹没纯文本推理监督（反之逐样本平均又会压碎长样本学习）。<strong>化解工具</strong>：<strong>平方根归一化逐 token 损失</strong>（单样本总权重按 \(\sqrt{L_i}\) 增长，单 token 权重按 \(1/\sqrt{L_i}\) 衰减），精准锁定长短样本之间的几何平衡点。</li>
+          <li><strong>在早融合 Chameleon（M6）中的化身——跨模态熵冲突与数值爆炸</strong>：在 Chameleon 中，低信息密度的图像 VQ token 同时被当作<em>预测目标</em>与文本共用输出词表和隐藏层，其极高条件熵与文本极低条件熵剧烈碰撞，引发共享层内的模态竞争、残差激活范数失控增长与输出头 Logit 漂移。<strong>化解工具</strong>：<strong>\(\QKNorm\)</strong>（在注意力点积前锁定 \(Q, K\) 范数）+ <strong>\(z\)-loss 正则化</strong>（\(c \log^2 Z\) 锁死配分函数漂移）+ <strong>配比控制</strong>（60% 文本打底 + Stage 2 50/50 精料退火）。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>6. [全讲压轴架构师大题 · 设计 2026 级“原生全模态（理解 + 交错生图 + 256K 长视频）”旗舰模型] 假如你是某顶级实验室首席多模态架构师，老板要求你打造一款“<strong>既能在 DocVQA / 3D 定位 / 256K 长视频上媲美 Qwen3-VL，又能像 Chameleon 一样在单次对话中原生输出照片级图文交错回复</strong>”的下一代 Omni 模型。请整合 Lecture 17 全 6 个模块的全部精华，交付一份涵盖五大核心模块的端到端设计方案：① 视觉输入与理解端；② 位置编码与时间建模；③ 统一主干与稳定性设计；④ 原生图像生成输出端；⑤ 多阶段训练课程与损失平衡策略。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <p><strong>2026 级“极致理解 + 原生高保真生图”混合全模态（Omni）旗舰架构设计书</strong>：</p>
+        <ol>
+          <li><strong>① 视觉理解输入端（拒绝纯 \(\VQVAE\) 瓶颈，吸收 M2 + M5 精华）</strong>：
+            <ul>
+              <li>采用支持原生动态分辨率（\(16\times 16\) patch + \(2\times 2\) Spatial Merge，即每 \(32\times 32\) 像素 1 token）的 <strong>SigLIP-2</strong> 连续视觉编码器，彻底避免固定裁剪与离散量化对 \(\OCR\) 和 3D 几何的不可逆损毁；</li>
+              <li>接入 <strong>DeepStack 多尺度跨层残差融合</strong>，将 \(\ViT\) 浅层（笔画/边缘）、中层（结构）、深层（语义）特征经独立 Merger 分别注入主干解码器前几层视觉槽位，实现零 KV Cache 膨胀的高精度感知。</li>
+            </ul>
+          </li>
+          <li><strong>② 位置编码与视频时序建模（吸收 M4 + M5 精华）</strong>：
+            <ul>
+              <li>全主干采用 <strong>Interleaved \(\MRoPE\)</strong>（<code>[t w h t w h ...]</code>），确保 \(t, w, h\) 三轴均完整横跨高频短程与低频 256K 长程频谱，且纯文本自动退化为标准 1D \(\RoPE\)；</li>
+              <li>视频流采用<strong>显式文本时间戳 token</strong>（如 <code>&lt;0.0 seconds&gt;</code>）与帧嵌入交错排布，适配变帧率与数小时视频秒级时序定位，并可进一步扩展原生音频流编码器以补齐无字幕视频理解短板。</li>
+            </ul>
+          </li>
+          <li><strong>③ 统一主干与混合模态稳定性（吸收 M5 + M6 精华）</strong>：
+            <ul>
+              <li>采用稀疏混合专家主干（如 <strong>Dense/MoE Transformer</strong>，支持文本 token 的因果掩码自注意力与图像生成潜变量的块内双向自注意力）；</li>
+              <li>全局内置 <strong>\(\QKNorm\)</strong>（在所有多头注意力点积前做 RMSNorm/LayerNorm）与 LM Head <strong>\(z\)-loss 正则化</strong>（\(c \log^2 Z\)），根除多模态混合训练中的激活范数增长与 Logit 漂移风险。</li>
+            </ul>
+          </li>
+          <li><strong>④ 原生高保真图像生成输出端（吸收 M6 终章 step 235 精华）</strong>：
+            <ul>
+              <li>遵循讲稿终章指向的“<strong>Continuous Encoders + Transformer + Diffusion / Flow-Matching</strong>”混合路线（Transfusion / BAGEL 范式）：当主干自回归输出特殊边界符 <code>&lt;Start Image&gt;</code> 后，切换至连续潜空间，由紧耦合的<strong>流匹配 / 扩散去噪头（Diffusion / Flow-Matching Head）</strong>在连续 VAE 潜空间执行多步去噪生成高美学照片，再经 <code>&lt;End Image&gt;</code> 无缝切回文本自回归——既避免 Chameleon 离散量化画质与 \(\OCR\) 双输，又保留单模型原生图文交错生成能力！</li>
+            </ul>
+          </li>
+          <li><strong>⑤ 多阶段渐进训练课程与跨模态损失平衡（吸收 M3 + M5 + M6 精华）</strong>：
+            <ul>
+              <li><strong>联合损失</strong>：文本与理解任务采用 <strong>Qwen3-VL 平方根归一化逐 token 交叉熵损失</strong>（防止长视频淹没短文本），叠加 \(z\)-loss；图像生成分支采用连续<strong>流匹配速度场 MSE 损失</strong>，并用精心校准的模态权重系数平衡双分支梯度范数；</li>
+              <li><strong>四阶段渐进预训练 + 后训练</strong>：S0（冻结主干预热 DeepStack Merger 与生成接口） → S1（8K 全参大规模图文理解 + 文生图 + 交错数据联合预训练） → S2（32K 长文档/多图/中长视频 + 高质量退火精炼） → S3（256K 超长上下文适配） → 最终以 <strong>Long-\(\CoT\) \(\SFT\) + 蒸馏 + 多模态 \(\RLVR\)/偏好对齐</strong>同时点亮深度视觉思考、GUI 智能体与高美学图文创作！</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="steps-line">
+    本模块对应可执行 trace 步骤（<code>lecture_17.py</code> L268–L299 &amp; L40–L45）：
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=205">step 205–211 Chameleon 早融合</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=212">step 212–218 VQ-VAE 分词与码本</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=219">step 219–221 4.8T 两阶段训练</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=222">step 222–224 QK-Norm 与 z-loss</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=225">step 225–228 Chameleon 诚实复盘</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=230">step 230–235 全讲终章五点总结</a>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_05.html"><span class="dir">← 上一模块</span>5 · 前沿多模态巅峰：Qwen3-VL（Interleaved MRoPE、DeepStack 与 256K）</a>
+    <a class="next" href="index.html"><span class="dir">回到总览 →</span>⌂ 总览与路线</a>
+  </div>
+
+</div></main>
+</body>
+</html>

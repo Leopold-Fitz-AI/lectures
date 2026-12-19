@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 2 · 从 Softmax 到 Sigmoid：SigLIP、WebLI 与分布式对比优化 · CS336 Lecture 17</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L17</a><span>多模态模型：视觉编码、VLM 与原生全模态</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 多模态基石与对比视觉表征（CLIP &amp; SigLIP）</div>
+    <a href="module_01.html">1 · 多模态全景与视觉对比表征基石：CLIP 深度剖析</a>
+    <a href="module_02.html" class="active">2 · 从 Softmax 到 Sigmoid：SigLIP、WebLI 与分布式对比优化</a>
+    <div class="nav-group">第二部分 · 视觉注入大语言模型：LLaVA 与 Qwen-VL 家族演进</div>
+    <a href="module_03.html">3 · 视觉指令微调演进：LLaVA 与 LLaVA-OneVision（AnyRes 与跨模态迁移）</a>
+    <a href="module_04.html">4 · 动态分辨率与三维位置编码：Qwen-VL 与 Qwen2-VL（M-RoPE）</a>
+    <a href="module_05.html">5 · 前沿多模态巅峰：Qwen3-VL（Interleaved MRoPE、DeepStack 与 256K）</a>
+    <div class="nav-group">第三部分 · 原生全模态（Omni）与全讲总复盘</div>
+    <a href="module_06.html">6 · 迈向原生全模态：Chameleon、VQ-VAE、训练稳定性与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 17<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=1">可执行 trace · 235 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a> · <a href="../site_l15/index.html">L15</a> · <a href="../site_l16/index.html">L16</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 2 · 第一部分 · 多模态基石与对比视觉表征（CLIP &amp; SigLIP）</div>
+  <h1>从 Softmax 到 Sigmoid：SigLIP、WebLI 与分布式对比优化</h1>
+  <p class="lede">对应 <code>lecture_17.py</code> 第 98–122 行（<code>siglip()</code>）与 <code>var/traces/lecture_17.json</code> 的 <code>step 60–81</code>。上一模块末尾我们看到，\(\CLIP\) 凭借对称 \(\InfoNCE\) 损失开启了开放世界视觉表征时代，却被牢牢锁死在一堵系统高墙前面：<strong>为了计算逐行与逐列的全局 \(\softmax\)，每一步训练都必须跨所有加速器物化并同步一张 \(B \times B\) 的巨型相似度矩阵</strong>。如果把“从 \(B\) 个候选里做多分类排序”彻底改写成“对每一对 \((x_i, y_j)\) 独立做二元真假判别”，会发生什么？Google 团队的 <strong>\(\SigLIP\)</strong>（Zhai et al., 2023）仅凭短短 6 行核心伪代码，用逐元素 <strong>Sigmoid 损失 + 可学习负偏置 \(b\)</strong> 彻底击碎了全局 \(\softmax\) 耦合：既把分布式对比训练的峰值显存与通信开销重构为优雅的<strong>环形分块并行（Ring-Chunked Parallelism，神似 Lecture 10 的 Ring Attention）</strong>，又配合 <strong>WebLI</strong> 百亿级多语言自动 \(\OCR\) 数据集，仅用 <strong>32 颗 TPUv4 跑 5 天</strong>就强势超越了在 256 颗 TPUv3 上跑 10 天的 \(\CLIP\) 基线，并在小批量（\(&lt; 16\text{K}\)）下大幅领先、无痛扩展至百万级批大小，最终给出那条反直觉却极为实用的工程定论——<strong>“32K 就够了（32K is enough）”</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-softmax-bottleneck">分布式 CLIP 的隐形高墙：为什么全局 Softmax 锁死了 \(O(B^2)\) 显存与同步</a></li>
+      <li><a href="#sec-siglip-paper">论文精读 · SigLIP（2023）：成对 Sigmoid 损失与可学习负偏置 \(b = -10\) 的数学必然性</a></li>
+      <li><a href="#sec-chunked-parallelism">环形分块并行算法解剖与 TPUv4 vs TPUv3 集群算力严谨核对</a></li>
+      <li><a href="#sec-webli">WebLI 百亿级多语言数据集：100 种语言、自动 OCR 与 Top-10% 精筛</a></li>
+      <li><a href="#sec-batch-decoupling">批大小解耦律（&lt;16K 碾压、1M 可达、32K 足够）与 CLIP vs SigLIP 终极对比</a></li>
+      <li><a href="#sec-misconceptions">常见概念误区辨析与全模块一页纸逻辑串联</a></li>
+      <li><a href="#sec-quiz">分层自测题（概念辨析 · 负偏置梯度平衡推导 · 环形分块显存核算 · TPU 算力勘误 · 系统选型）</a></li>
+    </ol>
+  </div>
+
+  <h2 id="sec-softmax-bottleneck">1 · 分布式 CLIP 的隐形高墙：为什么全局 Softmax 锁死了 \(O(B^2)\) 显存与同步</h2>
+
+  <p>在上一模块中，我们推导了 \(\CLIP\) 的对称 \(\InfoNCE\) 损失：在一个全局批大小（Global Batch Size）为 \(B\) 的训练步中，第 \(i\) 张图像与第 \(j\) 条文本的缩放相似度为 \(S_{ij} = e^t \mathbf{x}_i^\top \mathbf{y}_j\)。现在请切换成 <strong>Lecture 7（分布式并行与集合通信）</strong> 的系统工程师视角，思考当全局批量 \(B\) 分布存储在 \(D\) 块 GPU 或 TPU 芯片上（每张卡本地仅持有 \(b = B / D\) 张图与 \(b\) 条文本）时，计算 \(\CLIP\) 损失究竟有多痛苦：</p>
+
+  <div class="formula">
+    \[\mathcal{L}_{I \to T} \;=\; -\frac{1}{B} \sum_{i=1}^{B} \left[ S_{ii} \;-\; \underbrace{\log \sum_{j=1}^{B} \exp(S_{ij})}_{\text{耦合全部 } D \text{ 张卡上的所有文本向量!}} \right], \qquad \mathcal{L}_{T \to I} \;=\; -\frac{1}{B} \sum_{j=1}^{B} \left[ S_{jj} \;-\; \underbrace{\log \sum_{i=1}^{B} \exp(S_{ij})}_{\text{耦合全部 } D \text{ 张卡上的所有图像向量!}} \right]\]
+    <small>致命结构缺陷：对数配分函数 \(\log \sum \exp(\cdot)\) 是非线性的全局归约——你不能把一张 \(B \times B\) 矩阵拆成独立子块各自算完损失再直接相加！</small>
+  </div>
+
+  <p>这个非线性全局归一化分母带来了三道沉重的系统枷锁：</p>
+
+  <ol>
+    <li><strong>昂贵的全局集合通信（Global <code>AllGather</code>）</strong>：在标准分布式 \(\CLIP\) 实现中，前向传播时每张卡必须先把本地的图像嵌入 \(\mathbf{X}_d \in \mathbb{R}^{b \times d_e}\) 和文本嵌入 \(\mathbf{Y}_d \in \mathbb{R}^{b \times d_e}\) 通过 <code>AllGather</code> 广播给所有其他卡，拼出完整的 \([B, d_e]\) 全局嵌入表，才能算出每张卡对应的局部行切片 \([b, B]\) 甚至完整的 \([B, B]\) 相似度矩阵；反向传播时又必须额外执行 <code>ReduceScatter</code> 把跨卡负样本贡献的梯度聚合回各自的原属设备。</li>
+    <li><strong>二次方显存爆炸（\(O(B^2)\) Memory Wall）</strong>：回顾模块 1 的算术——当 \(B = 32{,}768\) 时，单份 FP32 完整相似度矩阵就高达 <strong>4.29 GB</strong>；如果按分片每卡存 \([b, B]\)，当批大小推向 \(B = 262{,}144\) 或 \(B = 1{,}048{,}576\)（1M）时，即使分散到 128 张卡上，单卡仅仅是存前向 logits、\(\softmax\) 概率和反向梯度就需要几十 GB 显存，瞬间 OOM（Out of Memory）！</li>
+    <li><strong>双向非对称同步的复杂性</strong>：\(\CLIP\) 是<strong>双向</strong> \(\softmax\)——算 \(\mathcal{L}_{I \to T}\) 需要按<strong>行</strong>做全局 \(\text{logsumexp}\)，算 \(\mathcal{L}_{T \to I}\) 需要按<strong>列</strong>做全局 \(\text{logsumexp}\)。即便你想仿照 FlashAttention 的 Online Softmax 技巧做分块在线归约，由于行归约与列归约方向互相正交，你必须同时维护全局行最大值/分母与全局列最大值/分母并在反向传播时二次重算或跨卡同步，工程复杂度极高！</li>
+  </ol>
+
+  <div class="insight">
+    <span class="tag">第一性发问 · 我们真的需要“全局归一化分母”吗？</span>
+    让我们退一步回到目标函数本身（<code>step 63–65</code>）：
+    <ul>
+      <li><strong>\(\CLIP\) 的视角（Multiclass Classification）</strong>：把对比学习建模为“\(B\) 选 1 的多分类问题”——对第 \(i\) 张图，强制要求它的真配文 \(T_i\) 与其他 \(B-1\) 条假配文在概率和为 1 的 \(\softmax\) 竞争中胜出。</li>
+      <li><strong>\(\SigLIP\) 的视角（Pairwise Binary Classification）</strong>：把对比学习彻底解耦为 \(B^2\) 个<strong>彼此完全独立的二分类问题</strong>——任意拎出一张图 \(I_i\) 和一段文 \(T_j\)，我只问模型一个最朴素的是非题：<strong>“这一对究竟是不是原配（aligned or not）？”</strong></li>
+    </ul>
+    只要不再要求每一行或每一列的概率加起来等于 1，那堵横亘在所有设备之间的全局 \(\text{logsumexp}\) 高墙，瞬间灰飞烟灭！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=60">step 60</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=61">step 61</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=63">step 63</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=64">step 64</a></div>
+
+  <h2 id="sec-siglip-paper">2 · 论文精读 · SigLIP（2023）：成对 Sigmoid 损失与可学习负偏置 \(b = -10\) 的数学必然性</h2>
+
+  <div class="paper-card" id="paper-siglip">
+    <h3>Sigmoid Loss for Language Image Pre-Training (SigLIP)</h3>
+    <div class="paper-meta"><span class="org">Google Research, Brain Team (Zürich)</span> · Xiaohua Zhai, Basil Mustafa, Alexander Kolesnikov, Lucas Beyer · 2023（ICCV 2023）· <a href="https://arxiv.org/abs/2303.15343">arXiv:2303.15343</a></div>
+    <div class="tldr">将 CLIP 的全局双边 Softmax 对比损失替换为仅作用于单个图文对的逐元素二元逻辑斯蒂（Sigmoid）损失，并引入至关重要的可学习负偏置 \(b\)（初始化为 \(-10\)）。这一仅需改动几行代码的“极简手术”，彻底解耦了损失函数与全局批大小，解锁了仅占 \((B/D)^2\) 局部显存的环形分块并行算法，让 Google 团队仅用 32 颗 TPUv4 训练 5 天（甚至 4 颗 TPUv4 跑 2 天即达 84.5% ImageNet 零样本的 SigLiT 变体！）就刷新了视觉-语言表征的效率标杆。</div>
+
+    <h4>背景与核心动机</h4>
+    <p>自 2021 年 \(\CLIP\) 问世以来，几乎所有后续视觉-语言对比模型（ALIGN、BASIC、OpenCLIP、EVA-CLIP）都默认把对称 \(\InfoNCE\) 奉为不可动摇的圭臬，只能不断堆砌更多加速器来强行撑大全局批大小。Zhai 等人提出了一个直击灵魂的假设：<strong>对比表征学习的真正威力来源于“同时对比大量正负图文对”，而未必来源于 \(\softmax\) 的全局归一化约束本身！</strong>如果改用完全逐对可加（Pairwise Additive）的 Sigmoid 交叉熵，不但算法形式更简洁对称（天然同时覆盖图→文与文→图，无需像 \(\CLIP\) 那样算两遍方向再平均！），而且在分布式硬件上具有无与伦比的并行亲和力。</p>
+
+    <h4>核心公式与关键创新</h4>
+    <ul>
+      <li><strong>逐对独立二元 Sigmoid 损失</strong>：对 \(B \times B\) 矩阵中每一对 \((i, j)\) 赋予二值标签 \(z_{ij} = +1\)（当 \(i=j\) 为正对）或 \(z_{ij} = -1\)（当 \(i \neq j\) 为负对），逐元素累加逻辑斯蒂损失再除以 \(B\)。</li>
+      <li><strong>不可或缺的可学习负偏置 \(b\)</strong>：在 \(B^2\) 个配对中，负样本比正样本多出整整 \(B-1\) 倍（当 \(B=32{,}768\) 时正负比例悬殊至 \(1 : 32{,}767\)）。若没有强负偏置 \(b_0 = -10\)（配合初始逆温度 \(t_0 = 10\)），训练伊始海量负样本的梯度会瞬间把整个编码器淹没崩溃！</li>
+      <li><strong>环形分块内存高效并行（Memory-Efficient Chunked Parallelism）</strong>：利用逐对损失的严格可加性，在 \(D\) 块设备上每卡只持有局部 \((B/D) \times (B/D)\) 大小的子块，通过 \(D-1\) 步异步环形移位（Ring Permute）交换文本嵌入即可算完精确无损的全局 \(B \times B\) 损失，将单卡 logits 峰值显存暴降 \(D^2\) 倍！</li>
+    </ul>
+
+    <h4>核心数字与历史传承</h4>
+    <div class="table-scroll">
+      <table class="kv">
+        <thead><tr><th>维度</th><th>SigLIP 核心实证指标</th></tr></thead>
+        <tbody>
+          <tr><td>核心训练数据</td><td><strong>WebLI</strong>（多语言 100 语种、含自动 \(\OCR\)、百亿级原始抓取后取 Top 10% 高质量子集）</td></tr>
+          <tr><td>预训练算力与耗时</td><td><strong>32 颗 TPUv4 × 5 天</strong>（对比经典 \(\CLIP\) 基准 <strong>256 颗 TPUv3 × 10 天</strong>，整集群算力小 3.6×、耗时快 2×！）</td></tr>
+          <tr><td>小批量表现</td><td>在 <strong>\(&lt; 16\text{K}\)</strong> 批大小下显著碾压 \(\CLIP\)（小至 512–4K 批量也能稳健收敛）</td></tr>
+          <tr><td>大批量极限与拐点</td><td>无 OOM 平滑扩展至 <strong>1M（100 万）</strong>批大小，但性能在 <strong>32K</strong> 左右即达到饱和拐点（“32K is enough”）</td></tr>
+          <tr><td>后世地位</td><td>成为新一代开源前沿多模态大模型的“默认眼睛”——包括 <strong>PaliGemma、LLaVA-OneVision（模块 3 采用 SigLIP-SO400M）、Cambrian-1、以及升级版 SigLIP-2（模块 5 中 Qwen3-VL 采用）</strong>！</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <h3>2.1 逐行拆解 Algorithm 1（<code>images/siglip-code.png</code>）与数学定义</h3>
+
+  <p>请对比模块 1 的 <code>clip-code.png</code> 与下面这张 \(\SigLIP\) 论文 Algorithm 1（<code>images/siglip-code.png</code>，<code>step 66</code>）——短短 6 行可执行代码，堪称深度学习论文里“极简主义美学”的巅峰之作：</p>
+
+  <div class="diagram-box">
+    <img src="images/siglip-code.png" alt="SigLIP 论文 Algorithm 1 完整伪代码：仅 6 行核心运算实现 Sigmoid 对比损失" style="max-width:560px;width:100%;height:auto;">
+    <div class="diagram-cap"><strong>图 2-1 · 讲稿原图（<code>images/siglip-code.png</code>，对应 <code>step 66</code>）：\(\SigLIP\) 论文 Algorithm 1 伪代码。</strong>仔细对照第 6–11 行：与 \(\CLIP\) 相比，这里多了一个可学习标量偏置 <code>b</code>（第 9 行 <code>+ b</code>），标签矩阵变成了对角线为 <code>+1</code>、非对角线为 <code>-1</code> 的 <code>labels = 2 * eye(n) - ones(n)</code>（第 10 行），而最终损失直接收敛成一行极其干净的 <code>-sum(log_sigmoid(labels * logits)) / n</code>（第 11 行）！</div>
+  </div>
+
+  <pre class="code-block"><code># img_emb    : image model embedding [n, dim]          (batch size n = B)
+# txt_emb    : text model embedding  [n, dim]          (已投影到相同维度 dim)
+# t_prime, b : learnable temperature and bias          (论文推荐初始化: t_prime = log(10), b = -10)
+# n          : mini-batch size
+
+t      = exp(t_prime)                                  # 保证缩放因子 t > 0，初始 t = 10
+zimg   = l2_normalize(img_emb)                         # 沿特征维 L2 归一化: ||x_i||_2 = 1
+ztxt   = l2_normalize(txt_emb)                         # 沿特征维 L2 归一化: ||y_j||_2 = 1
+logits = dot(zimg, ztxt.T) * t + b                     # [n, n] 矩阵: L_{ij} = t * (x_i · y_j) + b
+labels = 2 * eye(n) - ones(n)                          # [n, n] 标签矩阵: 对角线 +1，非对角线 -1
+l      = -sum(log_sigmoid(labels * logits)) / n        # 对全部 n^2 个元素求和，注意分母是 n 而非 n^2 !</code></pre>
+
+  <p>将第 6–11 行严格翻译为数学公式：设单位归一化后的图像嵌入为 \(\mathbf{x}_i \in \mathbb{S}^{d-1}\)、文本嵌入为 \(\mathbf{y}_j \in \mathbb{S}^{d-1}\)，二元标签为 \(z_{ij} = +1\)（若 \(i=j\)）与 \(z_{ij} = -1\)（若 \(i \neq j\)），有效温度缩放为 \(t = \exp(t') > 0\)，可学习偏置为 \(b \in \mathbb{R}\)。由于 \(\log \sigmoid(u) = \log \dfrac{1}{1 + e^{-u}} = -\log(1 + e^{-u})\)，\(\SigLIP\) 的成对 Sigmoid 损失精确写作：</p>
+
+  <div class="formula">
+    \[\mathcal{L}_{\SigLIP} \;=\; -\frac{1}{B} \sum_{i=1}^{B} \sum_{j=1}^{B} \log \frac{1}{1 + \exp\!\Big(-z_{ij}\big(t \cdot \mathbf{x}_i^\top \mathbf{y}_j + b\big)\Big)} \;=\; \frac{1}{B} \sum_{i=1}^{B} \sum_{j=1}^{B} \log\!\Big(1 + \exp\!\big(-z_{ij}(t \cdot \mathbf{x}_i^\top \mathbf{y}_j + b)\big)\Big)\]
+    <small>重要细节观察：① 天然完全对称，不再区分 \(I \to T\) 与 \(T \to I\)；② 求和遍历全部 \(B^2\) 对，但归一化分母是正样本数 \(B\)（即代码中的 <code>/ n</code>）而非 \(B^2\)——这保证了每个样本贡献的梯度量级不会随着 \(B\) 增大而被 \(1/B^2\) 稀释至消失！</small>
+  </div>
+
+  <h3>2.2 核心数学证明：为什么没有负偏置 \(b_0 = -10\)，SigLIP 在第 1 步就会惨遭负样本梯度碾碎？</h3>
+
+  <p>很多初读 \(\SigLIP\) 论文的同学会产生疑惑：“\(\CLIP\) 根本没有偏置项 \(b\)，为什么 \(\SigLIP\) 偏偏要加一个可学习偏置 \(b\)，还要刻意把它的初始值设成巨大的负数 \(b_0 = -10\)（配合初始 \(t_0 = 10\)）？”——<strong>千万别把这个细节当成随手调出来的超参！让我们直接求导，用精确的梯度平衡方程证明它的数学必然性！</strong></p>
+
+  <p>记单个配对的 logit 为 \(u_{ij} = t \cdot \mathbf{x}_i^\top \mathbf{y}_j + b\)，单对损失为 \(\ell_{ij} = \log(1 + e^{-z_{ij} u_{ij}})\)。对 \(u_{ij}\) 求偏导：</p>
+
+  <div class="formula">
+    \[\frac{\partial \ell_{ij}}{\partial u_{ij}} \;=\; \frac{-z_{ij}\, e^{-z_{ij} u_{ij}}}{1 + e^{-z_{ij} u_{ij}}} \;=\; -z_{ij}\,\sigmoid(-z_{ij} u_{ij}) \;=\; \begin{cases} -\big(1 - \sigmoid(u_{ii})\big) \;=\; -\sigmoid(-u_{ii}), & i = j\text{（正样本拉力）} \\[6pt] +\sigmoid(u_{ij}), & i \neq j\text{（负样本斥力）} \end{cases}\]
+    <small>因此，对每一张图像 \(i\)（或参数 \(b\)）而言，来自<strong>1 个正样本</strong>的梯度幅值约为 \(\sigmoid(-u_{ii})\)，而来自全部 <strong>\(B-1\) 个负样本</strong>的总梯度幅值约为 \((B-1)\cdot \sigmoid(u_{ij})\)！</small>
+  </div>
+
+  <p>现在代入训练第 0 步（随机初始化）的真实数值：在高维单位超球面 \(\mathbb{S}^{d-1}\) 上，两个随机初始化的单位向量近乎正交，即 \(\mathbf{x}_i^\top \mathbf{y}_j \approx 0\)，于是所有配对的初始 logit 几乎都等于偏置本身 \(u_{ij} \approx b_0\)！对比下面两种初始化情形（取经典批大小 \(B = 32{,}768\)）：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>初始化方案</th>
+          <th>单正样本梯度幅值 \(\sigmoid(-b_0)\)</th>
+          <th>单负样本梯度幅值 \(\sigmoid(b_0)\)</th>
+          <th>全部 \(B-1 = 32{,}767\) 个负样本总梯度幅值</th>
+          <th>负 / 正梯度势能比（\(B = 32{,}768\)）</th>
+          <th>训练初期的真实动力学结果</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>灾难方案：无偏置 \(b_0 = 0\)</strong></td>
+          <td>\(\sigmoid(0) = 0.50\)</td>
+          <td>\(\sigmoid(0) = 0.50\)</td>
+          <td>\(32{,}767 \times 0.50 \approx \mathbf{16{,}383.5}\)</td>
+          <td><strong>\(32{,}767 : 1\)</strong></td>
+          <td><strong>梯度彻底失衡！</strong>单步损失高达 \(B \ln 2 \approx 22{,}713\)，前几十步优化器拼命把所有向量推向负极端以降低海量负对损失，正样本信号被完全淹没，训练剧烈震荡甚至崩溃！</td>
+        </tr>
+        <tr>
+          <td><strong>SigLIP 方案：\(b_0 = -10\)</strong><br>（配合 \(t_0 = 10\)）</td>
+          <td>\(\sigmoid(+10) \approx \mathbf{0.99995}\)</td>
+          <td>\(\sigmoid(-10) \approx 4.54 \times 10^{-5}\)</td>
+          <td>\(32{,}767 \times 4.54 \times 10^{-5} \approx \mathbf{1.488}\)</td>
+          <td><strong>\(\approx 1.49 : 1\)</strong><br>（完美数量级平衡！）</td>
+          <td><strong>起跑即稳态！</strong>单正样本拉力约 \(1.00\)，全部 3.2 万个负样本合力约 \(1.49\)，二者势均力敌！模型从第 1 步起就顺畅拉开正负样本，且随着训练推进可学习 \(b\) 会自动微调至最优决策边界！</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 350" width="840" height="350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="为什么可学习负偏置 b=-10 拯救了 SigLIP 的初始梯度平衡">
+      <rect x="4" y="4" width="832" height="342" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="420" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">数学解密：为什么可学习负偏置 b₀ = -10 是 SigLIP 能否收敛的生死开关？（B = 32,768）</text>
+
+      <!-- Left Panel: b = 0 Disaster -->
+      <rect x="20" y="48" width="390" height="278" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+      <rect x="20" y="48" width="390" height="34" rx="8" fill="#fbf0e5"/>
+      <text x="215" y="70" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">反例：若无偏置（b₀ = 0），随机初始化 x_i·y_j ≈ 0</text>
+
+      <!-- Probability / Gradient bars -->
+      <text x="38" y="106" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">初始预测对齐概率 σ(0) = 0.50（对 32,767 个负对都猜 50% 真!）</text>
+
+      <!-- Positive bar -->
+      <text x="38" y="138" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#1f5a4c">1 个正样本拉力</text>
+      <rect x="148" y="124" width="12" height="20" rx="3" fill="#1f5a4c"/>
+      <text x="168" y="139" font-family="ui-monospace, monospace" font-size="10.2" font-weight="700" fill="#1f5a4c">0.50（微不足道）</text>
+
+      <!-- Negative bar -->
+      <text x="38" y="176" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#a1522c">32,767 负样本斥力</text>
+      <rect x="148" y="162" width="244" height="20" rx="3" fill="#a1522c"/>
+      <text x="270" y="176" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.2" font-weight="700" fill="#ffffff">16,383.5（碾压 32,767×！）</text>
+
+      <!-- Consequence box -->
+      <rect x="36" y="200" width="358" height="110" rx="6" fill="#fbf0e5" stroke="#e5c4ae" stroke-width="1"/>
+      <text x="50" y="222" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#a1522c">动力学后果（早衰崩溃）：</text>
+      <text x="50" y="242" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.3" fill="#2a251d">• 初始总损失每样本 ≈ 32,768 × ln(2) ≈ 22,713（爆炸！）</text>
+      <text x="50" y="261" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.3" fill="#2a251d">• 99.997% 的梯度全在疯狂把所有图文向量往反方向推</text>
+      <text x="50" y="280" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.3" fill="#2a251d">• 真实正样本信号被完全淹没，优化器极易发散或大幅掉点</text>
+      <text x="50" y="299" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#78705d">（对比：CLIP 用 Softmax 天然自带 -ln(B) 对数配分平移）</text>
+
+      <!-- Right Panel: b = -10 SigLIP Success -->
+      <rect x="430" y="48" width="390" height="278" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="430" y="48" width="390" height="34" rx="8" fill="#e9f2ee"/>
+      <text x="625" y="70" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">SigLIP 秘诀：b₀ = -10, t₀ = 10（先验假设“默认不匹配”）</text>
+
+      <text x="448" y="106" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">初始预测对齐概率 σ(-10) ≈ 0.0000454（匹配真实稀有度！）</text>
+
+      <!-- Positive bar -->
+      <text x="448" y="138" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#1f5a4c">1 个正样本拉力</text>
+      <rect x="558" y="124" width="120" height="20" rx="3" fill="#1f5a4c"/>
+      <text x="688" y="139" font-family="ui-monospace, monospace" font-size="10.2" font-weight="700" fill="#1f5a4c">0.99995</text>
+
+      <!-- Negative bar -->
+      <text x="448" y="176" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" fill="#9c7a2a">32,767 负样本斥力</text>
+      <rect x="558" y="162" width="178" height="20" rx="3" fill="#9c7a2a"/>
+      <text x="744" y="176" font-family="ui-monospace, monospace" font-size="10.2" font-weight="700" fill="#7c5e18">1.488</text>
+
+      <!-- Consequence box -->
+      <rect x="446" y="200" width="358" height="110" rx="6" fill="#e9f2ee" stroke="#b7d5ca" stroke-width="1"/>
+      <text x="460" y="222" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">动力学后果（起跑即稳态）：</text>
+      <text x="460" y="242" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.3" fill="#2a251d">• 负/正梯度势能比 ≈ 1.49 : 1（二者完美势均力敌！）</text>
+      <text x="460" y="261" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.3" fill="#2a251d">• 初始总损失每样本 ≈ 10 + 1.49 = 11.49（温和且平滑）</text>
+      <text x="460" y="280" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.3" fill="#2a251d">• 数学直觉：b₀ ≈ -ln(B) ≈ -ln(32768) ≈ -10.4！</text>
+      <text x="460" y="299" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" fill="#1f5a4c">→ 负偏置等价于把 Softmax 的全局分母换成了可学习标量阈值！</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-2 · 原创原理图：可学习负偏置 \(b_0 = -10\) 的梯度平衡机制。</strong>留意最下方那个令人拍案叫绝的常数巧合：在 \(B = 32{,}768\) 下，\(-\ln(B - 1) = -\ln(32{,}767) \approx -10.397\)！换言之，\(\SigLIP\) 的可学习负偏置 \(b\) 在数学上正充当了 \(\CLIP\) 里全局对数配分函数 \(-\log \sum_j \exp(\cdot)\) 的<strong>可学习全局常数近似（类似 Noise Contrastive Estimation, NCE 的自归一化常数！）</strong>，只不过它完全免除了跨卡同步分母的代价。</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=62">step 62</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=63">step 63</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=64">step 64</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=65">step 65</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=66">step 66</a></div>
+
+  <h2 id="sec-chunked-parallelism">3 · 环形分块并行算法解剖与 TPUv4 vs TPUv3 集群算力严谨核对</h2>
+
+  <p>把损失函数改写成逐元素可加的 \(\SigLIP\) 之后，真正的系统级红利立刻爆发出来（<code>step 73–76</code>）。我们先逐帧拆解 \(\SigLIP\) 论文最核心的系统图——<strong>环形分块并行（Chunked Distributed Parallelism）</strong>（<code>images/siglip-parallelism.png</code>），再严格核算讲稿中的 TPUv4 vs TPUv3 算力对比。</p>
+
+  <div class="diagram-box">
+    <img src="images/siglip-parallelism.png" alt="SigLIP 论文图 1：3 台设备、全局批量 B=12（每卡 b=4）上的环形分块负样本交换并行算法四步示意图" style="max-width:800px;width:100%;height:auto;">
+    <div class="diagram-cap"><strong>图 2-3 · 讲稿原图（<code>images/siglip-parallelism.png</code>，对应 <code>step 76</code>）：\(\SigLIP\) 跨 \(D = 3\) 台设备的环形分块并行（Chunked Parallelism）完整演进。</strong>全局批大小 \(B = 12\) 均分到 3 台设备，每台设备本地持有 \(b = B/D = 4\) 对图文（Device 1 持 \(I_1 \dots I_4\) 与 \(T_1 \dots T_4\)，Device 2 持 \(I_5 \dots I_8\) 与 \(T_5 \dots T_8\)，Device 3 持 \(I_9 \dots I_{12}\) 与 \(T_9 \dots T_{12}\)）。四幅子图从左到右精确呈现了无需物化 \(12 \times 12\) 全局矩阵、仅凭 \(4 \times 4\) 局部块与两次环形移位就无损算完 100% 精确损失的全过程！</div>
+  </div>
+
+  <h3>3.1 逐帧追踪图 2-3 的 4 个执行阶段（与 Lecture 7 集合通信 &amp; Lecture 10 Ring Attention 的深度呼应！）</h3>
+
+  <p>请紧盯图 2-3 中每一帧的颜色边框、正负号（<code>+</code> / <code>-</code>）、对勾（<code>✓</code>）以及底部进度条（<code>33% → 66% → ✓</code>）：</p>
+
+  <ol>
+    <li><strong>面板 1（初始数据并行切分）</strong>：标准数据并行（Data Parallelism）下，3 台设备各自独立完成本地 \(b = 4\) 张图像与 \(b = 4\) 条文本的骨干前向编码。概念上的全局相似度矩阵是 \(12 \times 12\)，按设备自然划分为 \(3 \times 3\) 个 \(4 \times 4\) 子块；只有主对角线上的 12 个格子是正样本，其余 132 个格子都是负样本。</li>
+    <li><strong>面板 2（第 0 步 · 本地主对角线块计算 → 累计完成 33%）</strong>：零通信！每台设备直接用本地的 \(I\) 与本地的 \(T\) 算出各自的 \(4 \times 4\) 主对角线子块（Device 1 算红框 \(I_{1..4} \times T_{1..4}\)，Device 2 算紫框 \(I_{5..8} \times T_{5..8}\)，Device 3 算蓝框 \(I_{9..12} \times T_{9..12}\)）。每个 \(4 \times 4\) 子块内有 4 个 <code>+</code>（对角正样本）与 12 个 <code>-</code>（局部负样本）。算完立即将这 16 个元素的局部 Sigmoid 损失累加到设备本地标量累加器中，<strong>随即释放该 \(4 \times 4\) logits 显存！</strong>底部每列损失进度来到 <strong>33%</strong>（\(1/3\)）。</li>
+    <li><strong>面板 3（第 1 步 · 第 1 次环形移位 Ring Shift → 累计完成 66%）</strong>：每台设备的图像嵌入 \(I\) <strong>原地不动</strong>，文本嵌入 \(T\) 沿着设备逻辑环（Ring）单向平移一步（<code>collective permute</code>，类似点对点邻接发送接收）：
+      <ul>
+        <li><code>T1..T4</code> 移交给 <strong>Device 3</strong>（蓝框，与 \(I_{9..12}\) 计算全部 16 个 <code>-</code> 负对）；</li>
+        <li><code>T5..T8</code> 移交给 <strong>Device 1</strong>（红框，与 \(I_{1..4}\) 计算全部 16 个 <code>-</code> 负对）；</li>
+        <li><code>T9..T12</code> 移交给 <strong>Device 2</strong>（紫框，与 \(I_{5..8}\) 计算全部 16 个 <code>-</code> 负对）。</li>
+      </ul>
+      注意此时无需任何正样本掩码——整块 \(4 \times 4\) 全是 <code>-1</code> 标签！已算完的第 0 步主对角块打上浅色对勾 <code>✓</code> 表示显存已释放、损失已计入，底部每列损失累加至 <strong>66%</strong>（\(2/3\)）。更妙的是，这一步文本嵌入的网络传输可以与上一步的矩阵乘计算<strong>异步重叠（Async Overlap）</strong>！
+    </li>
+    <li><strong>面板 4（第 2 步 · 第 2 次环形移位 → 完成 100% + 标量汇总）</strong>：文本嵌入沿环再移一步（<code>T1..T4 → Device 2</code>，<code>T5..T8 → Device 3</code>，<code>T9..T12 → Device 1</code>），各设备算完最后一块全负 \(4 \times 4\) 块并累加进本地标量，底部全部进度条打满对勾 <strong>100%（<code>✓</code>）</strong>。最后只需跨 \(D\) 台设备做一次<strong>极轻量的标量 <code>AllReduce Sum</code>（图底部的 <code>Cross Device Σ</code>）</strong>，即可得到与全局单机算完 \(B \times B\) 矩阵在数值上<strong>100% 比特等价</strong>的精确 \(\SigLIP\) 损失！</li>
+  </ol>
+
+  <div class="insight">
+    <span class="tag">跨讲融会贯通 · 这不就是 Lecture 7 集体通信与 Lecture 10 Ring Attention 的孪生兄弟吗？</span>
+    学过 CS336 前面系统课的同学看到图 2-3 一定会会心一笑！
+    <ul>
+      <li><strong>与 Lecture 7（Parallelism）呼应</strong>：\(\CLIP\) 被迫使用重型全局 <code>AllGather</code> 把所有卡的嵌入汇集到每张卡上，通信峰值拥塞且显存暴涨；\(\SigLIP\) 改用环状近邻 <code>Ring Permute</code>（相邻卡点对点发送/接收，带宽利用率拉满且天然隐藏通信延迟）。</li>
+      <li><strong>与 Lecture 10（Ring Attention / FlashAttention）呼应</strong>：Ring Attention 把长序列的 \(Q\) 固定在本地卡、让 \(K, V\) 块沿环传递以打破 \(O(S^2)\) 注意力显存墙；\(\SigLIP\) 异曲同工——把图像嵌入 \(I\) 固定在本地卡、让文本嵌入 \(T\) 块沿环传递以打破 \(O(B^2)\) 对比矩阵显存墙！而且因为 Sigmoid 损失是<strong>纯加法可分解的</strong>，它甚至比 Ring Attention 更简单——<strong>连 Online Softmax 的分母重缩放（Rescaling）都不需要！</strong></li>
+    </ul>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 350" width="840" height="350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CLIP 全局 AllGather Softmax 与 SigLIP 环形分块 Sigmoid 并行的系统复杂度对比图">
+      <defs>
+        <marker id="p-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+        </marker>
+        <marker id="p-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="p-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+      </defs>
+      <rect x="4" y="4" width="832" height="342" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="420" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">系统级对比：CLIP 全局 Softmax 同步墙 vs SigLIP 环形分块并行（D 台设备，每卡 b = B/D）</text>
+
+      <!-- Left Column: CLIP -->
+      <rect x="20" y="46" width="388" height="284" rx="8" fill="#ffffff" stroke="#a1522c" stroke-width="1.5"/>
+      <rect x="20" y="46" width="388" height="32" rx="8" fill="#fbf0e5"/>
+      <text x="214" y="67" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#a1522c">CLIP：全局 AllGather + 双边 Softmax 墙</text>
+
+      <!-- 3 Devices -->
+      <rect x="38" y="92" width="96" height="34" rx="5" fill="#f3efe5" stroke="#78705d"/>
+      <text x="86" y="113" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">Dev 1 (I₁,T₁)</text>
+      <rect x="166" y="92" width="96" height="34" rx="5" fill="#f3efe5" stroke="#78705d"/>
+      <text x="214" y="113" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">Dev 2 (I₂,T₂)</text>
+      <rect x="294" y="92" width="96" height="34" rx="5" fill="#f3efe5" stroke="#78705d"/>
+      <text x="342" y="113" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#2a251d">Dev 3 (I₃,T₃)</text>
+
+      <!-- Converging AllGather arrows -->
+      <line x1="86" y1="126" x2="156" y2="164" stroke="#a1522c" stroke-width="1.6" marker-end="url(#p-warn)"/>
+      <line x1="214" y1="126" x2="214" y2="164" stroke="#a1522c" stroke-width="1.6" marker-end="url(#p-warn)"/>
+      <line x1="342" y1="126" x2="272" y2="164" stroke="#a1522c" stroke-width="1.6" marker-end="url(#p-warn)"/>
+      <rect x="104" y="135" width="220" height="19" rx="4" fill="#ffffff" stroke="#e5c4ae" stroke-width="1"/>
+      <text x="214" y="148" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">全局阻塞 AllGather（汇集全部 B 个向量）</text>
+
+      <!-- Big Matrix Box -->
+      <rect x="52" y="170" width="324" height="54" rx="6" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.4"/>
+      <text x="214" y="191" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.2" font-weight="700" fill="#a1522c">物化巨型矩阵：全行/全列同步 logsumexp</text>
+      <text x="214" y="211" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#4c4636">完整 B×B 或每卡分片 b×B（O(B²/D) ~ O(B²)）</text>
+
+      <!-- Bullet Summary -->
+      <text x="38" y="246" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" fill="#2a251d">• 通信模式：全网 AllGather + 反向 ReduceScatter 同步屏障</text>
+      <text x="38" y="268" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" fill="#2a251d">• 峰值显存：B = 1M 时全局 FP32 矩阵达 4,000 GB（极易 OOM）</text>
+      <text x="38" y="290" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" fill="#2a251d">• 损失耦合：行/列分母强绑定 B，改小 batch 严重掉点</text>
+      <text x="38" y="314" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">✗ 难以平滑扩展超大 batch，小卡集群成本高昂</text>
+
+      <!-- Right Column: SigLIP -->
+      <rect x="432" y="46" width="388" height="284" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.5"/>
+      <rect x="432" y="46" width="388" height="32" rx="8" fill="#e9f2ee"/>
+      <text x="626" y="67" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">SigLIP：环形分块移位 + 逐元素 Sigmoid</text>
+
+      <!-- 3 Devices in a Ring -->
+      <rect x="450" y="96" width="96" height="44" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="498" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">Dev 1 (定 I₁)</text>
+      <text x="498" y="131" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.2" fill="#4c4636">局部 b×b 块</text>
+
+      <rect x="578" y="96" width="96" height="44" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="626" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#605690">Dev 2 (定 I₂)</text>
+      <text x="626" y="131" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.2" fill="#4c4636">局部 b×b 块</text>
+
+      <rect x="706" y="96" width="96" height="44" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="754" y="114" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#7c5e18">Dev 3 (定 I₃)</text>
+      <text x="754" y="131" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.2" fill="#4c4636">局部 b×b 块</text>
+
+      <!-- Ring Shift Arrows for T -->
+      <line x1="546" y1="118" x2="574" y2="118" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#p-green)"/>
+      <line x1="674" y1="118" x2="702" y2="118" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#p-green)"/>
+      <path d="M 754 140 L 754 160 L 498 160 L 498 144" fill="none" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#p-green)"/>
+      <text x="626" y="175" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">仅文本嵌入 T 沿环异步移位 D-1 步（与计算重叠！）</text>
+
+      <!-- Tiny Scalar Sum Box -->
+      <rect x="464" y="186" width="324" height="38" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="626" y="209" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#1f5a4c">每步算完释放 b×b 块 → 末尾单标量 AllReduce Σ</text>
+
+      <!-- Bullet Summary -->
+      <text x="450" y="246" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" fill="#2a251d">• 单卡峰值 logits 显存：仅 (B/D)² = b²（较全域降 D² 倍！）</text>
+      <text x="450" y="268" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" fill="#2a251d">• 通信带宽：近邻 Ring Permute 异步掩盖，零全局分母同步</text>
+      <text x="450" y="290" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.4" fill="#2a251d">• 数学精度：100% 精确等价于全局 B×B 矩阵，无任何近似</text>
+      <text x="450" y="314" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">✓ 无痛支持 B = 1M，且 32 颗 TPUv4 即可飙出 SOTA！</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-4 · 原创原理图：\(\CLIP\) 全局 Softmax 同步墙 vs \(\SigLIP\) 环形分块并行架构。</strong>将单卡峰值 logits 显存从全局 \(B^2\)（或常规行分片 \(B^2/D\)）进一步压缩到仅局部 \(b^2 = B^2 / D^2\)——当集群有 \(D = 32\) 颗芯片时，单卡相似度矩阵显存直接再缩减 <strong>32 倍</strong>（相对单机全域则缩减 <strong>1,024 倍</strong>）！</div>
+  </div>
+
+  <h3>3.2 训练算力硬核账单与讲稿 L115 勘误：32 颗 TPUv4 × 5 天 vs 256 颗 TPUv3 × 10 天</h3>
+
+  <p>在 <code>lecture_17.py:113-115</code>（<code>step 73–75</code>），讲师给出了 \(\SigLIP\) 与 \(\CLIP\) 的惊人训练效率对比：</p>
+  <ul>
+    <li><strong>\(\CLIP\) 基线</strong>（<code>step 74</code>）：<strong>256 颗 TPUv3 训练 10 天</strong>（原讲稿：<code>CLIP: 10 days on 256 TPUv3</code>）。</li>
+    <li><strong>\(\SigLIP\)</strong>（<code>step 75</code>）：<strong>仅用 32 颗 TPUv4 训练 5 天</strong>（原讲稿：<code>SigLIP: 5 days on 32 TPUv4</code>）——收敛速度快了一倍，硬件芯片数少了整整 8 倍！</li>
+  </ul>
+
+  <div class="warn">
+    <span class="tag">讲稿细节严谨核对 · L115 “TPUv4 (lower FLOP/s than TPUv3)” 的单芯 vs 整集群辨析</span>
+    细读 <code>lecture_17.py</code> 第 115 行（<code>step 75</code>），原文括号中写到：<code>SigLIP: 5 days on 32 TPUv4 (lower FLOP/s than TPUv3) - much faster!</code>。作为严谨的系统工程师，让我们把 Google 官方 TPU 硬件规格表摆上桌面，逐项核算<strong>单芯片峰值算力</strong>与<strong>整套集群（Pod Slice）总算力</strong>的差别：
+    <div class="table-scroll">
+      <table class="kv">
+        <thead>
+          <tr>
+            <th>训练方案</th>
+            <th>硬件配置</th>
+            <th>单芯片 BF16 峰值算力</th>
+            <th>整集群总峰值算力</th>
+            <th>训练天数</th>
+            <th>总理论峰值算力预算（PFLOP-days）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>CLIP 基线</strong></td>
+            <td><strong>256 × TPUv3</strong></td>
+            <td>123 TFLOP/s</td>
+            <td>\(256 \times 123 = \mathbf{31.49\text{ PFLOP/s}}\)</td>
+            <td>10 天</td>
+            <td><strong>314.9 PFLOP-days</strong></td>
+          </tr>
+          <tr>
+            <td><strong>SigLIP</strong></td>
+            <td><strong>32 × TPUv4</strong></td>
+            <td><strong>275 TFLOP/s</strong>（单芯比 TPUv3 高 \(2.24\times\)）</td>
+            <td>\(32 \times 275 = \mathbf{8.80\text{ PFLOP/s}}\)（整集群低 \(3.58\times\)！）</td>
+            <td>5 天</td>
+            <td><strong>44.0 PFLOP-days</strong>（总算力省 <strong>\(7.16\times\)</strong>！）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <strong>精准结论</strong>：从<strong>单颗芯片</strong>看，新一代 TPUv4（275 TFLOP/s BF16）实际上比上一代 TPUv3（123 TFLOP/s BF16）强约 <strong>2.24 倍</strong>；讲稿口误之所以说 “lower FLOP/s”，真正指的是<strong>整套 32 卡 TPUv4 集群的总聚合算力（8.8 PFLOP/s）远低于 256 卡 TPUv3 集群的总聚合算力（31.5 PFLOP/s）</strong>！即便总集群算力只有对方的 <strong>28%</strong>、训练墙钟时间还砍半（5 天 vs 10 天），\(\SigLIP\) 依然用约 <strong>1/7 的总理论算力预算</strong>就跑出了媲美甚至超越大型基线的零样本表征——这正是算法改进（Sigmoid 损失 + WebLI 高质量数据）叠加系统改进（环形分块并行）带来的复合效率红利！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=73">step 73</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=74">step 74</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=75">step 75</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=76">step 76</a></div>
+
+  <h2 id="sec-webli">4 · WebLI 百亿级多语言数据集：100 种语言、自动 OCR 与 Top-10% 精筛</h2>
+
+  <p>\(\SigLIP\) 之所以能用极小算力预算大杀四方，除开损失函数与环形并行之外，另一条核心支柱是它的底层训练语料——Google 在 PaLI 论文（Chen et al., 2022，<a href="https://arxiv.org/pdf/2209.06794">arXiv:2209.06794</a>）中构建的 <strong>WebLI（Web Language Image）</strong> 数据集（<code>step 67–72</code>）。</p>
+
+  <p>对比 \(\CLIP\) 偏重英文自然照片的 WIT 400M，WebLI 在<strong>规模、语种覆盖、图内文字（\(\OCR\)）与质量精筛</strong>四个维度实现了代际跃升：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>数据策展维度</th>
+          <th>WebLI 工程规格（对应 <code>step 67–72</code>）</th>
+          <th>解决了初代 CLIP 的什么核心痛点？</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>体量规模</strong></td>
+          <td><strong>\(O(\text{billion})\) 级别</strong>（PaLI 论文原文：从公开互联网抓取约 <strong>10B 张图像</strong>与 <strong>12B 条 alt-text</strong> 图文对）</td>
+          <td>比 WIT 400M 扩大超过一个数量级，提供极其丰富的长尾实体、场景与细粒度视觉概念覆盖。</td>
+        </tr>
+        <tr>
+          <td><strong>多语言原生覆盖</strong></td>
+          <td>覆盖超过 <strong><code>100</code> 种语言</strong>（<code>step 72</code>），不局限于英文互联网</td>
+          <td>打破 WIT 400M 与早期 LAION-400M 的强英文文化偏置，让多语言 \(\SigLIP\)（mSigLIP）天然支持跨语种视觉-文本检索与理解。</td>
+        </tr>
+        <tr>
+          <td><strong>自动 \(\OCR\) 提取图内文字</strong></td>
+          <td>在全量图片上运行<strong>自动 \(\OCR\) 流水线</strong>（<code>step 70</code>，论文共提取约 <strong>29B 条图内文字标注</strong>）</td>
+          <td><strong>直击模块 1 揭示的 CLIP 最大盲区！</strong>网页 <code>alt-text</code> 通常只写“一张咖啡馆菜单照片”而不抄写菜单上的字；把自动 \(\OCR\) 抽出的文字直接与图像配对训练，强迫视觉编码器学会高保真阅读招牌、图表、文档与公式中的文字！</td>
+        </tr>
+        <tr>
+          <td><strong>Top-10% 严苛质量过滤</strong></td>
+          <td>使用图文对齐打分器与多级清洗规则，仅保留<strong>质量最高的 <code>10%</code></strong>（约 1B 级高纯度子集，<code>step 71</code>）</td>
+          <td>完美呼应 Lecture 14 的核心教训——在百亿级互联网原始抓取池里，<strong>激进精筛 Top-10% 远胜于无脑全量喂入 100% 噪声</strong>，既防模型过拟合低质 alt-text，又大幅缩短收敛所需训练步数！</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <span class="tag">跨讲伏笔 · 为什么后续 LLaVA-OneVision 与 Qwen3-VL 纷纷换装 SigLIP / SigLIP-2？</span>
+    当你读到模块 3（LLaVA-OneVision 选用 <code>SigLIP-SO400M</code> 替代初代 LLaVA 的 <code>CLIP ViT-L/14</code>）和模块 5（Qwen3-VL 采用升级版 <code>SigLIP-2</code>）时，就会瞬间明白这不是偶然的“换壳”：一方面，WebLI 带来的<strong>自动 \(\OCR\) 基因 + 100 语种文化覆盖 + Top-10% 高纯度图文对</strong>，让 \(\SigLIP\) 视觉骨干在文档解析、表格读取、中文与多语种场景下天生远胜于 WIT 400M 训出来的初代 \(\CLIP\)；另一方面，Sigmoid 损失让视觉编码器在后续与高分辨率或密集定位任务联训时更加稳健灵活！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=67">step 67</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=68">step 68</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=69">step 69</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=70">step 70</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=71">step 71</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=72">step 72</a></div>
+
+  <h2 id="sec-batch-decoupling">5 · 批大小解耦律（&lt;16K 碾压、1M 可达、32K 足够）与 CLIP vs SigLIP 终极对比</h2>
+
+  <p>在 <code>siglip()</code> 的最后一部分（<code>L118–L121</code>，<code>step 77–80</code>），讲师总结了 \(\SigLIP\) 在批大小缩放实验中最具反直觉价值的四条实证规律——这些规律彻底改写了业界关于“对比学习是不是 batch 越大越无敌”的刻板认知：</p>
+
+  <ol>
+    <li><strong>批大小与损失语义彻底解耦（Decouple batch size from loss）</strong>（<code>step 78</code>）：在 \(\CLIP\) 里，批大小 \(B\) 直接写进了每一个样本的 \(\softmax\) 分类难度定义中（\(B=512\) 是 512 分类，\(B=32{,}768\) 是 32,768 分类），改变 \(B\) 就改变了每个样本的损失语义；而在 \(\SigLIP\) 里，任意一对 \((x_i, y_j)\) 的二元损失只取决于它自己的点积与偏置 \(b\)，\(B\) 只影响单步聚合了多少负样本对来估计梯度。</li>
+    <li><strong>中小批量（\(&lt; 16\text{K}\)）下大幅碾压 \(\CLIP\)</strong>（<code>step 79</code>）：在受限算力（例如学术实验室只有 4–8 张卡，全局批量只能开到 <code>512</code>、<code>2K</code>、<code>4K</code> 或 <code>8K</code>）下，\(\CLIP\) 的零样本准确率大幅滑坡，而 \(\SigLIP\) 表现得异常坚挺，全面领先 \(\CLIP\)！这极大降低了多模态预训练的硬件门槛。</li>
+    <li><strong>借助环形分块并行，可一路无痛冲到 <code>1M</code>（100 万）批大小</strong>（<code>step 80</code>）：历史上 \(\CLIP\) 的 \(B \times B\) 全局 \(\softmax\) 几乎无法触及百万级批量，而 \(\SigLIP\) 靠 \((B/D)^2\) 局部块把 \(B\) 顺畅拉到了前所未有的 <code>1,048,576</code>（1M）而不爆显存。</li>
+    <li><strong>惊人拐点：但 “<code>32K</code> 就足够了（32K is enough）”！</strong>（<code>step 80</code>）：在固定总处理样本数（Total Seen Examples，如 9B 张图）的前提下，随着批大小从 <code>4K → 8K → 16K → 32K</code> 增大，\(\SigLIP\) 与 \(\CLIP\) 的零样本准确率都持续稳步爬升；然而过了 <strong><code>32K</code></strong> 之后，收益迅速进入平台期，继续强行把 batch 推到 <code>128K</code>、<code>256K</code> 甚至 <code>1M</code> 时，性能不仅不再提升，反而出现轻微回落！</li>
+  </ol>
+
+  <div class="insight">
+    <span class="tag">为什么 batch 推到 1M 反而略微不如 32K？（串联 CS336 优化器与 Critical Batch Size 理论！）</span>
+    这背后藏着深度学习优化理论的一条普适定律——<strong>临界批大小（Critical Batch Size，McCandlish et al., 2018）</strong>：
+    <ul>
+      <li><strong>固定算力 / 固定样本数下的“更新步数账单”</strong>：假设总训练预算是看 90 亿张图。在 \(B = 32\text{K}\) 下，优化器可以执行 \(9\text{B} / 32\text{K} \approx \mathbf{275{,}000}\) 次参数更新；而当你把批大小拉到 \(B = 1\text{M}\) 时，参数更新总步数骤减 32 倍，仅剩约 <strong>8,583 步</strong>！</li>
+      <li><strong>负样本的边际收益递减</strong>：在 32,768 张随机互联网图片里，每张图已经拥有 32,767 个负样本，几乎必然已经包含了大量语义相近的“困难负样本”；把负样本从 3.2 万继续涨到 100 万，对困难负样本覆盖率的边际增益微乎其微，却以“优化器更新步数暴跌 32 倍、大批量泛化差距扩大”为惨重代价！</li>
+    </ul>
+    因此，\(\SigLIP\) 论文给出了极具实用价值的工程甜点区：<strong>对于大多数对比预训练任务，\(B = 32\text{K}\) 已经达到性价比巅峰；如果算力紧张，用 \(\SigLIP\) 在 \(4\text{K}\)–\(16\text{K}\) 下训练也能收获远超 \(\CLIP\) 的出色表征！</strong>
+  </div>
+
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 285" width="840" height="285" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="批大小从 512 扩展到 1M 时 CLIP 与 SigLIP 的零样本准确率趋势对比与 32K 甜点区">
+      <rect x="4" y="4" width="832" height="277" rx="10" fill="#faf8f3" stroke="#e5dfd0" stroke-width="1.2"/>
+      <text x="420" y="28" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="13.8" font-weight="700" fill="#2a251d">批大小缩放趋势示意（固定总训练样本数）：&lt;16K 区间 SigLIP 碾压，32K 触顶饱和，1M 可达但收益递减</text>
+
+      <!-- Plot area -->
+      <rect x="78" y="48" width="690" height="176" fill="#ffffff" stroke="#d5ccb8" stroke-width="1.2"/>
+
+      <!-- Shaded zones -->
+      <!-- <16K SigLIP advantage zone -->
+      <rect x="78" y="48" width="276" height="176" fill="#e9f2ee" opacity="0.55"/>
+      <text x="216" y="68" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">中小批量区间（&lt; 16K）</text>
+      <text x="216" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" fill="#1f5a4c">SigLIP 显著领先 CLIP</text>
+
+      <!-- 32K Sweet Spot band -->
+      <rect x="424" y="48" width="88" height="176" fill="#faf4e1" opacity="0.85"/>
+      <line x1="468" y1="48" x2="468" y2="224" stroke="#9c7a2a" stroke-dasharray="5 3" stroke-width="1.5"/>
+      <text x="468" y="68" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#7c5e18">32K 甜点区</text>
+      <text x="468" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#7c5e18">32K is enough!</text>
+
+      <!-- >128K Saturation / CLIP OOM zone -->
+      <rect x="574" y="48" width="194" height="176" fill="#fbf0e5" opacity="0.45"/>
+      <text x="671" y="68" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">超大批量区间（128K → 1M）</text>
+      <text x="671" y="83" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.2" fill="#a1522c">更新步数锐减，精度略微回落</text>
+
+      <!-- Grid lines -->
+      <line x1="78" y1="106" x2="768" y2="106" stroke="#ece6d8" stroke-width="1"/>
+      <line x1="78" y1="150" x2="768" y2="150" stroke="#ece6d8" stroke-width="1"/>
+      <line x1="78" y1="194" x2="768" y2="194" stroke="#ece6d8" stroke-width="1"/>
+
+      <!-- Y-axis label -->
+      <text x="34" y="138" text-anchor="middle" transform="rotate(-90 34 138)" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#4c4636">零样本 ImageNet 准确率（趋势）</text>
+      <text x="70" y="110" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">高</text>
+      <text x="70" y="154" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">中</text>
+      <text x="70" y="198" text-anchor="end" font-family="ui-monospace, monospace" font-size="9.5" fill="#78705d">低</text>
+
+      <!-- X-axis ticks (log scale: 512, 2K, 8K, 16K, 32K, 128K, 1M) -->
+      <text x="108" y="242" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#4c4636">512</text>
+      <text x="192" y="242" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#4c4636">2K</text>
+      <text x="278" y="242" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#4c4636">8K</text>
+      <text x="354" y="242" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#4c4636">16K</text>
+      <text x="468" y="242" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#7c5e18">32K</text>
+      <text x="606" y="242" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#4c4636">128K</text>
+      <text x="738" y="242" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#4c4636">1M</text>
+      <text x="423" y="264" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#4c4636">全局批大小 B（对数刻度）</text>
+
+      <!-- SigLIP curve (green): strong even at 512, peaks around 32K, slight dip at 1M -->
+      <path d="M 108 156 C 150 132, 210 116, 278 108 C 330 103, 410 99, 468 98 C 530 98, 600 101, 738 112" fill="none" stroke="#1f5a4c" stroke-width="3"/>
+      <circle cx="108" cy="156" r="4.5" fill="#1f5a4c"/>
+      <circle cx="192" cy="126" r="4.5" fill="#1f5a4c"/>
+      <circle cx="278" cy="108" r="4.5" fill="#1f5a4c"/>
+      <circle cx="354" cy="102" r="4.5" fill="#1f5a4c"/>
+      <circle cx="468" cy="98" r="5.5" fill="#1f5a4c" stroke="#ffffff" stroke-width="1.5"/>
+      <circle cx="606" cy="102" r="4.5" fill="#1f5a4c"/>
+      <circle cx="738" cy="112" r="4.5" fill="#1f5a4c"/>
+
+      <!-- CLIP curve (warn orange-brown): much lower at 512-8K, catches up near 32K, OOM / degrades past 128K -->
+      <path d="M 108 206 C 155 180, 215 148, 278 124 C 330 110, 410 102, 468 100 C 520 100, 566 104, 606 112" fill="none" stroke="#a1522c" stroke-width="2.6" stroke-dasharray="6 3"/>
+      <circle cx="108" cy="206" r="4" fill="#a1522c"/>
+      <circle cx="192" cy="160" r="4" fill="#a1522c"/>
+      <circle cx="278" cy="124" r="4" fill="#a1522c"/>
+      <circle cx="354" cy="109" r="4" fill="#a1522c"/>
+      <circle cx="468" cy="100" r="4.5" fill="#a1522c"/>
+      <circle cx="606" cy="112" r="4" fill="#a1522c"/>
+      <text x="646" y="132" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">常规 CLIP 易显存受限</text>
+
+      <!-- Legend box -->
+      <rect x="92" y="176" width="218" height="40" rx="5" fill="#ffffff" stroke="#e5dfd0" stroke-width="1"/>
+      <line x1="104" y1="190" x2="132" y2="190" stroke="#1f5a4c" stroke-width="3"/>
+      <text x="140" y="194" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">SigLIP（Sigmoid + 环形分块）</text>
+      <line x1="104" y1="206" x2="132" y2="206" stroke="#a1522c" stroke-width="2.6" stroke-dasharray="5 3"/>
+      <text x="140" y="210" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#a1522c">CLIP（全局双边 Softmax）</text>
+    </svg>
+    <div class="diagram-cap"><strong>图 2-5 · 原创趋势图：\(\SigLIP\) vs \(\CLIP\) 随全局批大小 \(B\) 变化的定性缩放规律（基于 Zhai et al., 2023 Figure 2 与讲稿 <code>step 77–80</code>）。</strong>在 <code>&lt; 16K</code> 区间 \(\SigLIP\) 展现压倒性优势，在 <code>32K</code> 达到性价比峰值，继续扩张到 <code>1M</code> 虽无显存障碍但受限于固定样本预算下的优化器步数减少而小幅回落。</div>
+  </div>
+
+  <h3>5.1 CLIP vs SigLIP 全维度终极对比总表</h3>
+
+  <p>至此，我们完成了第一部分（对比视觉表征双璧）的全部核心推演。下面用一张全维度对照表将模块 1（\(\CLIP\)）与模块 2（\(\SigLIP\)）的所有数学、数据、系统与演进差异收束到一处，方便随时复查：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr>
+          <th>对比维度</th>
+          <th>CLIP（OpenAI, 2021）</th>
+          <th>SigLIP（Google, 2023）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>分类问题建模</strong></td>
+          <td>对称 \(B\) 路<strong>多分类</strong>（图→文 与 文→图 双向 \(\softmax\) 交叉熵）</td>
+          <td>\(B^2\) 个独立<strong>二分类</strong>（逐对判断图文是否对齐，单步天然对称）</td>
+        </tr>
+        <tr>
+          <td><strong>核心损失公式</strong></td>
+          <td>\(\dfrac{1}{2}(\mathcal{L}_{I\to T} + \mathcal{L}_{T\to I})\)，含全局 \(\log\sum\exp\) 分母</td>
+          <td>\(-\dfrac{1}{B}\sum_{i,j} \log \sigmoid\!\big(z_{ij}(t\,\mathbf{x}_i^\top \mathbf{y}_j + b)\big)\)</td>
+        </tr>
+        <tr>
+          <td><strong>关键可学习标量</strong></td>
+          <td>仅逆温度 \(e^t\)（初始 \(\approx 14.3\)，需硬截断 \(\le 100\) 防发散）</td>
+          <td>逆温度 \(t = e^{t'}\)（初始 \(10\)）<strong>+ 关键负偏置 \(b\)（初始 \(-10\)）</strong></td>
+        </tr>
+        <tr>
+          <td><strong>分布式通信与显存</strong></td>
+          <td>全局 <code>AllGather</code> + 行/列全局 \(\softmax\) 同步；高显存墙 \(O(B^2)\)</td>
+          <td><strong>环形分块并行（Ring Permute）</strong>，单卡仅存 \((B/D)^2\) 局部块，末尾单标量求和</td>
+        </tr>
+        <tr>
+          <td><strong>训练数据集</strong></td>
+          <td>WIT 400M（500K 查询词均衡，主要英文，闭源）</td>
+          <td><strong>WebLI</strong>（百亿级抓取 → <strong>Top-10% 精筛</strong>，<strong>100 语种</strong>，含<strong>自动 \(\OCR\)</strong>）</td>
+        </tr>
+        <tr>
+          <td><strong>训练效率对比</strong></td>
+          <td>基线：<strong>256 × TPUv3 × 10 天</strong>（整集群 31.5 PFLOP/s）</td>
+          <td><strong>32 × TPUv4 × 5 天</strong>（整集群 8.8 PFLOP/s，总算力省 ~7.2×！）</td>
+        </tr>
+        <tr>
+          <td><strong>批大小敏感性</strong></td>
+          <td>高度依赖大批量，\(&lt; 16\text{K}\) 性能明显衰退，超大 batch 易 OOM</td>
+          <td><strong>解耦批大小</strong>：\(&lt; 16\text{K}\) 强碾压 CLIP，可达 <code>1M</code>，<code>32K</code> 即饱和</td>
+        </tr>
+        <tr>
+          <td><strong>下游 VLM 生态传承</strong></td>
+          <td>初代 LLaVA（<code>ViT-L/14</code>）、Qwen-VL（OpenCLIP <code>ViT-bigG</code>）</td>
+          <td>LLaVA-OneVision（<code>SigLIP-SO400M</code>）、PaliGemma、Qwen3-VL（<code>SigLIP-2</code>）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=77">step 77</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=78">step 78</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=79">step 79</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=80">step 80</a> <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=81">step 81</a></div>
+
+  <h2 id="sec-misconceptions">6 · 常见概念误区辨析与全模块一页纸逻辑串联</h2>
+
+  <div class="warn">
+    <span class="tag">误区 1 · “SigLIP 环形分块并行把 \(B \times B\) 矩阵拆成局部小块独立算，所以它是一种牺牲了跨卡负样本的近似算法。”</span>
+    <strong>纠偏：</strong>完全错误！请重看图 2-3（<code>images/siglip-parallelism.png</code>）：\(\SigLIP\) 通过 \(D-1\) 步环形移位，让每张卡上的本地图像块 \(I\) 与<strong>所有其他 \(D-1\) 张卡上的全部文本块 \(T\)</strong> 都逐一完成了精确点积与 Sigmoid 损失计算！它丢掉的只是“同时把全部 \(B \times B\) 矩阵常驻显存”的愚蠢做法，而在数学结果上与单机算完完整全局 \(B \times B\) 矩阵<strong>100% 精确等价，零近似损失</strong>！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 2 · “Algorithm 1 里 <code>l = -sum(log_sigmoid(labels * logits)) / n</code> 是写错了，一共加了 \(n^2\) 项，分母理应除以 \(n^2\)。”</span>
+    <strong>纠偏：</strong>这恰恰是极其关键的缩放设计！如果除以 \(n^2\)，每个真实正样本对的权重就会缩水成 \(1/n^2\)——当批大小 \(n = 32{,}768\) 时，正样本梯度会被稀释近 10 亿倍，直接淹没在浮点下溢里！分母取正样本总数 <code>n</code>（即 \(B\)），意味着<strong>每个正样本获得常数权重 \(1/B\)</strong>（与 \(\CLIP\) 交叉熵一致），而同一行里的 \(B-1\) 个负样本则通过负偏置 \(b \approx -\ln B\) 自动把每个负对的梯度压低到 \(\sim 1/B\) 量级，两者求和后恰好与正样本势均力敌！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 3 · “讲稿里写 32 TPUv4 比 TPUv3 的 FLOP/s 更低，所以单颗 TPUv4 算力不如 TPUv3。”</span>
+    <strong>纠偏：</strong>千万别背反硬件常识！单颗 TPUv4 的 BF16 峰值算力（275 TFLOP/s）是单颗 TPUv3（123 TFLOP/s）的 <strong>2.24 倍</strong>。更低的是<strong>整套集群的总算力</strong>：32 颗 TPUv4 合计 <strong>8.8 PFLOP/s</strong>，远低于 256 颗 TPUv3 合计的 <strong>31.5 PFLOP/s</strong>（相差 3.58 倍）——这恰恰更凸显了 \(\SigLIP\) 仅用 5 天就跑赢 \(\CLIP\) 10 天的惊人综合算力效率（省了超过 7 倍总算力）！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区 4 · “既然 SigLIP 能把批大小无痛扩展到 1M，那只要集群够大，我们做对比预训练时无脑把 batch 拉到 1M 效果一定最好。”</span>
+    <strong>纠偏：</strong>\(\SigLIP\) 论文的批大小消融给出了清晰警示——<strong>“32K is enough”</strong>！在固定总处理图像数（或算力预算）的前提下，超过 32K 临界批大小后，把 batch 继续放大到 256K 或 1M 会使参数更新步数成倍锐减，反而导致零样本准确率轻微下降。更大批量的真正价值在于极高并行度下的极端墙钟时间压缩，而非提升最终精度上限。
+  </div>
+
+  <h3>全模块一页纸逻辑串联</h3>
+
+  <div class="formula formula-tree no-mathjax">
+    Lecture 17 · 模块 2：SigLIP、WebLI 与分布式对比优化（steps 60–81）<br>
+    &nbsp;&nbsp;├─ 一、问题根源：CLIP 全局双边 Softmax 的 O(B²) 同步高墙（step 60–64）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 非线性全局 logsumexp 分母迫使跨卡 AllGather 并物化巨型矩阵，批大小与损失强耦合<br>
+    &nbsp;&nbsp;├─ 二、SigLIP 极简手术：Pairwise Sigmoid + 负偏置 b₀ = -10（siglip-code.png, step 62–66）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 目标转换：B 路多分类排序 → B² 个独立二分类（labels = 2·I - 1，对角 +1、其余 -1）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 损失公式：L_SigLIP = -(1/B) Σ_{i,j} log_sigmoid(z_{ij} · (t·x_i·y_j + b))，天然对称<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 负偏置必然性：b₀ = -10 使 σ(-10)·(B-1) ≈ 1.49 与正拉力 ≈ 1.0 平衡，防 32,767 负对碾碎梯度<br>
+    &nbsp;&nbsp;├─ 三、环形分块并行与算力核算（siglip-parallelism.png, step 73–76）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 3 卡 B=12 演示：定住本地 I，仅异步环移 T 共 D-1 步（33%→66%→100%），末尾单标量 Σ<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;├─ 显存红利：每卡峰值 logits 仅 (B/D)²（较全域降 D² 倍），100% 数学精确、呼应 Ring Attention<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ 效率账单：32×TPUv4 × 5 天（8.8 PFLOP/s 整集群）碾压 256×TPUv3 × 10 天（31.5 PFLOP/s）<br>
+    &nbsp;&nbsp;├─ 四、WebLI 多语言百亿语料（step 67–72）<br>
+    &nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;└─ O(billion) 互联网抓取 + 100 语种 + 自动 OCR（补齐图内文字盲区）+ 精筛 Top 10%<br>
+    &nbsp;&nbsp;└─ 五、批大小解耦律（step 77–81）<br>
+    &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ &lt;16K 大幅领先 CLIP · 无 OOM 扩展至 1M · 32K 达甜点饱和（32K is enough）
+    <small>至此，我们已经拥有了 CLIP 与 SigLIP 这两双强大的“视觉眼睛”！下一模块（模块 3）我们将正式迈入第二部分：如何把视觉编码器的输出“注入”到一个已经预训练好的大语言模型大脑里——从极简线性投影的 LLaVA，一路升级到支持动态切块 AnyRes 与跨模态迁移的 LLaVA-OneVision！</small>
+  </div>
+
+  <h2 id="sec-quiz">7 · 分层自测题（概念辨析 · 负偏置梯度平衡推导 · 环形分块显存核算 · TPU 算力勘误 · 系统选型）</h2>
+  <p>建议先独立推导与计算，再点击展开参考解答逐项核对。</p>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【概念辨析】为什么 \(\CLIP\) 的损失必须分别算图像到文本（\(\mathcal{L}_{I\to T}\)）和文本到图像（\(\mathcal{L}_{T\to I}\)）两遍再取平均，而 \(\SigLIP\) 的损失只算一遍就天然完全对称？这种差异如何直接决定了二者在分布式并行上的命运分叉？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>对称性来源差异</strong>：\(\CLIP\) 的 \(\softmax\) 必须在指定维度上计算归一化分母——沿行归一化只惩罚同一行内“图像 \(i\) 与错误文本”的相似度（图→文），沿列归一化只惩罚同一列内“文本 \(j\) 与错误图像”的相似度（文→图），因此两个方向的交叉熵矩阵不对称，必须算两遍求均值；而 \(\SigLIP\) 对 \(B \times B\) 矩阵中的每一个元素 \((i, j)\) 独立施加相同的二元函数 \(-\log \sigmoid(z_{ij} u_{ij})\) 后直接全部求和，因为 \(u_{ij} = t\,\mathbf{x}_i^\top \mathbf{y}_j + b\) 与 \(z_{ij}\) 本身关于 \((i, j)\) 完全对称，所以单次求和天然对称。</li>
+          <li><strong>分布式命运分叉</strong>：正因为 \(\SigLIP\) 没有任何行/列跨元素归一化分母，其全局双层求和满足严格的<strong>分块可加律</strong>：\(\sum_{i=1}^B \sum_{j=1}^B \ell_{ij} = \sum_{p=1}^D \sum_{q=1}^D \Big(\sum_{i \in I_p}\sum_{j \in T_q} \ell_{ij}\Big)\)。这使每台设备可以逐块算出局部 \((B/D) \times (B/D)\) 损失、累加到标量后立刻丢弃显存，彻底绕开全局 <code>AllGather</code> 显存与同步墙。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【负偏置梯度平衡定量推导】设随机初始化时任意图文余弦相似度 \(\mathbf{x}_i^\top \mathbf{y}_j \approx 0\)。如果我们希望训练第 0 步时，来自单张图像的<strong>1 个正样本</strong>与全部 <strong>\(B-1\) 个负样本</strong>对偏置 \(b\) 产生的初始梯度恰好完全抵消（即 \(\partial \mathcal{L}_{\SigLIP} / \partial b = 0\)），请严格求解平衡初始偏置 \(b^*(B)\) 的解析表达式，并分别代入 \(B = 4{,}096\)、\(B = 32{,}768\) 与 \(B = 1{,}048{,}576\) 计算其精确数值！</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>解析推导</strong>：当 \(u_{ij} \approx b\) 时，对于每个 \(i\)，正样本贡献梯度 \(-\sigmoid(-b)\)，全部 \(B-1\) 个负样本共贡献梯度 \((B-1)\,\sigmoid(b)\)。令二者之和为零：
+            \[-\sigmoid(-b^*) + (B-1)\,\sigmoid(b^*) \;=\; 0 \;\Longrightarrow\; \frac{1}{1 + e^{b^*}} \;=\; \frac{B - 1}{1 + e^{-b^*}} \;=\; \frac{(B - 1)\, e^{b^*}}{1 + e^{b^*}}\]
+            两边消去分母 \(1 + e^{b^*} > 0\)，立刻得极其简洁的精确闭式解：
+            \[e^{b^*} \;=\; \frac{1}{B - 1} \quad \Longrightarrow \quad \mathbf{b^*(B) \;=\; -\ln(B - 1)}\]
+          </li>
+          <li><strong>精确数值代入</strong>：
+            <ul>
+              <li>\(B = 4{,}096\)：\(b^* = -\ln(4{,}095) \approx \mathbf{-8.32}\)；</li>
+              <li>\(B = 32{,}768\)：\(b^* = -\ln(32{,}767) \approx \mathbf{-10.40}\)（完美解释了为何论文推荐把 \(b_0\) 初始化在 <strong>\(-10\)</strong>！）；</li>
+              <li>\(B = 1{,}048{,}576\)（1M）：\(b^* = -\ln(1{,}048{,}575) \approx \mathbf{-13.86}\)！</li>
+            </ul>
+          </li>
+          <li><strong>工程启示</strong>：当你在超大规模（如 1M）或极小规模（如 256）批大小下复现 \(\SigLIP\) 时，按 \(b_0 \approx -\ln(B - 1)\) 初始化偏置，可以让任意批大小下的初始正负梯度从第 1 步起就处于完美静力平衡！</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【环形分块显存与通信核算】假设我们在 \(D = 64\) 张 GPU 上训练一个批大小为 \(B = 262{,}144\)（256K）、共享嵌入维度 \(d_e = 1024\)（BF16，2 字节/元素）的对比视觉模型。(a) 对比三种方案下，<strong>单张 GPU 存储前向 logits 矩阵（FP32，4 字节/元素）的峰值显存</strong>：① 朴素单卡物化完整 \(B \times B\)；② 常规行分片 \(\CLIP\)（每卡存 \(b \times B\)）；③ \(\SigLIP\) 环形分块并行（每卡仅存 \(b \times b\)）。(b) 在 \(\SigLIP\) 环形移位中，每步每张 GPU 需要向邻居发送多少 MB 的文本嵌入数据？总共需要移位多少步？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) 单卡前向 FP32 logits 峰值显存对比</strong>（每卡局部批量 \(b = B / D = 262{,}144 / 64 = 4{,}096\)）：
+            <ul>
+              <li>① <strong>朴素完整 \(B \times B\)</strong>：\(262{,}144^2 \times 4\text{ B} = 2^{36} \times 4\text{ B} = \mathbf{256\text{ GiB}}\)（单张 H100 80 GB 直接原地爆炸！）。</li>
+              <li>② <strong>行分片 \(\CLIP\)（\(b \times B\)）</strong>：\(4{,}096 \times 262{,}144 \times 4\text{ B} = 2^{30} \times 4\text{ B} = \mathbf{4.00\text{ GiB}}\)（仅前向一份 logits 就占 4 GiB，叠加 \(\softmax\) 与反向梯度常需 12–16 GiB）。</li>
+              <li>③ <strong>\(\SigLIP\) 环形分块（\(b \times b\)）</strong>：\(4{,}096 \times 4{,}096 \times 4\text{ B} = 2^{24} \times 4\text{ B} = \mathbf{64\text{ MiB}}\)（约 <strong>0.0625 GiB</strong>）！相比行分片 \(\CLIP\) 再降 <strong>64 倍</strong>，相比完整矩阵狂降 <strong>4,096 倍</strong>！</li>
+            </ul>
+          </li>
+          <li><strong>(b) 环形移位通信量与步数</strong>：
+            <ul>
+              <li>每张 GPU 本地的文本嵌入张量大小：\(b \times d_e \times 2\text{ B} = 4{,}096 \times 1{,}024 \times 2\text{ B} = 8\text{ MiB}\)（仅 <strong>8.39 MB</strong>！）。</li>
+              <li>需要执行 \(D - 1 = \mathbf{63\text{ 步}}\)近邻环形移位（第 0 步纯本地无通信），且单步仅 8 MiB 的点对点传输在 NVLink / ICI 互联上只需微秒级时间，可以近乎 100% 掩盖在 \(4{,}096 \times 4{,}096\) 矩阵乘计算背后！</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【TPU 算力账单勘误】某同学背诵讲稿笔记时写下：“SigLIP 用 32 颗 TPUv4 跑了 5 天，CLIP 用 256 颗 TPUv3 跑了 10 天；因为 TPUv4 比 TPUv3 算力更低，所以 SigLIP 更快。”请帮他做一次严谨的逐项纠正，分别算出两套集群的单芯算力比、整集群聚合算力比与总理论算力预算（PFLOP-days）比。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>单芯片峰值算力纠正</strong>：单颗 TPUv4 的 BF16 峰值算力为 <code>275 TFLOP/s</code>，而单颗 TPUv3 为 <code>123 TFLOP/s</code>，因此单颗 TPUv4 实际上比单颗 TPUv3 <strong>高约 \(2.24\times\)</strong>（绝非更低）。</li>
+          <li><strong>整集群聚合算力对比（讲稿原意所在）</strong>：
+            <ul>
+              <li>256 × TPUv3 总算力：\(256 \times 123\text{ TFLOP/s} = \mathbf{31.49\text{ PFLOP/s}}\)；</li>
+              <li>32 × TPUv4 总算力：\(32 \times 275\text{ TFLOP/s} = \mathbf{8.80\text{ PFLOP/s}}\)；</li>
+              <li>整集群聚合算力之比：\(31.49 / 8.80 \approx \mathbf{3.58\times}\)（32 颗 TPUv4 整集群的总 FLOP/s 确实远低于 256 颗 TPUv3！）。</li>
+            </ul>
+          </li>
+          <li><strong>总理论算力预算（PFLOP-days）对比</strong>：CLIP 为 \(31.49 \times 10 = \mathbf{314.9\text{ PFLOP-days}}\)，SigLIP 为 \(8.80 \times 5 = \mathbf{44.0\text{ PFLOP-days}}\)，SigLIP 实际仅消耗了约 <strong>\(1 / 7.16\)（约 14%）</strong>的总理论算力即完成训练并实现反超！</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【系统架构与数据选型】一家初创公司仅有 1 台 8×H100 服务器，希望从零预训练一个主打“中英文双语 + 高精度发票/文档/图表文字理解”的开源视觉编码器（作为下游 \(\VLM\) 的视觉底座）。请你基于模块 1 与模块 2 的全部知识，在损失函数、批大小与偏置初始化、分布式通信以及数据流水线四个方面给出完整落地配方，并说明为何不要照搬初代 \(\CLIP\) 的原版配置。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>损失函数选型：采用 \(\SigLIP\)（而非 \(\CLIP\) 对称 \(\InfoNCE\)）</strong>。在 8×H100 有限硬件上，全局批大小很难直接硬扛到 32K；\(\SigLIP\) 在 \(&lt; 16\text{K}\) 中小批量下（如 \(B = 4\text{K}\)–\(8\text{K}\)）表现大幅碾压 \(\CLIP\)，且单卡显存占用极低。</li>
+          <li><strong>批大小、梯度累计与偏置初始化</strong>：通过环形分块并行（\(D = 8\)）配合激活重计算（Activation Checkpointing），优先将全局批大小推到 <code>8K</code>–<code>16K</code>（若有条件可配小步梯度检查点凑近 32K 甜点区，但不必盲目追求 &gt;32K）；同时按理论平衡公式初始化逆温度 \(t_0 = 10\) 与负偏置 \(b_0 \approx -\ln(B - 1)\)（例如 \(B = 8{,}192\) 时取 \(b_0 \approx -9.0\)），确保第 1 步正负梯度完美平衡。</li>
+          <li><strong>数据流水线（深度借鉴 WebLI，避开 WIT / LAION 盲区）</strong>：不能照搬纯英文、重自然照片的 WIT 风格过滤；应面向中英文双语互联网图文池，引入<strong>自动 \(\OCR\) 流水线</strong>大量抽取发票、报表、幻灯片与文档中的图内文字配对，并对海量原始抓取语料执行严格的<strong>Top-10% 模型驱动质量精筛</strong>。</li>
+          <li><strong>预处理避坑预警（衔接模块 3–4）</strong>：务必抛弃初代 \(\CLIP\) 的 <code>Resize(336) + CenterCrop(336)</code> 正方形中心裁剪，因为发票与文档呈长矩形且小字密集；在视觉预训练后期引入高分辨率微调或原生动态分辨率位置编码（模块 4 的 Qwen2-VL 2D-RoPE / 模块 5 的 SigLIP-2 NaFlex 思想），才能保住下游 \(\VLM\) 的极致 \(\OCR\) 上限。</li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_01.html"><span class="dir">← 上一模块</span>1 · 多模态全景与视觉对比表征基石：CLIP 深度剖析</a>
+    <a class="next" href="module_03.html"><span class="dir">下一模块 →</span>3 · 视觉指令微调演进：LLaVA 与 LLaVA-OneVision（AnyRes 与跨模态迁移）</a>
+  </div>
+
+</div></main>
+</body>
+</html>

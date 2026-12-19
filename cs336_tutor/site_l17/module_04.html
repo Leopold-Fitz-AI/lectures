@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 4 · 动态分辨率与三维位置编码：Qwen-VL 与 Qwen2-VL（M-RoPE） · CS336 Lecture 17</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L17</a><span>多模态模型：视觉编码、VLM 与原生全模态</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 多模态基石与对比视觉表征（CLIP &amp; SigLIP）</div>
+    <a href="module_01.html">1 · 多模态全景与视觉对比表征基石：CLIP 深度剖析</a>
+    <a href="module_02.html">2 · 从 Softmax 到 Sigmoid：SigLIP、WebLI 与分布式对比优化</a>
+    <div class="nav-group">第二部分 · 视觉注入大语言模型：LLaVA 与 Qwen-VL 家族演进</div>
+    <a href="module_03.html">3 · 视觉指令微调演进：LLaVA 与 LLaVA-OneVision（AnyRes 与跨模态迁移）</a>
+    <a href="module_04.html" class="active">4 · 动态分辨率与三维位置编码：Qwen-VL 与 Qwen2-VL（M-RoPE）</a>
+    <a href="module_05.html">5 · 前沿多模态巅峰：Qwen3-VL（Interleaved MRoPE、DeepStack 与 256K）</a>
+    <div class="nav-group">第三部分 · 原生全模态（Omni）与全讲总复盘</div>
+    <a href="module_06.html">6 · 迈向原生全模态：Chameleon、VQ-VAE、训练稳定性与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 17<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=1">可执行 trace · 235 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a> · <a href="../site_l15/index.html">L15</a> · <a href="../site_l16/index.html">L16</a></div>
+</aside>
+
+<main><div class="content">
+  <div class="kicker">MODULE 4 · 第二部分 · 视觉注入大语言模型</div>
+  <h1>动态分辨率与三维位置编码：Qwen-VL 与 Qwen2-VL（M-RoPE）</h1>
+  <p class="lede">在模块 3 结尾，我们为 LLaVA-OneVision 留下了两道直击几何本质的难题：第一，无论 \(\AnyRes\) 把网格切得多细，它本质上仍在迁就“只能吃固定正方形”的老一代 \(\ViT\)——切片之间彼此隔离，遇到极扁的单行数学公式或极长的网页滚动截图，要么产生大片填充浪费，要么把整行字符拦腰斩断；第二，一旦把二维图像或三维视频强行展平成一维序列喂给标准 1D-\(\RoPE\) 的 \(\LLM\)，原本上下紧邻的两个像素块在位置索引上可能隔开几十上百步，二维与三维时空拓扑被彻底揉碎！本模块严格对照 <code>lecture_17.py</code> 第 195–234 行（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=143">step 143</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=176">step 176</a>），先解剖通义千问初代 <strong>Qwen-VL（2023）</strong> 的位置感知交叉注意力适配器、结构化定位词元与 1.4B 规模三阶段训练，再完整推导奠定现代前沿 \(\VLM\) 架构基石的 <strong>Qwen2-VL（2024）</strong> 两大原创突破：<strong>原生动态分辨率（Naive Dynamic Resolution）</strong>与<strong>多模态三维旋转位置编码（\(\MRoPE\)）</strong>。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-qwenvl">Qwen-VL（2023）：位置感知适配器、定位词元与 1.4B 三阶段训练</a></li>
+      <li><a href="#sec-qwenvl-examples">Qwen-VL 实战能力精读与“256-Token 压缩瓶”的致命隐忧</a></li>
+      <li><a href="#sec-qwen2vl-dynres">Qwen2-VL（2024）突破一：原生动态分辨率（Naive Dynamic Resolution）</a></li>
+      <li><a href="#sec-mrope">Qwen2-VL 突破二：多模态三维旋转位置编码（\(\MRoPE\)）完整数学推导</a></li>
+      <li><a href="#sec-qwen2vl-train">DFN 初始化、三阶段训练与 Qwen2-VL 九大实战能力全景</a></li>
+      <li><a href="#sec-misconceptions">三大高频认知误区</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="sec-qwenvl">1 · Qwen-VL（2023）：位置感知适配器、定位词元与 1.4B 三阶段训练</h2>
+
+  <p>2023 年 8 月，在初代 LLaVA（\(224\times 224\)、158K 纯英文对话、只懂自然问答）刚刚点燃开源社区的 4 个月后，阿里云通义千问团队发布了 <strong>Qwen-VL</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=143">step 143</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=158">step 158</a>）。它雄心勃勃地把开源 \(\VLM\) 的能力边界一口气推向了<strong>中英双语、密集文本 \(\OCR\)、细粒度目标定位（Visual Grounding）与多图交错对话</strong>，并首次把工业级大规模三阶段预训练（1.4B 图文对 + 76.8M 多任务高分预训练）的完整数据账本公之于众。</p>
+
+  <div class="paper-card" id="paper-qwenvl">
+    <h3>Qwen-VL: A Versatile Vision-Language Model for Understanding, Localization, Text Reading, and Beyond</h3>
+    <div class="paper-meta"><span class="org">Alibaba Cloud / Qwen Team</span> · Jinze Bai, Shuai Bai, Shusheng Yang, Shijie Wang, Sinan Tan, Peng Wang, Junyang Lin, Chang Zhou, Jingren Zhou · 2023 · <a href="https://arxiv.org/abs/2308.12966">arXiv:2308.12966</a></div>
+    <div class="tldr">用 <strong>OpenCLIP \(\ViT\text{-bigG}\)</strong> + 注入二维正弦位置编码的<strong>单层交叉注意力适配器（固定压缩至 256 tokens）</strong>连接 Qwen-7B，引入 <code>&lt;img&gt;</code>、<code>&lt;box&gt;</code>、<code>&lt;ref&gt;</code> 结构化边界词元，并以“1.4B 弱对齐 → 448px 全参多任务 → 指令微调”三阶段训练奠定了工业级双语多模态基座范式。</div>
+
+    <h4>架构三大核心组件</h4>
+    <ul>
+      <li><strong>巨型视觉编码器：OpenCLIP \(\ViT\text{-bigG}\)（14×14 patches，1.9B 参数）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=147">step 147</a>，对应 OpenCLIP 论文 <a href="https://arxiv.org/abs/2212.07143">arXiv:2212.07143</a>）。相比初代 LLaVA 的 304M \(\ViT\text{-L/14}\)，参数量扩大超过 6 倍，特征表达力显著增强。</li>
+      <li><strong>单层位置感知交叉注意力适配器（Position-Aware Vision-Language Adapter）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=148">step 148</a>）：仅含 <strong>1 层</strong>随机初始化的交叉注意力模块，使用 <strong>256 个可学习查询向量（Learnable Queries）</strong> 作为 Query、视觉编码器输出网格作为 Key/Value，并在 Query-Key 交互中显式注入<strong>二维绝对正弦位置编码（2D Positional Encodings）</strong>。无论输入是 \(224\times 224\)（256 patches）还是 \(448\times 448\)（1,024 patches），输出一律压缩为<strong>固定长度 256 个视觉词元</strong>！</li>
+      <li><strong>结构化视觉-定位特殊词元</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=149">step 149</a>）：在词表中显式加入 <code>&lt;img&gt;</code>/<code>&lt;/img&gt;</code>（界定图像边界，天然支持多图交错输入）、<code>&lt;ref&gt;</code>/<code>&lt;/ref&gt;</code>（标定指代短语）、<code>&lt;box&gt;</code>/<code>&lt;/box&gt;</code>（标定归一化到 \([0, 1000)\) 整数区间的左上/右下坐标 <code>(x1,y1),(x2,y2)</code>），让语言模型能像读写普通文字一样精确读写目标框！</li>
+    </ul>
+  </div>
+
+  <div class="note">
+    <span class="tag">细微笔误注记（对应讲稿 L199 / step 147）</span>
+    讲稿 <code>lecture_17.py</code> 第 199 行写作 <code>OpenCLIP's ViT-bigC (14x14 patches)</code>，其中 <code>bigC</code> 是一处轻微拼写笔误，所引用的论文 <a href="https://arxiv.org/abs/2212.07143">arXiv:2212.07143</a>（Cherti et al., 2022）及 Qwen-VL 原文中的准确型号是 <strong><code>ViT-bigG</code></strong>（“big Giant”，48 层、1664 隐藏维、约 <strong>1.9B</strong> 参数的巨型视觉 Transformer）。
+  </div>
+
+  <h3>1.1 位置感知交叉注意力：为何 1 层 256-Query 适配器比 12 层 Q-Former 更适合定位？</h3>
+
+  <p>在 Qwen-VL 的适配器中，设高分辨率图像（如 \(448\times 448\)）经 \(\ViT\text{-bigG/14}\) 输出 \(N_p = 32\times 32 = 1,024\) 个视觉特征 \(\mathbf{Z}_v \in \mathbb{R}^{1024 \times d_v}\)，适配器维护 \(M = 256\) 个可学习查询 \(\mathbf{Q}_0 \in \mathbb{R}^{256 \times d_{\text{lm}}}\)，并把二维空间正弦位置编码 \(\mathbf{P}_{2\text{D}}\) 直接加到 Key（以及对应压缩网格的 Query）上执行单层交叉注意力：</p>
+
+  <div class="formula">
+    \[\mathbf{H}_v \;=\; \operatorname{CrossAttn}\!\Bigl(\underbrace{\mathbf{Q}_0 + \mathbf{P}_{2\text{D}}^{(q)}}_{\text{Query } (256 \times d)},\;\; \underbrace{\mathbf{Z}_v \mathbf{W}_K + \mathbf{P}_{2\text{D}}^{(k)}}_{\text{Key } (1024 \times d)},\;\; \underbrace{\mathbf{Z}_v \mathbf{W}_V}_{\text{Value } (1024 \times d)}\Bigr) \;\in\; \mathbb{R}^{256 \times d_{\text{lm}}}\]
+    <small>对比模块 3 的 BLIP-2 Q-Former（12 层 BERT、仅 32 个查询、未显式绑定 2D 网格位置编码）：Qwen-VL 只用极轻量的 <strong>1 层</strong>交叉注意力，却将信息通道拓宽了 <strong>8 倍（256 vs 32）</strong>，并借助显式 \(\mathbf{P}_{2\text{D}}\) 强迫每个查询向量保留精确的 \((x, y)\) 空间坐标几何——这正是 Qwen-VL 能输出精准边界框 <code>&lt;box&gt;(750,0),(999,999)&lt;/box&gt;</code> 的关键前提！</small>
+  </div>
+
+  <h3>1.2 三阶段渐进训练编排与精确数据账本</h3>
+
+  <p>Qwen-VL 确立了一套影响深远的<strong>三阶段渐进训练（3-Stage Training）</strong>范式（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=150">step 150</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=156">step 156</a>）。请先对照下方课程原图 <code>images/qwen-vl-stages.png</code>，留意每个阶段“雪花（冻结）与火焰（解冻）”的精密切换逻辑：</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen-vl-stages.png" alt="Qwen-VL 3-stage training pipeline: Pretraining, Multi-task Pretraining, Supervised Finetuning">
+    <div class="diagram-cap">图 4-1：课程原图 <code>images/qwen-vl-stages.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=151">step 151</a>）。<strong>Stage 1（Pretraining）</strong>：低分辨率 \(224\times 224\) 海量弱图文对，<strong>冻结 QwenLM</strong>，训练 <code>ViT + CrossAttn</code>；<strong>Stage 2（Multi-task Pretraining）</strong>：拉升至高分辨率 \(448\times 448\) 多任务交错数据，<strong>全参解冻（ViT + CrossAttn + QwenLM）</strong>；<strong>Stage 3（Supervised Finetuning）</strong>：保持 \(448\times 448\) 对话指令数据，<strong>冻结 ViT</strong>，只训练 <code>CrossAttn + QwenLM</code>。</div>
+  </div>
+
+  <p><strong>请立刻对比 Qwen-VL 与 LLaVA 的 Stage 1 策略——你发现关键差异了吗？</strong> 初代 LLaVA 在 Stage 1 同时冻结了 ViT 和 LLM（只训投影器 \(\mathbf{W}\)），因为它的 Stage 1 只有 595K 图文对；而 Qwen-VL 在 Stage 1 <strong>放开训练了 1.9B 的 ViT 与 CrossAttn</strong>、只冻结 QwenLM！为什么？请看下方课程原图 <code>images/qwen-vl-stage1.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=153">step 153</a>）——Qwen-VL 的 Stage 1 喂入了从 <strong>50 亿（5B）</strong> 原始网络图文对中大浪淘沙清洗出的 <strong>14 亿（1.4B，保留率 28%）</strong> 中英双语图文对！数据量足足比 LLaVA 大了 <strong>2,350 倍</strong>：一方面足以把原本纯英文的 OpenCLIP \(\ViT\text{-bigG}\) 彻底驯化为中英双语视觉编码器而不怕过拟合；另一方面，海量网络 alt-text 噪声很大，必须把 <code>QwenLM</code> 用雪花死死冻住，避免低质短句把语言模型训笨！</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen-vl-stage1.png" alt="Qwen-VL Stage 1 pretraining dataset table: 5B original cleaned down to 1.4B (28%)">
+    <div class="diagram-cap">图 4-2：课程原图 <code>images/qwen-vl-stage1.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=153">step 153</a>）。Stage 1 预训练语料清洗账本：英文 8 大开源池（4.71B → 1.09B）与中文 2 大池（328M → 325M），总计从 <strong>5B 精炼至 1.4B（仅保留 28%）</strong>；注意 LAION-en 剔除了高达 86% 的噪声数据（仅留 14%），DataComp 仅留 21%，而中文语料占比达 22.7%（325M / 1.4B），奠定了 Qwen-VL 冠绝同代的中文多模态能力。</div>
+  </div>
+
+  <p>进入 <strong>Stage 2（多任务高分辨率预训练）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=154">step 154</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=155">step 155</a>），Qwen-VL 做了三件极具魄力的事：（1）将输入图像分辨率从 \(224\times 224\) 翻倍至 <strong>\(448\times 448\)</strong>（像素面积增至 4 倍，消除低分模糊）；（2）<strong>全模型参数解冻</strong>（含 QwenLM）；（3）精心构造了总计 <strong>76.8M</strong> 样本的 7 大高质量任务混合表（图 4-3 <code>images/qwen-vl-stage2.png</code>），其中仅 <strong>\(\OCR\) 数据就高达 24.8M（占比 32.3%）</strong>，三类定位（Grounding / Ref Grounding / Grounded Cap.）合计 <strong>20.9M（占比 27.2%）</strong>，并专门掺入 <strong>7.8M 纯文本自回归数据（占比 10.2%）</strong>防止全参解冻导致语言能力退化！</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen-vl-stage2.png" alt="Qwen-VL Stage 2 multi-task pretraining dataset table totaling 76.8M samples">
+    <div class="diagram-cap">图 4-3：课程原图 <code>images/qwen-vl-stage2.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=155">step 155</a>）。Stage 2 多任务预训练 7 大板块精准配比（合计 <strong>76.8M</strong> 样本）：Captioning 19.7M、VQA 3.6M、Grounding 3.5M（GRIT）、Ref Grounding 8.7M、Grounded Captioning 8.7M、OCR 24.8M（SynthDoG-en/zh + Common Crawl pdf &amp; HTML）、以及防语言遗忘的 Pure-text Autoregression 7.8M。</div>
+  </div>
+
+  <p>最后在 <strong>Stage 3（监督微调 SFT）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=156">step 156</a>），Qwen-VL 在约 350K 多轮对话、多图交错与定位指令数据上<strong>重新冻结 1.9B 的 ViT</strong>，仅微调适配器与 QwenLM（防止小规模对话数据破坏 ViT 刚刚学好的高分感知），诞生了能直接对话的 <code>Qwen-VL-Chat</code>。</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=143">step 143</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=144">step 144</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=145">step 145</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=146">step 146</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=147">step 147</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=148">step 148</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=149">step 149</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=150">step 150</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=151">step 151</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=152">step 152</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=153">step 153</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=154">step 154</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=155">step 155</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=156">step 156</a></div>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="sec-qwenvl-examples">2 · Qwen-VL 实战能力精读与“256-Token 压缩瓶”的致命隐忧</h2>
+
+  <p>在转向 Qwen2-VL 之前，请先用放大镜精读下面这张 Qwen-VL 实战能力展示图 <code>images/qwen-vl-examples.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=157">step 157</a>）。这 6 个面板既展现了 Qwen-VL 在 2023 年底令人惊叹的多面手实力，也悄悄藏着一条<strong>促成下一代 Qwen2-VL 革命的致命线索</strong>！</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen-vl-examples.png" alt="Qwen-VL six qualitative examples: box-conditioned QA, hospital sign OCR, multi-image city comparison, code debugging, Marvel hero grounding, abstract OCR">
+    <div class="diagram-cap">图 4-4：课程原图 <code>images/qwen-vl-examples.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=157">step 157</a>）。6 个实战场景一目了然：<strong>左上</strong>为中文边界框指代问答（<code>&lt;box&gt;(750,0),(999,999)&lt;/box&gt;</code> 精准锁定四位科技领袖最右侧的比尔·盖茨并追问穿着）；<strong>中上</strong>为中文医院楼层导览牌的跨语种英文问答（3F 手术室、4F 耳鼻喉科 otolaryngology）；<strong>右上</strong>为多图对比（重庆夜景 vs 北京天际线）；<strong>左下</strong>为 C 语言数组求最小值代码截图排错（一眼抓出 <code>int ans = 0</code> 应改为 <code>A[0]</code>！）；<strong>中下</strong>为漫威英雄密集大合照中精准画框定位 Spider-Man 与 Hulk；<strong>右下</strong>为整段学术论文摘要 \(\OCR\)。</div>
+  </div>
+
+  <div class="warn">
+    <span class="tag">火眼金睛 · 看看图 4-4 右下角那个暴露架构瓶颈的“单字母错误”！</span>
+    请放大细看图 4-4 <strong>右下角</strong>的论文摘要 \(\OCR\) 输出：整整十多行小字几乎一字不差，但 Qwen-VL 竟把自己论文的名字 <strong><code>Qwen-VL</code></strong> 和 <strong><code>Qwen-LM</code></strong> 全都认成了 <strong><code>Owen-VL</code></strong> 和 <strong><code>Owen-LM</code></strong>！为什么会这样？<br>
+    算一笔像素账你就懂了：整页密密麻麻的英文摘要被硬压缩进固定 <strong>\(448\times 448\)</strong> 分辨率后，又经过单层交叉注意力强制压缩进<strong>固定 256 个视觉词元</strong>（平均 1 个词元要承载整段摘要里的好几个单词！）。字母 <code>Q</code> 右下角那条不足 1 个像素宽的小尾巴，在 \(448\times 448 \to 256\text{ tokens}\) 的双重有损压缩下彻底灰飞烟灭，肉眼和 \(\ViT\) 都只能看到一个圆圈 <code>O</code>！<br>
+    更广义地说，固定分辨率 + 固定 256 词元瓶颈带来了<strong>三重结构性天花板</strong>：（1）极长文档、超宽表格、高清手机长截图根本装不下；（2）极小图片（如一条单行公式）也要浪费 256 个词元且被拉伸变形；（3）完全缺乏处理多帧变长视频的原生几何机制。于是，一年后的 <strong>Qwen2-VL</strong> 痛下决心，从视觉编码器到语言模型位置编码来了一场彻底的底层重写！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=157">step 157</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=158">step 158</a></div>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="sec-qwen2vl-dynres">3 · Qwen2-VL（2024）突破一：原生动态分辨率（Naive Dynamic Resolution）</h2>
+
+  <p>2024 年 9 月，Qwen 团队发表 <strong>Qwen2-VL</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=159">step 159</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=176">step 176</a>）。如果说初代 LLaVA 确立了“视觉编码器 + 投影器 + \(\LLM\)”的外形骨架，那么 <strong>Qwen2-VL 则定义了 2024–2026 现代前沿 \(\VLM\) 的内核几何规范</strong>——它提出的两大原创核心机制（<strong>Naive Dynamic Resolution</strong> 与 <strong>\(\MRoPE\)</strong>），迅速被后续 Qwen2.5-VL、Qwen3-VL 以及众多开源与闭源旗舰竞相吸收！</p>
+
+  <div class="paper-card" id="paper-qwen2vl">
+    <h3>Qwen2-VL: Enhancing Vision-Language Model's Perception of the World at Any Resolution</h3>
+    <div class="paper-meta"><span class="org">Alibaba Cloud / Qwen Team</span> · Peng Wang, Shuai Bai, Sinan Tan, Shijie Wang, Zhihao Fan, Jinze Bai, Keqin Chen, Xuejing Liu, Jialin Wang, Wenbin Ge, Yang Fan, Kai Dang, Mengfei Du, Xuancheng Ren, Rui Men, Dayiheng Liu, Chang Zhou, Jingren Zhou, Junyang Lin · 2024 · <a href="https://arxiv.org/abs/2409.12191">arXiv:2409.12191</a></div>
+    <div class="tldr">彻底抛弃固定分辨率裁剪与固定 256-Token 交叉注意力压缩，通过 <strong>675M 原生动态分辨率 \(\ViT\)（内置 2D-RoPE）+ \(2\times 2\) 空间 \(\MLP\) 合并层</strong>实现“像素面积决定词元数”的零割裂感知，并首创将头维度拆为 \((t, h, w)\) 三轴的<strong>多模态旋转位置编码（\(\MRoPE\)）</strong>，一举统一文本、任意长宽比图像与长达 20 分钟视频的时空几何！</div>
+
+    <h4>与初代 Qwen-VL 的代际架构跃迁</h4>
+    <ul>
+      <li><strong>视觉编码器</strong>：从 1.9B 固定分辨率 OpenCLIP \(\ViT\text{-bigG}\) 革新为 <strong>675M 原生动态分辨率 \(\ViT\)</strong>（初始化自 <strong>DFN</strong>，<a href="https://arxiv.org/abs/2309.17425">arXiv:2309.17425</a>；全系列 2B / 7B / 72B 共享同一套 675M 视觉底座，见 <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=162">step 162</a>，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=169">step 169</a>）。</li>
+      <li><strong>连接器</strong>：彻底废弃固定 256-Query 交叉注意力适配器，改用简洁高效的 <strong>\(2\times 2\) 空间 \(\MLP\) 合并器（Spatial Merger）</strong>，输出长度随输入图像像素面积动态线性伸缩，并由 <code>&lt;|vision_start|&gt;</code> 与 <code>&lt;|vision_end|&gt;</code> 包裹！</li>
+      <li><strong>视频统一编码</strong>：采用 <strong>3D 卷积块嵌入（Conv3D，时间深度为 2）</strong>将相邻两帧合并为一个三维时空块，默认按 <strong>2 fps</strong> 采样，单视频视觉词元上限 <strong>16,384 tokens</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=166">step 166</a>）。</li>
+      <li><strong>位置编码</strong>：在 \(\ViT\) 内部用 <strong>2D-RoPE</strong> 替代固定绝对位置编码；在 \(\LLM\) 内部将标准 1D-\(\RoPE\) 升级为 <strong>\(\MRoPE\)</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=167">step 167</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=168">step 168</a>）。</li>
+    </ul>
+  </div>
+
+  <div class="note">
+    <span class="tag">参数规模脉络厘清（对应讲稿 L217 / step 162）</span>
+    讲稿 L217 提到 <code>Visual encoder: larger ViT (675M)</code>——这里的“larger”是相对于多模态界常见的 \(\CLIP\;\ViT\text{-L/14}\)（304M）或 \(\SigLIP\;\text{SO400M}\)（400M）而言；而相比初代 Qwen-VL 笨重的 1.9B \(\ViT\text{-bigG}\)，675M 反而更加精干高效！因为高质量数据过滤（DFN）加上原生动态分辨率全图自注意力，让 675M 参数发挥出了远超旧 1.9B 固定分块编码器的视觉感知力。
+  </div>
+
+  <h3>3.1 原生动态分辨率如何工作？把课程原图里的 5 笔账全算明白！</h3>
+
+  <p>仔细观察下方这张堪称经典教科书插图的课程原图 <code>images/qwen2-vl-architecture.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=163">step 163</a>）——在同一条输入序列中，Qwen2-VL 一口气同时塞进了 <strong>3 张分辨率天差地别的图片</strong>（一张高 8204px 的网页长图、一条高 28px 的小公式条、一张 700×1260 的宽幅风景照）外加 <strong>1 段 16 秒的帆船视频</strong>，全部按<strong>原生分辨率（Native Resolution Input）</strong>零切片、零拉伸、零黑边填充地直接送进视觉编码器！</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen2-vl-architecture.png" alt="Qwen2-VL Naive Dynamic Resolution architecture processing 11427, 8, 1125 image tokens and 2208 video tokens natively">
+    <div class="diagram-cap">图 4-5：课程原图 <code>images/qwen2-vl-architecture.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=163">step 163</a>）。原生动态分辨率的视觉震撼：<strong>Picture 1</strong>（<code>8204×1092</code> 长博客截图）自动分配 <strong>11,427 tokens</strong>；<strong>Picture 2</strong>（<code>28×224</code> 单行公式）仅用 <strong>8 tokens</strong>；<strong>Picture 3</strong>（<code>700×1260</code> 风景照）分配 <strong>1,125 tokens</strong>；<strong>Video 1</strong>（<code>16s, 336×644</code> 帆船视频）分配 <strong>2,208 tokens</strong>——词元数量严格按有效像素面积按需分配！</div>
+  </div>
+
+  <p>这些看似神奇的数字（<code>66</code>、<code>11427</code>、<code>8</code>、<code>1125</code>、<code>2208</code>）是怎么精确算出来的？核心机制只需两步：</p>
+  <ol>
+    <li><strong>Patch 切分 + \(\ViT\) 内部 2D-RoPE</strong>：输入图像高 \(H\)、宽 \(W\) 先微调至 28 的整数倍，再按 \(p = 14\) 切分为 \(\frac{H}{14} \times \frac{W}{14}\) 个视觉块，直接打包为变长序列送入内置 <strong>2D-RoPE</strong> 的 675M \(\ViT\) 中执行全局（或窗口）自注意力——整张图的上下左右视觉块可以在 \(\ViT\) 内部直接交互，绝不存在 AnyRes 的切片缝隙！</li>
+    <li><strong>\(2\times 2\) 空间 \(\MLP\) 合并器（\(28\times 28\) 宏块压缩）</strong>：离开 \(\ViT\) 后，每相邻 \(2\times 2 = 4\) 个 \(14\times 14\) 视觉块（恰好对应原图 <strong>\(28\times 28\) 像素</strong>！）在通道维拼接，再过一个 2 层 \(\MLP\) 压成 <strong>1 个视觉词元</strong>送给 \(\LLM\)，首尾各包 1 个 <code>&lt;|vision_start|&gt;</code> 与 <code>&lt;|vision_end|&gt;</code> 边界词元！</li>
+  </ol>
+
+  <div class="formula">
+    \[N_{\text{vis}}^{\text{img}}(H, W) \;=\; \frac{H}{28} \times \frac{W}{28}, \qquad N_{\text{total}}^{\text{img}}(H, W) \;=\; \frac{H}{28} \times \frac{W}{28} + 2, \qquad N_{\text{vis}}^{\text{vid}}(T_f, H, W) \;=\; \frac{T_f}{2} \times \frac{H}{28} \times \frac{W}{28}\]
+    <small><strong>逐一验算讲稿 L220（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=165">step 165</a>）与图 4-5 中的全部 5 个真实算例</strong>——每一笔都严丝合缝，分毫不差！</small>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>输入样例（来源）</th><th>原生尺寸 \((H \times W)\) 或帧数</th><th>\(\ViT/14\) 原始 Patch 数</th><th>\(2\times 2\) 合并后视觉词元</th><th>含首尾界标总词元</th></tr></thead>
+      <tbody>
+        <tr><td><strong>讲稿标准例</strong>（L220，<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=165">step 165</a>）</td><td>\(224 \times 224\)</td><td>\(16 \times 16 = 256\)</td><td>\(8 \times 8 = \mathbf{64}\)</td><td>\(64 + 2 = \mathbf{66\text{ tokens}}\)</td></tr>
+        <tr><td><strong>Picture 1</strong>（图 4-5 长网页截图）</td><td>\(8204 \times 1092\)</td><td>\(586 \times 78 = 45,708\)</td><td>\(293 \times 39 = \mathbf{11,427}\)</td><td>\(11,427 + 2 = 11,429\)</td></tr>
+        <tr><td><strong>Picture 2</strong>（图 4-5 单行数学公式）</td><td>\(28 \times 224\)</td><td>\(2 \times 16 = 32\)</td><td>\(1 \times 8 = \mathbf{8}\)</td><td>\(8 + 2 = 10\)</td></tr>
+        <tr><td><strong>Picture 3</strong>（图 4-5 风景照）</td><td>\(700 \times 1260\)</td><td>\(50 \times 90 = 4,500\)</td><td>\(25 \times 45 = \mathbf{1,125}\)</td><td>\(1,125 + 2 = 1,127\)</td></tr>
+        <tr><td><strong>Video 1</strong>（图 4-5 16s 帆船视频）</td><td>\(16\text{ 帧} \times 336 \times 644\)（3D 步长 \(2\)）</td><td>\(8 \times 24 \times 46 = 8,832\)</td><td>\(8 \times 12 \times 23 = \mathbf{2,208}\)</td><td>\(2,208 + 2 = 2,210\)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>为了彻底看清视觉分辨率处理的完整演进史，下面这张原创对比图将三代范式放在同一把尺子下做一次终极对决：</p>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 398" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="三代视觉分辨率范式对比：固定分辨率 vs AnyRes 网格切片 vs Qwen2-VL 原生动态分辨率">
+  <defs>
+    <marker id="arr-m4a-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a1522c"/>
+    </marker>
+    <marker id="arr-m4a-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+    </marker>
+    <marker id="arr-m4a-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+  </defs>
+
+  <rect width="860" height="398" rx="8" fill="#faf8f3"/>
+  <text x="430" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">三代视觉分辨率处理范式终极演进：以同一张“极扁公式 (28×224)”与“宽幅图 (700×1260)”为例</text>
+  <text x="430" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">从“削足适履”的固定裁剪，到“打补丁”的正方形网格切片，最终抵达“量体裁衣”的原生动态分辨率</text>
+
+  <!-- Row 1: Generation 1 Fixed Resize & Crop (CLIP / LLaVA v1 / Qwen-VL) -->
+  <rect x="20" y="56" width="820" height="98" rx="8" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+  <rect x="20" y="56" width="150" height="98" rx="8" fill="#fbf0e5"/>
+  <rect x="162" y="56" width="8" height="98" fill="#fbf0e5"/>
+  <text x="95" y="92" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#a1522c">第一代：固定分辨率</text>
+  <text x="95" y="110" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#4d4736">LLaVA v1 / Qwen-VL</text>
+  <text x="95" y="128" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#a1522c">224² / 336² / 448²</text>
+
+  <!-- Illustration Gen 1 -->
+  <rect x="188" y="88" width="96" height="16" rx="2" fill="#e5dfd0" stroke="#78705d" stroke-width="1"/>
+  <text x="236" y="100" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" fill="#2a251d">28×224 公式</text>
+  <line x1="292" y1="96" x2="332" y2="96" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr-m4a-warn)"/>
+  <text x="312" y="88" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.5" fill="#a1522c">强行拉伸</text>
+
+  <rect x="338" y="69" width="72" height="72" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.2"/>
+  <text x="374" y="101" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#a1522c">变形方框</text>
+  <text x="374" y="116" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" fill="#78705d">固定 256 tok</text>
+
+  <line x1="416" y1="105" x2="452" y2="105" stroke="#a1522c" stroke-width="1.5" marker-end="url(#arr-m4a-warn)"/>
+  <text x="462" y="86" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#a1522c">致命缺陷：严重畸变 + 信息坍缩</text>
+  <text x="462" y="105" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#4d4736">• 长图/大文档被压成马赛克（Qwen-VL 把 Qwen 认成 Owen）</text>
+  <text x="462" y="122" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#4d4736">• 小公式被迫占满 256/576 tokens，宽高比完全扭曲</text>
+  <text x="462" y="139" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#4d4736">• 固定 ViT 绝对位置编码无法外推到任意形状</text>
+
+  <!-- Row 2: Generation 2 Grid Tiling (LLaVA-NeXT / OneVision AnyRes) -->
+  <rect x="20" y="166" width="820" height="98" rx="8" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+  <rect x="20" y="166" width="150" height="98" rx="8" fill="#faf4e1"/>
+  <rect x="162" y="166" width="8" height="98" fill="#faf4e1"/>
+  <text x="95" y="202" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#9c7a2a">第二代：网格切片</text>
+  <text x="95" y="220" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#4d4736">LLaVA-OneVision</text>
+  <text x="95" y="238" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#9c7a2a">Higher-AnyRes</text>
+
+  <!-- Illustration Gen 2: 2x3 grid + global -->
+  <rect x="188" y="185" width="96" height="54" rx="3" fill="#f3efe5" stroke="#9c7a2a" stroke-width="1"/>
+  <line x1="220" y1="185" x2="220" y2="239" stroke="#9c7a2a" stroke-width="0.9" stroke-dasharray="3,2"/>
+  <line x1="252" y1="185" x2="252" y2="239" stroke="#9c7a2a" stroke-width="0.9" stroke-dasharray="3,2"/>
+  <line x1="188" y1="212" x2="284" y2="212" stroke="#9c7a2a" stroke-width="0.9" stroke-dasharray="3,2"/>
+  <text x="236" y="254" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.4" fill="#78705d">切分为 a×b 独立方格</text>
+
+  <line x1="292" y1="212" x2="332" y2="212" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#arr-m4a-gold)"/>
+
+  <rect x="338" y="180" width="32" height="32" rx="2" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+  <rect x="374" y="180" width="32" height="32" rx="2" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+  <rect x="338" y="216" width="32" height="32" rx="2" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1"/>
+  <rect x="374" y="216" width="32" height="32" rx="2" fill="#f0edf8" stroke="#605690" stroke-width="1"/>
+  <text x="390" y="236" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8" font-weight="700" fill="#605690">全局</text>
+
+  <line x1="416" y1="215" x2="452" y2="215" stroke="#9c7a2a" stroke-width="1.5" marker-end="url(#arr-m4a-gold)"/>
+  <text x="462" y="196" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#9c7a2a">阶段突破：高分可读，但仍有“补丁感”</text>
+  <text x="462" y="215" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#4d4736">• 各切片在 ViT 内相互隔离，跨边界文字/物体被割裂</text>
+  <text x="462" y="232" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#4d4736">• 极扁公式仍被黑边填充进 384²（浪费 729 tokens）</text>
+  <text x="462" y="249" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#4d4736">• 必须额外拼接全局缩略图与双线性池化来补救</text>
+
+  <!-- Row 3: Generation 3 Naive Dynamic Resolution (Qwen2-VL) -->
+  <rect x="20" y="276" width="820" height="106" rx="8" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.8"/>
+  <rect x="20" y="276" width="150" height="106" rx="8" fill="#e9f2ee"/>
+  <rect x="162" y="276" width="8" height="106" fill="#e9f2ee"/>
+  <text x="95" y="314" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#1f5a4c">第三代：原生动态</text>
+  <text x="95" y="332" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#1f5a4c">Qwen2-VL</text>
+  <text x="95" y="350" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.6" fill="#4d4736">2D-RoPE + 2×2 MLP</text>
+
+  <!-- Illustration Gen 3: Native strips without padding -->
+  <rect x="188" y="294" width="96" height="14" rx="2" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="236" y="304" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.2" font-weight="700" fill="#1f5a4c">1×8 = 8 tokens</text>
+
+  <rect x="188" y="318" width="96" height="50" rx="3" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="236" y="341" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" font-weight="700" fill="#1f5a4c">25×45 = 1,125 tok</text>
+  <text x="236" y="356" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="8.2" fill="#4d4736">整图原生无切缝</text>
+
+  <line x1="292" y1="329" x2="332" y2="329" stroke="#1f5a4c" stroke-width="1.7" marker-end="url(#arr-m4a-teal)"/>
+
+  <rect x="338" y="292" width="74" height="74" rx="6" fill="#1f5a4c"/>
+  <text x="375" y="318" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700" fill="#ffffff">675M ViT</text>
+  <text x="375" y="335" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.5" fill="#faf4e1">+ 2D-RoPE</text>
+  <text x="375" y="352" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.2" fill="#e9f2ee">2×2 Merge</text>
+
+  <line x1="416" y1="329" x2="452" y2="329" stroke="#1f5a4c" stroke-width="1.7" marker-end="url(#arr-m4a-teal)"/>
+  <text x="462" y="304" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#1f5a4c">终极范式：零畸变、零切缝、按面积计费</text>
+  <text x="462" y="324" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#2a251d">• 任意长宽比原生直入：小公式仅 8 tok，8204px 长页给 11,427 tok</text>
+  <text x="462" y="342" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#2a251d">• 全图块在 ViT 内部直接双向自注意力，彻底消灭边界割裂</text>
+  <text x="462" y="360" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.6" fill="#1f5a4c">• 配合 LLM 端 M-RoPE，完整把 2D/3D 空间拓扑传入语言模型！</text>
+</svg>
+    <div class="diagram-cap">图 4-6：视觉分辨率处理的三代架构演进对比。原生动态分辨率（Naive Dynamic Resolution）不仅消灭了固定裁剪的细节坍缩与 AnyRes 的黑边浪费，还让 \(\ViT\) 内部保持了整幅画面的空间连贯性——词元预算像水一样精准贴合每一张图的真实信息面积！</div>
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=159">step 159</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=160">step 160</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=161">step 161</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=162">step 162</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=163">step 163</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=164">step 164</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=165">step 165</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=166">step 166</a></div>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="sec-mrope">4 · Qwen2-VL 突破二：多模态三维旋转位置编码（\(\MRoPE\)）完整数学推导</h2>
+
+  <p>当你用原生动态分辨率把一张 \(H_g \times W_g\) 网格的图像，或一段 \(T_g \times H_g \times W_g\) 的视频，按行优先（row-major）展平送入语言模型解码器时，一个极其棘手的几何矛盾立刻引爆了：</p>
+  <p>标准 \(\LLM\) 使用的是一维旋转位置编码 <strong>1D-\(\RoPE\)</strong>——每个词元只有一个标量位置索引 \(m \in \{0, 1, 2, \dots\}\)。这意味着在一张宽度为 \(W_g = 45\) 的风景照（图 4-5 中的 Picture 3）里，正上方和正下方紧贴在一起的两个视觉块 \((h, w)\) 与 \((h+1, w)\)，在一维索引上竟被硬生生隔开了 <strong>45 步</strong>！更要命的是，下一张图的宽度可能变成了 \(W_g = 39\) 或 \(W_g = 8\)，每换一张图，垂直相邻像素的 1D 距离就会完全随机跳变！而在视频里，同一空间位置在不同时刻 \((t, h, w)\) 与 \((t+1, h, w)\) 更隔开了整整 \(H_g \cdot W_g\) 步——\(\LLM\) 根本无从分辨谁在谁上面、谁在谁下一帧！</p>
+
+  <p>为了在<strong>完全不破坏预训练纯文本 \(\LLM\) 权重</strong>的前提下，赋予语言模型原生感知 1D 文本、2D 图像与 3D 视频三维时空坐标的能力，Qwen2-VL 提出了惊艳整个多模态界的 <strong>\(\MRoPE\)（Multimodal Rotary Position Embedding）</strong>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=167">step 167</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=168">step 168</a>）！先仔细看下面这张课程原图 <code>images/qwen2-vl-mrope.png</code>：</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen2-vl-mrope.png" alt="Qwen2-VL Multimodal Rotary Position Embedding (M-RoPE) showing 3D coordinates for video frames and diagonal coordinates for text">
+    <div class="diagram-cap">图 4-7：课程原图 <code>images/qwen2-vl-mrope.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=168">step 168</a>）。<strong>左侧</strong>是一段 3 帧、每帧 \(3\times 4\) 网格的戴贝雷帽柴犬视频，每个视觉词元携带三维坐标 \((t, h, w)\)：第 0 帧为 <code>(0,0,0)..(0,2,3)</code>，第 1 帧为 <code>(1,0,0)..(1,2,3)</code>，第 2 帧为 <code>(2,0,0)..(2,2,3)</code>；<strong>中间</strong>紧随其后的文本 <em>“This video features a dog, specifically a Shiba ...”</em>，每个词元携带三个完全相等的坐标 <code>(4,4,4), (5,5,5), (6,6,6), ...</code>；<strong>右侧</strong>展示了将头维度切分为三段连续区块 <code>(Time, height, width)</code> 分别施加旋转编码的结构！</div>
+  </div>
+
+  <h3>4.1 从 1D-\(\RoPE\) 到 3D-\(\MRoPE\) 的完整数学推导</h3>
+
+  <p>回顾标准 1D-\(\RoPE\)：对于单个注意力头的查询向量 \(\mathbf{q} \in \mathbb{R}^{d_h}\)（设 \(d_h\) 为偶数，共 \(M = d_h / 2\) 对二维旋转子空间），第 \(k\) 对维度 \((2k, 2k+1)\) 在标量位置 \(m\) 上旋转的角度为 \(m \theta_k\)，其中基频按几何级数递减：</p>
+
+  <div class="formula">
+    \[\theta_k \;=\; b^{-2k / d_h}, \qquad k \in \{0, 1, \dots, M-1\}, \qquad \mathbf{R}^{(2)}(\alpha) \;=\; \begin{pmatrix} \cos \alpha &amp; -\sin \alpha \\ \sin \alpha &amp; \cos \alpha \end{pmatrix}\]
+    <small>在 Qwen2 / Qwen2-VL 中，注意力头维度通常为 \(d_h = 128\)（即 \(M = 64\) 对旋转频率），旋转底数 \(b = 10^6\)。随着下标 \(k\) 从 \(0\) 增至 \(63\)，角频率 \(\theta_k\) 从 \(1.0\)（高频短波，捕捉局部精细相对位置）指数衰减至 \(10^{-6}\)（低频长波，捕捉超长程全局位置）。</small>
+  </div>
+
+  <p><strong>\(\MRoPE\) 的神来之笔在于：不再用同一个标量 \(m\) 去旋转全部 \(M\) 对维度，而是把这 \(M\) 对维度划分为三个互不相交的连续子区间——时间块 \(\mathcal{I}_T\)、高度块 \(\mathcal{I}_H\)、宽度块 \(\mathcal{I}_W\)</strong>（满足 \(|\mathcal{I}_T| + |\mathcal{I}_H| + |\mathcal{I}_W| = M\)；例如 Qwen2-VL 中 \(64 = \mathbf{16} + \mathbf{24} + \mathbf{24}\)，对应 \(32 + 48 + 48 = 128\) 维）！给每个词元赋予一个三维位置元组 \(\mathbf{p} = (t, h, w)\)，则 \(\MRoPE\) 的分块对角正交旋转矩阵为：</p>
+
+  <div class="formula">
+    \[\mathbf{R}_{\MRoPE}(t, h, w) \;=\; \operatorname{diag}\!\Bigl(\;\underbrace{\mathbf{R}^{(2)}(t\theta_0),\dots,\mathbf{R}^{(2)}(t\theta_{m_t-1})}_{\text{时间轴 }\mathcal{I}_T\;(16\text{ 对})},\;\; \underbrace{\mathbf{R}^{(2)}(h\theta_{m_t}),\dots,\mathbf{R}^{(2)}(h\theta_{m_t+m_h-1})}_{\text{高度轴 }\mathcal{I}_H\;(24\text{ 对})},\;\; \underbrace{\mathbf{R}^{(2)}(w\theta_{m_t+m_h}),\dots,\mathbf{R}^{(2)}(w\theta_{M-1})}_{\text{宽度轴 }\mathcal{I}_W\;(24\text{ 对})}\;\Bigr)\]
+    <small>现在计算位置 \(\mathbf{p}_q = (t_q, h_q, w_q)\) 的查询向量 \(\mathbf{q}\) 与位置 \(\mathbf{p}_k = (t_k, h_k, w_k)\) 的键向量 \(\mathbf{k}\) 经 \(\MRoPE\) 旋转后的点积——利用二维旋转矩阵的正交性 \(\mathbf{R}^{(2)}(\alpha)^{\top}\mathbf{R}^{(2)}(\beta) = \mathbf{R}^{(2)}(\beta - \alpha)\)，我们立即得到一个无比优美的<strong>三维相对位置可分定理</strong>：</small>
+  </div>
+
+  <div class="formula">
+    \[\bigl\langle \mathbf{R}_{\MRoPE}(\mathbf{p}_q)\mathbf{q},\; \mathbf{R}_{\MRoPE}(\mathbf{p}_k)\mathbf{k} \bigr\rangle \;=\; \sum_{j \in \mathcal{I}_T} \mathbf{q}_j^{\top}\mathbf{R}^{(2)}\!\bigl((t_k - t_q)\theta_j\bigr)\mathbf{k}_j \;+\; \sum_{j \in \mathcal{I}_H} \mathbf{q}_j^{\top}\mathbf{R}^{(2)}\!\bigl((h_k - h_q)\theta_j\bigr)\mathbf{k}_j \;+\; \sum_{j \in \mathcal{I}_W} \mathbf{q}_j^{\top}\mathbf{R}^{(2)}\!\bigl((w_k - w_q)\theta_j\bigr)\mathbf{k}_j\]
+    <small>注意力分数严格且独立地依赖三个物理相对位移：<strong>时间差 \(\Delta t = t_k - t_q\)</strong>、<strong>垂直位移 \(\Delta h = h_k - h_q\)</strong> 与 <strong>水平位移 \(\Delta w = w_k - w_q\)</strong>！而且整个计算完全复用现有 FlashAttention 与 RoPE 融合算子，推理阶段几乎<strong>零额外 FLOPs 开销</strong>！</small>
+  </div>
+
+  <h3>4.2 三模态坐标赋值规则与图 4-7 中“(4, 4, 4)”的绝妙细节</h3>
+
+  <p>这套公式最令人拍案叫绝的地方在于它如何用同一把数学钥匙无缝兼容三种模态（设当前模态区块的起始偏移量为 \(p_0\)）：</p>
+  <ol>
+    <li><strong>纯文本（1D Text）</strong>：强制令三轴坐标完全相同，即 \((t, h, w) = (p, p, p)\)。代入上面的分块旋转矩阵，所有 \(M\) 对维度的旋转角恰好变成 \(p\theta_0, p\theta_1, \dots, p\theta_{M-1}\)——<strong>与预训练纯文本 Qwen2 使用的标准 1D-\(\RoPE\) 逐位完全恒等！</strong>这意味着你可以直接加载百亿参数纯文本 Qwen2 权重作为初始化，第 0 步在纯文本上的困惑度 <strong>零损耗</strong>！</li>
+    <li><strong>静态图像（2D Image，合并网格 \(H_g \times W_g\)）</strong>：整张图属于同一瞬间，故时间轴锁定为常数 \(t = p_0\)；高度坐标 \(h \in \{p_0, \dots, p_0 + H_g - 1\}\) 与宽度坐标 \(w \in \{p_0, \dots, p_0 + W_g - 1\}\) 分别忠实记录每个视觉词元的二维网格行号与列号！无论图像宽度是 8 还是 293，垂直相邻像素的位移恒为 \((\Delta t, \Delta h, \Delta w) = (0, 1, 0)\)，水平相邻恒为 \((0, 0, 1)\)！</li>
+    <li><strong>动态视频（3D Video，时空网格 \(T_g \times H_g \times W_g\)）</strong>：时间轴随帧组递增 \(t \in \{p_0, \dots, p_0 + T_g - 1\}\)，每一帧内部的 \(h, w\) 仍按二维空间网格分布。同一物体在连续两帧同一像素位置的位移恒为 \((1, 0, 0)\)——空间位移为零、时间位移恰好为 1！</li>
+    <li><strong>跨模态衔接法则（揭秘图 4-7 文本为何从 <code>(4, 4, 4)</code> 起跳！）</strong>：一段多模态内容结束后，下一段模态的起始位置 \(p_{\text{next}}\) 取前一段所有词元在三轴上的<strong>最大坐标加 1</strong>：
+      \[p_{\text{next}} \;=\; \max\!\bigl(t_{\max},\; h_{\max},\; w_{\max}\bigr) + 1\]
+      回头检查图 4-7 左侧的柴犬视频！该视频时间轴 \(t \in \{0, 1, 2\}\)（\(t_{\max}=2\)），高度轴 \(h \in \{0, 1, 2\}\)（\(h_{\max}=2\)），宽度轴 \(w \in \{0, 1, 2, 3\}\)（\(w_{\max}=3\)）。因此 \(\max(2, 2, 3) + 1 = \mathbf{4}\)，紧接在视频后的英文单词 <em>“This”</em> 便从 <strong><code>(4, 4, 4)</code></strong> 开始单调递增（<code>(5, 5, 5), (6, 6, 6), ...</code>）！这种设计还附带一个惊人的副产品：36 个视频词元（\(3\times 3\times 4\)）只消耗了 <strong>4 个位置 ID 跨度</strong>（而非 1D-\(\RoPE\) 下的 36 个！），大幅压缩了长视频的有效位置跨度，天然增强了长上下文外推能力！
+    </li>
+  </ol>
+
+  <div class="diagram-box">
+<svg viewBox="0 0 860 404" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="M-RoPE 三维坐标赋值与注意力头维度三分块机制图解">
+  <defs>
+    <marker id="arr-m4b-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+    </marker>
+    <marker id="arr-m4b-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+    </marker>
+  </defs>
+
+  <rect width="860" height="404" rx="8" fill="#faf8f3"/>
+  <text x="430" y="25" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="14" font-weight="700" fill="#2a251d">Qwen2-VL 多模态三维旋转位置编码（M-RoPE）坐标赋值与头维度切分图解</text>
+  <text x="430" y="42" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" fill="#78705d">一套旋转核统一 1D 文本（t=h=w）、2D 图像（t 恒定）与 3D 视频（t,h,w 独立步进），位置跨度大幅压缩</text>
+
+  <!-- Top panel: 3-Modality Coordinate Assignment -->
+  <rect x="20" y="56" width="820" height="178" rx="8" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+  <text x="36" y="76" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">上：同一序列中“视频 → 文本”的 M-RoPE 三维坐标 (t, h, w) 分配（精确还原图 4-7 柴犬算例）</text>
+
+  <!-- Video Frame 0 (2x3 simplified visual + explicit 3x4 note) -->
+  <rect x="36" y="92" width="168" height="122" rx="6" fill="#f0edf8" stroke="#605690" stroke-width="1.2"/>
+  <text x="120" y="109" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#605690">Frame t = 0（3×4 网格）</text>
+  <!-- 3x2 grid sample cells -->
+  <rect x="46" y="118" width="70" height="24" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.8"/>
+  <text x="81" y="134" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(0, 0, 0)</text>
+  <rect x="124" y="118" width="70" height="24" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.8"/>
+  <text x="159" y="134" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(0, 0, 3)</text>
+
+  <rect x="46" y="148" width="70" height="24" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.8"/>
+  <text x="81" y="164" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(0, 1, 0)</text>
+  <rect x="124" y="148" width="70" height="24" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.8"/>
+  <text x="159" y="164" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(0, 1, 3)</text>
+
+  <rect x="46" y="178" width="70" height="24" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.8"/>
+  <text x="81" y="194" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(0, 2, 0)</text>
+  <rect x="124" y="178" width="70" height="24" rx="3" fill="#ffffff" stroke="#605690" stroke-width="0.8"/>
+  <text x="159" y="194" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(0, 2, 3)</text>
+
+  <!-- Arrow t=0 -> t=2 -->
+  <line x1="208" y1="153" x2="244" y2="153" stroke="#605690" stroke-width="1.6" stroke-dasharray="3,2" marker-end="url(#arr-m4b-violet)"/>
+  <text x="226" y="144" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#605690">t=1..</text>
+
+  <!-- Video Frame 2 -->
+  <rect x="248" y="92" width="168" height="122" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.2"/>
+  <text x="332" y="109" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10" font-weight="700" fill="#1f5a4c">Frame t = 2（末帧）</text>
+  <rect x="258" y="118" width="70" height="24" rx="3" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.8"/>
+  <text x="293" y="134" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(2, 0, 0)</text>
+  <rect x="336" y="118" width="70" height="24" rx="3" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.8"/>
+  <text x="371" y="134" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(2, 0, 3)</text>
+
+  <rect x="258" y="148" width="70" height="24" rx="3" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.8"/>
+  <text x="293" y="164" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(2, 1, 0)</text>
+  <rect x="336" y="148" width="70" height="24" rx="3" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.8"/>
+  <text x="371" y="164" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(2, 1, 3)</text>
+
+  <rect x="258" y="178" width="70" height="24" rx="3" fill="#ffffff" stroke="#1f5a4c" stroke-width="0.8"/>
+  <text x="293" y="194" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#2a251d">(2, 2, 0)</text>
+  <rect x="336" y="178" width="70" height="24" rx="3" fill="#faf4e1" stroke="#a1522c" stroke-width="1.3"/>
+  <text x="371" y="194" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" font-weight="700" fill="#a1522c">(2, 2, 3)</text>
+
+  <!-- Transition arrow to Text -->
+  <line x1="420" y1="153" x2="508" y2="153" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-m4b-teal)"/>
+  <rect x="424" y="114" width="80" height="30" rx="4" fill="#fbf0e5" stroke="#a1522c" stroke-width="0.9"/>
+  <text x="464" y="127" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.4" font-weight="700" fill="#a1522c">max(2,2,3)+1</text>
+  <text x="464" y="139" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="700" fill="#a1522c">= 4 !</text>
+
+  <!-- Text Tokens Panel -->
+  <rect x="514" y="92" width="310" height="122" rx="6" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.2"/>
+  <text x="669" y="111" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.2" font-weight="700" fill="#9c7a2a">后续 1D 文本词元（退化为恒等 1D-RoPE）</text>
+
+  <rect x="528" y="124" width="86" height="44" rx="5" fill="#ffffff" stroke="#9c7a2a" stroke-width="1"/>
+  <text x="571" y="142" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">"This"</text>
+  <text x="571" y="159" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" font-weight="700" fill="#1f5a4c">(4, 4, 4)</text>
+
+  <rect x="626" y="124" width="86" height="44" rx="5" fill="#ffffff" stroke="#9c7a2a" stroke-width="1"/>
+  <text x="669" y="142" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">"video"</text>
+  <text x="669" y="159" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" font-weight="700" fill="#1f5a4c">(5, 5, 5)</text>
+
+  <rect x="724" y="124" width="86" height="44" rx="5" fill="#ffffff" stroke="#9c7a2a" stroke-width="1"/>
+  <text x="767" y="142" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">"features"</text>
+  <text x="767" y="159" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="9.2" font-weight="700" fill="#1f5a4c">(6, 6, 6)</text>
+
+  <text x="669" y="192" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.3" fill="#5c4d22">36 个视频词元仅消耗 4 个位置跨度，天然压缩长序列外推压力！</text>
+  <text x="669" y="207" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#78705d">（若输入为 2D 静态图片，只需固定 t = 0，h/w 按网格递增即可）</text>
+
+  <!-- Bottom panel: Head Dimension Contiguous Partition & Preview of Qwen3-VL Interleaved MRoPE -->
+  <rect x="20" y="248" width="820" height="142" rx="8" fill="#ffffff" stroke="#d5cbb6" stroke-width="1.2"/>
+  <text x="36" y="269" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#2a251d">下：注意力头维度（d_h = 128，64 对旋转频率）在 Qwen2-VL 中的三分块分配与频带伏笔</text>
+
+  <!-- Bar total width = 768px (x=46..814), 64 pairs -> 12px per pair -->
+  <!-- Temporal: 16 pairs = 192px (x=46..238) -->
+  <rect x="46" y="284" width="192" height="38" rx="4" fill="#605690"/>
+  <text x="142" y="301" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">时间轴 T（16 对 / 32 维）</text>
+  <text x="142" y="316" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#f0edf8">[t, t, t, t, ...] · 高频区</text>
+
+  <!-- Height: 24 pairs = 288px (x=242..530) -->
+  <rect x="242" y="284" width="286" height="38" rx="4" fill="#1f5a4c"/>
+  <text x="385" y="301" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">高度轴 H（24 对 / 48 维）</text>
+  <text x="385" y="316" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#e9f2ee">[h, h, h, h, ...] · 中频区</text>
+
+  <!-- Width: 24 pairs = 288px (x=532..814) -->
+  <rect x="532" y="284" width="282" height="38" rx="4" fill="#4f7c91"/>
+  <text x="673" y="301" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="700" fill="#ffffff">宽度轴 W（24 对 / 48 维）</text>
+  <text x="673" y="316" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#ffffff">[w, w, w, w, ...] · 低频区</text>
+
+  <!-- Frequency spectrum axis under bar -->
+  <line x1="46" y1="334" x2="814" y2="334" stroke="#a49a83" stroke-width="1.2"/>
+  <text x="46" y="348" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#605690">k=0 (θ=1.0 极高频/短波)</text>
+  <text x="430" y="348" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9" fill="#78705d">RoPE 旋转频率 θ_k = b^(-2k/d_h) 指数衰减 →</text>
+  <text x="814" y="348" text-anchor="end" font-family="ui-monospace, Menlo, monospace" font-size="8.8" fill="#4f7c91">k=63 (θ=10^-6 极低频/长波)</text>
+
+  <!-- Foreshadowing callout -->
+  <rect x="46" y="357" width="768" height="24" rx="4" fill="#fbf0e5" stroke="#d5cbb6" stroke-width="0.9"/>
+  <text x="430" y="373" text-anchor="middle" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="600" fill="#a1522c">衔接模块 5 伏笔：连续分块 [t t t | h h h | w w w] 导致时间轴挤在高频、缺乏长视频所需的低频长波 → Qwen3-VL 将升级为交错排布 [t h w t h w ...]！</text>
+</svg>
+    <div class="diagram-cap">图 4-8：\(\MRoPE\) 完整机理图解。<strong>上</strong>：精确还原图 4-7 柴犬视频到文本的坐标过渡（\(\max(2,2,3)+1=4\)），展示三维坐标如何天然保真空间相邻关系并压缩长视频的位置跨度；<strong>下</strong>：展示 Qwen2-VL 对头维度 64 对频率的连续三分块（<code>16T + 24H + 24W</code>），同时直观揭示这一设计在超长视频频谱分布上的隐藏短板——为下一模块 Qwen3-VL 的 <strong>Interleaved MRoPE</strong> 埋下精准伏笔！</div>
+  </div>
+
+  <div class="insight">
+    <span class="tag">深度预告 · 从 Qwen2-VL 连续 M-RoPE 到 Qwen3-VL 交错 M-RoPE</span>
+    看懂图 4-8 下半部分的频带分布，你就提前参透了模块 5 的一大核心创新！在 \(\RoPE\) 中，低频长波（大 \(k\)）负责衰减缓慢的<strong>远距离语义依赖</strong>，而高频短波（小 \(k\)）负责剧烈震荡的<strong>局部精细相对距离</strong>。Qwen2-VL 把时间轴 \(T\) 全部塞进连续的高频段、把宽度轴 \(W\) 全部塞进低频段，导致在长达数十分钟甚至数小时的超长视频中，时间轴缺少低频长波来稳定记忆远古帧，而宽度轴又缺少高频短波来分辨相邻细小字符！在下一模块中，<strong>Qwen3-VL</strong> 只需把连续排布 <code>[t t t t h h h h w w w w]</code> 改成<strong>交错排布（Interleaved MRoPE）</strong> <code>[t h w t h w t h w ...]</code>，让三条轴均匀共享高、中、低全频带，立刻补齐了最后一块拼图！
+  </div>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=167">step 167</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=168">step 168</a></div>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="sec-qwen2vl-train">5 · DFN 初始化、三阶段训练与 Qwen2-VL 九大实战能力全景</h2>
+
+  <h3>5.1 强强联手初始化（Qwen2 + DFN）与 1.4T 规模三阶段训练</h3>
+
+  <p>在参数初始化上，Qwen2-VL 的语言基座继承了 <strong>Qwen2</strong>（2B / 7B / 72B），视觉编码器则从 <strong>DFN（Data Filtering Networks，Fang et al., 2023，<a href="https://arxiv.org/abs/2309.17425">arXiv:2309.17425</a>）</strong> 预训练权重初始化（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=169">step 169</a>）。DFN 是苹果与华盛顿大学提出的“用小型质量过滤网络从海量网络数据中精筛出顶尖图文对来训练 \(\CLIP\)”的典范之作——相比原始噪声充斥的 LAION-5B，经 DFN 过滤训出的 \(\ViT\) 以更小参数量（675M）实现了更强的零样本与细粒度感知。</p>
+
+  <p>训练流程上，Qwen2-VL 承袭并精炼了 Qwen-VL 的三阶段渐进架构，但将数据规模拉升到了 <strong>1.4 万亿（1.4T）多模态预训练词元</strong>级别（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=170">step 170</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=173">step 173</a>）。下表对比了两代 Qwen-VL 家族的完整配置与三阶段冻结策略：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>对比维度</th><th>Qwen-VL（2023.08）</th><th>Qwen2-VL（2024.09）</th></tr></thead>
+      <tbody>
+        <tr><td><strong>视觉编码器</strong></td><td>OpenCLIP \(\ViT\text{-bigG/14}\)（1.9B，固定绝对 PE）</td><td>DFN 初始化 <strong>675M \(\ViT\)/14</strong>（内置 <strong>2D-RoPE</strong> + 3D 视频块）</td></tr>
+        <tr><td><strong>分辨率机制</strong></td><td>固定 224²（Stage 1）→ 固定 448²（Stage 2/3）</td><td><strong>原生动态分辨率（Naive Dynamic Resolution）</strong></td></tr>
+        <tr><td><strong>连接器 / 词元数</strong></td><td>1 层交叉注意力 + 2D PE → <strong>固定 256 tokens</strong></td><td><strong>2×2 空间 \(\MLP\) 合并器</strong> → 动态 \((H/28)\times(W/28) + 2\) tokens</td></tr>
+        <tr><td><strong>语言基座与 PE</strong></td><td>Qwen-7B（标准 1D-\(\RoPE\)）</td><td>Qwen2（2B / 7B / 72B）+ <strong>三维 \(\MRoPE\)</strong></td></tr>
+        <tr><td><strong>Stage 1 训练</strong></td><td>1.4B 弱图文对；<strong>冻结 LLM</strong>，训 ViT + Adapter</td><td><strong>600B tokens</strong> 图文/OCR/知识；<strong>仅训 ViT（+ Merger）</strong>，冻结 Qwen2 LLM</td></tr>
+        <tr><td><strong>Stage 2 训练</strong></td><td>76.8M 448px 多任务；<strong>全参解冻</strong></td><td><strong>800B tokens</strong> 多图/视频/OCR/VQA/纯文本；<strong>全参解冻</strong>（累计 1.4T）</td></tr>
+        <tr><td><strong>Stage 3 训练</strong></td><td>~350K 对话指令；<strong>冻结 ViT</strong>，训 Adapter + LLM</td><td>ChatML 多模态指令与视频/Agent SFT；<strong>冻结 ViT</strong>，训 LLM（+ Merger）</td></tr>
+        <tr><td><strong>视频支持</strong></td><td>原生不支持长视频</td><td>2 fps 采样，上限 <strong>16,384 tokens</strong>，支持长达 <strong>20 分钟</strong>视频理解</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>5.2 全能实战能力全景图精读（<code>images/qwen2-vl-capabilities.png</code>）</h3>
+
+  <p>经过原生动态分辨率、\(\MRoPE\) 与 1.4T 词元三阶段锻造，Qwen2-VL 交出了一份在 2024 年底震撼开源界与闭源界的九大能力答卷（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=174">step 174</a>–<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=175">step 175</a>）。请细读下方课程原图 <code>images/qwen2-vl-capabilities.png</code>，看看每一项惊艳表现背后分别由哪项核心技术撑腰：</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen2-vl-capabilities.png" alt="Qwen2-VL nine capabilities showcase: General Chat, Video Understanding, Grounding, Multilingual OCR, Long Document Understanding, Math and Code, Live Chat, Formula Recognition, Function Calling and UI Interaction">
+    <div class="diagram-cap">图 4-9：课程原图 <code>images/qwen2-vl-capabilities.png</code>（<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=175">step 175</a>）。围绕 Qwen2-VL 中心放射出九大真实场景展示，涵盖通用视觉计数、多轮太空站视频对话、精准目标框定位、13 语种同页 \(\OCR\)、<code>1792×14400</code> 超长文档解析、算法题截图写 Python 代码、实时摄像头解手写一元二次方程、密集学术公式转 LaTeX，以及跨越感知边界的<strong>工具调用（Function Calling）</strong>与<strong>安卓手机 UI 交互智能体</strong>！</div>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead><tr><th>能力模块（图 4-9 实景）</th><th>图中精确演示案例</th><th>背后的核心技术支撑</th></tr></thead>
+      <tbody>
+        <tr><td><strong>1. General Chat（通用对话）</strong></td><td>从上到下逐层盘点 9 块彩色编号积木（1–9）的颜色与数字</td><td>2D-RoPE + \(\MRoPE\) 精准维持上下左右空间序</td></tr>
+        <tr><td><strong>2. Video Understanding（视频理解）</strong></td><td>多轮对话解析空间站宇航员失重悬浮视频，并追问宇航员服装颜色</td><td>3D 卷积帧组 + 2 fps / 16,384 词元上限 + \(\MRoPE\) 时间轴（最长支持 20 分钟视频）</td></tr>
+        <tr><td><strong>3. Grounding（精准定位）</strong></td><td>航拍停车场找红车：输出 <code>&lt;|object_ref_start|&gt;the red car&lt;|object_ref_end|&gt;&lt;|box_start|&gt;(701,331),(869,675)&lt;|box_end|&gt;</code></td><td>继承 Qwen-VL 结构化定位词元并升级坐标精度</td></tr>
+        <tr><td><strong>4. Multilingual OCR（多语种识字）</strong></td><td>一页文档同时混排 <strong>13 种语言</strong>（中、英、日、法、葡、西、德、俄、意、波兰、希腊、越南、哈萨克语），全部准确识别并标明语种</td><td>原生动态分辨率无损保真微小字符字形 + DFN/多语种海量 \(\OCR\) 数据</td></tr>
+        <tr><td><strong>5. Long Document（超长文档）</strong></td><td>直接读懂分辨率高达 <strong><code>1792 × 14400</code></strong> 的超长问答网页截图，准确回答视频理解限制问题</td><td>原生动态分辨率彻底碾压固定 448² 与 6×6 AnyRes 网格上限</td></tr>
+        <tr><td><strong>6. Math &amp; Code（数学与编程）</strong></td><td>看懂网页上的 LeetCode 算法题 “Snake in Matrix” 截图，直接写出可运行 Python 类实现</td><td>高清文字零漏字阅读 + Qwen2 强大代码推理底盘</td></tr>
+        <tr><td><strong>7. Live Chat（实时交互）</strong></td><td>通过实时摄像头读取白板上手写二次方程 \(x^2 + 2x = 8\)，一步步因式分解求出 \(x = -4\) 或 \(x = 2\)</td><td>低延迟动态词元 + 数学符号推理</td></tr>
+        <tr><td><strong>8. Formula Recognition（公式解析）</strong></td><td>将整页密集排版的数学论文定理与求和公式完整转录为标准 LaTeX 源码</td><td>高像素密度不压缩，根治 Qwen-VL “Qwen→Owen” 类字形混淆</td></tr>
+        <tr><td><strong>9. Beyond：Function Calling &amp; UI Agent</strong></td><td>① 看懂国航 <code>CA1723</code> 杭州→北京航班截图，自动触发 <code>weather_hour24({"area": "北京"})</code> 查目的地天气；② 在安卓手机多步点击 Google 搜索圣地亚哥美食餐厅</td><td>视觉感知 + 坐标点击输出 + 工具调用与多步规划的闭环融合</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>走到这里，我们完整见证了视觉注入大语言模型从 2023 到 2024 的三级跳：<strong>LLaVA（极简线性投影）→ LLaVA-OneVision（Higher-AnyRes 与三模态平衡）→ Qwen2-VL（原生动态分辨率 + 连续 \(\MRoPE\)）</strong>。那么，站在 2025–2026 的最前沿，<strong>Qwen3-VL（235B-A22B \(\MoE\)、256K 上下文、Interleaved MRoPE、DeepStack 多层视觉注入与平方根归一化损失）</strong>又是如何在 Qwen2-VL 的肩膀上再攀巅峰的？敬请步入下一模块（模块 5）！</p>
+
+  <div class="steps-line">对照讲座：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=169">step 169</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=170">step 170</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=171">step 171</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=172">step 172</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=173">step 173</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=174">step 174</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=175">step 175</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=176">step 176</a></div>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="sec-misconceptions">6 · 三大高频认知误区</h2>
+
+  <div class="warn">
+    <span class="tag">误区一：“Qwen2-VL 的 224×224 图像经 ViT/14 和 2×2 合并后有 (224/28)² = 64 个视觉词元，所以讲稿 L220 说它产生 66 个词元一定是算错了。”</span>
+    <strong>恰好相反，讲稿的 <code>66 tokens</code> 严丝合缝地计入了多模态界标词元！</strong>在 Qwen2-VL 的实际输入序列中，每一张图像或每一段视频在经过 \(2\times 2\) 空间 \(\MLP\) 合并之后，都会在首尾各包裹一个特殊控制词元 <code>&lt;|vision_start|&gt;</code> 和 <code>&lt;|vision_end|&gt;</code>，用来明确告知 \(\LLM\) 视觉流形与文本流形的切换边界。因此对于 \(224\times 224\) 图像：\(16\times 16 = 256\) 个 \(14\times 14\) patch \(\xrightarrow{2\times 2\text{ 合并}}\) <strong>64 个视觉词元</strong> \(+ 2\) 个界标词元 \(= \mathbf{66\text{ tokens}}\)！
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区二：“\(\MRoPE\) 既然把注意力头维度拆分成了时间、高度、宽度三部分，那么把预训练纯文本 Qwen2 的权重直接拿来换上 \(\MRoPE\) 时，纯文本位置编码就会错乱，必须先用大量纯文本重新预热。”</span>
+    <strong>完全不会错乱——在纯文本上 \(\MRoPE\) 与标准 1D-\(\RoPE\) 逐 bit 数学恒等！</strong>原因在于 \(\MRoPE\) 为纯文本第 \(p\) 个词元分配的是对角坐标 \((t, h, w) = (p, p, p)\)。代入分块旋转矩阵 \(\mathbf{R}_{\MRoPE}(p, p, p)\)，时间块旋转 \(p\theta_0, \dots, p\theta_{15}\)、高度块旋转 \(p\theta_{16}, \dots, p\theta_{39}\)、宽度块旋转 \(p\theta_{40}, \dots, p\theta_{63}\)——合起来恰好就是对全部 64 对频率施加 \(p\theta_k\) 的标准 1D-\(\RoPE\)！这种“对既有模态零破坏的严格退化兼容性”，正是工程级位置编码设计的典范。
+  </div>
+
+  <div class="warn">
+    <span class="tag">误区三：“既然 Qwen-VL 用的是 1.9B 参数的巨型 ViT-bigG，而 Qwen2-VL 换成了只有 675M 参数的 ViT，说明 Qwen2-VL 为了省推理成本牺牲了视觉编码器能力。”</span>
+    <strong>把“参数量”错当成了“视觉感知分辨率与表征效率”！</strong>Qwen-VL 的 1.9B \(\ViT\text{-bigG}\) 受限于两道枷锁：（1）只能接收固定 \(448\times 448\) 分辨率；（2）输出还要被 1 层交叉注意力硬压缩进固定 256 个词元。而 Qwen2-VL 的 675M \(\ViT\) 初始化自经过高质量数据过滤的 <strong>DFN</strong>，且内部换装 <strong>2D-RoPE</strong> 支持原生任意动态分辨率 + 无损 \(2\times 2\) 合并输出（遇到高清文档可轻松吐出数千甚至上万个视觉词元），视觉信息带宽比旧模型扩大了几十倍，因此在文档、\(\OCR\)、数学与视频基准上全面碾压了 1.9B 的前辈！
+  </div>
+
+  <!-- ==================== 7 Quiz ==================== -->
+  <h2 id="sec-quiz">7 · 分层自测题</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. 【架构演进对比 · 三代适配器与压缩瓶颈】从信息带宽与空间保真度的视角，对比 <strong>BLIP-2 Q-Former（32 queries）</strong>、<strong>Qwen-VL 位置感知交叉注意力（256 queries + 2D PE）</strong>与 <strong>Qwen2-VL \(2\times 2\) 空间 \(\MLP\) 合并器（动态长度）</strong>，并结合图 4-4 中 Qwen-VL 将 <code>Qwen-VL</code> 误识为 <code>Owen-VL</code> 的案例，解释为什么固定词元压缩方案在密集 \(\OCR\) 任务上必然撞墙。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        1. <strong>带宽与空间保真三阶跃迁</strong>：<br>
+        &nbsp;&nbsp;• <em>BLIP-2 Q-Former</em>：12 层重型网络强行压成 <strong>32 个</strong>无显式 2D 坐标绑定的查询向量，信息瓶颈极窄，几乎无法胜任密集文字阅读与目标框定位；<br>
+        &nbsp;&nbsp;• <em>Qwen-VL Adapter</em>：减负为 <strong>1 层</strong>交叉注意力，查询数扩大 8 倍至 <strong>256 个</strong>，并显式注入 <strong>2D 正弦位置编码</strong>，成功解锁中英双语 \(\OCR\) 与 <code>&lt;box&gt;</code> 定位；<br>
+        &nbsp;&nbsp;• <em>Qwen2-VL 2×2 Spatial Merger</em>：彻底放弃固定长度压缩，每个 \(28\times 28\) 像素块独立映射为 1 个视觉词元，词元数严格正比于图像有效面积。<br>
+        2. <strong>“Qwen → Owen” 误识的物理根源</strong>：一整页高密度学术摘要包含上千个字符，强行缩放到 \(448\times 448\) 并压缩进固定 <strong>256 tokens</strong> 后，平均每个词元要编码 4–6 个字符的字形信息，字母 <code>Q</code> 底部极细的斜笔划在采样与交叉注意力加权平均中被彻底抹平，退化为 <code>O</code>；唯有让视觉词元数随像素面积动态扩展（如 Qwen2-VL），才能从根本上根治超密文字与公式的细节失真。
+      </div>
+    </details>
+
+    <details>
+      <summary>2. 【精确算术 · Qwen2-VL 原生动态分辨率图文与视频词元核算】按 Qwen2-VL 规则（patch \(14\times 14\)，\(2\times 2\) 空间合并即 \(28\times 28\) 宏块，图像首尾加 2 个界标词元；视频 3D 时间块深度为 2、默认采样 2 fps、上限 16,384 视觉词元）：(a) 一张 \(1400 \times 840\) 的科研图表会产生多少个视觉词元与总词元？(b) 一段 <strong>2 分钟（120 秒）</strong>、单帧分辨率为 \(280 \times 448\) 的教学视频，按 2 fps 采样后会产生多少个视觉词元？是否超过 16,384 上限？若要处理一段 <strong>20 分钟</strong>、相同帧分辨率的视频且严格不超 16,384 词元，系统必须采取哪两种降维策略之一？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>\(1400\times 840\) 图表</strong>：
+        \[N_{\text{vis}} = \frac{1400}{28} \times \frac{840}{28} = 50 \times 30 = \mathbf{1,500\text{ 视觉词元}}, \qquad N_{\text{total}} = 1,500 + 2 = \mathbf{1,502\text{ tokens}}\]
+        (b) <strong>2 分钟视频（2 fps，\(280\times 448\)）</strong>：<br>
+        • 采样总帧数：\(T_f = 120\text{ s} \times 2\text{ fps} = 240\) 帧；<br>
+        • 3D 时间步数（相邻 2 帧合一）：\(T_g = 240 / 2 = 120\) 步；<br>
+        • 单步空间词元数：\((280/28) \times (448/28) = 10 \times 16 = 160\) tokens；<br>
+        • 总视觉词元数：\(120 \times 160 = \mathbf{19,200\text{ tokens}} &gt; 16,384\)（已超出 16,384 上限！）。<br>
+        • <strong>20 分钟视频（\(10\times\) 时长）的两种合规缩放策略</strong>：① <em>动态下调单帧空间分辨率</em>（这是 Qwen2-VL 的默认策略：固定总预算 \(16,384\) 反推每帧像素上限，使每帧空间词元压缩至 \(\lfloor 16384 / 1200 \rfloor \approx 13\) tokens 或更常见地与降帧率联调）；② <em>降低采样帧率 fps</em>（例如降至 \(0.5\text{ fps}\) 得 600 帧 \(\to T_g=300\)，单帧分得 \(\sim 54\) tokens），在时间密度与单帧清晰度间按需权衡。
+      </div>
+    </details>
+
+    <details>
+      <summary>3. 【数学推导 · \(\MRoPE\) 跨模态衔接与相对位置证明】假设一条多模态输入依次包含：<strong>文本 A</strong>（3 个词元，起始位置 0）→ <strong>静态图片 B</strong>（合并后网格高 \(H_g = 5\)、宽 \(W_g = 8\)）→ <strong>文本 C</strong>（2 个词元）。(a) 严格写出文本 A、图片 B 四个角点（左上、右上、左下、右下）以及文本 C 两个词元的精确 \(\MRoPE\) 三维坐标 \((t, h, w)\)；(b) 证明在图片 B 内部，任意两个垂直相邻的视觉词元 \((h, w)\) 与 \((h+1, w)\) 之间的注意力旋转角差只取决于高度块 \(\mathcal{I}_H\)，与图片宽度 \(W_g\) 完全无关！</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>逐段三维坐标分配</strong>：<br>
+        • <em>文本 A（3 tokens）</em>：<code>(0,0,0)</code>、<code>(1,1,1)</code>、<code>(2,2,2)</code>，最大坐标为 2，故图片 B 起始偏移 \(p_0 = 2 + 1 = \mathbf{3}\)；<br>
+        • <em>图片 B（静态图 \(t \equiv 3\)，\(h \in \{3..7\}\)，\(w \in \{3..10\}\)）</em>：<br>
+        &nbsp;&nbsp;- 左上角：<code>(3, 3, 3)</code>；右上角：<code>(3, 3, 10)</code>；<br>
+        &nbsp;&nbsp;- 左下角：<code>(3, 7, 3)</code>；右下角：<code>(3, 7, 10)</code>；<br>
+        • <em>文本 C（2 tokens）</em>：图片 B 的三轴最大值为 \(\max(3, 7, 10) = 10\)，故文本 C 从 \(10 + 1 = \mathbf{11}\) 起跳：<code>(11, 11, 11)</code>、<code>(12, 12, 12)</code>！（注意：图片 B 共有 \(5\times 8 = 40\) 个视觉词元，却仅占用了 \(10 - 3 + 1 = 8\) 个位置 ID 跨度！）<br>
+        (b) <strong>垂直相邻旋转角差证明</strong>：设两词元坐标为 \(\mathbf{p}_1 = (3, h, w)\) 与 \(\mathbf{p}_2 = (3, h+1, w)\)，相对位移为 \((\Delta t, \Delta h, \Delta w) = (0, 1, 0)\)。代入 \(\MRoPE\) 相对内积公式：时间块与宽度块旋转矩阵均为 \(\mathbf{R}^{(2)}(0) = \mathbf{I}_2\)（无相对旋转），仅有高度块 \(j \in \mathcal{I}_H\) 产生严格恒定的旋转 \(\mathbf{R}^{(2)}(\theta_j)\)，表达式中完全不含 \(W_g\)——从而彻底解决了 1D-\(\RoPE\) 中垂直距离随图片宽度剧烈漂移的顽疾！
+      </div>
+    </details>
+
+    <details>
+      <summary>4. 【频谱洞察 · 预见 Qwen3-VL 的 Interleaved MRoPE】在 Qwen2-VL 中，\(d_h = 128\)（64 对旋转频率）被连续切分为前 16 对（\(k=0..15\)）分配给时间 \(T\)、中间 24 对（\(k=16..39\)）分配给高度 \(H\)、后 24 对（\(k=40..63\)）分配给宽度 \(W\)，其中 \(\theta_k = (10^6)^{-2k/128}\)。(a) 计算时间轴 \(T\) 所拥有的<strong>最小角频率（最长波长）</strong>与宽度轴 \(W\) 所拥有的<strong>最大角频率（最短波长）</strong>分别是多少？(b) 据此解释这种连续分块在“超长视频时间定位”与“超宽图表水平细粒度分辨”上分别会遇到什么频谱缺陷，以及如何用最简单的一行索引重排彻底修复它？</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>临界角频率计算</strong>：<br>
+        • 时间轴 \(T\) 占用 \(k \in [0, 15]\)，其最小角频率在 \(k = 15\)：\(\theta_{15} = 10^{-6 \times 30 / 128} = 10^{-1.406} \approx \mathbf{0.0392\text{ rad/step}}\)（对应最大周期仅 \(2\pi / 0.0392 \approx \mathbf{160}\) 个时间步！一旦视频超过几百个时间步，时间轴的全部 16 对频率都会陷入高频周期混叠，缺乏平缓单调衰减的远程低频分量！）；<br>
+        • 宽度轴 \(W\) 占用 \(k \in [40, 63]\)，其最大角频率在 \(k = 40\)：\(\theta_{40} = 10^{-6 \times 80 / 128} = 10^{-3.75} \approx \mathbf{1.78 \times 10^{-4}\text{ rad/step}}\)（相邻两个水平像素 \(\Delta w = 1\) 的旋转角不足 \(0.01^{\circ}\)，极其迟钝，缺少高频短波来锐利区分紧邻字符的水平先后顺序！）。<br>
+        (b) <strong>一行索引重排修复（直通模块 5 Qwen3-VL Interleaved MRoPE）</strong>：把连续分块 <code>[t,t,..., h,h,..., w,w,...]</code> 改为<strong>交错分配（Interleaved）</strong> <code>[t, h, w, t, h, w, ...]</code>！这样时间、高度、宽度三条轴都能同时覆盖从 \(k \approx 0\)（极高频精细局部辨别）到 \(k \approx 63\)（极低频超长程稳定记忆）的完整频谱！
+      </div>
+    </details>
+
+    <details>
+      <summary>5. 【系统与训练诊断 · 两代 Qwen-VL 三阶段策略对比】观察表 5-1 中 Qwen-VL 与 Qwen2-VL 的三阶段训练：二者都在 <strong>Stage 3（指令微调 SFT）选择重新冻结 ViT</strong>，而只在 <strong>Stage 2（大规模多任务预训练）放开全模型参数</strong>。请分析：(a) 为什么 Stage 2 必须全参解冻，而 Stage 3 却要重新把 ViT 冻起来？(b) 如果你要把一个开源 7B Qwen2-VL 微调成“医院放射科高清 CT 影像诊断专精模型”（只有 15K 份医生标注报告，但 CT 纹理与自然图像分布差异极大），你会沿用 Stage 3 冻结 ViT 还是改用 LLaVA-OneVision 式的差分小学习率解冻 ViT？请给出权衡理由。</summary>
+      <div class="answer">
+        <span class="tag">参考解答</span>
+        (a) <strong>Stage 2 全参解冻 vs Stage 3 冻结 ViT 的深层权衡</strong>：<br>
+        &nbsp;&nbsp;• <em>Stage 2（76.8M / 800B tokens）</em>数据量极大、任务极其多元（高分 \(\OCR\)、密集定位、视频、VQA、纯文本），需要同时调整 \(\ViT\)（学会高分文字/图表/视频时空特征）与 \(\LLM\)（深度适应大规模视觉词元分布），全参解冻既能大幅抬升能力上限，又有海量数据兜底不至于过拟合；<br>
+        &nbsp;&nbsp;• <em>Stage 3（SFT）</em>的数据量比 Stage 2 小 2–3 个数量级，主要教模型“如何按人类偏好的对话格式、推理风格与工具调用模板作答”。此时视觉感知底座已高度成熟，冻结 \(\ViT\) 一方面节省显存与反向传播算力，另一方面严防小规模指令数据让通用视觉表征发生灾难性漂移。<br>
+        (b) <strong>医疗 CT 领域迁移（15K 样本）的工程抉择</strong>：由于医疗灰度 CT 影像的纹理统计分布、病灶微结构与自然 RGB 照片存在显著<strong>域偏移（Domain Shift）</strong>，如果完全冻结 ViT，视觉编码器可能根本提取不出毫米级肺结节或毛玻璃影特征；但 15K 样本又太小，不能像 Stage 2 那样全速猛训 ViT。最佳方案是借鉴 LLaVA-OneVision 的<strong>温和解冻 + 差分学习率（或视觉端 LoRA）</strong>：给 ViT 施加极低学习率（如 \(\eta_{\text{vit}} \approx 1\text{--}2\times 10^{-6}\)，为 \(\LLM\) 学习率的 \(1/5\text{--}1/10\)）或仅在 ViT 顶层叠加低秩适配器，同时掺入少量通用高质量图像/文本回放数据，在适应医学影像特征的同时避免小样本过拟合！
+      </div>
+    </details>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_03.html"><span class="dir">← 上一模块</span>3 · 视觉指令微调演进：LLaVA 与 LLaVA-OneVision（AnyRes 与跨模态迁移）</a>
+    <a class="next" href="module_05.html"><span class="dir">下一模块 →</span>5 · 前沿多模态巅峰：Qwen3-VL（Interleaved MRoPE、DeepStack 与 256K）</a>
+  </div>
+</div></main>
+</body>
+</html>

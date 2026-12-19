@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块 5 · 前沿多模态巅峰：Qwen3-VL（Interleaved MRoPE、DeepStack 与 256K） · CS336 Lecture 17</title>
+<link rel="stylesheet" href="style.css">
+<script src="math.js"></script>
+<script defer src="vendor/tex-svg.js"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><a href="index.html">CS336 · L17</a><span>多模态模型：视觉编码、VLM 与原生全模态</span></div>
+  <nav>
+    <a href="index.html">⌂ 总览与路线</a>
+    <div class="nav-group">第一部分 · 多模态基石与对比视觉表征（CLIP &amp; SigLIP）</div>
+    <a href="module_01.html">1 · 多模态全景与视觉对比表征基石：CLIP 深度剖析</a>
+    <a href="module_02.html">2 · 从 Softmax 到 Sigmoid：SigLIP、WebLI 与分布式对比优化</a>
+    <div class="nav-group">第二部分 · 视觉注入大语言模型：LLaVA 与 Qwen-VL 家族演进</div>
+    <a href="module_03.html">3 · 视觉指令微调演进：LLaVA 与 LLaVA-OneVision（AnyRes 与跨模态迁移）</a>
+    <a href="module_04.html">4 · 动态分辨率与三维位置编码：Qwen-VL 与 Qwen2-VL（M-RoPE）</a>
+    <a href="module_05.html" class="active">5 · 前沿多模态巅峰：Qwen3-VL（Interleaved MRoPE、DeepStack 与 256K）</a>
+    <div class="nav-group">第三部分 · 原生全模态（Omni）与全讲总复盘</div>
+    <a href="module_06.html">6 · 迈向原生全模态：Chameleon、VQ-VAE、训练稳定性与全讲总复盘</a>
+  </nav>
+  <div class="foot">Stanford CS336<br>Language Models From Scratch<br>Spring 2026 · Lecture 17<br><a href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=1">可执行 trace · 235 步</a><br><a href="../site/index.html">L1</a> · <a href="../site_l2/index.html">L2</a> · <a href="../site_l3/index.html">L3</a> · <a href="../site_l4/index.html">L4</a> · <a href="../site_l5/index.html">L5</a> · <a href="../site_l6/index.html">L6</a> · <a href="../site_l7/index.html">L7</a> · <a href="../site_l8/index.html">L8</a> · <a href="../site_l9/index.html">L9</a> · <a href="../site_l10/index.html">L10</a> · <a href="../site_l11/index.html">L11</a> · <a href="../site_l12/index.html">L12</a> · <a href="../site_l13/index.html">L13</a> · <a href="../site_l14/index.html">L14</a> · <a href="../site_l15/index.html">L15</a> · <a href="../site_l16/index.html">L16</a></div>
+</aside>
+
+<main><div class="content">
+
+  <div class="kicker">MODULE 5 · 第二部分（下）· 当代开源视觉语言模型巅峰剖析</div>
+  <h1>前沿多模态巅峰：Qwen3-VL（Interleaved M-RoPE、DeepStack 与 256K）</h1>
+  <p class="lede">在模块 4 中，Qwen2-VL 用原生动态分辨率（Naive Dynamic Resolution）与三维多模态旋转位置编码（\(\MRoPE\)）打破了切块拼接的牢笼。然而，当视觉语言模型从“看懂单张图、几秒短视频”冲向“<strong>原生 256K 超长上下文、数小时长视频精确定位、2D/3D 空间与具身推理、GUI 操作系统智能体，并在 235B-A22B \(\MoE\) 尺度上正面硬刚 Gemini 2.5 Pro、GPT-5 与 Claude Opus 4.1</strong>”时，上一代配方暴露出四道隐蔽却致命的架构裂缝：连续分块 \(\MRoPE\) 导致的<strong>频谱偏斜</strong>、位置编码硬塞真实时间导致的<strong>长视频漂移</strong>、朴素按 token 平均损失导致的<strong>长视频梯度淹没</strong>，以及视觉特征仅在 Layer 0 一次性灌入导致的<strong>细粒度信号衰减</strong>。本模块严格沿 <code>qwen3_vl()</code>（<code>lecture_17.py</code> L236–L266，steps 177–202），逐一用严密数学推导与逐像素原图剖析拆解 <strong>Qwen3-VL</strong> 的四大定向手术、<strong>SigLIP-2</strong> 视觉底座、<strong>四阶段 8K → 32K → 256K 预训练</strong>与<strong>长思维链后训练</strong>，并完整复盘其 SOTA 评测全景。</p>
+
+  <div class="page-toc">
+    <div class="toc-title">本页内容</div>
+    <ol>
+      <li><a href="#sec-overview">Qwen3-VL 架构全景、Qwen-3 Dense/MoE 底座与 SigLIP-2 视觉编码器（Steps 177–185）</a></li>
+      <li><a href="#sec-mrope">定向创新 ① · Interleaved \(\MRoPE\)：从频谱垄断到三轴全频段均衡的严格数学证明（Steps 186–187）</a></li>
+      <li><a href="#sec-timestamps">定向创新 ② · 显式文本视频时间戳：把物理时钟从位置编码中解放出来（Step 188）</a></li>
+      <li><a href="#sec-sqrt-loss">定向创新 ③ · 平方根归一化逐 Token 损失：长视频与短文本梯度平衡的几何中点（Step 189）</a></li>
+      <li><a href="#sec-deepstack">定向创新 ④ · DeepStack 跨层视觉注入：零序列膨胀的多尺度特征融合（Steps 190–191）</a></li>
+      <li><a href="#sec-training">四阶段 256K 预训练、长思维链后训练与 SOTA 榜单全景逐项精读（Steps 192–201）</a></li>
+      <li><a href="#sec-quiz">分层自测题（5 题 · 频谱数学、损失权重、DeepStack 机制与架构诊断）</a></li>
+    </ol>
+  </div>
+
+  <!-- ==================== SECTION 1 ==================== -->
+  <h2 id="sec-overview">1 · Qwen3-VL 架构全景、Qwen-3 底座与 SigLIP-2 视觉编码器</h2>
+
+  <p>如果说模块 3 的 LLaVA 回答了“如何把视觉特征插进语言模型”，模块 4 的 Qwen2-VL 回答了“如何优雅地支持任意分辨率与视频”，那么 2025 年末发布的 <strong>Qwen3-VL</strong>（<a href="https://arxiv.org/abs/2511.21631">arXiv:2511.21631</a>）回答的则是更高维度的问题：<strong>当一个视觉语言模型真正迈向 235B 级稀疏混合专家（\(\MoE\)）与 256K 原生长上下文，并试图把视觉理解、长文档 \(\OCR\)、3D 具身空间感知、STEM 视觉数学推理与跨平台 GUI 智能体全部合一时，哪些“看起来微不足道”的底层细节会成为决定成败的胜负手？</strong></p>
+
+  <div class="paper-card" id="paper-qwen3vl">
+    <h3>论文精读卡 · Qwen3-VL Technical Report</h3>
+    <div class="paper-meta"><span class="org">Alibaba Qwen Team</span> · Shuai Bai, Yuxuan Cai, Ruizhe Chen, Keqin Chen, Xionghui Chen, Zesen Cheng 等（Qwen Team）· 2025 · <a href="https://arxiv.org/abs/2511.21631">arXiv:2511.21631</a></div>
+    <div class="tldr">核心定位：当前开源 \(\VLM\) 的工程巅峰——以 <strong>Qwen-3 Dense 与 \(\MoE\) 家族（最高 235B 总参 / 22B 激活参数，<code>235B-A22B</code>）</strong>为语言底座、原生支持 <strong>256K 上下文</strong>，视觉端升级至 <strong>SigLIP-2</strong>，并以四项精准外科手术（<strong>Interleaved \(\MRoPE\)</strong>、<strong>显式文本时间戳</strong>、<strong>平方根归一化逐 token 损失</strong>、<strong>DeepStack 跨层视觉融合</strong>）配合 <strong>2.17T token 四阶段预训练 + Long-\(\CoT\) \(\SFT\)/蒸馏/\(\RL\)</strong>，在文档 \(\OCR\)、2D/3D 空间定位、GUI 智能体与视觉数学基准上全面逼近乃至反超 Gemini 2.5 Pro、GPT-5 与 Claude Opus 4.1。</div>
+
+    <h4>一、三大骨架升级一览</h4>
+    <ul>
+      <li><strong>语言底座规模化（Qwen-3 Dense &amp; \(\MoE\)，steps 181–183）</strong>：全面切换至 Qwen-3 系列主干，覆盖从端侧密集模型到超大规模稀疏混合专家模型 <strong><code>Qwen3-VL-235B-A22B</code></strong>（总参数 235B，每个 token 仅激活 22B 参数，在同等推理 \(\FLOPs\) 下将世界知识与多模态容量扩大一个数量级），并原生打通 <strong>256K（262,144 tokens）</strong>超长上下文窗口，足以在单次前向中吞下整本百页图文 PDF、长网页截屏或长达数小时的视频帧流。</li>
+      <li><strong>视觉编码器升级（SigLIP-2，steps 184–185）</strong>：视觉编码器不再使用模块 4 中 Qwen2-VL 的 DFN-ViT，而是采用 Google 于 2025 年 2 月发布的 <strong>SigLIP-2</strong>（<a href="https://arxiv.org/pdf/2502.14786">arXiv:2502.14786</a>）。讲稿特别点明：SigLIP-2 与模块 2 精讲的 \(\SigLIP\) 保持<strong>完全相同的 \(\ViT\) 架构</strong>，但其预训练目标完成了从“纯对比学习”向“多任务稠密语义学习”的质变。</li>
+      <li><strong>跨层适配器革新（DeepStack，steps 190–191）</strong>：打破自 LLaVA 以来“视觉 token 只在 \(\LLM\) 第 0 层输入嵌入处一次性注入”的惯例，将 \(\ViT\) 浅层、中层、深层多尺度特征同步注入 \(\LLM\) 解码器前若干个 Transformer Block，兼得细粒度几何边缘与高层抽象语义。</li>
+    </ul>
+  </div>
+
+  <h3>1.1 逐像素解剖 Qwen3-VL 原图：原生分辨率的精确 Token 算术</h3>
+
+  <p>先别急着看公式，让我们像 CS336 一直倡导的“看真实样例”那样，用放大镜逐像素核对课堂原图 <code>images/qwen3-vl.png</code>（step 180）。图底部展示了四个尺寸极其悬殊、形态截然不同的原生输入，它们没有被暴力拉伸成固定正方形，而是原封不动送入 <code>Vision Encoder</code>，再拼接到同一条送往 <code>Qwen3 LM Dense/MoE Decoder</code> 的混合序列流里：</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen3-vl.png" alt="Qwen3-VL architecture diagram showing Native Resolution Input (Picture 1 1248x9376 -> 11427 tokens, Picture 2 256x32 -> 8 tokens, Picture 3 1440x800 -> 1125 tokens, Video 1 736x448 8s with text timestamps), Vision Encoder, DeepStack cross-layer injection into LLM Blocks 1..N, and Qwen3 LM Dense/MoE Decoder" style="max-width:780px;">
+    <div class="diagram-cap"><strong>课堂原图 · <code>images/qwen3-vl.png</code>（Qwen3-VL 端到端系统架构 · step 180）</strong> · 左侧展示三张纵横比跨度超过 100 倍的真实图片与一段 8 秒机械臂视频在原生分辨率下的 token 压缩结果；中部展示了显式文本时间戳（<code>&lt;0.0 seconds&gt;</code>、<code>&lt;4.0 seconds&gt;</code>）如何与视频帧嵌入自然交错；右侧虚线框放大展示了 <strong>DeepStack</strong> 如何将视觉编码器多尺度特征逐层注入 <code>LLM Block 1 / 2 / 3 ... N</code>。</div>
+  </div>
+
+  <p>如果你拿计算器算一下图中三张静态图的像素尺寸与最终生成的视觉 token 数，会立刻发现一个令人拍案叫绝的隐藏整数恒等式：Qwen3-VL 视觉编码器采用 <strong>\(16\times 16\) patch 切分</strong>并配合 <strong>\(2\times 2\) 空间归并（Spatial Merge）</strong>，因此每 <strong>\(32\times 32 = 1024\) 像素</strong>精确压缩为 <strong>1 个视觉 token</strong>！让我们逐行验算原图中的每一个数字：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>原图输入样例</th><th>内容类型</th><th>原生分辨率（\(W \times H\)）</th><th>按 \(32\times 32\) 网格切分</th><th>原图视觉 Token 数</th><th>传统 \(336\times 336\) 裁剪的灾难</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Picture 1</strong></td><td>超长博客网页截图（Qwen3 官博）</td><td>\(1248 \times 9376\)（纵横比 \(1:7.5\)）</td><td>\((1248/32)\times(9376/32) = 39 \times 293\)</td><td><strong>11,427 tokens</strong></td><td>缩放成正方形后小字全部糊成马赛克，正文完全不可读</td></tr>
+        <tr><td><strong>Picture 2</strong></td><td>极窄单行数学公式截图</td><td>\(256 \times 32\)（纵横比 \(8:1\)）</td><td>\((256/32)\times(32/32) = 8 \times 1\)</td><td><strong>8 tokens</strong></td><td>白白浪费数百个空白填充 token，强行拉伸扭曲公式符号</td></tr>
+        <tr><td><strong>Picture 3</strong></td><td>宽屏海报（水豚望远镜海报）</td><td>\(1440 \times 800\)（纵横比 \(1.8:1\)）</td><td>\((1440/32)\times(800/32) = 45 \times 25\)</td><td><strong>1,125 tokens</strong></td><td>左右边缘文字被 center crop 无情截断</td></tr>
+        <tr><td><strong>Video 1</strong></td><td>机械臂抓取桌面上苹果的 8 秒视频</td><td>\(736 \times 448\)，时长 <code>Time: 8s</code></td><td>空间网格 \(23 \times 14\) + 时域采样</td><td>帧嵌入与 <code>&lt;0.0 seconds&gt;</code>、<code>&lt;4.0 seconds&gt;</code> 交错</td><td>无显式时间戳，模型无法精确回答“第几秒抓取苹果”</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>请停下来体会这张表的震撼之处：<strong>同一条序列里，Picture 1 消耗了 11,427 个视觉 token，而紧挨着它的 Picture 2 只消耗了 8 个视觉 token——两者长度相差超过 1,400 倍！</strong>原生动态分辨率让计算预算严格按“信息量（像素面积）”弹性分配：超长技术博客给足一万多 token 保住每一个微小脚标，单行公式只花 8 个 token 绝不浪费丝毫算力。同时也正因为图像与长视频能轻松飙到上万乃至十万 token，才会直接倒逼出后文我们要推导的 <strong>Interleaved \(\MRoPE\)</strong> 与<strong>平方根归一化逐 token 损失</strong>。</p>
+
+  <h3>1.2 为什么视觉底座从 SigLIP 升级为 SigLIP-2？</h3>
+
+  <p>讲稿在 step 185 提到视觉编码器升级为 <strong>SigLIP-2</strong>（Tschannen et al., 2025，<a href="https://arxiv.org/pdf/2502.14786">arXiv:2502.14786</a>），并加了一句极凝练的批注：<code>same architecture as SigLIP</code>。为什么架构一模一样，表征质量却能让 Qwen3-VL 在文档 \(\OCR\)、密集定位（RefCOCO）和空间理解上突飞猛进？核心全在<strong>预训练目标从“单一全局对齐”升级为“四合一稠密多任务训练配方”</strong>：</p>
+
+  <ul>
+    <li><strong>保留 \(\SigLIP\) 的 Sigmoid 图文对比损失</strong>（模块 2 推导）：维持大规模图文语义对齐与小 batch / 分布式高效扩展优势；</li>
+    <li><strong>新增自回归描述生成损失（Captioning Loss，类似 LocCa）</strong>：在 \(\ViT\) 之上挂一个轻量文本解码器，联合预测整图描述、局部区域描述（Referring Expressions）与边界框坐标——逼迫每一个局部 patch token 记住<strong>精确空间位置与细粒度文字内容</strong>，彻底治愈纯对比学习（\(\CLIP/\SigLIP\)）“只看全局语义、丢失局部几何与小字”的顽疾；</li>
+    <li><strong>新增自蒸馏与局部掩码预测（Self-Distillation &amp; Masked Prediction，类似 SILC / TIPS）</strong>：用指数移动平均（EMA）教师网络做局域特征蒸馏，让相邻 patch 具备类似 DINOv2 的卓越稠密几何一致性（密集预测、深度估计、3D 空间理解飙升的秘密）；</li>
+    <li><strong>原生多分辨率与 NaFlex 适配</strong>：训练后期引入可变纵横比与原生分辨率微调，无缝对接 Qwen3-VL 的任意尺寸输入管线。</li>
+  </ul>
+
+  <div class="insight">
+    <span class="tag">导师点评 · 视觉编码器演化的暗线</span>
+    回顾模块 1 到模块 5，你会发现视觉编码器经历了一条清晰的“去偏食”之路：\(\CLIP\) 只靠全局对比损失，擅长 ImageNet 分类却对小字 \(\OCR\) 和边界框坐标近乎“半盲”；\(\SigLIP\) 解决了 Softmax 全局通信瓶颈但仍是纯全局对齐；而 <strong>SigLIP-2</strong> 在不改动 \(\ViT\) 架构的前提下，把<strong>对比学习（全局语义）+ 描述生成（局部细粒度与 \(\OCR\)）+ 定位预测（空间坐标）+ 自蒸馏（稠密几何）</strong>揉进同一个编码器权重里。这正是为何“架构完全不变，换上 SigLIP-2 后 \(\VLM\) 的定位、计数与文档理解全面暴涨”的深层原因！
+  </div>
+
+  <div class="steps-line">对照讲座（<code>qwen3_vl()</code> 架构与编码器）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=179">step 179</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=180">step 180</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=182">step 182</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=183">step 183</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=185">step 185</a></div>
+
+  <!-- ==================== SECTION 2 ==================== -->
+  <h2 id="sec-mrope">2 · 定向创新 ① · Interleaved \(\MRoPE\)：从频谱垄断到三轴全频段均衡</h2>
+
+  <p>在模块 4 中，我们盛赞了 Qwen2-VL 的三维多模态旋转位置编码（\(\MRoPE\)）——它把单个注意力头的旋转维度 \(d_{\text{head}}\)（共 \(d_{\text{head}}/2\) 组二维旋转平面）拆分成时间 \(t\)、高度 \(h\)、宽度 \(w\) 三个轴，使同一套 Transformer 既能处理 1D 文本（\(t=h=w\)）、2D 静态图像（\(t\) 恒定，\(h, w\) 变化），也能处理 3D 视频（\(t, h, w\) 同步变化）。</p>
+
+  <p>然而，当 Qwen3-VL 团队把上下文拉长到 <strong>256K</strong> 并测试数小时长视频与超高分辨率长图时，他们揪出了 Qwen2-VL 原版 \(\MRoPE\) 中一个极其隐蔽的数学缺陷：<strong>连续分块排布（Contiguous Block Layout）导致了严重的三轴频谱分配不公！</strong>（steps 186–187）</p>
+
+  <h3>2.1 回顾 \(\RoPE\) 的指数频谱定律：为什么靠前维度看长程、靠后维度看近邻？</h3>
+
+  <p>设单个注意力头维度为 \(d\)（偶数），共包含 \(M = d/2\) 对二维复平面通道 \(k \in \{0, 1, \dots, M-1\}\)。在标准旋转位置编码（\(\RoPE\)，见 Lecture 3）中，第 \(k\) 对通道的旋转角频率 \(\theta_k\) 按基底 \(b\)（如 \(b = 10^6\) 或更高）呈<strong>几何级数（指数）递减</strong>：</p>
+
+  <div class="formula">\[
+    \theta_k \;=\; b^{-\,\frac{2k}{d}} \;=\; b^{-\,\frac{k}{M}}, \qquad k = 0, 1, \dots, M-1
+  \]<small>当查询向量 \(q_m\) 与键向量 \(k_n\) 相距 \(\Delta = m - n\) 时，第 \(k\) 对复平面旋转后的内积贡献正比于 \(\cos(\Delta \cdot \theta_k)\)；对应的空间/时间周期（波长）为 \(\lambda_k = \frac{2\pi}{\theta_k} = 2\pi\, b^{k/M}\)。</small></div>
+
+  <p>注意这里有两个截然相反的物理极限（请务必看清 \(k\) 的方向！在标准 \(\RoPE\) 定义 \(\theta_k = b^{-2k/d}\) 中，\(k=0\) 时 \(\theta_0 = 1\) 频率最高、波长最短 \(\lambda_0 = 2\pi\)；\(k = M-1\) 时 \(\theta_{M-1} \approx b^{-1}\) 频率最低、波长最长 \(\lambda_{M-1} \approx 2\pi b\)；无论在工程代码里按降序排列还是按升序排列，通道两端都必然一端是<strong>高频短程通道</strong>、另一端是<strong>低频长程通道</strong>）：</p>
+
+  <ul>
+    <li><strong>高频通道（\(\theta_k\) 大，波长 \(\lambda_k\) 短）</strong>：位置只移动 1–2 个 patch，旋转角 \(\Delta \cdot \theta_k\) 就剧烈变化——它像一把<strong>游标卡尺</strong>，极度敏锐于相邻像素/相邻字词的精细局部位置关系（如 \(\OCR\) 中紧邻的两个数字、小物体边缘对齐），但在长距离 \(\Delta \gg \lambda_k\) 下迅速高频振荡相消，无法承载长程依赖；</li>
+    <li><strong>低频通道（\(\theta_k\) 小，波长 \(\lambda_k\) 长）</strong>：即使相距数千上万步，旋转角 \(\Delta \cdot \theta_k\) 仍单调平缓变化不发生相位混叠（aliasing）——它像一把<strong>长距激光测距仪</strong>，专门负责维持跨页文档结构、长视频数分钟前后的全局跨度注意力。</li>
+  </ul>
+
+  <h3>2.2 诊断病根：Qwen2-VL 连续分块 \([t,t,t,t \mid w,w,w,w \mid h,h,h,h]\) 的频谱垄断</h3>
+
+  <p>在 Qwen2-VL 的原始连续分块 \(\MRoPE\) 中，这 \(M = d/2\) 对旋转通道被粗暴地“一刀切”分成三块连续区间——讲稿 step 187 用 12 通道示意为 <code>[t t t t w w w w h h h h]</code>（实际在 Qwen2-VL-7B 中 \(d_{\text{head}} = 128 \Rightarrow M = 64\) 对，按 <code>16 : 24 : 24</code> 连续切分给 \(t, h, w\)）。我们来算一算每一轴分到的频率区间（以 <code>[t t t t | w w w w | h h h h]</code> 或论文默认从低频到高频 / 高频到低频的连续排布为例，关键矛盾完全一致）：</p>
+
+  <div class="formula">\[
+    \text{连续分块（Qwen2-VL）}:\quad
+    \underbrace{\{\theta_0, \dots, \theta_{m_t-1}\}}_{\text{仅分给时间轴 } t\text{（独占一端极值频段）}}
+    \;\Big|\;
+    \underbrace{\{\theta_{m_t}, \dots, \theta_{m_t+m_w-1}\}}_{\text{仅分给宽度轴 } w\text{（被困在中频段）}}
+    \;\Big|\;
+    \underbrace{\{\theta_{m_t+m_w}, \dots, \theta_{M-1}\}}_{\text{仅分给高度轴 } h\text{（独占另一端极值频段）}}
+  \]<small>由于 \(\theta_k = b^{-k/M}\) 随索引 \(k\) 单调指数变化，按连续区间切分必然导致：三个轴的频谱<strong>互不重叠、极度偏科</strong>！</small></div>
+
+  <p>让我们代入具体数值（假设 \(M = 64\)、\(b = 10^6\)，按比例 \(16:24:24\) 连续切分，从低频到高频或从高频到低频）看看灾难有多严重：</p>
+
+  <ul>
+    <li><strong>轴间带宽严重割裂</strong>：独占低频端的轴（例如在 Qwen3-VL 论文剖析中，时间轴 \(t\) 占据低频带或某一端频带）几乎拿走了全部超长波长通道，却严重缺乏高频精细分辨通道；反之，被推到高频端的那一轴（如 \(h\) 轴）拿到了一堆周期只有几十步的高频通道，却<strong>几乎没有任何低频长程通道</strong>！</li>
+    <li><strong>实际后果一（超长竖图与长网页崩坏）</strong>：回头看看前面 <code>Picture 1</code>——高度高达 9,376 像素（\(293\) 行视觉 token）的超长网页！如果 \(h\) 轴缺少低频长程通道，网页底部和顶部相距近 300 行的视觉 token 在高频旋转下相位疯狂混叠，注意力衰减严重；</li>
+    <li><strong>实际后果二（高频微动作与中频空间失衡）</strong>：如果 \(t\) 轴缺少高频通道，视频中相邻两帧之间发生的瞬间精细动作（如机械手刚触碰苹果的一刹那）就难以靠位置编码区分；而被夹在中间的 \(w\) 轴则既没有最顶级的超长程低频，也没有最敏锐的超短程高频。</li>
+    <li><strong>实际后果三（纯文本预训练知识迁移受损）</strong>：纯文本 \(\RoPE\) 下所有 \(M\) 个通道都作用于同一个位置标量 \(p\)，各通道协同形成完整的多尺度傅里叶基；而在多模态场景下，若某一轴缺失半边频谱，就等于强迫预训练好的语言模型在残缺的频谱子空间上做长程外推！</li>
+  </ul>
+
+  <h3>2.3 Qwen3-VL 优雅解药：交错排布 \([t,w,h,t,w,h,t,w,h,t,w,h]\) 的数学性质</h3>
+
+  <p>Qwen3-VL 的修复方案简洁到令人惊叹——<strong>无需增加 1 个参数、无需增加 1 次 \(\FLOPs\)</strong>，只需把通道分配从“连续分块”改为<strong>周期轮询交错（Interleaved \(\MRoPE\)）</strong>（steps 186–187）：</p>
+
+  <div class="formula">\[
+    \text{axis}(k) \;=\;
+    \begin{cases}
+      t, & k \equiv 0 \pmod{3} \quad (\text{周期内若 } t \text{ 配额稍少，尾部仅在 } h, w \text{ 间交错}) \\
+      h \text{ 或 } w, & k \equiv 1 \pmod{3} \\
+      w \text{ 或 } h, & k \equiv 2 \pmod{3}
+    \end{cases}
+  \]<small>在三轴等分（例如 12 对通道示意图 <code>[t w h t w h t w h t w h]</code>）下，第 \(j\) 个属于轴 \(a \in \{t, w, h\}\) 的通道位于全局索引 \(k = 3j + r_a\)（其中偏移量 \(r_a \in \{0, 1, 2\}\)）。</small></div>
+
+  <p>让我们严格算一算交错之后，三轴的频率集合 \(\Theta_t, \Theta_w, \Theta_h\) 之间只差了多少：</p>
+
+  <div class="formula">\[
+    \theta_{3j + r_a}
+    \;=\; b^{-\,\frac{3j + r_a}{M}}
+    \;=\; \underbrace{b^{-\,\frac{r_a}{M}}}_{\text{微小常数因子 } \approx 1} \cdot \;\left(b^{-\,\frac{3}{M}}\right)^{j},
+    \qquad j = 0, 1, \dots, \frac{M}{3} - 1
+  \]<small>代入 \(M = 64, b = 10^6\) 检验：相邻两轴偏移 \(r_a \in \{0, 1, 2\}\) 带来的频谱比值仅为 \(b^{-1/64} = 10^{-6/64} \approx 0.806\)，而每个轴自己的最小频率与最大频率跨度却都达到了接近完整的 \(b^{(M-3)/M} \approx 10^{5.7}\) 倍（近 6 个数量级）！</small></div>
+
+  <p>对比一下惊人的数字差距：</p>
+  <ul>
+    <li><strong>连续分块 \(\MRoPE\)</strong>（三等分，\(b=10^6\)）：三轴各自只覆盖约 \(10^2\) 倍的局部频率窄带——第一轴独占 \([1, 10^{-2}]\)，第二轴被关在 \([10^{-2}, 10^{-4}]\)，第三轴独占 \([10^{-4}, 10^{-6}]\)，任意两轴频谱完全隔离！</li>
+    <li><strong>交错排布 Interleaved \(\MRoPE\)</strong>：<strong>时间 \(t\)、宽度 \(w\)、高度 \(h\) 三条轴全部同时横跨从最高频 \(\approx 1\) 到最低频 \(\approx 10^{-6}\) 的完整 6 个数量级频谱！</strong>同时，由于对于文本 token 依然满足 \(p_t = p_w = p_h = p\)，因此<strong>对纯文本序列，Interleaved \(\MRoPE\) 在数学上 100% 严格等价于标准 1D \(\RoPE\)</strong>，零破坏继承 Qwen-3 强大的 256K 文本长上下文能力！</li>
+  </ul>
+
+  <!-- 原创高清 SVG 5-1：Contiguous vs Interleaved MRoPE 频谱分布对比图 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="对比 Qwen2-VL 连续分块 MRoPE 与 Qwen3-VL 交错排布 Interleaved MRoPE 在 RoPE 对数频率谱上的三轴分配">
+      <defs>
+        <marker id="arr-m5-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#78705d"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="840" height="420" rx="10" fill="#faf8f3"/>
+
+      <!-- 标题区 -->
+      <text x="420" y="28" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">Qwen2-VL 连续分块 M-RoPE vs Qwen3-VL 交错排布 Interleaved M-RoPE 频谱解剖</text>
+      <text x="420" y="47" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" fill="#78705d">12 组二维旋转通道示意（通道索引 k = 0..11，频率从高频短程按指数衰减至低频长程）</text>
+
+      <!-- 图例 -->
+      <rect x="218" y="58" width="14" height="14" rx="3" fill="#a1522c"/>
+      <text x="238" y="69" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">时间轴 t (Temporal)</text>
+      <rect x="378" y="58" width="14" height="14" rx="3" fill="#1f5a4c"/>
+      <text x="398" y="69" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">宽度轴 w (Width)</text>
+      <rect x="526" y="58" width="14" height="14" rx="3" fill="#605690"/>
+      <text x="546" y="69" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="600" fill="#2a251d">高度轴 h (Height)</text>
+
+      <!-- 上半面板：Qwen2-VL Contiguous -->
+      <rect x="24" y="84" width="792" height="144" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.3"/>
+      <text x="42" y="106" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#a1522c">旧方案 · Qwen2-VL 连续分块（Contiguous）：[ t t t t | w w w w | h h h h ]</text>
+      <text x="798" y="106" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" fill="#a1522c">频谱严重偏科 · 三轴割裂</text>
+
+      <!-- 频谱柱状（高度模拟 log 频率/衰减曲线，左低频或左高频皆可：此处严格按 k=0..11，左高频短程 -> 右低频长程，清晰标注） -->
+      <!-- 12个方块，x从 56 开始，步长 62，宽 52 -->
+      <!-- k=0..3: t (terracotta) -->
+      <rect x="56"  y="122" width="52" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="82"  y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#a1522c">t</text>
+      <rect x="118" y="122" width="52" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="144" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#a1522c">t</text>
+      <rect x="180" y="122" width="52" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="206" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#a1522c">t</text>
+      <rect x="242" y="122" width="52" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="268" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#a1522c">t</text>
+
+      <!-- 分隔虚线 -->
+      <line x1="300" y1="116" x2="300" y2="196" stroke="#d5cdba" stroke-width="1.2" stroke-dasharray="4 3"/>
+
+      <!-- k=4..7: w (teal) -->
+      <rect x="306" y="122" width="52" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="332" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#1f5a4c">w</text>
+      <rect x="368" y="122" width="52" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="394" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#1f5a4c">w</text>
+      <rect x="430" y="122" width="52" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="456" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#1f5a4c">w</text>
+      <rect x="492" y="122" width="52" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="518" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#1f5a4c">w</text>
+
+      <!-- 分隔虚线 -->
+      <line x1="550" y1="116" x2="550" y2="196" stroke="#d5cdba" stroke-width="1.2" stroke-dasharray="4 3"/>
+
+      <!-- k=8..11: h (violet) -->
+      <rect x="556" y="122" width="52" height="36" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="582" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#605690">h</text>
+      <rect x="618" y="122" width="52" height="36" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="644" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#605690">h</text>
+      <rect x="680" y="122" width="52" height="36" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="706" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#605690">h</text>
+      <rect x="742" y="122" width="52" height="36" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="768" y="145" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#605690">h</text>
+
+      <!-- 下方频率带标注（上块） -->
+      <rect x="56" y="168" width="238" height="24" rx="4" fill="#fbf0e5"/>
+      <text x="175" y="184" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#a1522c">t 独占极低频/极高频端（另一端盲区）</text>
+      <rect x="306" y="168" width="238" height="24" rx="4" fill="#e9f2ee"/>
+      <text x="425" y="184" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#1f5a4c">w 被锁死在中频窄带（无极长/极短程）</text>
+      <rect x="556" y="168" width="238" height="24" rx="4" fill="#f0edf8"/>
+      <text x="675" y="184" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#605690">h 独占另一端窄带（长程或细节失衡）</text>
+
+      <text x="420" y="214" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">结果：三轴各自只覆盖总频谱跨度（10^6 倍）的约 1/3 对数宽度（约 10^2 倍），长视频与超长图外推能力先天跛脚</text>
+
+      <!-- 中间频谱坐标轴 -->
+      <line x1="56" y1="244" x2="788" y2="244" stroke="#78705d" stroke-width="1.6" marker-end="url(#arr-m5-ink)"/>
+      <text x="56"  y="238" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">高频端（短波长 · 局部精细分辨）</text>
+      <text x="420" y="238" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" fill="#78705d">通道索引 k 递增 → 角频率指数衰减，波长指数拉长</text>
+      <text x="794" y="238" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#2a251d">低频端（长波长 · 256K 全局跨度）</text>
+
+      <!-- 下半面板：Qwen3-VL Interleaved -->
+      <rect x="24" y="258" width="792" height="146" rx="9" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.6"/>
+      <text x="42" y="280" font-family="-apple-system,PingFang SC,sans-serif" font-size="12" font-weight="700" fill="#1f5a4c">新方案 · Qwen3-VL 交错排布（Interleaved）：[ t w h | t w h | t w h | t w h ]</text>
+      <text x="798" y="280" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="10" font-weight="600" fill="#1f5a4c">零额外参数 · 三轴全频谱覆盖</text>
+
+      <!-- 交错12方块: t w h 重复4次 -->
+      <!-- 组 1 (k=0,1,2) -->
+      <rect x="56"  y="296" width="52" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="82"  y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#a1522c">t</text>
+      <rect x="118" y="296" width="52" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="144" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#1f5a4c">w</text>
+      <rect x="180" y="296" width="52" height="36" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="206" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#605690">h</text>
+
+      <!-- 组 2 (k=3,4,5) -->
+      <rect x="242" y="296" width="52" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="268" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#a1522c">t</text>
+      <rect x="306" y="296" width="52" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="332" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#1f5a4c">w</text>
+      <rect x="368" y="296" width="52" height="36" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="394" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#605690">h</text>
+
+      <!-- 组 3 (k=6,7,8) -->
+      <rect x="430" y="296" width="52" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="456" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#a1522c">t</text>
+      <rect x="492" y="296" width="52" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="518" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#1f5a4c">w</text>
+      <rect x="556" y="296" width="52" height="36" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="582" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#605690">h</text>
+
+      <!-- 组 4 (k=9,10,11) -->
+      <rect x="618" y="296" width="52" height="36" rx="5" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="644" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#a1522c">t</text>
+      <rect x="680" y="296" width="52" height="36" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.5"/>
+      <text x="706" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#1f5a4c">w</text>
+      <rect x="742" y="296" width="52" height="36" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.5"/>
+      <text x="768" y="319" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="13" font-weight="700" fill="#605690">h</text>
+
+      <!-- 三条横跨全频段的覆盖条 -->
+      <line x1="82"  y1="348" x2="644" y2="348" stroke="#a1522c" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="82"  cy="348" r="3.5" fill="#a1522c"/><circle cx="268" cy="348" r="3.5" fill="#a1522c"/>
+      <circle cx="456" cy="348" r="3.5" fill="#a1522c"/><circle cx="644" cy="348" r="3.5" fill="#a1522c"/>
+      <text x="794" y="352" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#a1522c">t 全频段覆盖</text>
+
+      <line x1="144" y1="364" x2="706" y2="364" stroke="#1f5a4c" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="144" cy="364" r="3.5" fill="#1f5a4c"/><circle cx="332" cy="364" r="3.5" fill="#1f5a4c"/>
+      <circle cx="518" cy="364" r="3.5" fill="#1f5a4c"/><circle cx="706" cy="364" r="3.5" fill="#1f5a4c"/>
+      <text x="794" y="368" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#1f5a4c">w 全频段覆盖</text>
+
+      <line x1="206" y1="380" x2="768" y2="380" stroke="#605690" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="206" cy="380" r="3.5" fill="#605690"/><circle cx="394" cy="380" r="3.5" fill="#605690"/>
+      <circle cx="582" cy="380" r="3.5" fill="#605690"/><circle cx="768" cy="380" r="3.5" fill="#605690"/>
+      <text x="794" y="384" text-anchor="end" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="700" fill="#605690">h 全频段覆盖</text>
+
+      <text x="420" y="399" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#1f5a4c">纯文本时 t = w = h = p，100% 退化为标准 1D RoPE；视觉/视频时三轴均同时具备高频细粒度与低频长程外推力</text>
+    </svg>
+    <div class="diagram-cap"><strong>原理图 5-1 · Contiguous vs Interleaved \(\MRoPE\) 频谱覆盖对比</strong> · 仅把通道排列从分块 <code>[tttt|wwww|hhhh]</code> 改为交错 <code>[twhtwhtwhtwh]</code>，就以<strong>零参数、零计算开销</strong>让时间 \(t\)、宽度 \(w\)、高度 \(h\) 全部获得横跨高频短程与低频长程的均衡傅里叶基，成为 256K 长视频与超长高分文档理解的关键底座。</div>
+  </div>
+
+  <div class="steps-line">对照讲座（Interleaved \(\MRoPE\)）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=186">step 186</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=187">step 187</a></div>
+
+  <!-- ==================== SECTION 3 ==================== -->
+  <h2 id="sec-timestamps">3 · 定向创新 ② · 显式文本视频时间戳：解放位置编码</h2>
+
+  <p>在模块 4（Qwen2-VL）以及后续的 Qwen2.5-VL 中，工程师曾尝试把视频帧的<strong>真实物理流逝时间（Wall-Clock Time，秒数）</strong>直接编码进 \(\MRoPE\) 的时间位置 ID \(p_t\) 里——例如第 1 帧间隔 0.5 秒就给 \(p_t = 0, 1, 2, \dots\)，第 2 帧如果隔了 10 秒就让 \(p_t\) 一口气跳增 20（这在 Qwen2.5-VL 中曾被称为绝对时间对齐的 \(\MRoPE\)）。</p>
+
+  <p>听起来非常优雅，但在 <strong>数小时超长视频</strong> 和 <strong>可变帧率（Dynamic FPS）采样</strong> 的实战中，这种做法立刻撞上了两堵墙：</p>
+
+  <ol>
+    <li><strong>位置 ID 稀疏爆炸与分布外崩塌</strong>：一部 2 小时的电影长达 \(7{,}200\) 秒。如果让位置编码 \(p_t\) 直接绑定真实秒数，当低帧率稀疏抽帧（比如每 5 秒抽 1 帧）时，相邻两帧的位置 ID 之间会出现巨大的空洞跳跃，旋转相位迅速偏离预训练所见的紧凑连续整数步长分布，导致注意力失焦；</li>
+    <li><strong>“读出具体秒数”是反直觉的逆问题</strong>：Transformer 的 \(\RoPE\) 天生擅长计算两帧之间的<strong>相对距离</strong>（\(q_m^\top R_{\Delta} k_n\) 只依赖差值 \(\Delta = m - n\)），却极不擅长把某个隐藏旋转角度精准反解成用户想问的绝对答案“事件发生在第 <code>01:23:45</code> 到 <code>01:24:12</code>”。</li>
+  </ol>
+
+  <p>于是，Qwen3-VL 做了一个极其务实而干脆的解耦决策（step 188）：<strong>不再强迫位置编码背负“物理秒表”的包袱，而是直接把显式时间戳作为普通文本 token（如 <code>&lt;0.0 seconds&gt;</code>、<code>&lt;4.0 seconds&gt;</code> 或 <code>hh:mm:ss</code> 格式）插在对应视频帧特征之前！</strong>回头看原图 <code>images/qwen3-vl.png</code> 中部 <code>Video 1</code> 的序列排布：</p>
+
+  <pre class="code-block"><code>[Text] Images and videos here.
+[Pic1] &lt;11427 vision tokens&gt;
+[Pic2] &lt;8 vision tokens&gt;
+[Pic3] &lt;1125 vision tokens&gt;
+[Vid1] &lt;0.0 seconds&gt; [Video frame 0 embs] &lt;4.0 seconds&gt; [Video frame 1 embs] ...</code></pre>
+
+  <p>这种设计一举收获三重红利：</p>
+  <ul>
+    <li><strong>\(\MRoPE\) 回归纯粹的连续索引</strong>：时间位置 ID 重新按紧凑连续的帧序递增，无论视频是 0.2 FPS 还是 2 FPS、是 8 秒短视频还是 2 小时电影，位置编码分布永远光滑稳定；</li>
+    <li><strong>无缝借力 \(\LLM\) 强大的符号数字与时间算术能力</strong>：当用户提问“机械臂在第几秒碰到苹果？”或要求输出起止区间（如 <code>Charades-STA</code> 时序定位任务）时，模型只需通过标准自注意力直接定位到对应帧前方的 <code>&lt;4.0 seconds&gt;</code> 文本 token，像做普通阅读理解一样精准读出并推算时间点——在原图 <code>images/qwen3-vl-results.png</code> 中，Qwen3-VL 在 <code>Charades-STA</code> 时序定位（mIoU）上高达 <strong>64.8%</strong>（Instruct）/ <strong>63.5%</strong>（Thinking）！</li>
+    <li><strong>支持任意格式与混合采样策略</strong>：训练时随机混用秒数格式与 <code>hh:mm:ss</code> 格式，天然兼容不均匀关键帧抽样（例如静态场景 5 秒一帧、激烈运动 0.5 秒一帧），再也不用为变帧率魔改位置编码公式。</li>
+  </ul>
+
+  <div class="note">
+    <span class="tag">原始讲稿笔误温和勘误（L248 · step 188）</span>
+    原始讲稿 L248 写到：<code>Add explicit video timestamps (as separate tokens rather in positional embeddings)</code>。此处英文短语 <code>rather in</code> 漏掉了一个 <code>than</code>，完整语法应为 <code>as separate tokens rather than in positional embeddings</code>（作为独立文本 token 注入，而非塞进位置编码中）。语义非常清楚，我们在阅读原代码时知晓即可。
+  </div>
+
+  <div class="steps-line">对照讲座（显式文本时间戳）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=188">step 188</a></div>
+
+  <!-- ==================== SECTION 4 ==================== -->
+  <h2 id="sec-sqrt-loss">4 · 定向创新 ③ · 平方根归一化逐 Token 损失：长视频与短文本的梯度平衡</h2>
+
+  <p>当我们把单句纯文本问答（长度 \(L \approx 64\) tokens）、高分单图（\(L \approx 1{,}000\) tokens）、超长网页截屏（\(L \approx 11{,}427\) tokens）和数分钟视频（\(L \approx 16{,}384\) 至 \(65{,}536\) tokens）混装进同一个多模态训练批次（batch）时，一个看似最基础、实则极具杀伤力的优化陷阱立刻浮现：<strong>批内不同样本的监督 token 长度 \(L_i\) 相差高达 2 到 3 个数量级，梯度该如何加权？</strong>（step 189）</p>
+
+  <p>设一个训练批次包含 \(B\) 条样本，第 \(i\) 条样本拥有 \(L_i\) 个需要计算交叉熵损失的监督 token，其逐 token 负对数似然损失记为 \(\ell_{i,j} = -\log p_\theta(y_{i,j} \mid y_{i,&lt;j}, x_i)\)。让我们把传统深度学习中最常见的<strong>两种极端损失聚合方式</strong>写出来，看看它们为什么在多模态混合训练中双双失效：</p>
+
+  <div class="formula">\[
+    \mathcal{L}_{\text{token-avg}}
+    \;=\; \frac{\sum_{i=1}^{B} \sum_{j=1}^{L_i} \ell_{i,j}}{\sum_{i=1}^{B} L_i}
+    \qquad\text{vs.}\qquad
+    \mathcal{L}_{\text{sample-avg}}
+    \;=\; \frac{1}{B} \sum_{i=1}^{B} \left(\frac{1}{L_i} \sum_{j=1}^{L_i} \ell_{i,j}\right)
+  \]<small>记第 \(i\) 条样本对总损失的<strong>总梯度权重</strong>为 \(W_i\)，其中每个 token 的单位权重为 \(w_i = W_i / L_i\)。左侧 Token-level 平均下 \(W_i \propto L_i\)；右侧 Sample-level 平均下 \(W_i \propto 1\)。</small></div>
+
+  <p>把极端数字代入这两个公式，弊端瞬间暴露无遗：</p>
+
+  <ul>
+    <li><strong>极端 ① · 朴素逐 Token 平均（Token-level averaging，\(w_i \propto 1,\; W_i \propto L_i\)）</strong>：
+      假设一个 batch 里有 1 条长视频密集字幕/描述样本（\(L_{\text{vid}} = 16{,}384\)）和 1 条精炼纯文本数学/推理问答（\(L_{\text{txt}} = 64\)）。在逐 token 平均下，<strong>这一条长视频的梯度贡献是短文本的 \(16{,}384 / 64 = 256\) 倍！</strong>由于图像与视频描述的<strong>单位 token 信息密度远低于纯文本</strong>（大量重复场景叙述与冗余视觉背景），海量长视频样本会彻底淹没纯文本与短图文样本的梯度，导致 \(\LLM\) 原本犀利的语言推理、代码与数学能力迅速退化（讲稿原话：<code>video examples are long, don't want to dominate</code>）！</li>
+    <li><strong>极端 ② · 朴素逐样本平均（Sample-level averaging，\(w_i \propto 1/L_i,\; W_i \propto 1\)）</strong>：
+      反过来，如果强行把每条样本的总权重压成完全相等（无论长短都占 \(1/B\)），那么那条包含数百页信息、耗时良久才推理出的 16K 长文档/长思维链样本里，<strong>每个 token 得到的梯度权重被除以了 \(16{,}384\)</strong>，比 64-token 简答里的单个 token 轻了 256 倍！结果模型根本学不动长上下文依赖与长思维链（Long-\(\CoT\)），长文本与多轮复杂推理反而严重欠拟合。</li>
+  </ul>
+
+  <h3>4.1 平方根归一化逐 Token 损失（Square-Root-Normalized Per-Token Loss）的数学推导</h3>
+
+  <p>既然 \(w_i \propto L_i^0\)（逐 token 平均，样本总权 \(W_i \propto L_i^1\)）偏向长样本过头，而 \(w_i \propto L_i^{-1}\)（逐样本平均，样本总权 \(W_i \propto L_i^0\)）偏向短样本过头，最自然的连续插值族就是幂律加权 \(w_i \propto L_i^{-\alpha}\;(\alpha \in [0, 1])\)。取正中几何中点 \(\alpha = \tfrac{1}{2}\)，便得到 Qwen3-VL 采用的<strong>平方根归一化逐 Token 损失（Square-Root-Normalized Per-Token Loss）</strong>：</p>
+
+  <div class="formula">\[
+    \mathcal{L}_{\text{sqrt}}
+    \;=\; \frac{\displaystyle \sum_{i=1}^{B} \frac{1}{\sqrt{L_i}} \sum_{j=1}^{L_i} \ell_{i,j}}{\displaystyle \sum_{i=1}^{B} \sqrt{L_i}}
+    \;=\; \sum_{i=1}^{B} \underbrace{\frac{\sqrt{L_i}}{\sum_{m=1}^{B} \sqrt{L_m}}}_{\text{样本 } i \text{ 的归一化总权重 } \tilde{W}_i} \cdot \left(\frac{1}{L_i} \sum_{j=1}^{L_i} \ell_{i,j}\right)
+  \]<small>等价写作逐 token 权重形式：样本 \(i\) 中每个监督 token 的权重为 \(w_{i,j} = \frac{1 / \sqrt{L_i}}{\sum_{m=1}^{B} \sqrt{L_m}}\)；将样本 \(i\) 内全部 \(L_i\) 个 token 求和，其总贡献严格正比于 \(L_i \cdot \frac{1}{\sqrt{L_i}} = \sqrt{L_i}\)！</small></div>
+
+  <p>让我们立刻做一张定量对比表，把 4 种典型长度的真实样本放进同一批次，亲眼看看 \(\alpha = 0\)、\(\alpha = 0.5\)（Qwen3-VL）与 \(\alpha = 1\) 三种方案的梯度权重比值：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>样本类型</th><th>监督长度 \(L_i\)</th><th>Token-Avg（\(W_i \propto L_i\)）相对总权</th><th>Sample-Avg（\(W_i \propto 1\)）相对总权</th><th><strong>Qwen3-VL Sqrt-Norm（\(W_i \propto \sqrt{L_i}\)）相对总权</strong></th><th>单 Token 权重 \(w_i \propto 1/\sqrt{L_i}\)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>短文本问答 / 简短 VQA</td><td>\(64\)</td><td>\(1\times\)（基准）</td><td>\(1\times\)</td><td><strong>\(1\times\)</strong>（\(\sqrt{64} = 8\)）</td><td>\(1\times\)</td></tr>
+        <tr><td>标准图文多轮对话</td><td>\(256\)</td><td>\(4\times\)</td><td>\(1\times\)</td><td><strong>\(2\times\)</strong>（\(\sqrt{256} = 16\)）</td><td>\(0.5\times\)</td></tr>
+        <tr><td>高分文档精读 / 长 \(\CoT\)</td><td>\(4{,}096\)</td><td>\(64\times\)</td><td>\(1\times\)</td><td><strong>\(8\times\)</strong>（\(\sqrt{4096} = 64\)）</td><td>\(0.125\times\)</td></tr>
+        <tr><td>超长视频密集理解</td><td>\(16{,}384\)</td><td><strong>\(256\times\)（严重淹没文本!）</strong></td><td>\(1\times\)（单 token 被压碎 256 倍!）</td><td><strong>\(16\times\)（几何中点：温和尊重长样本，绝不淹没短文本）</strong></td><td>\(0.0625\times\)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="insight">
+    <span class="tag">数学直觉 · 为什么恰好是 \(\sqrt{L_i}\)？</span>
+    从统计学角度看，一条长为 \(L_i\) 的相关序列（尤其是相邻帧高度冗余的视频或冗长描述）所包含的<strong>独立有效信息量 / 梯度信噪比</strong>并不是随 \(L_i\) 线性暴涨，更接近于随机游走或次线性增长的 \(\mathcal{O}(\sqrt{L_i})\) 尺度！把逐 token 损失除以 \(\sqrt{L_i}\)（等效于让单条样本的总权重按 \(\sqrt{L_i}\) 亚线性增长），既肯定了“长上下文/长视频确实包含比单句问答更丰富的信息”（\(16\times\) 胜过 \(1\times\)），又把梯度主导倍数从灾难性的 \(256\times\) 柔和压回到 \(16\times\)，让纯文本推理、高密文档与长视频能在同一个优化器步长下和谐共存！顺带一提，这一思想与我们在 Lecture 16 \(\RLVR\)（Dr.GRPO 对长度偏置的修正）中看到的“防止长序列劫持梯度方差”异曲同工！
+  </div>
+
+  <div class="steps-line">对照讲座（平方根归一化损失）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=189">step 189</a></div>
+
+  <!-- ==================== SECTION 5 ==================== -->
+  <h2 id="sec-deepstack">5 · 定向创新 ④ · DeepStack 跨层视觉注入：零序列膨胀的多尺度融合</h2>
+
+  <p>从模块 3 的 LLaVA 到模块 4 的 Qwen2-VL，几乎所有主流视觉语言模型都默认沿用同一个“单入口灌注”范式：把整张图像跑完整个 \(\ViT\)（比如 27 层），<strong>只取最后一层的输出特征</strong>，经一个投影器（线性层或 2 层 \(\MLP\)）一次性拼接到 \(\LLM\) 的第 0 层输入嵌入序列里，然后就彻底不管了。</p>
+
+  <p>仔细思考一下，这种“<strong>只取 \(\ViT\) 顶层 + 只在 \(\LLM\) Layer 0 一次性灌入</strong>”的设计藏着两重信息损失：</p>
+
+  <ol>
+    <li><strong>\(\ViT\) 顶层丢掉了浅层空间几何细节</strong>：视觉 Transformer 与 CNN 一样存在鲜明的层级特征分工——<strong>浅层 \(\ViT\) 特征</strong>富含锐利的像素边缘、微小字体笔画（\(\OCR\) 命脉）、精确物体轮廓与空间纹理；<strong>中层 \(\ViT\) 特征</strong>捕捉部件结构与相对空间关系；<strong>深层 \(\ViT\) 特征</strong>高度抽象为全局语义概念（“一只戴望远镜的水豚”），却不可避免地模糊了精确像素坐标与细微笔画！只取 \(\ViT\) 顶层，相当于逼着 \(\LLM\) 戴着一副高度近视眼镜去读密密麻麻的表格与财报小字。</li>
+    <li><strong>Layer 0 单入口导致深层衰减与序列膨胀两难</strong>：如果试图把 \(\ViT\) 的多层特征沿着序列长度维度拼接（concatenate）送进 Layer 0，视觉 token 数立刻暴涨 \(3\times \sim 4\times\)，注意力二次复杂度 \(\mathcal{O}(N^2)\) 直接炸穿 256K 显存预算！</li>
+  </ol>
+
+  <h3>5.1 DeepStack 机制剖析（Meng et al., 2024，<code>arXiv:2406.04334</code>，steps 190–191）</h3>
+
+  <p><strong>DeepStack</strong>（<em>DeepStack: Deeply Stacking Visual Tokens is Surprisingly Simple and Effective for LMMs</em>，<a href="https://arxiv.org/abs/2406.04334">arXiv:2406.04334</a>）给出了一个四两拨千斤的架构解法，并在 Qwen3-VL 中被深度改造为<strong>多尺度跨层残差注入（Multi-Scale Cross-Layer Visual Injection）</strong>——请对照课堂原图 <code>images/qwen3-vl.png</code> 右下角的虚线放大框理解其数学形式：</p>
+
+  <p>设视觉编码器（SigLIP-2 \(\ViT\)）共有 \(L_v\) 层，我们从中选取若干个代表不同抽象层级的中间层集合 \(\mathcal{S}_v = \{l_1, l_2, \dots, l_K\}\)（例如浅层细节、中层结构、深层语义），对每一选定层的视觉特征 \(V^{(l_k)} \in \mathbb{R}^{N_v \times d_v}\) 分别配一个轻量化空间归并投影器 \(P_k\)，将其对齐到 \(\LLM\) 隐藏维度 \(d_{\text{llm}}\)：</p>
+
+  <div class="formula">\[
+    \tilde{V}^{(k)} \;=\; P_k\!\left(\operatorname{SpatialMerge}\!\bigl(V^{(l_k)}\bigr)\right) \;\in\; \mathbb{R}^{N_v \times d_{\text{llm}}}, \qquad k = 1, 2, \dots, K
+  \]<small>注意：无论抽取多少层 \(\ViT\) 特征，经过相同 \(2\times 2\) 空间归并后，每一层的视觉 token 序列长度都严格保持为相同的 \(N_v\)！</small></div>
+
+  <p>在 \(\LLM\) 解码器侧，最顶层语义特征进入 Layer 0 构成初始混合输入 \(H^{(0)}\)，而其余多尺度视觉特征 \(\tilde{V}^{(k)}\) 则按层精准<strong>逐元素残差相加（Residual Addition）</strong>到 \(\LLM\) 对应早期 Decoder Layer（例如 <code>LLM Block 1, Block 2, Block 3</code>）中<strong>视觉 token 所在的位置索引集合 \(\mathcal{I}_{\text{vis}}\)</strong> 上：</p>
+
+  <div class="formula">\[
+    H^{(k)}_{\mathcal{I}_{\text{vis}}}
+    \;\leftarrow\;
+    \operatorname{LLMBlock}_{k}\!\bigl(H^{(k-1)}\bigr)_{\mathcal{I}_{\text{vis}}}
+    \;+\; \tilde{V}^{(k)},
+    \qquad
+    H^{(k)}_{\mathcal{I}_{\text{txt}}}
+    \;\leftarrow\;
+    \operatorname{LLMBlock}_{k}\!\bigl(H^{(k-1)}\bigr)_{\mathcal{I}_{\text{txt}}}
+  \]<small>关键工程美感：文本 token 位置 \(\mathcal{I}_{\text{txt}}\) 原封不动；视觉 token 位置 \(\mathcal{I}_{\text{vis}}\) 在前几层持续获得多尺度视觉特征的“逐层补给”，<strong>总序列长度 \(N_{\text{total}} = N_{\text{txt}} + N_v\) 丝毫未增！</strong></small></div>
+
+  <p>为什么这种“按层残差叠加”堪称多模态架构神来之笔？</p>
+  <ul>
+    <li><strong>零序列长度膨胀（Zero Sequence Inflation）</strong>：在 256K 超长上下文里，KV Cache 显存和注意力计算量都由序列长度 \(N\) 决定。DeepStack 把原本需要拼接成 \(3 N_v\) 的多尺度信息压缩进<strong>深度维度（Depth Axis）</strong>，注意力矩阵大小与 KV Cache 体积<strong>100% 保持不变</strong>！</li>
+    <li><strong>低层几何保真 + 高层语义对齐两手都硬</strong>：\(\LLM\) 的早期层直接“摸到”了 \(\ViT\) 浅层尚未被池化磨平的精细笔画、表格分割线与精确空间边界框信息，同时又与深层语义特征无缝融合——这直接解释了为何 Qwen3-VL 在 <code>DocVQA</code>（97.1%）、<code>OCRBench</code>（920）、<code>RefCOCO</code>（92.1%）和 <code>RefSpatialBench</code>（69.9%，几乎是 Gemini 2.5 Pro 的两倍！）上展现出碾压级精度。</li>
+    <li><strong>与模块 4 对比的延续性</strong>：回顾模块 3 中 LLaVA-OneVision 曾尝试拼接 \(\ViT\) 倒数第二层特征，而 Qwen3-VL 借助 DeepStack 把“多尺度特征利用”系统化、无膨胀地推进到了 \(\LLM\) 内部多个解码层。</li>
+  </ul>
+
+  <!-- 原创高清 SVG 5-2：DeepStack 跨层多尺度注入 + 4阶段 256K 预训练管线 -->
+  <div class="diagram-box">
+    <svg viewBox="0 0 840 436" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Qwen3-VL DeepStack 多尺度跨层视觉注入原理与四阶段 8K 到 256K 预训练流水线">
+      <defs>
+        <marker id="arr-ds-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f5a4c"/>
+        </marker>
+        <marker id="arr-ds-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#9c7a2a"/>
+        </marker>
+        <marker id="arr-ds-vio" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#605690"/>
+        </marker>
+        <marker id="arr-ds-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4c4636"/>
+        </marker>
+      </defs>
+      <rect x="0" y="0" width="840" height="436" rx="10" fill="#faf8f3"/>
+
+      <!-- 顶部主标题 -->
+      <text x="420" y="27" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="14.5" font-weight="700" fill="#2a251d">Qwen3-VL 核心工程双翼：DeepStack 跨层视觉融合 与 四阶段 256K 预训练流水线</text>
+
+      <!-- ================= 上半部：DeepStack 跨层融合 ================= -->
+      <rect x="20" y="42" width="800" height="222" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.3"/>
+      <text x="36" y="64" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.8" font-weight="700" fill="#1f5a4c">（上）DeepStack 跨层视觉注入：将多尺度 ViT 特征沿“深度”残差叠加，序列长度 N 零膨胀</text>
+
+      <!-- 左侧 SigLIP-2 ViT 柱 -->
+      <rect x="42" y="80" width="166" height="166" rx="8" fill="#f3efe5" stroke="#c8bfa8" stroke-width="1.2"/>
+      <text x="125" y="99" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="11" font-weight="700" fill="#2a251d">SigLIP-2 视觉编码器</text>
+
+      <!-- ViT 顶层语义 -->
+      <rect x="56" y="109" width="138" height="34" rx="5" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="125" y="124" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">深层 ViT 特征（高层语义）</text>
+      <text x="125" y="137" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#4c4636">概念识别 · 跨对象关系</text>
+
+      <!-- ViT 中层结构 -->
+      <rect x="56" y="152" width="138" height="34" rx="5" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="125" y="167" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">中层 ViT 特征（部件结构）</text>
+      <text x="125" y="180" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#4c4636">布局版面 · 空间几何</text>
+
+      <!-- ViT 浅层细节 -->
+      <rect x="56" y="195" width="138" height="34" rx="5" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="125" y="210" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#605690">浅层 ViT 特征（细粒度纹理）</text>
+      <text x="125" y="223" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#4c4636">小字 OCR 笔画 · 锐利边界</text>
+
+      <!-- 中间三个独立 2x2 Merger 投影器 -->
+      <rect x="252" y="111" width="116" height="30" rx="5" fill="#ffffff" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="310" y="130" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#1f5a4c">2x2 Merger P0</text>
+
+      <rect x="252" y="154" width="116" height="30" rx="5" fill="#ffffff" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="310" y="173" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#9c7a2a">2x2 Merger P1</text>
+
+      <rect x="252" y="197" width="116" height="30" rx="5" fill="#ffffff" stroke="#605690" stroke-width="1.3"/>
+      <text x="310" y="216" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#605690">2x2 Merger P2</text>
+
+      <!-- ViT -> Merger 箭头 -->
+      <line x1="194" y1="126" x2="246" y2="126" stroke="#1f5a4c" stroke-width="1.6" marker-end="url(#arr-ds-teal)"/>
+      <line x1="194" y1="169" x2="246" y2="169" stroke="#9c7a2a" stroke-width="1.6" marker-end="url(#arr-ds-gold)"/>
+      <line x1="194" y1="212" x2="246" y2="212" stroke="#605690" stroke-width="1.6" marker-end="url(#arr-ds-vio)"/>
+
+      <!-- 右侧 Qwen-3 LLM Decoder 堆栈 -->
+      <rect x="448" y="76" width="350" height="176" rx="8" fill="#fbfaf6" stroke="#c8bfa8" stroke-width="1.2"/>
+      <text x="623" y="94" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.8" font-weight="700" fill="#2a251d">Qwen-3 Dense / MoE 解码器（最高 235B-A22B）</text>
+
+      <!-- LLM Block N (顶层) -->
+      <rect x="468" y="103" width="212" height="24" rx="4" fill="#f3efe5" stroke="#a49a83" stroke-width="1.1"/>
+      <text x="574" y="119" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="600" fill="#4c4636">LLM Block 4 ... Block N（深层推理）</text>
+
+      <!-- LLM Block 3 -->
+      <rect x="468" y="138" width="212" height="26" rx="4" fill="#f0edf8" stroke="#605690" stroke-width="1.3"/>
+      <text x="574" y="155" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#605690">LLM Block 3  (+ 浅层细粒度残差)</text>
+
+      <!-- LLM Block 2 -->
+      <rect x="468" y="174" width="212" height="26" rx="4" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="574" y="191" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">LLM Block 2  (+ 中层结构残差)</text>
+
+      <!-- LLM Block 1 -->
+      <rect x="468" y="210" width="212" height="26" rx="4" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="574" y="227" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">LLM Block 1  (初始语义视觉+文本)</text>
+
+      <!-- 层间向上箭头 -->
+      <line x1="574" y1="210" x2="574" y2="203" stroke="#4c4636" stroke-width="1.4"/>
+      <line x1="574" y1="174" x2="574" y2="167" stroke="#4c4636" stroke-width="1.4"/>
+      <line x1="574" y1="138" x2="574" y2="130" stroke="#4c4636" stroke-width="1.4"/>
+
+      <!-- 交叉优雅连接曲线（Merger -> 对应 LLM Block 视觉槽位） -->
+      <path d="M 368 126 C 414 126, 412 223, 462 223" fill="none" stroke="#1f5a4c" stroke-width="1.8" marker-end="url(#arr-ds-teal)"/>
+      <path d="M 368 169 C 416 169, 416 187, 462 187" fill="none" stroke="#9c7a2a" stroke-width="1.8" marker-end="url(#arr-ds-gold)"/>
+      <path d="M 368 212 C 414 212, 412 151, 462 151" fill="none" stroke="#605690" stroke-width="1.8" marker-end="url(#arr-ds-vio)"/>
+
+      <!-- 右侧优势说明框 -->
+      <rect x="692" y="106" width="96" height="128" rx="6" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1"/>
+      <text x="740" y="126" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">核心红利</text>
+      <text x="740" y="148" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#2a251d">仅在视觉槽位</text>
+      <text x="740" y="162" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" fill="#2a251d">做逐元素相加</text>
+      <line x1="704" y1="173" x2="776" y2="173" stroke="#b9d4c9" stroke-width="1"/>
+      <text x="740" y="191" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#1f5a4c">KV Cache 0增</text>
+      <text x="740" y="207" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.8" font-weight="700" fill="#1f5a4c">OCR / 3D 飙升</text>
+      <text x="740" y="223" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.5" fill="#4c4636">免序列拼接爆炸</text>
+
+      <!-- ================= 下半部：4阶段预训练 + 后训练管线 ================= -->
+      <rect x="20" y="276" width="800" height="146" rx="9" fill="#ffffff" stroke="#e5dfd0" stroke-width="1.3"/>
+      <text x="36" y="298" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.8" font-weight="700" fill="#9c7a2a">（下）四阶段渐进预训练（S0–S3，总计约 2.17T tokens，8K → 32K → 256K）+ 后训练三部曲</text>
+
+      <!-- S0 -->
+      <rect x="34" y="312" width="132" height="94" rx="7" fill="#f3efe5" stroke="#a49a83" stroke-width="1.3"/>
+      <text x="100" y="330" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#2a251d">S0 · 视觉语言对齐</text>
+      <text x="100" y="348" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">仅训 Merger 适配器</text>
+      <text x="100" y="366" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">67B tokens</text>
+      <text x="100" y="384" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#1f5a4c">SeqLen: 8,192</text>
+      <text x="100" y="399" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#78705d">冻结 ViT 与 LLM</text>
+
+      <line x1="166" y1="359" x2="184" y2="359" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-ds-ink)"/>
+
+      <!-- S1 -->
+      <rect x="190" y="312" width="136" height="94" rx="7" fill="#e9f2ee" stroke="#1f5a4c" stroke-width="1.3"/>
+      <text x="258" y="330" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#1f5a4c">S1 · 多模态预训练</text>
+      <text x="258" y="348" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">解冻全参数（All）</text>
+      <text x="258" y="366" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#1f5a4c">~1T tokens</text>
+      <text x="258" y="384" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#1f5a4c">SeqLen: 8,192</text>
+      <text x="258" y="399" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#4c4636">全量图文与多任务知识</text>
+
+      <line x1="326" y1="359" x2="344" y2="359" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-ds-ink)"/>
+
+      <!-- S2 -->
+      <rect x="350" y="312" width="136" height="94" rx="7" fill="#faf4e1" stroke="#9c7a2a" stroke-width="1.3"/>
+      <text x="418" y="330" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#9c7a2a">S2 · 长上下文预训练</text>
+      <text x="418" y="348" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">解冻全参数（All）</text>
+      <text x="418" y="366" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#9c7a2a">~1T tokens</text>
+      <text x="418" y="384" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" fill="#9c7a2a">SeqLen: 32,768</text>
+      <text x="418" y="399" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#4c4636">长文档·多图·中长视频</text>
+
+      <line x1="486" y1="359" x2="504" y2="359" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-ds-ink)"/>
+
+      <!-- S3 -->
+      <rect x="510" y="312" width="136" height="94" rx="7" fill="#f0edf8" stroke="#605690" stroke-width="1.4"/>
+      <text x="578" y="330" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#605690">S3 · 超长上下文适配</text>
+      <text x="578" y="348" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" fill="#4c4636">解冻全参数（All）</text>
+      <text x="578" y="366" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.5" font-weight="700" fill="#605690">100B tokens</text>
+      <text x="578" y="384" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-size="9.2" font-weight="700" fill="#605690">SeqLen: 262,144</text>
+      <text x="578" y="399" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#4c4636">原生 256K 数小时视频</text>
+
+      <line x1="646" y1="359" x2="664" y2="359" stroke="#4c4636" stroke-width="1.5" marker-end="url(#arr-ds-ink)"/>
+
+      <!-- Post-Training -->
+      <rect x="670" y="312" width="136" height="94" rx="7" fill="#fbf0e5" stroke="#a1522c" stroke-width="1.5"/>
+      <text x="738" y="330" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#a1522c">后训练 · 推理激活</text>
+      <text x="738" y="348" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="600" fill="#2a251d">1. Long-CoT SFT</text>
+      <text x="738" y="365" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="600" fill="#2a251d">2. 强到弱知识蒸馏</text>
+      <text x="738" y="382" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="9.2" font-weight="600" fill="#2a251d">3. 多模态强化学习</text>
+      <text x="738" y="399" text-anchor="middle" font-family="-apple-system,PingFang SC,sans-serif" font-size="8.3" fill="#a1522c">产出 Thinking / Instruct</text>
+    </svg>
+    <div class="diagram-cap"><strong>原理图 5-2 · Qwen3-VL DeepStack 多尺度跨层视觉注入与 4 阶段 256K 渐进预训练管线</strong> · 上图展示 DeepStack 如何绕开“序列拼接爆炸”陷阱，把 \(\ViT\) 浅/中/深三层特征经独立 \(2\times 2\) Merger 投影后沿深度残差相加至 \(\LLM\) 早期解码层；下图精确对应 <code>images/qwen3-vl-pretraining.png</code>（S0–S3）及后训练三步曲。</div>
+  </div>
+
+  <div class="steps-line">对照讲座（DeepStack 适配器）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=190">step 190</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=191">step 191</a></div>
+
+  <!-- ==================== SECTION 6 ==================== -->
+  <h2 id="sec-training">6 · 四阶段 256K 预训练、后训练三部曲与 SOTA 榜单逐项精读</h2>
+
+  <h3>6.1 四阶段渐进预训练配方（精确核对 <code>images/qwen3-vl-pretraining.png</code>）</h3>
+
+  <p>为什么不能一上来就直接用 256K 序列长度从头全参预训练？答案既关乎<strong>优化稳定性</strong>，更关乎<strong>注意力二次复杂度算力经济学</strong>：在 \(N = 262{,}144\) 下的单步注意力计算量是 \(N = 8{,}192\) 时的 \((262144/8192)^2 = 32^2 = 1{,}024\) 倍！因此，Qwen3-VL 设计了一套教科书级的<strong>“先对齐接口 → 短距铺知识 → 中距练长文 → 极长距收口”四阶段渐进预训练（S0–S3）</strong>，请直接对照课堂原图 <code>images/qwen3-vl-pretraining.png</code>（steps 192–194）：</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen3-vl-pretraining.png" alt="Qwen3-VL 4-stage pre-training table: S0 Vision-Language Alignment (Merger, 67B, 8192), S1 Multimodal Pre-Training (All, ~1T, 8192), S2 Long-Context Pre-Training (All, ~1T, 32768), S3 Ultra-Long-Context Adaptation (All, 100B, 262144)" style="max-width:680px;">
+    <div class="diagram-cap"><strong>课堂原图 · <code>images/qwen3-vl-pretraining.png</code>（Qwen3-VL 四阶段预训练配置表 · step 194）</strong> · 总计消耗约 <strong>2.17T tokens</strong>，序列长度按 <code>8,192 → 8,192 → 32,768 → 262,144</code> 阶梯跃迁；最后一步仅用占总量不到 5% 的 <strong>100B tokens</strong> 即完成向 256K 超长上下文的平滑适配。</div>
+  </div>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>阶段</th><th>官方目标（Objective）</th><th>可训练参数（Training）</th><th>Token 预算（Budget）</th><th>序列长度（Seq Length）</th><th>核心工程设计意图</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>S0</strong></td><td><code>Vision-Language Alignment</code></td><td>仅 <code>Merger</code>（含 DeepStack 投影器）</td><td><strong>67B</strong></td><td><strong>8,192</strong></td><td>冻结 SigLIP-2 与 Qwen-3，先用 67B 高质量图文描述把随机初始化的多层 Merger 预热对齐到 \(\LLM\) 语义空间，防止大梯度震碎预训练权重</td></tr>
+        <tr><td><strong>S1</strong></td><td><code>Multimodal Pre-Training</code></td><td><strong><code>All</code></strong>（全参数解冻）</td><td><strong>~1T</strong></td><td><strong>8,192</strong></td><td>高吞吐 8K 窗口下灌入约 1 万亿多模态 + 纯文本混合数据，全面锻造图文理解、密集 \(\OCR\)、2D/3D 空间与 STEM 基础能力</td></tr>
+        <tr><td><strong>S2</strong></td><td><code>Long-Context Pre-Training</code></td><td><strong><code>All</code></strong>（全参数解冻）</td><td><strong>~1T</strong></td><td><strong>32,768</strong></td><td>上下文扩大 \(4\times\) 至 32K，引入多图交错、长文档 PDF、长网页截屏与中长视频，充分激活 Interleaved \(\MRoPE\) 中低频通道</td></tr>
+        <tr><td><strong>S3</strong></td><td><code>Ultra-Long-Context Adaptation</code></td><td><strong><code>All</code></strong>（全参数解冻）</td><td><strong>100B</strong></td><td><strong>262,144</strong></td><td>上下文再扩 \(8\times\) 冲刺原生 256K！仅用 100B 精选超长视频、百页文档与长代码库数据完成外推收口，以极低算力代价解锁数小时视频理解</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>6.2 后训练三部曲：把视觉感知升级为深度“视觉思考（Thinking）”</h3>
+
+  <p>预训练完成后，Qwen3-VL 进入紧扣 Lecture 15–16 后训练前沿的三阶段流水线（step 195），最终孵化出面向不同延迟/推理需求的两套模式——直接回复的 <strong>Instruct</strong> 与先深度思考再作答的 <strong>Thinking</strong>：</p>
+
+  <ol>
+    <li><strong>Long-\(\CoT\) \(\SFT\)（长思维链监督微调）</strong>：不再只用简短一两句的 VQA 答案做微调，而是向模型灌注大量包含视觉分步核验、几何辅助线推演、表格逐格核对与反思纠错的<strong>长思维链（Long-\(\CoT\)）多模态轨迹</strong>，唤醒模型“看图慢慢想”的能力；</li>
+    <li><strong>强到弱知识蒸馏（Knowledge Distillation）</strong>：结合 on-policy / off-policy 蒸馏，将旗舰 <code>235B-A22B</code> 与强推理教师的视觉思维链与策略分布高效压缩到中小尺寸（如 2B / 4B / 8B / 32B / 30B-A3B）的 Qwen3-VL 家族成员中；</li>
+    <li><strong>多模态强化学习（\(\RL\)）</strong>：融合 Lecture 16 的<strong>可验证奖励强化学习（\(\RLVR\)）</strong>（针对视觉数学、代码生成、文档精确抽取、GUI 点击坐标与目标检测 IoU 等可自动判分的客观任务）与通用人类偏好对齐，进一步压榨推理上限并抑制视觉幻觉（Hallucination）。</li>
+  </ol>
+
+  <h3>6.3 逐项硬核精读 <code>images/qwen3-vl-results.png</code>：开源首次在多维度压制闭源三巨头</h3>
+
+  <p>课堂原图 <code>images/qwen3-vl-results.png</code>（step 196）给出了多模态领域极具分量的一张全景成绩单：把开源旗舰 <strong><code>Qwen3-VL 235B-A22B</code></strong>（Thinking / Instruct 双模式）直接放在 <strong><code>Gemini 2.5 Pro</code></strong>（thinking / budget-128）、<strong><code>OpenAI GPT-5</code></strong>（high / minimal）与 <strong><code>Claude Opus 4.1</code></strong>（thinking / non-thinking）三大闭源怪兽身旁，横跨 <strong>10 大能力域、近 50 项权威基准</strong>展开正面交锋！</p>
+
+  <div class="diagram-box">
+    <img src="images/qwen3-vl-results.png" alt="Full benchmark table comparing Qwen3-VL 235B-A22B (thinking/instruct) against Gemini 2.5 Pro, OpenAI GPT-5, and Claude Opus 4.1 across STEM Puzzle, General VQA, Alignment, Document Understanding, 2D/3D Grounding, Embodied/Spatial, Multi-Image, Video Understanding, Perception with Tool, Multi-Modal Coding, and Multi-Modal Agent" style="max-width:740px;">
+    <div class="diagram-cap"><strong>课堂原图 · <code>images/qwen3-vl-results.png</code>（Qwen3-VL 235B-A22B 对阵 Gemini 2.5 Pro / GPT-5 / Claude Opus 4.1 全景成绩单 · step 196）</strong> · 请特别留意黑体加粗（Thinking 档最高分）与下划线（非思考/轻思考档最高分）的分布规律：Qwen3-VL 在文档 \(\OCR\)、2D/3D 空间定位、具身空间理解、GUI 智能体与视觉数学竞赛题上全面开花！</div>
+  </div>
+
+  <p>别只泛泛说一句“SOTA 很强”——作为一名严谨的系统与算法研究者，让我们把原图中最具诊断价值的<strong>关键基准精确得分</strong>提炼成下表，反推 Qwen3-VL 的架构优势区与依然存在的短板区：</p>
+
+  <div class="table-scroll">
+    <table class="kv">
+      <thead>
+        <tr><th>能力维度</th><th>代表基准</th><th>Qwen3-VL 235B-A22B<br>(Thinking / Instruct)</th><th>Gemini 2.5 Pro<br>(thinking / b-128)</th><th>OpenAI GPT-5<br>(high / minimal)</th><th>Claude Opus 4.1<br>(thinking / non-thk)</th><th>架构与数据归因诊断</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>STEM 视觉数学</strong></td><td><code>MathVista_mini</code></td><td><strong>85.8</strong> / 84.9</td><td>82.7* / 77.7</td><td>81.3 / 50.9</td><td>75.5 / 74.5</td><td>Long-\(\CoT\) + \(\RLVR\) 火力全开，反超全部闭源旗舰</td></tr>
+        <tr><td><strong>STEM 视觉数学</strong></td><td><code>MathVision</code></td><td><strong>74.6</strong> / 66.5</td><td>73.3* / 66.0</td><td>70.9 / 45.8</td><td>64.3 / 57.7</td><td>Thinking 模式比 Instruct 狂涨 <strong>+8.1 pp</strong></td></tr>
+        <tr><td><strong>STEM 视觉数学</strong></td><td><code>MathVerse_mini</code></td><td><strong>85.0</strong> / 72.5</td><td>82.9 / 65.9</td><td>84.1 / 43.0</td><td>70.6 / 68.1</td><td>Thinking 模式暴涨 <strong>+12.5 pp</strong>，高难度视觉推演收益最大</td></tr>
+        <tr><td><strong>STEM 综合知识</strong></td><td><code>MMMU</code></td><td>80.6 / 78.7</td><td>81.7* / 80.9</td><td><strong>84.2*</strong> / 74.4*</td><td>78.4 / 77.2</td><td>超大规模学科知识深度仍略逊 GPT-5 (high) 与 Gemini 2.5 Pro</td></tr>
+        <tr><td><strong>通用 VQA / 幻觉</strong></td><td><code>HallusionBench</code></td><td><strong>66.7</strong> / 63.2</td><td>63.7* / 60.9</td><td>65.7 / 53.7</td><td>60.4 / 55.1</td><td>视觉幻觉抑制拔得头筹，证明细粒度感知降低“瞎猜”</td></tr>
+        <tr><td><strong>文档与 \(\OCR\)</strong></td><td><code>DocVQA_test</code></td><td><strong>96.5</strong> / <strong>97.1</strong></td><td>92.6 / 94.0</td><td>91.5 / 89.6</td><td>92.5 / 89.2</td><td><strong>原生高分辨率 + SigLIP-2 + DeepStack 浅层细节的绝对统治区!</strong></td></tr>
+        <tr><td><strong>文档与 \(\OCR\)</strong></td><td><code>ChartQA_test</code></td><td><strong>90.3</strong> / <strong>90.3</strong></td><td>83.3 / 62.6</td><td>59.7 / 59.1</td><td>86.2 / 83.9</td><td>领先 Gemini +7.0 pp、领先 GPT-5 超 30 pp!</td></tr>
+        <tr><td><strong>文档与 \(\OCR\)</strong></td><td><code>OCRBench</code></td><td>875 / <strong>920</strong></td><td>866 / 872</td><td>810 / 787</td><td>764 / 750</td><td><code>OCRBench_v2_en/zh</code> 分别达 67.1 / 63.5，断崖式领先</td></tr>
+        <tr><td><strong>文档版面解析</strong></td><td><code>OmniDocBench_en</code> ↓</td><td><strong>0.155</strong> / <strong>0.143</strong></td><td>0.347 / 0.206</td><td>0.356 / 0.174</td><td>0.194 / —</td><td>编辑距离越低越好，错误率不到 Gemini/GPT-5 Thinking 的一半</td></tr>
+        <tr><td><strong>2D 精准定位</strong></td><td><code>RefCOCO-avg</code></td><td><strong>92.1</strong> / 91.9</td><td>74.6* / —</td><td>66.8 / —</td><td>— / —</td><td>领先 Gemini +17.5 pp、领先 GPT-5 +25.3 pp，DeepStack 立功!</td></tr>
+        <tr><td><strong>具身 / 3D 空间</strong></td><td><code>RefSpatialBench</code></td><td><strong>69.9</strong> / 65.5</td><td>36.5 / 35.6</td><td>23.8 / 23.1</td><td>— / —</td><td><strong>几乎是 Gemini 2.5 Pro 的 2 倍、GPT-5 的 3 倍!</strong></td></tr>
+        <tr><td><strong>具身 / 3D 空间</strong></td><td><code>RoboSpatialHome</code></td><td><strong>73.9</strong> / 69.4</td><td>47.5 / 49.2</td><td>53.5 / 43.6</td><td>— / —</td><td>家居机器人空间关系定位断层领先 +20 pp 以上</td></tr>
+        <tr><td><strong>视频理解</strong></td><td><code>Video-MME (w/o sub)</code></td><td>79.0 / 79.2</td><td><strong>85.1</strong> / 80.6</td><td>84.7 / 77.3</td><td>75.6 / 73.3</td><td><strong>诚实短板区</strong>：无字幕综合视频理解仍落后 Gemini 2.5 Pro 约 6 pp</td></tr>
+        <tr><td><strong>视频时序定位</strong></td><td><code>Charades-STA mIoU</code></td><td><strong>63.5</strong> / <strong>64.8</strong></td><td>— / —</td><td>— / —</td><td>— / —</td><td>显式文本时间戳赋予极强的秒级时序定位精度</td></tr>
+        <tr><td><strong>工具增强感知</strong></td><td><code>V*</code> (高分寻物)</td><td><strong>85.9</strong> / <strong>93.7+</strong></td><td>83.8 / 72.7</td><td>72.8 / 56.7</td><td>— / —</td><td>结合局部裁剪放大工具调用（<code>+</code>），飙升至 93.7%</td></tr>
+        <tr><td><strong>多模态编程</strong></td><td><code>Design2Code</code></td><td><strong>93.4</strong> / 92.0</td><td>89.2 / 90.3</td><td>92.5 / 88.9</td><td>88.5 / 85.3</td><td>看 UI 截图还原前端 HTML/CSS 代码全场第一</td></tr>
+        <tr><td><strong>GUI 操作系统智能体</strong></td><td><code>ScreenSpot Pro</code> / <code>OSWorldG</code></td><td><strong>61.8</strong> / <strong>68.3</strong></td><td>— / 45.2</td><td>— / —</td><td>— / —</td><td>高分屏精确坐标定位能力（OSWorldG 领先 Gemini +23.1 pp）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>6.4 讲师的冷静总结：透明架构 vs 黑盒数据的行业现实（steps 197–201）</h3>
+
+  <p>在赞叹 Qwen3-VL 耀眼成绩单的同时，讲师在 <code>qwen3_vl()</code> 结尾用四条高度凝练的批注给所有研究者泼了一盆清醒的冷水（steps 197–201）：</p>
+
+  <ul>
+    <li><strong><code>SOTA performance</code></strong>：在开源多模态模型中无可争议地登顶，并在文档 \(\OCR\)、空间定位、GUI 智能体与视觉数学多个方向正面超越闭源旗舰；</li>
+    <li><strong><code>Lots of data work, but not many details</code></strong>：和 Lecture 13–14 一再印证的规律完全一致——背后真正拉开 20+ 个百分点代差的（尤其是 3D 具身空间、GUI 屏幕定位与长思维链），必然是海量极其精细的合成与标注数据工程，但前沿技术报告往往对数据配方语焉不详；</li>
+    <li><strong><code>Minor but potentially important architectural improvements</code></strong>：Interleaved \(\MRoPE\)、显式文本时间戳、平方根归一化损失与 DeepStack 每一项都不是翻天覆地的全新范式，却都精准击中了超长上下文与多模态融合的工程痛点；</li>
+    <li><strong><code>Scale up</code></strong>：最终仍离不开向 <code>235B-A22B</code> \(\MoE\) 主干、2.17T 预训练 token 与 256K 上下文窗口的硬核规模化。</li>
+  </ul>
+
+  <div class="warn">
+    <span class="tag">承上启下 · 晚融合 \(\VLM\) 的天花板在哪里？</span>
+    看到这里，Qwen3-VL 似乎已经把“视觉编码器 + 投影器/DeepStack + 大语言模型”这条路线推到了极致：它能读懂 9,376 像素高的网页、能定位数小时视频里的某一秒、能操控电脑操作系统界面。<strong>可是，如果你对 Qwen3-VL 说：“请帮我画三只长相奇特的可爱小鸟，并一边画一边配文介绍它们”——它能原生画出来吗？</strong><br>
+    <strong>不能！</strong>因为从 LLaVA 到 Qwen3-VL，视觉特征都是<strong>连续浮点向量</strong>，只存在于模型的<em>输入侧</em>；\(\LLM\) 的输出词表头（LM Head）依然只能吐出离散的<strong>文本 token</strong>！想要让单个 Transformer 既能看懂万物、又能原生生成图文交错的全新图像，我们必须跨越一道彻底的范式鸿沟——这正是下一模块（模块 6 · Chameleon 与 \(\VQVAE\)）要开启的<strong>原生全模态（Early-Fusion Omni）</strong>革命！
+  </div>
+
+  <div class="steps-line">对照讲座（预训练、后训练、结果与总结）：<a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=193">step 193</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=194">step 194</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=195">step 195</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=196">step 196</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=198">step 198</a><a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=201">step 201</a></div>
+
+  <!-- ==================== SECTION 7: QUIZZES ==================== -->
+  <h2 id="sec-quiz">7 · 分层自测题（5 题 · 覆盖 Qwen3-VL 全部数学与系统核心）</h2>
+
+  <div class="quiz">
+    <details>
+      <summary>1. [原生分辨率算术与 SigLIP-2] 观察 <code>images/qwen3-vl.png</code> 中的三张原生输入图：Picture 1（\(1248\times 9376\) → 11,427 tokens）、Picture 2（\(256\times 32\) → 8 tokens）、Picture 3（\(1440\times 800\) → 1,125 tokens）。<br>
+      (a) 请推算出 Qwen3-VL 每个视觉 token 对应的原图等效像素块尺寸，并验证上述三组数字；<br>
+      (b) 讲稿说 SigLIP-2 与 \(\SigLIP\) 采用完全相同的 \(\ViT\) 架构，那为何换用 SigLIP-2 后模型在 \(\OCR\)、密集定位和空间推理上大幅跃升？</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) 等效像素块尺寸验证</strong>：计算像素面积与 token 数之比：\(1248 \times 9376 / 11427 = 1024\)，\(256 \times 32 / 8 = 1024\)，\(1440 \times 800 / 1125 = 1024\)。由于 \(\sqrt{1024} = 32\)，可知每个最终视觉 token 精确对应原图 <strong>\(32\times 32\) 像素</strong>（由 \(16\times 16\) ViT patch 经 \(2\times 2\) Spatial Merger 归并得到）：
+            <ul>
+              <li>Picture 1：\((1248/32)\times(9376/32) = 39 \times 293 = 11{,}427\) tokens；</li>
+              <li>Picture 2：\((256/32)\times(32/32) = 8 \times 1 = 8\) tokens；</li>
+              <li>Picture 3：\((1440/32)\times(800/32) = 45 \times 25 = 1{,}125\) tokens。</li>
+            </ul>
+          </li>
+          <li><strong>(b) SigLIP-2 质变原因</strong>：架构虽然不变，但预训练目标从单纯的全局 Sigmoid 对比学习升级为“<strong>对比学习 + 自回归描述生成与区域定位（Captioning/Localization）+ 自蒸馏/掩码预测（Self-Distillation）+ 原生分辨率适配</strong>”。描述与定位任务强迫局部 patch 编码精确字符笔画与坐标，自蒸馏赋予相邻 patch 优秀的稠密几何一致性，从而根治了纯对比视觉编码器对细粒度 \(\OCR\) 和 2D/3D 空间位置不敏感的顽疾。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>2. [Interleaved \(\MRoPE\) 频谱数学证明] 设单头维度 \(d = 128\)（共 \(M = 64\) 对二维旋转通道），\(\RoPE\) 基底 \(b = 10^6\)，第 \(k\) 对通道频率 \(\theta_k = b^{-k/64}\)。请对比“连续三等分分块 \([t\dots t \mid w\dots w \mid h\dots h]\)”与“交错排布 \([t,w,h,t,w,h,\dots]\)”两种方案下，时间轴 \(t\)、宽度轴 \(w\)、高度轴 \(h\) 各自覆盖的最大/最小频率比值（频谱跨度），并证明为什么在纯文本输入下 Interleaved \(\MRoPE\) 对原有 1D \(\RoPE\) 零破坏。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>连续分块方案的频谱割裂</strong>：将 64 对通道按连续块（约 \(21 : 21 : 22\)）切分后：
+            <ul>
+              <li>第 1 轴（\(k \in [0, 20]\)）：频率范围 \([10^0,\; 10^{-6 \times 20/64}] \approx [1,\; 1.33\times 10^{-2}]\)，仅覆盖高频短程约 \(75\times\) 频宽，完全缺失长波长低频通道；</li>
+              <li>第 2 轴（\(k \in [21, 41]\)）：被夹在中频窄带 \([1.07\times 10^{-2},\; 1.43\times 10^{-4}]\)，既无最锐利的高频分辨，也无最远的 256K 低频外推；</li>
+              <li>第 3 轴（\(k \in [42, 63]\)）：独占低频端 \([1.15\times 10^{-4},\; 1.24\times 10^{-6}]\)，缺失局部精细高频通道。</li>
+            </ul>
+          </li>
+          <li><strong>交错排布方案的全频段均衡</strong>：令 \(k = 3j + r_a\; (r_a \in \{0,1,2\},\; j = 0,1,\dots,20)\)，则任意轴 \(a \in \{t,w,h\}\) 的最大与最小频率之比均为
+            \[
+              \frac{\theta_{r_a}}{\theta_{60 + r_a}} = b^{60/64} = 10^{6 \times 60 / 64} = 10^{5.625} \approx 4.2 \times 10^{5}
+            \]
+            三条轴全部同时横跨近 6 个数量级（高频短程 + 中频过渡 + 低频超长程），仅相差微小常数偏移因子 \(b^{-r_a/64} \in [0.65, 1]\)，实现零参数的频谱大平权。</li>
+          <li><strong>纯文本 100% 等价证明</strong>：对于任意纯文本 token，其三维位置 ID 满足 \(p_t = p_w = p_h = p\)。因此无论第 \(k\) 对通道分配给 \(t\)、\(w\) 还是 \(h\)，其旋转角度均为 \(p \cdot \theta_k\)，与标准 1D \(\RoPE\) 逐位完全恒等，对文本预训练权重零破坏。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>3. [平方根归一化损失定量计算] 假设一个训练 batch 仅包含 2 条样本：样本 A 是纯文本数学问答（\(L_A = 100\) 个监督 token，平均每 token 交叉熵为 \(2.0\)），样本 B 是长视频密集描述（\(L_B = 10{,}000\) 个监督 token，平均每 token 交叉熵为 \(1.0\)）。<br>
+      (a) 请分别计算 Token-level 平均、Sample-level 平均与 Qwen3-VL 平方根归一化（Sqrt-Norm）三种方案下，样本 B 与样本 A 的<strong>总权重比值</strong>以及 batch 最终损失值；<br>
+      (b) 解释为何 Sqrt-Norm 能同时缓解“长视频淹没短文本”与“长样本单 token 欠拟合”两个极端问题。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) 三种聚合方式精确数值对比</strong>：
+            <ul>
+              <li><strong>Token-level 平均</strong>：权重比 \(W_B : W_A = L_B : L_A = 10{,}000 : 100 = \mathbf{100 : 1}\)；损失值
+                \[
+                  \mathcal{L}_{\text{token}} = \frac{100 \times 2.0 + 10{,}000 \times 1.0}{10{,}100} \approx \mathbf{1.0099}
+                \]
+                总损失与梯度几乎 99% 被样本 B 劫持！</li>
+              <li><strong>Sample-level 平均</strong>：权重比 \(W_B : W_A = \mathbf{1 : 1}\)；损失值
+                \[
+                  \mathcal{L}_{\text{sample}} = \frac{2.0 + 1.0}{2} = \mathbf{1.5000}
+                \]
+                但样本 B 中每个 token 的梯度权重仅有样本 A 单 token 的 \(1/100\)，长视频学习极慢。</li>
+              <li><strong>Qwen3-VL 平方根归一化（Sqrt-Norm）</strong>：\(\sqrt{L_A} = 10\)，\(\sqrt{L_B} = 100\)，权重比 \(W_B : W_A = \sqrt{L_B} : \sqrt{L_A} = \mathbf{10 : 1}\)；损失值
+                \[
+                  \mathcal{L}_{\text{sqrt}} = \frac{10 \times 2.0 + 100 \times 1.0}{10 + 100} = \frac{120}{110} \approx \mathbf{1.0909}
+                \]
+              </li>
+            </ul>
+          </li>
+          <li><strong>(b) 几何中点的工程威力</strong>：Sqrt-Norm 权重比恰好是两种极端（\(100:1\) 与 \(1:1\)）的几何平均（\(\sqrt{100 \times 1} = 10\)）。它既承认万字长视频的有效信息量确实显著高于百字短文本（占 \(10/11\) 而非强行压成 \(1/2\)），又把梯度压制比缩小了整整 \(10\times\)（同时样本 A 单 token 权重相对提升 \(10\times\)），防止低信息密度的视频帧描述淹没高信息密度的文本与精细推理监督。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>4. [DeepStack vs 序列拼接 &amp; 显式时间戳] 假如某工程师想把 SigLIP-2 的浅、中、深三层视觉特征全部喂给 \(\LLM\)，并在 2 小时视频中实现秒级定位，他提出了两项替代方案：① 在 Layer 0 把三层视觉特征沿序列维度直接拼接（长度变为 \(3 N_v\)）；② 把真实物理秒数（0 到 7200）直接乘以 2 当作 \(\MRoPE\) 的时间位置 ID \(p_t\)。请用本模块知识逐一反驳这两项方案，并说明 Qwen3-VL 的对应设计如何精准绕过陷阱。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>反驳方案 ①（序列拼接 \(\to 3N_v\)）</strong>：视觉 token 长度直接翻 3 倍，会令自注意力计算量暴增约 \(9\times\)（以 Picture 1 为例，单图从 11,427 token 飙到 34,281 token），同时 KV Cache 显存占用暴增 \(3\times\)，在 256K 超长上下文场景下根本无法承受。<strong>Qwen3-VL 的 DeepStack 解法</strong>：将浅/中/深多尺度特征经独立 \(2\times 2\) Merger 映射为相同长度 \(N_v\) 后，沿<strong>网络深度轴</strong>分别残差相加到 \(\LLM\) 早期解码层（Block 1/2/3）的视觉 token 槽位上——总序列长度和 KV Cache <strong>零膨胀</strong>，却同样把浅层 \(\OCR\)/边界细节直接送达 \(\LLM\) 内部！</li>
+          <li><strong>反驳方案 ②（物理秒数硬塞入 \(p_t\)）</strong>：在 2 小时稀疏抽帧视频中，物理秒数会导致相邻两帧的时间位置 ID 出现极大跳跃与空洞，使 \(\RoPE\) 旋转相位分布严重偏离训练分布；而且 \(\RoPE\) 只显式编码相对差值，模型极难把隐式相位角精准反解成绝对秒数。<strong>Qwen3-VL 的显式文本时间戳解法</strong>：将 <code>&lt;0.0 seconds&gt;</code>、<code>&lt;4.0 seconds&gt;</code> 等时间戳作为普通文本 token 直接插在视频帧前，既让 \(\MRoPE\) 的时间索引保持紧凑连续、适配任意变帧率抽样，又让 \(\LLM\) 直接动用文本阅读与算术能力精准定位时间区间（<code>Charades-STA</code> 达 64.8%）。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details>
+      <summary>5. [综合架构师诊断 · 解读四阶段预训练与评测短板] 结合 <code>images/qwen3-vl-pretraining.png</code> 与 <code>images/qwen3-vl-results.png</code>，回答以下两个深层问题：<br>
+      (a) 在 S0–S3 四阶段预训练中，为何 S0（67B）只训 <code>Merger</code>，而 S3（262,144 长度）的 token 预算（100B）仅有 S1/S2（各 ~1T）的十分之一？<br>
+      (b) 观察全景榜单：Qwen3-VL 在 <code>DocVQA</code>（97.1）、<code>RefCOCO</code>（92.1）、<code>RefSpatialBench</code>（69.9）全面碾压 Gemini 2.5 Pro 和 GPT-5，却在 <code>Video-MME (w/o sub)</code>（79.0 vs 85.1）和 <code>MMMU</code>（80.6 vs 84.2）略逊一筹。请从架构、算力与数据角度给出合乎逻辑的剖析。</summary>
+      <div class="answer"><span class="tag">参考解答</span>
+        <ol>
+          <li><strong>(a) 四阶段预训练的优化与算力经济学</strong>：
+            <ul>
+              <li><strong>S0 只训 Merger（67B）</strong>：随机初始化的 DeepStack 多层投影器在训练初期会产生巨大噪声梯度；如果立刻全参解冻，会瞬间破坏预训练好的 SigLIP-2 视觉表征与 Qwen-3 语言知识（灾难性遗忘）。先用 67B 温和预热对齐表示空间，S1 再全参解冻联合优化最为稳妥。</li>
+              <li><strong>S3 仅用 100B 冲刺 256K</strong>：在 256K 长度下，注意力二次项与长序列分布式并行（Context Parallelism）开销远高于 8K/32K；幸运的是，因为 S1–S2 已经完成了 2T token 的通用多模态知识积累，且 Interleaved \(\MRoPE\) 赋予三轴极佳的低频外推平滑性，只需在最后阶段用 100B 精选超长上下文样本做长程位置适配即可低成本“点亮” 256K 能力。</li>
+            </ul>
+          </li>
+          <li><strong>(b) 优势区与短板区根因剖析</strong>：
+            <ul>
+              <li><strong>压倒性优势区（文档 / 定位 / 具身空间）</strong>：完美对应 Qwen3-VL 最强的四项技术组合——原生高分辨率不裁剪（保住密集文档小字）、SigLIP-2（原生含定位与描述监督）、DeepStack（把浅层像素几何特征直接注入 \(\LLM\) 内部）以及大量定向合成的文档/2D/3D/GUI 坐标数据。</li>
+              <li><strong>尚存差距区（<code>Video-MME w/o sub</code> 与 <code>MMMU</code>）</strong>：无字幕长视频综合理解（<code>Video-MME</code>）高度依赖<strong>原生音视频联合感知</strong>（例如直接听懂视频人声对白、环境音效与画面结合，而纯视觉采样抽帧的 Qwen3-VL 在没有字幕时丢失了音轨语义，Gemini 2.5 Pro 则是原生音频+视频全模态训练！）；而在 <code>MMMU</code> 大学专业跨学科难题上，总参数与纯文本科学知识密度更高的 GPT-5 (high) 依然保有一定底层世界知识优势。</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </details>
+  </div>
+
+  <div class="steps-line">
+    本模块对应可执行 trace 步骤（<code>lecture_17.py</code> L236–L266）：
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=179">step 179–180 架构全景</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=182">step 182–185 Qwen-3 与 SigLIP-2</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=186">step 186–187 Interleaved MRoPE</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=188">step 188 显式时间戳</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=189">step 189 Sqrt 损失</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=191">step 191 DeepStack</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=193">step 193–196 四阶段预训练与榜单</a>
+    <a class="chip" href="http://localhost:5173/?trace=var%2Ftraces%2Flecture_17.json&step=198">step 198–201 总结</a>
+  </div>
+
+  <div class="nav-footer">
+    <a class="prev" href="module_04.html"><span class="dir">← 上一模块</span>4 · 动态分辨率与三维位置编码：Qwen-VL 与 Qwen2-VL（M-RoPE）</a>
+    <a class="next" href="module_06.html"><span class="dir">下一模块 →</span>6 · 迈向原生全模态：Chameleon、VQ-VAE、训练稳定性与全讲总复盘</a>
+  </div>
+
+</div></main>
+</body>
+</html>
